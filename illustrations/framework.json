@@ -135,7 +135,8 @@
     "method": "source",
     "anchor_text": "另采同输入、同窗口的两份时间线",
     "anchor_id": "fig-A-1-4",
-    "reference": "https://docs.pytorch.org/tutorials/beginner/hta_trace_diff_tutorial.html"
+    "reference": "https://docs.pytorch.org/tutorials/beginner/hta_trace_diff_tutorial.html",
+    "replaced_by": "fig-A-1-6"
   },
   {
     "section": "22.2",

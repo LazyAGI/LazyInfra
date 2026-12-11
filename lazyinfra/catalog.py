@@ -83,6 +83,7 @@ def legacy_links(path, targets, source_links):
     redirects = dict(targets)
     old_urls = {}
     for old, (page, new) in data["sections"].items():
+        new = quote(new)
         for fragment, url in targets.items():
             if fragment == new or fragment.startswith(new + "-"):
                 suffix = fragment[len(new):]

@@ -120,7 +120,23 @@
     "training-onboarding.md#qwen-flash-next-的并行约束": "topic-24-2-qwen-flash-next-并行约束",
     "training-onboarding.md#rs-生命周期与-cpu-reuse-的实验证据": "topic-24-4-异步-reducescatter-与-cpu-暂存生命周期",
     "training-onboarding.md#从全局权重追到每张卡的行号": "topic-24-2-权重分片与本地行号",
-    "training-onboarding.md#沿优化器状态追到第二步": "topic-24-3-沿优化器状态追到第二步"
+    "training-onboarding.md#沿优化器状态追到第二步": "topic-24-3-沿优化器状态追到第二步",
+    "labs.md#a1-实验记录模板": "topic-a-1",
+    "labs.md#a2-xlmmot-与-agent-rl-历史案例": "topic-a-2",
+    "labs.md#一次局部释放怎样影响显存峰值": "topic-a-2",
+    "labs.md#复盘例题历史-mot-生命周期变化": "topic-a-2",
+    "labs.md#同一题的四次尝试为何能写出七条轨迹": "topic-a-3-五-同样一批动作如何产生不同归约权重",
+    "labs.md#证据入口与范围": "topic-a-2",
+    "labs.md#历史提问与可复查边界": "topic-a-2",
+    "labs.md#a3-自测题与-cpu-数值复现": "topic-a-3",
+    "labs.md#cpu-数值复现": "topic-a-3-二-用点积检验-allgather-反向",
+    "labs.md#自测的错误路径": "topic-a-3",
+    "labs.md#a4-lazymind-工具与工作流验收": "topic-a-1-实验三-怎样确认工具结果送回了正确的请求",
+    "labs.md#工具在线失败的逐跳定位": "topic-a-1-实验三-怎样确认工具结果送回了正确的请求",
+    "labs.md#重试产物如何做到幂等": "topic-25-3-重试后如何保证每个逻辑槽位只贡献一份有效样本",
+    "labs.md#lazymind-实现注记": "topic-a-1-实验三-怎样确认工具结果送回了正确的请求",
+    "labs.md#问返回-tool_calls-就能证明外部-agent-有工具闭环吗": "topic-a-1-实验三-怎样确认工具结果送回了正确的请求",
+    "labs.md#fig-A-4-3": "topic-25-3-重试后如何保证每个逻辑槽位只贡献一份有效样本"
   },
   "sections": {
     "topic-0-1": [
@@ -337,7 +353,7 @@
     ],
     "topic-a-4": [
       "labs.html",
-      "topic-a-4"
+      "topic-a-1-实验三-怎样确认工具结果送回了正确的请求"
     ],
     "topic-r-1": [
       "reference.html",
@@ -422,8 +438,8 @@
     "fig-A-1-3": "fig-A-1-2",
     "fig-A-2-3": "fig-A-2-2",
     "fig-A-3-1": "topic-a-3-一-并行-mlp-的两个切分轴",
-    "fig-A-3-12": "topic-a-3-自测的错误路径",
-    "fig-A-4-2": "topic-a-4-工具在线失败的逐跳定位",
+    "fig-A-3-12": "topic-a-3",
+    "fig-A-4-2": "topic-a-1-实验三-怎样确认工具结果送回了正确的请求",
     "fig-R-1-1": "topic-r-1",
     "fig-R-1-2": "topic-r-1-一台八卡机器上-状态分片能否消除-oom",
     "fig-R-2-1": "topic-r-2-两个消费者分别求损失-哪些梯度应当相加",
@@ -471,7 +487,7 @@
     "topic-1-5-问-四卡每卡-2-个专家和-5-个-token-前反向具体怎么走": "topic-9-2-两路输出怎样合回一行",
     "topic-1-5-问-训练数据属于相近领域-expert-会集中吗-aux-loss-会训练更多专家吗": "topic-3-2-问-训练数据属于相近领域-expert-会集中吗-aux-loss-会训练更多专家吗",
     "topic-1-6-mot-双分支的空输入与多步验收": "topic-10-5-分支重新激活后的权重",
-    "topic-1-6-进阶-gtp-票据和-mot-历史实验": "topic-a-2-复盘例题-历史-mot-生命周期变化",
+    "topic-1-6-进阶-gtp-票据和-mot-历史实验": "topic-a-2",
     "topic-2-1-从形状推出线性层与专家-gemm": "topic-12-1-从形状推出线性层",
     "topic-2-1-从梯度累积到参数更新": "topic-1-1-从梯度累积到参数更新",
     "topic-2-1-从梯度累积到参数更新-adamw-的状态更新": "topic-1-1-从梯度累积到参数更新-adamw-的状态更新",
@@ -562,10 +578,10 @@
     "topic-7-5-第二轮采样如何证明权重生效": "topic-25-2-第二轮采样如何证明权重生效",
     "topic-9-2-重试后如何保证一个任务只贡献一份有效样本": "topic-25-3-重试后如何保证每个逻辑槽位只贡献一份有效样本",
     "topic-9-4-问-四个答案都正确-grpo-的组内优势还可能非零吗": "topic-25-5-四个答案都正确-怎么算组内优势",
-    "topic-a-2-四次任务为何能写出七条轨迹": "topic-a-2-同一题的四次尝试为何能写出七条轨迹",
-    "topic-a-3-历史提问与可复查边界": "topic-a-2-历史提问与可复查边界",
-    "topic-a-3-复盘例题-历史-mot-生命周期变化": "topic-a-2-复盘例题-历史-mot-生命周期变化",
-    "topic-a-3-证据入口与范围": "topic-a-2-证据入口与范围",
+    "topic-a-2-四次任务为何能写出七条轨迹": "topic-a-3-五-同样一批动作如何产生不同归约权重",
+    "topic-a-3-历史提问与可复查边界": "topic-a-2",
+    "topic-a-3-复盘例题-历史-mot-生命周期变化": "topic-a-2",
+    "topic-a-3-证据入口与范围": "topic-a-2",
     "topic-4-4-xlm-的三种-cp-实际路径": "topic-5-2-2-xlm-的三种-cp-路径核对",
     "topic-4-5-2-xlm-的三种-cp-实际路径": "topic-5-2-2-xlm-的三种-cp-路径核对",
     "topic-4-5-6-问-gen-是逐-token-生成吗-怎样控制输出长宽-历史能看到哪些图像状态": "topic-5-2-6-u1-从图片网格到-und-gen-查询",
@@ -911,7 +927,7 @@
     "topic-10-1-问-什么时候能释放-main_grad-bf16-shard-或-cpu-回读激活": "topic-10-3-从通信提交到缓冲复用",
     "topic-1-6-问-什么时候能释放-main_grad-bf16-shard-或-cpu-回读激活": "topic-10-3-从通信提交到缓冲复用",
     "topic-10-2-mot-双分支的空输入与多步验收": "topic-10-5-分支重新激活后的权重",
-    "topic-10-2-进阶-gtp-票据和-mot-历史实验": "topic-a-2-复盘例题-历史-mot-生命周期变化",
+    "topic-10-2-进阶-gtp-票据和-mot-历史实验": "topic-a-2",
     "topic-10-3-进阶-沿-rank-编号复核放置账本": "topic-10-3-把逻辑组放到物理设备上",
     "topic-1-7-进阶-沿-rank-编号复核放置账本": "topic-10-3-把逻辑组放到物理设备上",
     "topic-5-3-进阶-沿-rank-编号复核放置账本": "topic-10-3-把逻辑组放到物理设备上",
@@ -937,6 +953,17 @@
     "topic-10-2-分支重新激活后的权重": "topic-10-5-分支重新激活后的权重",
     "topic-1-6-权重的三层视图": "topic-10-2-权重的三层视图",
     "topic-1-6-从通信提交到缓冲复用": "topic-10-3-从通信提交到缓冲复用",
-    "topic-1-6-xlm-的广义张量并行": "topic-10-3-xlm-的广义张量并行"
+    "topic-1-6-xlm-的广义张量并行": "topic-10-3-xlm-的广义张量并行",
+    "topic-a-2-一次局部释放怎样影响显存峰值": "topic-a-2",
+    "topic-a-2-复盘例题-历史-mot-生命周期变化": "topic-a-2",
+    "topic-a-2-同一题的四次尝试为何能写出七条轨迹": "topic-a-3-五-同样一批动作如何产生不同归约权重",
+    "topic-a-2-证据入口与范围": "topic-a-2",
+    "topic-a-2-历史提问与可复查边界": "topic-a-2",
+    "topic-a-3-cpu-数值复现": "topic-a-3-二-用点积检验-allgather-反向",
+    "topic-a-3-自测的错误路径": "topic-a-3",
+    "topic-a-4-工具在线失败的逐跳定位": "topic-a-1-实验三-怎样确认工具结果送回了正确的请求",
+    "topic-a-4-重试产物如何做到幂等": "topic-25-3-重试后如何保证每个逻辑槽位只贡献一份有效样本",
+    "topic-a-4-lazymind-实现注记": "topic-a-1-实验三-怎样确认工具结果送回了正确的请求",
+    "topic-a-4-问-返回-tool_calls-就能证明外部-agent-有工具闭环吗": "topic-a-1-实验三-怎样确认工具结果送回了正确的请求"
   }
 }

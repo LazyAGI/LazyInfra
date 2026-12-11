@@ -140,6 +140,7 @@ class PlateLibrary:
             return render_prose(markdown)
         self.used.add((section, heading))
         blocks = markdown_blocks(markdown)
+        answer_ends = {end for start, end in blocks if markdown[start:end].lstrip().startswith(":::fold ")}
         positions = defaultdict(list)
         direct_images = {}
         folded = set()
@@ -172,6 +173,13 @@ class PlateLibrary:
                 if row["file"] in direct_images:
                     source = source.replace(direct_images[row["file"]], "", 1)
             passage = render_prose(source).rstrip()
+            if end in answer_ends:
+                if not passage.endswith("</details>"):
+                    raise ValueError(f"Expected a rendered fold at {section} {heading}")
+                figures = "".join(self.plate(row) for row in group)
+                output.append(passage.removesuffix("</details>") + figures + "</details>")
+                start = end
+                continue
             if any(row["file"] in folded for row in group):
                 if not all(row["file"] in folded for row in group):
                     raise ValueError(f"Mixed illustration placements at {section} {heading}")

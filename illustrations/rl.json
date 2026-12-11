@@ -545,7 +545,7 @@
     "license": "本书原创 · AI 辅助绘制",
     "license_url": "",
     "method": "imagegen",
-    "anchor_text": "按卡等权时，R0 的单标签权重更大",
+    "anchor_text": "左边一个标签独占一半",
     "anchor_id": "fig-A-1-2",
     "anchor_aliases": [
       "fig-A-1-3"
@@ -562,7 +562,8 @@
     "license_url": "",
     "method": "imagegen",
     "anchor_text": "通信支路在优化前后都更晚完成",
-    "anchor_id": "fig-A-1-5"
+    "anchor_id": "fig-A-1-5",
+    "replaced_by": "fig-A-1-6"
   },
   {
     "section": "A.1",
@@ -574,7 +575,7 @@
     "license": "本书原创确定性 SVG",
     "license_url": "",
     "method": "svg",
-    "anchor_text": "矩阵乘最早启动从 30 ms 提前到 10 ms",
+    "anchor_text": "先看图的上半部",
     "anchor_id": "fig-A-1-6",
     "alt": "上半部是同输入的合成 A/B/A 二十步窗口，10.00、9.60、10.04 秒。下半部单独画一处单步依赖：布局输入从 30 ms 提前到 0 ms 就绪，通信仍需 10 ms，因此矩阵乘最早启动从 30 ms 提前到 10 ms。两种时间尺度分别读，局部提前仍须用整步计时验证。"
   },
@@ -589,7 +590,8 @@
     "license_url": "",
     "method": "imagegen",
     "anchor_text": "两次运行共享同一批输入",
-    "anchor_id": "fig-A-1-1"
+    "anchor_id": "fig-A-1-1",
+    "replaced_by": "topic-a-1"
   },
   {
     "section": "A.2",
@@ -605,7 +607,8 @@
     "anchor_id": "fig-A-2-2",
     "anchor_aliases": [
       "fig-A-2-3"
-    ]
+    ],
+    "replaced_by": "fig-A-3-10"
   },
   {
     "section": "A.2",
@@ -618,7 +621,8 @@
     "license_url": "",
     "method": "imagegen",
     "anchor_text": "四个根节点各是一份尝试，七个叶节点是训练行",
-    "anchor_id": "fig-A-2-4"
+    "anchor_id": "fig-A-2-4",
+    "replaced_by": "fig-A-3-7"
   },
   {
     "section": "A.2",
@@ -632,7 +636,8 @@
     "method": "svg",
     "anchor_text": "设四次候选中三次有完整动作、概率和评分",
     "anchor_id": "fig-A-2-1",
-    "alt": "四个槽位分别独立执行。前三次动作、概率和评分完整，第四次缺行为概率；接纳标记为 [1,1,1,0]。四回答组仍未齐备，补采或丢组后再展开训练行，不能把三份完整候选当成原四回答组。"
+    "alt": "四个槽位分别独立执行。前三次动作、概率和评分完整，第四次缺行为概率；接纳标记为 [1,1,1,0]。四回答组仍未齐备，补采或丢组后再展开训练行，不能把三份完整候选当成原四回答组。",
+    "replaced_by": "topic-a-3-五-同样一批动作如何产生不同归约权重"
   },
   {
     "section": "A.3",
@@ -645,7 +650,8 @@
     "license_url": "",
     "method": "imagegen",
     "anchor_text": "gate 和 up 须按同一逻辑通道相乘",
-    "anchor_id": "fig-A-3-2"
+    "anchor_id": "fig-A-3-2",
+    "replaced_by": "fig-A-3-3"
   },
   {
     "section": "A.3",
@@ -657,7 +663,7 @@
     "license": "本书原创 · AI 辅助绘制",
     "license_url": "",
     "method": "imagegen",
-    "anchor_text": "down 只累加本地中间通道",
+    "anchor_text": "图中沿着同一种颜色读",
     "anchor_id": "fig-A-3-3"
   },
   {
@@ -670,7 +676,7 @@
     "license": "本书原创确定性 SVG",
     "license_url": "",
     "method": "svg",
-    "anchor_text": "对同一源坐标的独立贡献求和",
+    "anchor_text": "跟图从两张输出卡向源卡读",
     "anchor_id": "fig-A-3-4",
     "alt": "两处消费者的上游梯度按列对应原源卡：R0 得 1+3=4，R1 得 2+4=6。两端内积都是 26；漏加贡献的 [1,4] 得 14，误取平均的 [2,3] 得 13。此处目标对两处独立消费者求和。"
   },
@@ -684,7 +690,7 @@
     "license": "本书原创确定性 SVG",
     "license_url": "",
     "method": "svg",
-    "anchor_text": "分别按时刻合计存活存储",
+    "anchor_text": "第一段为 11−2+1.5=10.5 GiB",
     "anchor_id": "fig-A-3-5",
     "alt": "两时段共用同一 GiB 纵轴。原方案为 11、12 GiB；新方案为 10.5、13.5 GiB，第二时段超过 13 GiB 预算 0.5 GiB。第一段释放的 2 GiB 在原方案第二段早已不存在，不能再减一次。"
   },
@@ -698,7 +704,7 @@
     "license": "本书原创确定性 SVG",
     "license_url": "",
     "method": "svg",
-    "anchor_text": "两种放置只改变 rank 落在哪个节点",
+    "anchor_text": "图中每份副本有四条跨机连接",
     "anchor_id": "fig-A-3-6",
     "alt": "使用 R=8p+4d+t 的同一逻辑编号。按 p 放置时八条 PP 连接跨机，每方向共 8×4×8=256 MiB/步；按 d 放置时 PP 留在节点内，八个两卡 DP 组跨机，其字节数仍取决于梯度桶和同步频次。图不假定 DP 的具体通信算法。"
   },
@@ -712,7 +718,7 @@
     "license": "本书原创确定性 SVG",
     "license_url": "",
     "method": "svg",
-    "anchor_text": "实现时须明确动作、轨迹、会话和设备各层",
+    "anchor_text": "三行的损失和为",
     "anchor_id": "fig-A-3-7",
     "alt": "前三个系数作用于甲一、甲二、乙一的轨迹损失均值。动作、轨迹、会话内轨迹、会话内动作四种目标分别为 7/3、2、2、9/4；甲一单动作的最终权重分别为 1/30、1/15、1/20、1/40。相同目标值 2 不代表相同梯度。"
   },
@@ -726,7 +732,7 @@
     "license": "本书原创 · AI 辅助绘制",
     "license_url": "",
     "method": "imagegen",
-    "anchor_text": "先验第三步的样本 ID、顺序、打包边界",
+    "anchor_text": "甲的方向为",
     "anchor_id": "fig-A-3-8"
   },
   {
@@ -740,11 +746,12 @@
     "license_url": "",
     "method": "imagegen",
     "anchor_text": "参考和待测路径使用同一输入",
-    "anchor_id": "fig-A-3-9"
+    "anchor_id": "fig-A-3-9",
+    "replaced_by": "topic-a-3-二-用点积检验-allgather-反向"
   },
   {
     "section": "A.2",
-    "heading": "复盘例题：历史 MoT 生命周期变化",
+    "heading": "",
     "file": "r2-labs-mot-memory-windows.svg",
     "caption": "历史 A/C 记录中，八个 rank、十步的原始前向窗口最大 allocated 分别为 70.8803/70.3844 GiB，整步最大值同为 72.4488 GiB。前向节省约 508 MiB，但未降低这组配置的整步峰值；B 的第 2 步 OOM 数据不能混入十步对照。",
     "source": "",
@@ -752,7 +759,7 @@
     "license": "本书原创确定性 SVG",
     "license_url": "",
     "method": "svg",
-    "anchor_text": "下面的历史数据图分别列出原始前向窗口与整步的最大值",
+    "anchor_text": "两版的最高点都在反向",
     "anchor_id": "fig-A-3-10",
     "alt": "历史 A/C 记录中，八个 rank、十步的原始前向窗口最大 allocated 分别为 70.8803/70.3844 GiB，整步最大值同为 72.4488 GiB。前向节省约 508 MiB，但未降低这组配置的整步峰值；B 的第 2 步 OOM 数据不能混入十步对照。"
   },
@@ -767,7 +774,8 @@
     "license_url": "",
     "method": "imagegen",
     "anchor_text": "从固定版本的启动参数追到实际执行的模块",
-    "anchor_id": "fig-A-3-11"
+    "anchor_id": "fig-A-3-11",
+    "replaced_by": "topic-a-2"
   },
   {
     "section": "A.2",
@@ -780,7 +788,8 @@
     "license_url": "",
     "method": "imagegen",
     "anchor_text": "先记现象，再预测首个偏差",
-    "anchor_id": "fig-A-3-13"
+    "anchor_id": "fig-A-3-13",
+    "replaced_by": "topic-a-1"
   },
   {
     "section": "A.4",
@@ -794,7 +803,8 @@
     "method": "svg",
     "anchor_text": "沿调用 ID 查宿主派发、执行回执和下一请求的观测",
     "anchor_id": "fig-A-4-4",
-    "alt": "模型生成调用后，宿主派发执行，并把工具观察回填到下一请求。只给模型采样的调用与回答打开目标掩码；观察属于条件输入。图中按下一 token 对齐后，动作掩码为 [1,0,1,0]。"
+    "alt": "模型生成调用后，宿主派发执行，并把工具观察回填到下一请求。只给模型采样的调用与回答打开目标掩码；观察属于条件输入。图中按下一 token 对齐后，动作掩码为 [1,0,1,0]。",
+    "replaced_by": "topic-a-1-实验三-怎样确认工具结果送回了正确的请求"
   },
   {
     "section": "A.4",
@@ -808,7 +818,8 @@
     "method": "svg",
     "anchor_text": "三次处理后均应选中尝试二，累计接纳次数为 1、1、1",
     "anchor_id": "fig-A-4-3",
-    "alt": "离线构造的三次回执预期：先接纳持新租约的尝试二，再拒绝旧尝试一的迟到回执，最后对尝试二的重复回执返回原结果。选中产物始终为尝试二，累计入队为 1、1、1。此图不声称真实服务已通过故障验收。"
+    "alt": "离线构造的三次回执预期：先接纳持新租约的尝试二，再拒绝旧尝试一的迟到回执，最后对尝试二的重复回执返回原结果。选中产物始终为尝试二，累计入队为 1、1、1。此图不声称真实服务已通过故障验收。",
+    "replaced_by": "topic-25-3-重试后如何保证每个逻辑槽位只贡献一份有效样本"
   },
   {
     "section": "A.4",
@@ -822,7 +833,8 @@
     "method": "svg",
     "anchor_text": "沿调用 ID 检查请求、执行回执、可读产物和业务验收",
     "anchor_id": "fig-A-4-1",
-    "alt": "请求、执行回执、可读产物和业务验收分别回答不同问题，验收责任由执行协议约定。历史 13 页预览虽已发布可读，仍未满足 12 页要求；这里重述历史案例，本轮没有重跑工作流。"
+    "alt": "请求、执行回执、可读产物和业务验收分别回答不同问题，验收责任由执行协议约定。历史 13 页预览虽已发布可读，仍未满足 12 页要求；这里重述历史案例，本轮没有重跑工作流。",
+    "replaced_by": "topic-a-1-实验三-怎样确认工具结果送回了正确的请求"
   },
   {
     "section": "R.1",
