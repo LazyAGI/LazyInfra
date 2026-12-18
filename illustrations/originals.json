@@ -130,13 +130,13 @@
     "section": "19.1",
     "heading": "数据、环境与一次训练迭代",
     "file": "d2l-rl-environment.svg",
-    "caption": "先沿动作从 agent 到环境，再沿观测和奖励返回。环境返回的内容可以改变下次动作的条件，训练时要另行标明哪些 token 是模型采样的动作。",
+    "caption": "每生成一个 token，下一步看到的前缀就多一个 token。第一次选了「答」，第二次就要在题目和「答」之后预测数字。",
     "source": "https://github.com/d2l-ai/d2l-en/blob/23d7a5aecceee57d1292c56e90cce307f183bb0a/img/rl-environment.svg",
     "author": "Zhang、Lipton、Li、Smola《动手学深度学习》",
     "license": "CC BY-SA 4.0",
     "license_url": "https://creativecommons.org/licenses/by-sa/4.0/",
     "method": "source",
-    "anchor_text": "模型只能根据可见题目、已生成的 token 和工具返回的观察",
+    "anchor_text": "看图里的动作和观察",
     "anchor_id": "fig-7-1-2"
   }
 ]

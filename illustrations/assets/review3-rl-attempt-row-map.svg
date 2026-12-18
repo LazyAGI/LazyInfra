@@ -3,22 +3,22 @@
 <defs><marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10Z" fill="#496b64"/></marker></defs>
 <g font-family="PingFang SC, Noto Sans CJK SC, sans-serif" fill="#183d36">
 <text x="50" y="60" font-size="31" fill="#183d36" font-weight="bold" text-anchor="start">四次尝试计算优势，七行数据承接动作损失</text>
-<text x="50" y="102" font-size="24" fill="#183d36" font-weight="normal" text-anchor="start">同一道题、相同环境初态；本例每个 session 对应一次独立尝试。</text>
+<text x="50" y="102" font-size="24" fill="#183d36" font-weight="normal" text-anchor="start">同一道口算题，每份回答只算一次奖励。斜线表示假设的分词位置。</text>
 <rect x="55" y="135" width="250" height="95" rx="12" fill="#ffffff" stroke="#acc3bb" stroke-width="2"/>
 <text x="180" y="173" font-size="26" fill="#183d36" font-weight="bold" text-anchor="middle">S1：reward = 0</text>
-<text x="180" y="211" font-size="23" fill="#496b64" font-weight="normal" text-anchor="middle">仅贡献一票</text>
+<text x="180" y="211" font-size="23" fill="#496b64" font-weight="normal" text-anchor="middle">结果 / 是 / 4</text>
 <line x1="180" y1="230" x2="180" y2="270" stroke="#496b64" stroke-width="2" marker-end="url(#arrow)"/>
 <rect x="335" y="135" width="250" height="95" rx="12" fill="#ffffff" stroke="#acc3bb" stroke-width="2"/>
 <text x="460" y="173" font-size="26" fill="#183d36" font-weight="bold" text-anchor="middle">S2：reward = 0</text>
-<text x="460" y="211" font-size="23" fill="#496b64" font-weight="normal" text-anchor="middle">仅贡献一票</text>
+<text x="460" y="211" font-size="23" fill="#496b64" font-weight="normal" text-anchor="middle">是 / 4</text>
 <line x1="460" y1="230" x2="460" y2="270" stroke="#496b64" stroke-width="2" marker-end="url(#arrow)"/>
 <rect x="615" y="135" width="250" height="95" rx="12" fill="#ffffff" stroke="#acc3bb" stroke-width="2"/>
 <text x="740" y="173" font-size="26" fill="#183d36" font-weight="bold" text-anchor="middle">S3：reward = 1</text>
-<text x="740" y="211" font-size="23" fill="#496b64" font-weight="normal" text-anchor="middle">仅贡献一票</text>
+<text x="740" y="211" font-size="23" fill="#496b64" font-weight="normal" text-anchor="middle">我 / 的 / 答案是 / 5</text>
 <line x1="740" y1="230" x2="740" y2="270" stroke="#496b64" stroke-width="2" marker-end="url(#arrow)"/>
 <rect x="895" y="135" width="250" height="95" rx="12" fill="#ffffff" stroke="#acc3bb" stroke-width="2"/>
 <text x="1020" y="173" font-size="26" fill="#183d36" font-weight="bold" text-anchor="middle">S4：reward = 1</text>
-<text x="1020" y="211" font-size="23" fill="#496b64" font-weight="normal" text-anchor="middle">仅贡献一票</text>
+<text x="1020" y="211" font-size="23" fill="#496b64" font-weight="normal" text-anchor="middle">答 / 5</text>
 <line x1="1020" y1="230" x2="1020" y2="270" stroke="#496b64" stroke-width="2" marker-end="url(#arrow)"/>
 <rect x="55" y="275" width="1090" height="95" rx="12" fill="#e6f0e9" stroke="#acc3bb" stroke-width="2"/>
 <text x="600" y="312" font-size="25" fill="#183d36" font-weight="bold" text-anchor="middle">组统计只读 [0, 0, 1, 1]：均值 0.5，样本标准差 √(1/3)</text>
@@ -70,6 +70,6 @@
 <text x="1020" y="690" font-size="24" fill="#167a62" font-weight="bold" text-anchor="middle">合计 2 个动作</text>
 <rect x="55" y="725" width="1090" height="80" rx="12" fill="#e6f0e9" stroke="#acc3bb" stroke-width="2"/>
 <text x="600" y="759" font-size="26" fill="#183d36" font-weight="bold" text-anchor="middle">组统计：4 票奖励　｜　训练数据：7 行　｜　有效动作：11 个</text>
-<text x="600" y="791" font-size="22" fill="#183d36" font-weight="normal" text-anchor="middle">同一原始动作只监督一次；工具观察、旧前缀动作和 PAD 不增加有效动作数。</text>
+<text x="600" y="791" font-size="22" fill="#183d36" font-weight="normal" text-anchor="middle">每个生成位置只计一次。题目、重复的前缀和 PAD 不增加有效动作数。</text>
 </g>
 </svg>

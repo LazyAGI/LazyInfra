@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 300" role="img" aria-labelledby="title">
+  <title id="title">胜出和落败回答的对数概率差，从负变正</title>
+  <rect width="720" height="300" rx="14" fill="#f7faf8"/>
+  <g font-family="system-ui,sans-serif" font-size="22" fill="#183d36">
+    <text x="24" y="41" font-size="24" font-weight="bold">「答 5」减去「答 4」的对数概率差（nat）</text>
+    <path d="M164 66V229M334 66V229M504 66V229M674 66V229" stroke="#ccdad6"/>
+    <text x="24" y="116">参考策略</text><text x="24" y="196">当前策略</text>
+    <rect x="157.58" y="81" width="176.42" height="52" rx="6" fill="#994c21"/>
+    <rect x="334" y="161" width="299.11" height="52" rx="6" fill="#0f735e"/>
+    <path d="M334 65V231" stroke="#183d36" stroke-width="2"/>
+    <g text-anchor="middle">
+      <text x="246" y="116" fill="#fff">−0.51888</text><text x="484" y="196" fill="#fff">+0.87974</text>
+      <text x="164" y="260">−0.5</text><text x="334" y="260">0</text><text x="504" y="260">+0.5</text><text x="674" y="260">+1.0</text>
+    </g>
+  </g>
+</svg>
