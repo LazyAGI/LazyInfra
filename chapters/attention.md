@@ -330,7 +330,7 @@ $$
 
 每次生成时，两卡只用本地 KV 算局部输出和 LSE，再按上面的公式合并。省下的显存可以留给更长的上下文或更多请求，同时要测新增通信对相邻输出间隔和总吞吐的影响。[推理框架 vLLM 的 DCP 部署说明](https://docs.vllm.ai/en/latest/serving/context_parallel_deployment/#decode-context-parallel)
 
-[§15.1 的容量公式](generation.md#一条请求如何生成并使用-kv)用来算上例中一份逻辑缓存的 $C$，实际每卡占用还要按部署中的分片和复制计算。
+[§15.2 的容量公式](generation.md#每个位置的-kv-用量与分块分配)用来算上例中一份逻辑缓存的 $C$，实际每卡占用还要按部署中的分片和复制计算。
 
 ### 问：合并 Wq、Wk、Wv 与融合 softmax，分别省在哪里？
 

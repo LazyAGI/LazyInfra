@@ -162,6 +162,11 @@
     "training-onboarding.html#topic-24-3": "topic-24-4"
   },
   "source_links": {
+    "generation.md#kv-搬到一半失败怎么接着算": "topic-15-2-传输中断后的恢复与校验",
+    "generation.md#kv-块池用满了vllm-先回收哪块": "topic-15-2-空闲块回收与运行中请求的抢占",
+    "generation.md#一个位置要存多少字节": "topic-15-2-每个位置的-kv-用量与分块分配",
+    "generation.md#多个用户同时请求vllm-怎么组批": "topic-15-1-vllm-的连续批处理与分块预填充",
+    "generation.md#一条请求如何生成并使用-kv": "topic-15-1-一条请求中的-kv-写入与读取",
     "foundations.md#从预测下一个-token-到一次参数更新": "topic-1-1-从输入文本到预测标签",
     "foundations.md#更新参数再对同一输入算一次": "topic-1-1-优化器与权重更新",
     "foundations.md#接回完整模型和一句话中的多个位置": "topic-1-1-从两个选项到整张词表",
@@ -528,6 +533,11 @@
     ]
   },
   "anchors": {
+    "topic-15-2-kv-搬到一半失败-怎么接着算": "topic-15-2-传输中断后的恢复与校验",
+    "topic-15-2-kv-块池用满了-vllm-先回收哪块": "topic-15-2-空闲块回收与运行中请求的抢占",
+    "topic-15-2-一个位置要存多少字节": "topic-15-2-每个位置的-kv-用量与分块分配",
+    "topic-15-1-多个用户同时请求-vllm-怎么组批": "topic-15-1-vllm-的连续批处理与分块预填充",
+    "topic-15-1-一条请求如何生成并使用-kv": "topic-15-1-一条请求中的-kv-写入与读取",
     "topic-2-1-前馈支路-swiglu-swiglu": "topic-2-1-前馈支路-swiglu",
     "topic-5-1-在同一条序列里标出坐标和可见性": "topic-5-1-图文序列的三轴位置编号",
     "topic-5-1-三轴-rope-怎样作用于-q-k": "topic-5-1-三轴-rope-对-q-k-的位置旋转",

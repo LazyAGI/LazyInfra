@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 740 436" role="img" aria-labelledby="title desc">
+  <title id="title">输出吞吐与每条回答平均间隔的 P95</title>
+  <desc id="desc">横轴为输出吞吐，纵轴为 GuideLLM ITL P95。并发 33.7 时为 19.9 毫秒，接近 20 毫秒上限。</desc>
+  <rect width="740" height="436" rx="16" fill="#fafbf9"/>
+  <g font-family="system-ui, sans-serif" font-size="20" fill="#203840">
+    <text x="32" y="37" font-weight="600">每条回答平均间隔的 P95（ms）</text>
+    <path d="M90 70H670 M90 134H670 M90 262H670" stroke="#d7e0df"/>
+    <path d="M90 70V326H670" stroke="#61777d" fill="none" stroke-width="2"/>
+    <g text-anchor="end">
+      <text x="77" y="77">28</text><text x="77" y="141">24</text>
+      <text x="77" y="205">20</text><text x="77" y="269">16</text><text x="77" y="333">12</text>
+    </g>
+    <path d="M90 198H670" stroke="#ae551c" stroke-width="2.5" stroke-dasharray="9 6"/>
+    <text x="112" y="185" fill="#984614">上限 20 ms</text>
+    <g text-anchor="middle">
+      <text x="90" y="357">1000</text><text x="235" y="357">1250</text>
+      <text x="380" y="357">1500</text><text x="525" y="357">1750</text><text x="670" y="357">2000</text>
+      <text x="380" y="406" font-weight="600">输出吞吐（token/s）</text>
+    </g>
+    <polyline points="117.78,292.4 512.59,199.6 618.79,110" fill="none" stroke="#137368" stroke-width="4"/>
+    <g fill="#137368" stroke="#fff" stroke-width="2">
+      <circle cx="117.78" cy="292.4" r="8"/><circle cx="512.59" cy="199.6" r="9"/>
+      <circle cx="618.79" cy="110" r="8" fill="#ae551c"/>
+    </g>
+    <text x="112" y="233">并发 14.7</text><text x="112" y="256">14.1 ms</text>
+    <g fill="#086458" font-weight="600">
+      <text x="499" y="231">并发 33.7</text><text x="499" y="254">19.9 ms</text>
+    </g>
+    <text x="498" y="97">并发 46.0</text><text x="498" y="122">25.5 ms</text>
+  </g>
+</svg>

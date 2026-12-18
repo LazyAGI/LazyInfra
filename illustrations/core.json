@@ -1408,7 +1408,7 @@
   },
   {
     "section": "15.1",
-    "heading": "一条请求如何生成并使用 KV",
+    "heading": "一条请求中的 KV 写入与读取",
     "file": "serving-prefill-decode-flow.svg",
     "caption": "每次只追加本次送进模型的位置。第 3 个输出若直接交付并结束，它自己的 KV 还没有写入。",
     "alt": "Prefill 输入三个提示 token，写三格 KV 并生成输出 1。输出 1 和输出 2 分别回送，追加第 4、5 格，生成输出 2 和输出 3。",
@@ -1450,7 +1450,7 @@
   },
   {
     "section": "15.2",
-    "heading": "一个位置要存多少字节",
+    "heading": "每个位置的 KV 用量与分块分配",
     "file": "pagedattention-block-table-fig6.svg",
     "caption": "vLLM 的 KV 块表。① 七个输入位置先占用两个逻辑块，对应显存中的物理块 7 和 1。② 第一次 Decode 把 fathers 的 KV 填进剩下的一格。③ 第二次 Decode 为 brought 的 KV 分配新块，映射到物理块 3。",
     "alt": "PagedAttention 原图 6。左侧依次排列请求的逻辑块 0、1 和 2，中间的块表将它们映射到右侧 GPU 显存中的物理块 7、1 和 3。",
