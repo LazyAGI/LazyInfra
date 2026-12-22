@@ -2,16 +2,22 @@
   "17.1": [
     {"text": "两篇文档拼在一起，屏蔽跨界标签以后，第二篇的开头还能偷看第一篇吗？怎样验证？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/31#issuecomment-7579623325", "https://github.com/LazyAGI/LazyInfra/pull/66#discussion_r4943167556"]},
     {"text": "给定训练算力和时间，怎么在模型大小、训练词元数与上下文长度之间取舍？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/31#discussion_r4871125736", "https://github.com/LazyAGI/LazyInfra/pull/31#pullrequestreview-6273188640"]},
-    {"text": "学习率预热按步数设置时，改变全局批量会让模型在预热阶段多看多少数据？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/31#pullrequestreview-6273188640"]}
+    {"text": "学习率预热按步数设置时，改变全局批量会让模型在预热阶段多看多少数据？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/31#pullrequestreview-6273188640"]},
+    {"text": "训练集和验证集各自都去过重，为什么验证损失仍可能偏低？怎样查出两边只有一段文字相同的文档？"},
+    {"text": "两次训练看到的词元总数相同，一次用 2048 的序列长度，另一次用 8192。为什么不能直接按相同的 GPU 时长做预算？"}
   ],
   "17.2": [
     {"text": "恢复后权重完全一样，为什么下一步损失仍可能变？怎样核对读取的第一批数据？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/31#issuecomment-7579623325"]},
-    {"text": "训练快照在后台写盘，怎样保证模型权重和数据进度来自同一步？崩溃后能选哪个检查点？"}
+    {"text": "训练快照在后台写盘，怎样保证模型权重和数据进度来自同一步？崩溃后能选哪个检查点？"},
+    {"text": "每 10 步存一次检查点，每步耗时 0.5 秒，写完一份要 8 秒。如果只能串行写入，至少隔多少步保存一次才不会持续积压？"},
+    {"text": "训练只用完了前 100 批，加载器却已经读到第 120 批。没保存预取队列时，怎样恢复才能既不漏样本也不重复训练？"}
   ],
   "17.3": [
     {"text": "让模型多读代码后，它能补全函数却不按指令改错，怎样判断还需要持续预训练还是监督微调？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/66#discussion_r4942197654", "https://github.com/LazyAGI/LazyInfra/pull/66#discussion_r4943167571"]},
     {"text": "想让已有模型学会新知识，怎样把新旧语料混合，并单独检查旧能力有没有退化？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/66#discussion_r4942197666", "https://github.com/LazyAGI/LazyInfra/pull/31#discussion_r4871339035"]},
     {"text": "如果代码里很多词都被拆成小片段，扩充词表会怎样改变训练预算和评估可比性？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/31#pullrequestreview-6273188640"]},
-    {"text": "同一批小语料重复多次，训练损失持续下降，怎样判断模型是在泛化还是在记答案？"}
+    {"text": "同一批小语料重复多次，训练损失持续下降，怎样判断模型是在泛化还是在记答案？"},
+    {"text": "模型和验证数据都没变，只把领域语料的汇总权重从 60% 调到 80%，平均损失就降了。怎样判断换配方后模型有没有进步？"},
+    {"text": "两份配方最终都用了 60% 的领域词元，一份全程混合，另一份先学通用语料再学领域语料。怎样比较训练顺序对旧能力的影响？"}
   ]
 }
