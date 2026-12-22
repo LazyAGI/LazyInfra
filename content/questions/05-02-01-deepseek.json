@@ -5,6 +5,12 @@
     {"text": "在 DualPipe 中，为什么可以先算出并发送输入梯度 dX，把权重梯度 dW 留到后面算？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/47#discussion_r4943152288"]},
     {"text": "两篇文档拼到同一行，只有因果掩码时，后一篇能读到前一篇吗？怎样验证隔离？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/47#discussion_r4943135474"]},
     {"text": "用两条残差流手算一次 mHC，读入、混合和写回各改变了什么？怎样检查混合矩阵的行和与列和？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/28#discussion_r4866761253", "https://github.com/LazyAGI/LazyInfra/pull/47#discussion_r4943159405"]},
-    {"text": "DeepSeek V4 处理一个新词元时，局部窗口和压缩历史如何配合？分别保留什么、读取什么？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/85#issuecomment-7835386805"]}
+    {"text": "DeepSeek V4 处理一个新词元时，局部窗口和压缩历史如何配合？分别保留什么、读取什么？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/85#issuecomment-7835386805"]},
+    {"text": "mHC 的混合矩阵如果每行之和都是 1，但每列之和不全是 1，两条旧残差流相加的结果还会保持不变吗？"},
+    {"text": "Sinkhorn 做完一轮行归一和列归一后，为什么行和又偏离了 1？怎样判断多做几轮是否值得？"},
+    {"text": "CSA2 的 Full 层漏掉了一个关键位置，后面的 Reindex 层换了查询向量，还能从同一个候选池里把它找回来吗？"},
+    {"text": "两个 Reuse 层读了同一份全局 KV，反向传播时怎样检查源层有没有少收到一份梯度？"},
+    {"text": "Engram 要看当前层的隐藏状态才能决定注入多少信息，为什么还没算到这一层就能提前查表？"},
+    {"text": "每 16 个 FP4 元素共用一个 8 位缩放因子。只算数据和缩放因子，缓存 128 个元素要多少字节？比 FP8 省了一半吗？"}
   ]
 }
