@@ -2,18 +2,24 @@
   "19.1": [
     {"text": "同一道题，拿已有的偏好对训练和让模型重新作答，分别需要哪些数据？为什么一个叫离线、一个叫在线？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/17#issuecomment-7545434219", "https://github.com/LazyAGI/LazyInfra/pull/102#discussion_r4976722946"]},
     {"text": "同一个动作为什么有四份对数概率？能从一组词表分数算起，说明每一份由谁记录、用在哪一步吗？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/17#issuecomment-7545434219", "https://github.com/LazyAGI/LazyInfra/pull/102#discussion_r4976722961"]},
-    {"text": "只在答完题时得到一个奖励，前面每一步动作怎样知道自己对结果有没有帮助？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/102#discussion_r4976722967"]}
+    {"text": "只在答完题时得到一个奖励，前面每一步动作怎样知道自己对结果有没有帮助？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/102#discussion_r4976722967"]},
+    {"text": "REINFORCE 已经按模型概率抽了一次答案，为什么损失里还要取对数？把对数概率换成概率，低概率答案对梯度的贡献会怎么变？"},
+    {"text": "答对得 1 分，答错得 0 分。抽到错答案时梯度为零，那模型选错答案的概率是在哪一步降下来的？"}
   ],
   "19.2": [
     {"text": "已经有奖励了，为什么还要估计价值和优势？能用两步作答算一次 GAE 吗？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/17#issuecomment-7545434219", "https://github.com/LazyAGI/LazyInfra/pull/102#discussion_r4976722967"]},
     {"text": "概率比是 1.25，裁剪范围是 0.8 到 1.2，优势为正和为负时，梯度会有什么不同？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/14#discussion_r4852568096", "https://github.com/LazyAGI/LazyInfra/pull/102#discussion_r4975770610"]},
     {"text": "GRPO 用同题多次尝试代替价值模型做比较，如果整组得分完全一样，加上 ε 后还有学习信号吗？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/17#issuecomment-7545434219", "https://github.com/LazyAGI/LazyInfra/pull/63#discussion_r4939760495"]},
-    {"text": "同一组里有一长一短两条回答，按回答平均和按动作平均，谁对这次更新影响更大？"}
+    {"text": "同一组里有一长一短两条回答，按回答平均和按动作平均，谁对这次更新影响更大？"},
+    {"text": "PPO 刚开始更新时，新旧策略相同，概率比等于 1，为什么梯度还能不为零？如果分母也参与反向传播会怎样？"},
+    {"text": "PPO 把裁剪上限设成 1.2，为什么更新完再测，同一个动作的概率比仍可能达到 1.4？"},
+    {"text": "GRPO 中，同一条得 1 分的回答，和三条 0 分回答分在一组，或和三条 2 分回答分在一组，更新方向会怎样变？"}
   ],
   "19.3": [
     {"text": "DPO 只拿到同一道题的一胜一负两条回答，怎样消去共有项得到损失？冻结参考策略有什么用？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/17#issuecomment-7545434219"]},
     {"text": "为什么 DPO 的损失降了，胜出回答和落选回答的概率却可能同时下降？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/17#issuecomment-7615121531"]},
     {"text": "什么条件下 DPO 的更新方向会接近只学胜出答案的监督微调？两者还有什么区别？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/17#issuecomment-7615121531"]},
-    {"text": "刚开始训练和截断掉两条回答的差异时，DPO 损失都可能是 ln 2，为什么只有前者能学到偏好？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/17#issuecomment-7545434219"]}
+    {"text": "刚开始训练和截断掉两条回答的差异时，DPO 损失都可能是 ln 2，为什么只有前者能学到偏好？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/17#issuecomment-7545434219"]},
+    {"text": "同一道题的同一对回答被标了两次，胜负正好相反。两条样本等权时，DPO 的梯度一定会抵消吗？"}
   ]
 }
