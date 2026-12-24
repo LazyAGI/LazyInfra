@@ -5,9 +5,9 @@ from dataclasses import dataclass, field, replace
 from ..common.contracts import Failure, InputError, Record, Snapshot, digest, freeze, snapshot_module
 from ..hardware.hardware import HardwareModel, MachineSpec
 from ..hardware.performance import PerformanceModel
-from ..model.graph import Module, OpRegistry, TrainingGraph
+from ..model.graph import Module, TrainingGraph
 from ..model.model import ModelAnalyzer
-from ..model.ops import default_registry
+from ..model.operators import OpRegistry, default_registry
 from ..model.workload import Workload, WorkloadBuilder
 from .catalog import RuleCatalog
 

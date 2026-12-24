@@ -7,10 +7,9 @@ from math import prod
 
 from ..common.contracts import Failure, InputError, NodeId, ValueId, count, freeze
 from .graph import (Attr, Contribution, DimExpr, EffectRef, GradMap, InputPack, MathWork,
-                    MissingOperation, OpNode, OutputPack, ParameterRef, PortKey, ReplayRule,
-                    ScalarRef, TensorPlaceholder, TensorSpec, TrainingGraph, Use, ValueTable,
-                    WorkDomain, Zero)
-from .ops import default_registry
+                    OpNode, OutputPack, ParameterRef, PortKey, ReplayRule, ScalarRef,
+                    TensorPlaceholder, TensorSpec, TrainingGraph, Use, ValueTable, WorkDomain, Zero)
+from .operators import MissingOperation, default_registry
 
 
 class ParameterStore:

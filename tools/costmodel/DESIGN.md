@@ -18,7 +18,9 @@
 | --- | --- | --- |
 | [common](costmodel/common/) | 共享记录、标识符、快照编解码、单位换算与字节计数 | [contracts.py](costmodel/common/contracts.py) · [units.py](costmodel/common/units.py) · [encoding.py](costmodel/common/encoding.py) |
 | [task](costmodel/task/) | 固定比较条件，把负载、模型图、设备和实现目录组合成任务快照 | [prepare.py](costmodel/task/prepare.py) |
-| [model](costmodel/model/) | 构建前向、损失、反向和参数更新的符号图，统计有效工作量 | [model.py](costmodel/model/model.py) · [builder.py](costmodel/model/builder.py) · [ops.py](costmodel/model/ops.py) |
+| [model](costmodel/model/) | 选择模型结构，构建前向、损失、反向和参数更新的符号图 | [model.py](costmodel/model/model.py) · [builder.py](costmodel/model/builder.py) · [graph.py](costmodel/model/graph.py) |
+| [model/architectures](costmodel/model/architectures/) | 定义各模型的层、参数与算子调用顺序 | [projection.py](costmodel/model/architectures/projection.py) · [flash.py](costmodel/model/architectures/flash.py) |
+| [model/operators](costmodel/model/operators/) | 注册可复用的算子定义，推导形状、工作量与梯度 | [registry.py](costmodel/model/operators/registry.py) · [ops.py](costmodel/model/operators/ops.py) |
 | [hardware](costmodel/hardware/) | 描述设备与拓扑，查询单事件时长和资源需求 | [hardware.py](costmodel/hardware/hardware.py) · [performance.py](costmodel/hardware/performance.py) |
 | [planning](costmodel/planning/) | 推导逐卡操作与依赖，绑定执行流和同步信号 | [compiler.py](costmodel/planning/compiler.py) · [executable.py](costmodel/planning/executable.py) |
 | [simulation](costmodel/simulation/) | 推进全局时钟，处理共享资源争用与内存分配 | [simulator.py](costmodel/simulation/simulator.py) |
@@ -27,13 +29,22 @@
 | [validation](costmodel/validation/) | 核对服务覆盖、盲测和版本适用范围 | [evidence.py](costmodel/validation/evidence.py) |
 | [baseline](costmodel/baseline/) | 为 `projection` 生成前后两套计划，按阶段曲线回放 | [projection_graph.py](costmodel/baseline/projection_graph.py) · [stage_engine.py](costmodel/baseline/stage_engine.py) |
 
+## 两个模型怎样复用一个算子
+
+`ModelAnalyzer` 按任务选择模型结构。模型通过 `GraphBuilder.apply("Linear", …)` 发起调用，构图器从 `OpRegistry` 查找 `LinearOp`。两种结构复用相同的形状推导、计算量和反向规则，各自声明权重。即使权重形状相同，每次调用也会生成独立的 `OpNode`，记录模块路径、输入、属性与输出。[算子复用测试](tests/test_operator_reuse.py)
+
+| 调用位置 | 输入与权重 | 输出与前向计算量 |
+| --- | --- | --- |
+| 单卡样例的 `ProjectionModel` | 输入为 `2 × 3`，权重 `W` 为 `5 × 3`，调用时转置权重 | 输出为 `2 × 5`，共 `2 × 2 × 3 × 5 = 60` FLOP |
+| DeepSeek Flash 注意力的第一段 Q 投影 | 输入为 `m × 5120`，该层的 `q1` 权重为 `5120 × 1280` | 输出为 `m × 1280`，共 `2 × m × 5120 × 1280` FLOP |
+
+这里的 `m` 是输入行数。Flash 还包含稀疏注意力、专家路由与分组矩阵乘。展开训练图需要提供逐层操作、梯度、共享关系与匹配的负载，估算步时还需要对应的实现规则与服务数据。
+
 ## 执行计划编译器
 
 ![逻辑图经并行切分、资源映射和计算图变换，生成局部操作与通信事件，再由调度器安排执行顺序。](figures/compiler.png)
 
 *图 2　并行布局决定分片，物理拓扑决定可用路径。编译器将计算、通信和存储依赖写进每个 rank 的指令。*
-
-训练图的规模由模型声明决定。单卡样例只含一个线性投影。另有 [DeepSeek Flash 符号模型](costmodel/model/flash.py)，描述稀疏注意力、专家路由与分组矩阵乘等操作。展开它需要给出各层操作、梯度、共享关系和匹配的负载，估算步时还需要对应的实现规则与服务数据。
 
 `PlanCompiler.lower` 生成基础中间表示（`BasePlan`）。同一切分可以尝试不同的流数量、指令顺序和优先级。`SchedulePlanner` 给出调度，`PlanCompiler.bind` 核对依赖，生成可回放的 `ExecutablePlan`。只改流优先级时可以复用基础计划。改动重算策略可能新增计算和通信，需要重新编译。
 
@@ -69,7 +80,10 @@
 
 ```mermaid
 flowchart TB
-    Offline["offline.analyze"] --> Prep["CostModel.prepare · 任务快照"]
+    Architecture["model/architectures · 模型结构"] --> Builder["GraphBuilder · 构建训练图"]
+    Operators["model/operators · 算子注册表"] --> Builder
+    Builder --> Prep["CostModel.prepare · 任务快照"]
+    Offline["offline.analyze"] --> Prep
     Prep --> Search["SearchSession · 配置与调度"]
     Search --> Training["PlanCompiler.lower · 基础计划"]
     Project["projection.project"] --> Pair["baseline · 基线与改动后的阶段图"]
@@ -83,7 +97,7 @@ flowchart TB
     Check --> Gain["projection · 吞吐增幅"]
 ```
 
-*图 5　箭头表示数据流。`offline` 搜索候选并评估多次更新，`projection` 从给定时间窗出发，分别核对两份计划的单步终点。*
+*图 5　箭头表示数据流。模型结构给出调用顺序，算子注册表提供每次调用的计算规则。`offline` 从训练图搜索候选，`projection` 从已有耗时构建计划。*
 
 `common` 统一毫秒和纳秒之间的换算，并按数据类型、分组、填充和对齐计算存储及通信字节数。各层还通过这里定义的标识和版本化记录关联同一份计划。
 

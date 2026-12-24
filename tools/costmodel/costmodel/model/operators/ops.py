@@ -1,9 +1,9 @@
 """Mathematical leaves shared by logical analysis and local work estimation."""
 from math import prod
 
-from ..common.contracts import InputError
-from .graph import (GradMap, Inference, MathWork, OpDef, OpRegistry, OpSchema, Port, ReplayRule,
-                    TensorSpec, WorkDomain)
+from ...common.contracts import InputError
+from ..graph import GradMap, Inference, MathWork, OpSchema, Port, ReplayRule, TensorSpec, WorkDomain
+from .registry import OpDef, OpRegistry
 
 
 def require(test, location, actual=None, expected=None, reason="shape"):

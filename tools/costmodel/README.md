@@ -34,6 +34,8 @@ python3 -B -m costmodel.projection examples/projection.json
 python3 -B -m costmodel.offline
 ```
 
-[单卡输入](examples/f5.json) 用两个 token 做一次小型线性投影。展开 `evaluations` 中唯一的候选，可看到 `step_ns = 7`，设备峰值为 356 B，回放记录状态为 `COMPLETE`。默认只评估一个候选，剩余分支尚未搜索，所以顶层状态是 `INCOMPLETE`。
+[单卡输入](examples/f5.json) 用两个 token 做一次小型线性投影。可以对照 [ProjectionModel 的结构](costmodel/model/architectures/projection.py) 与 [Linear 的计算量规则](costmodel/model/operators/ops.py)，手算这次前向投影的计算量为 `2 × 2 × 3 × 5 = 60` FLOP。
+
+展开 `evaluations` 中唯一的候选，可看到 `step_ns = 7`，设备峰值为 356 B，回放记录状态为 `COMPLETE`。默认只评估一个候选，剩余分支尚未搜索，所以顶层状态是 `INCOMPLETE`。
 
 两份样例的数值用于手算和复现。合成数据缺少实机校准与独立验证，离线分析的 `qualification` 为 `PENDING`，正式排名为空。要替换输入、回放流水线或检查缺失的服务，见[使用说明](USAGE.md)。

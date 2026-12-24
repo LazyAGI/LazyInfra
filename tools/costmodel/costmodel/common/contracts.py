@@ -85,8 +85,10 @@ _RECORDS = {}
 def snapshot_module(cls):
     """Keep the original flat module IDs in versioned snapshots and content keys."""
     module = cls.__module__
-    if module.startswith("costmodel.") and module.count(".") == 2:
-        return "costmodel." + module.rsplit(".", 1)[-1]
+    if module.startswith("costmodel."):
+        # A class moved to a differently named file may retain its old ID.
+        # Only the declaring class owns that override, never its subclasses.
+        return vars(cls).get("__snapshot_module__", "costmodel." + module.rsplit(".", 1)[-1])
     return module
 
 

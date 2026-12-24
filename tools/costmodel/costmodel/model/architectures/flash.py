@@ -2,8 +2,8 @@
 from bisect import bisect_left
 from math import prod
 
-from ..common.contracts import InputError, freeze
-from .graph import Module, ParameterRef, TensorSpec
+from ...common.contracts import InputError, freeze
+from ..graph import Module, ParameterRef, TensorSpec
 
 STRUCTURE = freeze({
     "num_hidden_layers": 40, "hidden_size": 5120, "vocab_size": 129280, "tied": False,

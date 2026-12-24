@@ -73,11 +73,13 @@ python3 -B -m costmodel.offline --without-services
 
 | 输入位置 | 换用自己的配置时要核对什么 |
 | --- | --- |
-| `task` | 模型、精度、损失、优化器、序列长度 `length` 和全局批量 `global_batch`。 |
+| `task` | 用 `model` 选择模型结构。另需填写精度、损失、优化器、序列长度 `length` 和全局批量 `global_batch`。 |
 | `task.load` | `length` 与任务一致。每条 `sequences` 的每次 `updates` 中，`packs` 数量等于全局批量。按实际样本填写文档区间和标签。 |
 | `hardware` | 设备和主机标识、容量（B）、峰值（FLOP/ns）和带宽（B/ns）。 |
 | `catalogs` | 布局、算子和通信实现规则。修改设备或张量形状后，同步检查规则及 `performance.points` 中的服务键、版本与耗时（ns）。 |
 | `constraints`、`budget` | 顶层 `constraints` 控制训练与调度选择，`budget.candidates` 限制评估数量。默认只评估一个。设备预留量另填在 `task.constraints.reserve_bytes`。 |
+
+单卡样例的 `task.model` 取值为 `"F5"`，由 `ModelAnalyzer` 展开成只有一层的 `ProjectionModel`。修改层或参数时，从[模型结构](costmodel/model/architectures/)查找调用位置。要核对多个模型共用的形状推导、计算量或梯度规则，查看[算子定义](costmodel/model/operators/)。
 
 ### 给每张卡预留 1 MiB
 

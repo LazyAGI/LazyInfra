@@ -3,7 +3,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 
 from ..common.contracts import Failure, Incompatible, InputError, Record, digest, freeze, require
-from ..model.ops import default_registry
+from ..model.operators import default_registry
 from ..task.prepare import CostModel as Preparation
 from .communication import CommunicationPlanner, select
 from .ir import DependencyBuilder, PlanVerifier
