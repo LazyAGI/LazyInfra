@@ -17,6 +17,7 @@ Policy maps default and operators[selector] to phase dictionaries. Exact names
 override matching trailing-star prefixes. Recompute inherits forward.
 """
 
+from collections import Counter
 from collections.abc import Mapping
 from math import prod
 
@@ -32,6 +33,7 @@ ENCODINGS = {"e4m3": "fp8", "e5m2": "fp8", "e2m1": "fp4"}
 SCALES = {"fp32": 4, "bf16": 2, "fp16": 2, "ue8m0": 1, "e4m3": 1, "none": 0}
 PORT_FIELDS = {"storage", "format", "group", "group_rows", "scale_dtype",
                "scale_bytes", "alignment", "pad", "fuse"}
+INPUT_FLAGS = {"materialize_qdq", "transpose_copy"}
 FLAGS = {"fuse", "reuse_inputs", "cache_weights", "native_inputs"}
 RULE_FIELDS = FLAGS | {"inputs", "compute", "output", "accumulate", "communication"}
 
@@ -50,10 +52,10 @@ def _dtype(value, *, compute=False):
     raise ValueError(f"unsupported precision {value!r}")
 
 
-def _port(value):
+def _port(value, *, operand=False):
     if isinstance(value, str):
         value = {"format": value}
-    _fields(value, PORT_FIELDS, "precision input")
+    _fields(value, PORT_FIELDS | INPUT_FLAGS if operand else PORT_FIELDS, "precision input")
     port = dict(value)
     if "storage" in port:
         port["storage"] = _dtype(port["storage"])
@@ -71,7 +73,7 @@ def _port(value):
         if scale not in SCALES or port.get("scale_bytes", SCALES[scale]) != SCALES[scale]:
             raise ValueError("inconsistent scale format")
         port["scale_dtype"] = scale
-    for key in ("pad", "fuse"):
+    for key in ("pad", "fuse", *INPUT_FLAGS):
         if key in port and type(port[key]) is not bool:
             raise ValueError(f"{key} must be boolean")
     return port
@@ -98,7 +100,7 @@ def _rule(data):
     inputs = result.get("inputs", {})
     if not isinstance(inputs, Mapping) or not all(isinstance(k, str) and k for k in inputs):
         raise ValueError("expected named inputs")
-    result["inputs"] = {key: _port(port) for key, port in inputs.items()}
+    result["inputs"] = {key: _port(port, operand=True) for key, port in inputs.items()}
     return result
 
 
@@ -253,13 +255,21 @@ class PrecisionCompiler:
         storage = spec.get("storage", source)
         codec = _dtype(spec.get("format", storage))
         fused = spec.get("fuse", rule.get("fuse", False))
+        materialize = spec.get("materialize_qdq", False)
+        transpose = spec.get("transpose_copy", False)
+        if (materialize or transpose) and (fused or transfer or target not in ACCUMULATORS):
+            raise ValueError("materialized operands require an unfused dense compute input")
+        if materialize and (codec not in ("fp4", "fp8") or storage not in ACCUMULATORS):
+            raise ValueError("materialize_qdq requires dense storage and an FP4 or FP8 format")
+        if transpose and len(shape) < 2:
+            raise ValueError("transpose_copy requires a matrix or matrix bank")
         weight = tensor.get("weight", False)
         identity = tensor.get("id")
         reusable = identity is not None and not transfer and not fused and rule.get(
             "cache_weights" if weight else "reuse_inputs", False)
         key = (weight, identity, tensor.get("version"), shape, source,
                tuple(sorted(source_spec.items())), storage,
-               tuple(sorted(_encoding(codec, spec).items())), target)
+               tuple(sorted(_encoding(codec, spec).items())), target, transpose)
         start = layout(shape, source, source_spec)
         trace = dict(source=source, storage=storage, format=spec.get("format", codec),
                      target=target, shape=list(shape), weight=weight, fused=fused,
@@ -271,13 +281,17 @@ class PrecisionCompiler:
         chain = _Conversion(name, port, shape, start, self.serial)
         if storage != source:
             chain.convert(storage, spec)
-        if "format" in spec or (codec in ("fp4", "fp8") and set(spec) - {"fuse", "storage"}):
+        if materialize:
+            chain.qdq(codec, spec, target)
+        elif "format" in spec or (codec in ("fp4", "fp8") and set(spec) - {"fuse", "storage"} - INPUT_FLAGS):
             chain.convert(codec, spec)
         if target in BF16_PRODUCTS:
             chain.convert("fp32", {})
             chain.split(target)
         elif chain.current["dtype"] != target:
             chain.convert(target, spec if target in ("fp4", "fp8") else {})
+        if transpose:
+            chain.emit("TransposeCopy", chain.current, dict(copy=prod(shape)))
         result = chain.current
         trace["result"] = result
         if not chain.ops:
@@ -480,6 +494,24 @@ class _Conversion:
         self.emit("SplitBF16", target,
                   dict(cast=components*n, subtract=(components-1)*n))
 
+    @staticmethod
+    def _quantize(n, groups):
+        return dict(absolute=n, maximum=n-groups, reciprocal=groups, multiply=n, cast=n)
+
+    @staticmethod
+    def _dequantize(n):
+        return dict(cast=n, multiply=n)
+
+    def qdq(self, codec, spec, target):
+        # A standalone QDQ kernel keeps codes and scales in registers. Only
+        # the restored dense operand escapes to memory for a subsequent GEMM.
+        encoded = layout(self.shape, codec, spec)
+        n = encoded["elements"]
+        instructions = Counter(self._quantize(n, encoded["groups"]))
+        instructions.update(self._dequantize(n))
+        self.emit("QDQ", layout(self.shape, target), dict(instructions))
+        self.ops[-1]["quantization"] = encoded["encoding"]
+
     def convert(self, dtype, spec):
         old = self.current["dtype"]
         result = layout(self.shape, dtype, spec)
@@ -496,14 +528,12 @@ class _Conversion:
                 unpacked = dict(self.current, bytes=size, access_bytes=size, padding_bytes=0)
                 self.emit("Unpack", unpacked, dict(extract=n))
             target = layout(self.shape, "fp32") if dtype in ("fp8", "fp4") else result
-            self.emit("Dequantize", target, dict(cast=n, multiply=n))
+            self.emit("Dequantize", target, self._dequantize(n))
         if dtype in ("fp4", "fp8"):
             packed = dtype == "fp4" or result["padding_bytes"] > 0
             size = n + result["scale_bytes"]
             unpacked = dict(result, bytes=size, access_bytes=size, padding_bytes=0)
-            groups = result["groups"]
-            self.emit("Quantize", unpacked if packed else result,
-                      dict(absolute=n, maximum=n-groups, reciprocal=groups, multiply=n, cast=n))
+            self.emit("Quantize", unpacked if packed else result, self._quantize(n, result["groups"]))
             if packed:
                 self.emit("Pack", result, dict(insert=n, pad=result["padded_elements"]-n))
         elif old not in ("fp8", "fp4"):

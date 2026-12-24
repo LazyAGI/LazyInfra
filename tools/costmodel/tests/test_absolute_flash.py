@@ -25,6 +25,78 @@ def names(block, phase, key="comm"):
 
 
 class FlashWorkTests(unittest.TestCase):
+    def test_delayed_dense_gradients_only_in_decoder(self):
+        cfg = dict(global_batch_size=32)
+        common = dict(dense_grad_accum=True, keep_dense_layers=40, dense_across=True)
+        all_layers = workload(cfg, **common)["blocks"]
+        scoped = workload(cfg, **common, dense_grad_scope="transformer")["blocks"]
+        full_bytes = 4*129280*5120
+        for pos in (0, -1):
+            before, after = all_layers[pos], scoped[pos]
+            self.assertEqual(before["gradient_bytes"], full_bytes)
+            self.assertEqual(after["gradient_bytes"], full_bytes//64)
+            self.assertEqual(event(before, "sync", "dense.gradients")["bytes"], full_bytes)
+            self.assertEqual(event(after, "backward", "dense.gradients")["bytes"], full_bytes)
+            self.assertNotIn("dense.gradients", names(after, "sync"))
+            adds = [op["name"] for op in after["backward"]["ops"] if op.get("after_first_wave")]
+            self.assertEqual(adds, ["dense.gradients.add_previous"])
+        for block in scoped[1:-1]:
+            self.assertIn("dense.gradients", names(block, "sync"))
+            self.assertNotIn("dense.gradients", names(block, "backward"))
+        with self.assertRaisesRegex(ValueError, "dense_grad_scope"):
+            workload(dense_grad_scope="unknown")
+
+    def test_latent_index_keys_and_concatenated_gram_slots(self):
+        cfg = dict(sequence_length=1024, cp=4, ep=16)
+        result = workload(cfg, index_projection="latent", engram_projection="concat",
+                          recompute="full", document_lengths=[1, 1023])
+        layers = result["blocks"][1:]
+        def shape(index, key):
+            return event(layers[index], "forward", key, "ops")["shape"]
+
+        self.assertEqual(shape(2, "index.q"), [1, 256, 1280, 4096])
+        self.assertEqual(shape(2, "index.k"), [1, 128, 512, 128])
+        self.assertEqual(shape(2, "index.weights"), [1, 256, 5120, 32])
+        self.assertEqual(event(layers[2], "forward", "index.keys")["bytes"], 511*128*2)
+        self.assertNotIn("index.k", names(layers[24], "forward", "ops"))
+        self.assertNotIn("index.keys", names(layers[24], "forward"))
+        self.assertIn("index.q", names(layers[24], "forward", "ops"))
+        self.assertEqual(shape(1, "engram.gate"), [1, 256, 6144, 25600])
+        self.assertEqual(layers[1]["parameter_groups"]["engram"]["references"], 256*24)
+        self.assertEqual(event(layers[1], "recompute", "engram.gate", "ops")["flops"],
+                         2*256*6144*25600)
+        self.assertEqual(event(layers[1], "backward", "engram.gate.dx", "ops")["shape"],
+                         [1, 256, 25600, 6144])
+
+    def test_expert_gate_up_combines_gemms_but_preserves_muon_partitions(self):
+        opts = dict(recompute="full", optimizer="muon", expert_alignment=64)
+        old = workload(**opts)["blocks"][1]
+        block = workload(**opts, expert_gate_up=True)["blocks"][1]
+        for field in ("parameters", "activation_bytes", "replay_bytes", "useful_microbatch_flops"):
+            self.assertEqual(old[field], block[field])
+        for phase, suffix in (("forward", ""), ("recompute", ""), ("backward", ".dx"),
+                              ("backward", ".dw"), ("optimizer", ".muon.gram")):
+            merged = event(block, phase, "expert.gate_up" + suffix, "ops")
+            self.assertEqual(merged["flops"], sum(event(old, phase, "expert." + part + suffix, "ops")["flops"]
+                                                  for part in ("gate", "up")))
+        shape = event(block, "backward", "expert.gate_up.dx", "ops")["shape"]
+        self.assertEqual(shape, [96, 8192*6, 4608, 5120])
+
+    def test_joint_ce_mutates_logits_and_retains_distinct_gradient(self):
+        m, vocab, hidden = 8192, 129280, 5120
+        policy = {"loss.grad": dict(backward=dict(output="bf16")),
+                  "head.output": dict(dx=dict(compute="bf16", output="fp32"),
+                                      dw=dict(compute="bf16", output="fp32"))}
+        block = workload(fsdp=1, output_precision="fp32", output_forward_precision="bf16",
+                         precision_policy=dict(operators=policy), joint_ce=True)["blocks"][-1]
+        loss = event(block, "backward", "loss.grad", "ops")
+        self.assertEqual(loss["bytes"], (4 + 4 + 2)*m*vocab + 12*m)
+        self.assertEqual(block["backward_workspace_bytes"], 2*m*vocab + (4 + 2)*m*hidden)
+        self.assertEqual(names(block, "backward", "ops"),
+                         ["loss.grad", "head.output.dx", "head.output.dx.cast.value.Cast", "head.output.dw"])
+        plain = workload(fsdp=1, output_precision="fp32")["blocks"][-1]
+        self.assertEqual(plain["backward_workspace_bytes"], 4*m*vocab)
+
     def test_window_halo_stops_at_document_boundary(self):
         owners = [i//256 for i in range(1024)]
         for lengths in ([256]*4, [255, 257, 256, 256], [1024]):

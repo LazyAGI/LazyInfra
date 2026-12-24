@@ -2,9 +2,12 @@
 
 from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
+from fractions import Fraction
+from math import ceil
 
 from ..common.dag import full_times, graph
-from ..common.units import NS_PER_MS
+from ..common.units import NS_PER_MS, ratio
+from ..hardware.performance import weighted_rates
 from ..model.precision import PrecisionCompiler
 from ..planning.pipeline import pipeline_order
 from .event_kernel import EventQueue
@@ -66,6 +69,8 @@ class Service:
     ports: tuple = ()
     once: bool = False
     after_first: bool = False
+    hbm_bytes: int = 0
+    segments: tuple = ()
 
 
 def _ports(spec, links, rank):
@@ -99,6 +104,7 @@ class Stage:
 
     def __init__(self, rank, train, services, variants):
         self.rank = rank
+        self.hbm_capacity = services.hbm_capacity
         pp, vpp, waves = train["pp"], train["vpp"], train["waves"]
         self.order = chunk_order(pp, vpp, waves, rank)
         self.chunks = defaultdict(list)
@@ -252,7 +258,7 @@ class Stage:
                 else:
                     row["resource"] = key
                 row["compute_ns"] += ns * repeats
-        return Service(op["name"], ns, (("compute", self.rank),), once, after_first)
+        return Service(op["name"], ns, (("compute", self.rank),), once, after_first, work["hbm"])
 
     def _transfer(self, services, phase, comm, count, category=None):
         row = self.by_id.get(comm.get("precision_id"))
@@ -267,7 +273,7 @@ class Stage:
         self.time[(category or phase) + "_comm"] += ns * count
         if row is not None:
             row["transfer_ns"] += ns * count
-        return Service(comm["name"], ns, _ports(comm, links, self.rank))
+        return Service(comm["name"], ns, _ports(comm, links, self.rank), hbm_bytes=work["hbm"])
 
     def _price(self, services, spec, phase, count):
         parts = BlockServices([], [], [], [])
@@ -300,10 +306,17 @@ class Stage:
                 # Collapse serial kernels only after pricing each separately.
                 previous = parts.body[-1] if parts.body else None
                 duration = service.duration
-                if (previous and previous.ports == service.ports and previous.once == service.once
+                hbm = service.hbm_bytes
+                segments = ((duration, hbm),) if self.hbm_capacity and duration else ()
+                if (previous and previous.ports == service.ports
+                        and previous.once == service.once
                         and previous.after_first == service.after_first):
-                    duration += parts.body.pop().duration
-                parts.body.append(replace(service, label="compute", duration=duration))
+                    parts.body.pop()
+                    duration += previous.duration
+                    hbm += previous.hbm_bytes
+                    segments = previous.segments + segments
+                parts.body.append(replace(service, label="compute", duration=duration,
+                                          hbm_bytes=hbm, segments=segments))
         if transfers:
             raise ValueError("invalid communication boundary")
         return parts
@@ -319,16 +332,88 @@ class Stage:
                     service_ms={k: v / NS_PER_MS for k, v in self.time.items()})
 
 
+@dataclass
+class _ActiveHBM:
+    demand: dict
+    remaining: Fraction
+    since: int
+    speed: Fraction = Fraction(1)
+
+
+class _SharedHBM:
+    """Logical bytes uniformly serviced over each kernel's solo duration."""
+
+    def __init__(self, capacity):
+        self.capacity = ratio(capacity)
+        self.active = {}
+        self.segments = {}
+
+    def start(self, key, service, rank, queue):
+        if not service or not service.hbm_bytes:
+            queue.schedule(key, queue.time_ns + (service.duration if service else 0))
+            return
+        # Keep the same compute reservation through a coalesced sequence, but
+        # change its HBM demand at each kernel boundary. A PP send includes
+        # the remote write once, even on multi-link paths.
+        endpoints = {rank, *(port[1] for port in service.ports)}
+        segments = service.segments or ((service.duration, service.hbm_bytes),)
+        self.segments[key] = (endpoints, iter(segments))
+        self.advance(key, queue)
+
+    def advance(self, key, queue):
+        """Return True while another kernel holds the same reservation."""
+        self.active.pop(key, None)
+        if key not in self.segments:
+            return False
+        endpoints, segments = self.segments[key]
+        part = next(segments, None)
+        if part is None:
+            del self.segments[key]
+            return False
+        duration, size = part
+        if size:
+            rate = ratio(size) / duration
+            demand = dict.fromkeys(endpoints, rate)
+            self.active[key] = _ActiveHBM(demand, Fraction(duration), queue.time_ns)
+        queue.schedule(key, queue.time_ns + duration)
+        return True
+
+    def rebalance(self, queue):
+        # Disjoint and unsaturated groups progress at their solo rates.
+        load = Counter()
+        for stage in self.active.values():
+            load.update(stage.demand)
+        saturated = {rank for rank, total in load.items() if total > self.capacity}
+        speeds = {}
+        if saturated:
+            contenders = {key: stage.demand for key, stage in self.active.items()
+                          if not saturated.isdisjoint(stage.demand)}
+            capacities = {rank: self.capacity for rank in load}
+            unit = [Fraction(1)] * len(contenders)
+            speeds = dict(zip(contenders, weighted_rates(list(contenders.values()), capacities, unit, unit)))
+        now = queue.time_ns
+        for key, stage in self.active.items():
+            speed = speeds.get(key, 1)
+            if speed != stage.speed:
+                stage.remaining -= (now - stage.since) * stage.speed
+                stage.since, stage.speed = now, speed
+                queue.schedule(key, now + ceil(stage.remaining / speed))
+
+
 class PipelineGraph:
-    def __init__(self):
+    def __init__(self, hbm_capacity=None):
         self.tasks = []
         self.ns = {}
         self.ports = {}
+        self.services = {}
+        self.hbm_capacity = hbm_capacity
 
     def add(self, label, rank, lane, parents=(), service=None):
         self.tasks.append(dict(id=label, rank=rank, lane=lane, parents=parents))
         self.ns[label] = service.duration if service else 0
         self.ports[label] = service.ports if service else ()
+        if self.hbm_capacity is not None:
+            self.services[label] = service
         return label
 
     def chain(self, prefix, rank, lane, parts, parents=(), *, wave=0):
@@ -350,31 +435,57 @@ class PipelineGraph:
                 children[parent].append(key)
         ready = [key for key in nodes if not pending[key]]
         queue = EventQueue()
+        shared = _SharedHBM(self.hbm_capacity) if self.hbm_capacity is not None else None
         scheduled, end, tail = {}, {}, {}
-        while ready:
+        while True:
             for key in sorted(ready):
                 node = nodes[key]
-                ports = self.ports[key]
-                parents = set(node.parents)
-                parents.update(tail[p] for p in ports if p in tail)
-                scheduled[key] = replace(node, parents=tuple(sorted(parents)))
-                start = max((end[p] for p in parents), default=0)
-                end[key] = start + node.ns
-                for port in ports:
-                    tail[port] = key
-                queue.schedule(key, end[key])
-            ready = []
+                # Reserve once in readiness order. A queued task retains its
+                # place even if sharing changes a predecessor's completion.
+                if key not in scheduled:
+                    ports = self.ports[key]
+                    parents = set(node.parents)
+                    parents.update(tail[p] for p in ports if p in tail)
+                    scheduled[key] = replace(node, parents=tuple(sorted(parents)))
+                    for port in ports:
+                        tail[port] = key
+                    blocked = [parent for parent in parents if parent not in end]
+                    if blocked:
+                        pending[key] = len(blocked)
+                        for parent in blocked:
+                            children[parent].append(key)
+                        continue
+                if shared:
+                    shared.start(key, self.services[key], node.rank, queue)
+                else:
+                    queue.schedule(key, queue.time_ns + node.ns)
+            if shared:
+                shared.rebalance(queue)
             batch = queue.nextBatch()
-            while batch:
-                for notice in batch.notices:
-                    for child in children[notice.execution]:
-                        pending[child] -= 1
-                        if not pending[child]:
-                            ready.append(child)
-                if ready:
-                    break
-                batch = queue.nextBatch()
-        if len(scheduled) != len(nodes):
+            if batch is None:
+                break
+            ready = []
+            finished = [notice.execution for notice in batch.notices]
+            while finished:
+                key = finished.pop()
+                if shared and shared.advance(key, queue):
+                    continue
+                end[key] = batch.time_ns
+                if shared:
+                    node = scheduled[key]
+                    start = max((end[p] for p in node.parents), default=0)
+                    scheduled[key] = replace(node, ns=batch.time_ns - start)
+                for child in children[key]:
+                    pending[child] -= 1
+                    if pending[child]:
+                        continue
+                    # A reserved zero-duration service releases with the port.
+                    # Its successors join the same readiness tie-break.
+                    if child in scheduled and not self.ns[child]:
+                        finished.append(child)
+                    else:
+                        ready.append(child)
+        if len(end) != len(nodes):
             raise RuntimeError("incomplete pipeline replay")
         starts, ends, path = full_times(scheduled, tuple(scheduled))
         if end != ends:
@@ -451,7 +562,7 @@ def _body(dag, stage, train):
 
 
 def replay(stages, train):
-    dag = PipelineGraph()
+    dag = PipelineGraph(stages[0].hbm_capacity)
     barrier = [_body(dag, stage, train) for stage in stages]
     for stage in stages:
         rank = stage.rank

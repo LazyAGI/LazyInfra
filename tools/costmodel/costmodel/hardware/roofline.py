@@ -43,8 +43,10 @@ def hardware(data):
         raise ValueError("hardware.gpu must be H200 or B300")
     defaults = dict(DEVICES[gpu], compute_efficiency=0.9, memory_efficiency=0.9,
                     network_efficiency=0.9, reserve_gib=4, gpus_per_node=8)
-    fields(data, "hardware", ("gpu",), (*defaults, "node_nic_gbps", "dense_tflops",
+    fields(data, "hardware", ("gpu",), (*defaults, "node_nic_gbps", "dense_tflops", "shared_hbm",
                                          "device_id", "software_id", "condition_id"))
+    if type(data.get("shared_hbm", False)) is not bool:
+        raise ValueError("hardware.shared_hbm must be boolean")
     # The table declares a peak for an exact issued instruction and accumulator.
     # Conversion and packing proxies remain on the device's vector FP32 rate.
     combinations = data.get("dense_tflops", {})
@@ -106,6 +108,7 @@ def traffic(comm, rank, width, node, cp=1):
         if comm["domain"] == "host":
             return {"pcie": amount}
         if comm["domain"] == "cp":
+            cp = comm.get("cp_size", cp)
             return {"nvlink" if node % cp == 0 else "nic": amount}
         other = comm["target_pp_rank"]
         if rank == other:
@@ -157,6 +160,11 @@ class Services:
                           nic=min(device["nic_gbps"], device["node_nic_gbps"] / occupancy) / 8)
         self.efficiency = {name: device["compute_efficiency"] for name in self.peaks}
         self.efficiency.update(hbm=device["memory_efficiency"])
+        self.hbm_capacity = None
+        if device.get("shared_hbm"):
+            if table is not None:
+                raise ValueError("shared_hbm requires theoretical services without microbenchmarks")
+            self.hbm_capacity = self.peaks["hbm"] * self.efficiency["hbm"]
         for link in ("nvlink", "nic", "pcie"):
             self.efficiency[link] = device["network_efficiency"]
         self.measured = _observations(table, device)
@@ -189,8 +197,12 @@ class Services:
     def price(self, descriptor, spec, rank, is_transfer):
         if is_transfer:
             work = traffic(spec, rank, self.width, self.node, self.cp)
-            # Full duplex transfer plus memory reads and writes at the endpoints.
-            work["hbm"] = sum(work.values()) * (1 if spec["collective"] == "p2p" else 2)
+            # A causal halo has an interior rank reading its outgoing slice
+            # and writing its incoming slice, except in a two-rank group.
+            # PP charges its other endpoint to the target stage separately.
+            duplex = spec["collective"] != "p2p" or (
+                spec["domain"] == "cp" and spec.get("cp_size", self.cp) > 2)
+            work["hbm"] = sum(work.values()) * (2 if duplex else 1)
             ports = tuple(k for k in work if k != "hbm")
             wire_ns = sum(work[k] / self.peaks[k] / self.efficiency[k] for k in ports)
             minimum = max((work[k] / self.peaks[k] for k in ports), default=0)

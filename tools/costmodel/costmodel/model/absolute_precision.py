@@ -76,6 +76,7 @@ class FlashPrecision:
         self.record = block.record
         self.compiler = PrecisionCompiler(block.model["precision_policy"])
         self.values = {}
+        self.head_live = 0
         self.optimizer_cache = 0
         training = block.training
         self.multiple_waves = training["global_batch_size"] > training["micro_batch_size"] * training["dp"]
@@ -113,6 +114,8 @@ class FlashPrecision:
 
     def _store(self, phase, name, value):
         self.values[name] = value
+        if self.block.shared_keys is not None and name in ("index.k", "index.keys"):
+            self.block.shared_keys.setdefault(phase, {})[name] = value
         if self.block.saved.get(name) != phase:
             return
         del self.block.saved[name]
@@ -122,19 +125,61 @@ class FlashPrecision:
         else:
             self.record["activation_bytes"] += actual
 
+    def _head_backward(self, name, result):
+        """Only a joint node keeps the softmax live through both projections."""
+        workspace = result["workspace_bytes"]
+        if name == "head.output.dw":
+            self.block.workspace(self.head_live + workspace, ("backward",))
+            return
+        if name not in ("loss.grad", "head.output.dx"):
+            return
+
+        value = result["output"]
+        size = layout(value["shape"], value["dtype"], value["encoding"])["bytes"]
+        self.block.workspace(self.head_live + workspace + size, ("backward",))
+        joint = self.block.model["joint_ce"]
+        if name == "loss.grad":
+            # Separate autograd nodes can recycle the consumed softmax.
+            released = 0 if joint else result["audit"]["inputs"]["logits"]["source_bytes"]
+            self.head_live = max(0, size - released)
+            return
+        if not joint:
+            return
+
+        # Joint CE runs DX before DW and returns DX in the hidden-state dtype.
+        self.head_live += size
+        hidden = self.values.get("head.selected") or self.values["head.reduce"]
+        if value["dtype"] != hidden["dtype"]:
+            cast = self.compiler.convert(name + ".cast", "dx", value, hidden["dtype"],
+                                         output_id=value["id"] + ".cast")
+            self._account("backward", cast)
+            result["ops"].extend(cast["ops"])
+            result["output"] = cast["output"]
+            self.head_live += cast["workspace_bytes"]
+            self.block.workspace(self.head_live, ("backward",))
+
     def _operator(self, phase, event):
         signature = event.pop("_precision")
         target = signature["output"]
         direction = signature.get("direction") or phase
         uid = f"{phase}/{target['id']}"
         args = {port: self._operand(ref) for port, ref in signature["inputs"].items()}
+        extra_bytes = signature["extra_bytes"]
+        if self.block.model["joint_ce"] and event["name"] in ("loss.cross_entropy", "loss.grad"):
+            # Native CE writes probabilities in place, then mutates them again
+            # while emitting a separate gradient in the declared edge dtype.
+            logits = args["logits"]
+            extra_bytes += layout(
+                logits["shape"], logits["dtype"], logits.get("encoding"))["access_bytes"]
         result = self.compiler.compile(
             signature.get("policy_name") or event["name"], direction, args, target["shape"],
             event["flops"], defaults=signature["defaults"], output_id=uid, matrix=signature["matrix"],
-            op_name=event["name"], op_shape=event["shape"], extra_bytes=signature["extra_bytes"])
+            op_name=event["name"], op_shape=event["shape"], extra_bytes=extra_bytes)
         if "_iterations" in event:
             _balance_muon(result, *event["_iterations"])
         self._account(phase, result)
+        if phase == "backward" and self.record["kind"] == "head":
+            self._head_backward(event["name"], result)
         self._store(phase, target["id"], result["output"])
         for name, shape in signature["views"].items():
             self._store(phase, name, dict(result["output"], id=f"{uid}/{name}", shape=shape))
@@ -161,7 +206,13 @@ class FlashPrecision:
 
     def _wire(self, phase, event, ops, messages):
         if "_packet" not in event:
-            # Integer-only metadata (counts, indices and sparse row IDs).
+            # Metadata and direct PP copies have no codec conversion.
+            if event["name"] == "index.keys.send":
+                value = self.values["index.k"]
+                shape = (self.record["attention"]["groups"], value["shape"][-1])
+                size = layout(shape, value["dtype"], value["encoding"])["bytes"]
+                cp = self.block.training["cp"]
+                event["bytes"] = (size + cp - 1) // cp
             messages.append(dict(event, before_op=len(ops)))
             return
         info = event["_packet"]
@@ -233,6 +284,10 @@ class FlashPrecision:
 
     def _body(self, phase, pending, ops, messages):
         spec = self.record[phase]
+        # The KV owner is lowered first. Keep forward and replay layouts
+        # separate when later index scans read the same projected keys.
+        if self.block.shared_keys is not None:
+            self.values.update(self.block.shared_keys.get(phase, {}))
         for i in range(len(spec["ops"]) + 1):
             for event in pending[i]:
                 self._wire(phase, event, ops, messages)

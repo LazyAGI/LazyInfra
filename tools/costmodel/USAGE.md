@@ -57,7 +57,9 @@ python3 -B -m costmodel.absolute examples/absolute.json
 
 若已知逐微批位置数，在 `packed.microbatch_positions` 中按执行顺序给出整数数组。每一项须为 CP × 微批量的正整数倍，且不超过序列上限 × 微批量。数组长度和总和分别匹配 `microbatches` 和 `positions_per_dp`。输出 `packing.mode` 分别以 `balanced`、`explicit` 标明均分和显式输入，`packing.microbatch_positions` 列出实际排程。逐算子审计的 `microbatch_indices` 给出复用该形状的微批序号。
 
-每种长度独立推导注意力、计算、传输和工作区，依次进入同一条流水线。初始化、梯度同步及优化器按每步一次处理，稀疏表的累计触及量按最长微批估计上界。每条序列的文档边界按额定 `document_lengths` 的比例映射。模型中额外指定的本地监督行数和视觉计数固定用于每个微批，须满足各长度约束。该估计让各 DP 副本采用相同微批序列和固定 CP 分片。动态组成员变化、跨卡不均衡和数据迁移仍需单独建模。
+可用 `packed.microbatch_cp` 按波指定 CP 大小。每个正整数须整除该段卡数。同一波各段按相同顺序把连续 rank 划为等大的组。每卡行数始终等于该波位置数除以静态 CP，乘当波 CP 得到每组位置数，不能超过额定序列长 × 微批量。组数按段内卡数除以当波 CP 计算，整步物理位置数仍为 `positions_per_dp` 乘静态 DP。例如静态 CP=8、段内 16 卡、每波 256 个位置，`microbatch_cp=[8,4]` 对应 2 组 × 256 和 4 组 × 128，每卡每波 32 行。此时可用 `packed.microbatch_head_rows=[0,20]` 声明代表卡每波的监督行数，代替固定的 `model.head_rows`。两数组分别可选，长度均须匹配波次数。
+
+每种形状独立推导注意力、计算、传输和工作区，依次进入同一条流水线。初始化、梯度同步及优化器按每步一次处理。文档边界按额定 `document_lengths` 的比例映射。稀疏表逐波计算本地引用数，按最大引用数乘波次数估计整步触及量上界，再按表分片副本数汇总，并限制在本卡持有的行数内。每波内的组间负载偏斜、异构组宽、指派变化和数据迁移成本仍待建模。
 
 ### 模型选项
 
@@ -68,11 +70,17 @@ python3 -B -m costmodel.absolute examples/absolute.json
 | 计算与编码 | `precision` 取 `bf16` 或 `fp8`，`gradient_dtype` 取 `fp32` 或 `bf16`。默认权重和激活常驻 BF16，主权重和优化器状态用 FP32。`weight_comm`、`expert_weight_comm`、`ep_dispatch`、`engram_row_comm` 支持 `bf16`、`fp8`、`fp4`。逐算子声明使用 `precision_policy`。 |
 | 梯度与输出 | `gradient_comm` 和 `expert_gradient_comm` 默认跟随梯度存储类型。`expert_grad_accum` 控制专家梯度累积。`router_precision`、`output_precision`、`output_forward_precision` 控制路由及输出头的数值路径。`moe_output_in_fp32` 选择 FP32 的 MoE 输出。 |
 | 专家通信 | `ep_protocol` 取 `assignment`、`rank` 或 `node`，分别按每份分派、按目标卡去重或按节点去重后在节点内分发。EP=1 时，`expert.permute` 直接写入对齐后的本地专家输入，省去跨卡交换。 |
+| HybridEP 路由元数据 | `hybrid_ep_metadata=true` 启用变长路由图路径，替代 `dynamic_ep` 的计数交换。EP 组先对 1 个 int64 行数做 MAX 归约，再 AllGather 每卡的布尔路由图。每行每专家 1 B，组内最大行数向上对齐到 16。对称代表卡用本地行数代替组最大值。前向与全层重算各执行一次，反向复用已有句柄。默认关闭。模型按依赖等待归约完成，尚缺 CPU 等待、启动延迟和组内到达偏斜。 |
 | 专家权重缓存 | `expert_packet_cache_bytes` 为每卡的完整编码包预算。启用时需 `expert_fsdp > 1` 且 `expert_weight_comm="fp4"`。按末层优先缓存，前后向通信编码不同则重新收集。 |
 | 优化器与存储 | `optimizer` 取 `adamw` 或 `muon`，`muon_steps` 控制迭代数。`fsdp` 和 `expert_fsdp` 默认分别在整段和同专家副本内分片。`optimizer_shard` 开启优化器分片。`keep_dense_layers`、`keep_expert_layers` 从末层起保留展开权重。`dense_across` 允许跨微批保留普通权重，`dense_grad_accum` 控制普通梯度累积。 |
+| 普通梯度累积范围 | `dense_grad_accum=true` 时，`dense_grad_scope` 默认 `all`。选 `transformer` 时，仅 40 个解码层的普通 FSDP 组跨微批累积，分片的嵌入层和分类头每个微批都执行 ReduceScatter。 |
 | 重算与负载 | `recompute` 取 `none`、`selective` 或 `full`。`document_lengths` 给出每条打包序列内的文档长度，总和为序列长。`attention_padding` 控制稀疏槽补齐，`index_cache` 控制索引缓存。`dynamic_ep` 计入计数交换，`expert_alignment` 控制专家行数对齐。 |
 | Engram 与视觉 | `engram_shards`、`engram_trainable` 控制表分片及训练。`engram_offload` 取 `none`、`optimizer`、`full`，CPU 路径仅定价 PCIe 搬运。`vision_grids` 为每幅图的 patch 高宽对，均为 3 的倍数。`vision_enabled`、`vision_frozen` 控制视觉模块和冻结策略。 |
 | 词表头选行 | `model.head_rows` 为单卡每微批中标签不等于 −100 的行数，缺省时投影全部本地位置。空片设为 0，执行时补 1 行，该行不进入有效 FLOP。 |
+| 联合投影与交叉熵 | `joint_ce=true` 按原地写入概率、反向再次更新且另存整张梯度的实现计费。此时先算 DX 再算 DW，梯度与原概率保留至联合反向结束。用 `loss.grad` 的 `backward.output` 声明梯度精度，用 `head.output` 的 `dx.output` 声明矩阵乘输出，随后转换至隐藏状态精度。缺省采用分离节点。 |
+| 专家投影 | `expert_gate_up=true` 将路由专家 gate 和 up 合为一个双宽投影，矩阵组以 [专家, 输出, 输入] 给出，Muon 按两个半宽矩阵分别更新。策略用 `expert.gate_up` 和 `expert.gate_up.muon.*`。缺省按独立投影执行。 |
+| 索引投影 | `index_projection="latent"` 从低秩查询生成各头 Q，另投影头权重。每个 KV 源从压缩潜在向量投影一份各头共享的 K，后层复用。默认 `hidden` 从隐藏状态投影独立的各头 Q 和 K。 |
+| Engram 投影 | `engram_projection="concat"` 为短历史补齐哈希槽，把 24 个 256 维表项拼接，投影至各流的键和共享的值。默认 `sum` 先合并有效表项，再投影至隐藏宽度。 |
 | CP 分割视觉 | `vision_local` 填每卡每微批的 `patches`、`merged_rows` 和可选的 `attention_pairs`（本卡各图 patch 数的平方和，按单头计）。另填整组每微批的 `vision_total_rows`，留空 `vision_grids`。有图但缺少配对数时，略去视觉注意力配对 FLOP 并提示工作量不完整。 |
 
 CP 按连续均分切片估计滑窗，跨界补行取各边界所需的文档内最大值。使用 `vision_local` 时，全组投影工作量按 `vision_total_rows` 计算，其他视觉工作量按本卡外推。CP 大于 1 且组内有图时，所有卡都参与一次 `vision.features` AllReduce，包括本卡无图的情况。`vision_frozen=false` 时反向再做一次同形的 `vision.features.grad` AllReduce。全组无图时仅计视觉常驻状态。
@@ -95,6 +103,7 @@ python3 -B -m costmodel.absolute examples/precision.json --audit
 - 低精度格式支持 `e4m3`、`e5m2`、`e2m1`，`fp8` 和 `fp4` 分别默认 E4M3、E2M1。按切分后的实际末两维分组，`group` 为每组列数，`group_rows` 为行数，默认 1×128。`scale_dtype` 支持 `fp32`（默认）、`fp16`、`bf16`、`ue8m0`、`e4m3` 和 `none`，也可用 `scale_bytes` 给出宽度。`pad=true` 补齐分组，`alignment` 对含尺度的整个缓冲按字节对齐，默认 1。更换编码、尺度或分组会重新转换。
 - BF16、FP16、FP32 的 `alignment` 只增加分配空间，低精度打包读写包含填充。保存激活和重算工作区按实际输出编码计费，例如将专家输入改为 FP32 会增加相应的保存或重算字节。
 - `fuse=true` 消除中间转换缓冲的读写，保留转换指令和最终边界读写。可逐输入覆盖。`reuse_inputs=true` 在本微批复用同一值的转换，`cache_weights=true` 在一次更新内复用同一版本和分片的权重转换。缓存占用计入显存。Flash 入口在每个块内跟踪这些标识。
+- `inputs` 的单个操作数可用 `materialize_qdq=true` 声明独立量化再反量化内核。寄存器内完成 FP4 或 FP8 量化与恢复，只将恢复后的稠密结果写回显存供后续矩阵乘读取。若还需要真实转置复制，另加 `transpose_copy=true`，按一次完整读写和两份同时存活的结果计费。纯视图转换省略该字段。两项均要求稠密计算输入，并与该操作数的 `fuse=true` 互斥。
 
 `precision_audit` 每条记录用 `pp_rank`、`layer`、`precision_id` 定位。查看 `name`、`phase`、`inputs`、`compute`、`accumulate`、`output_encoding` 和 `wire` 可核对实际精度。`conversions` 按执行次序列出 Cast、Quantize、Pack、Unpack 和 Dequantize 等操作。每条转换提供指令计数、读写字节、尺度和填充字节。`workspace_bytes` 是该模板新增的临时空间，`cache_bytes` 和 `weight_cache_bytes` 为新增缓存。命中时 `reused` 和 `producer` 指向前次转换。
 
@@ -152,6 +161,8 @@ PY
 每个算子分别取计算量 ÷ 有效计算峰值和逻辑读写量 ÷ 有效 HBM 带宽的较大值。默认 `gpus_per_node=8`，`node_nic_gbps` 为节点全部网卡单向注入总量，默认按每卡网卡速率乘节点卡数。跨节点按卡出口与节点均分出口的较小值计费。分层集合通信先按组步长划分节点，域内分片后跨域交换，收集过程反向展开。全互换按本地和远端目的数拆分。非均匀组采用平坦跨节点近似。通信计入端点访存，启动开销取零。
 
 普通流水使用 1F1B，交错流水按 PP 个微批一组推进虚拟段，不足一组的尾批独立排空。前后向 PP 传输各计发送端一次逻辑 HBM 读和接收端一次写。预取按实际收集的通信包计入缓冲，跳过已缓存包。解码工作区计在使用权重的层。计算和异步通信可重叠，同方向端口按就绪顺序串行。算子和搬运并发时按独立 HBM 服务估计，缺少共跑实测时可能高估重叠收益。
+
+可设置 `hardware.shared_hbm=true` 进行无缓存压力分析。每个算子、通信本地端点及 PP 对端分别计入其逻辑读写，按 `hbm_GBps × memory_efficiency` 的可用带宽以等权最大最小公平规则分配进度，方向端口继续按就绪顺序排队。此情景仅支持理论服务，输入须省略 `microbenchmarks`。缓存命中与 SM 并发缺少实测计数时，共享带宽结果只用于敏感性分析。
 
 ### 可选的独立原语测量
 

@@ -51,6 +51,24 @@ def validate_key(key):
     elif key.get("kind") == "compute":
         fields += " inputs outputs accumulate strides tile fusion alignment wave"
         require(any(k in key for k in ("shape", "rows", "grouped")), "shape")
+    elif key.get("kind") in ("operator", "communication"):
+        # Absolute prediction hashes a nested primitive. Its condition ID
+        # binds the implementation-specific layout and measurement settings.
+        primitive = key.get("primitive")
+        require(isinstance(primitive, Mapping), "key_primitive")
+        require(primitive.get("name") == key.get("kernel"), "key_kernel")
+        if key["kind"] == "operator":
+            fields += " accumulate"
+            required = "shape dtype flops bytes inputs output_encoding"
+        else:
+            require(key.get("links"), "key_links")
+            required = "domain collective group_size bytes"
+            if primitive.get("collective") != "p2p":
+                required += " stride"
+            if primitive.get("domain") == "host":
+                required += " direction"
+        for name in required.split():
+            require(primitive.get(name) is not None, "key_" + name)
     for name in fields.split():
         require(key.get(name) is not None, "key_" + name)
 

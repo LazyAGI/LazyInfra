@@ -2,6 +2,7 @@
 
 import argparse
 from collections import defaultdict
+from itertools import repeat
 import json
 import math
 from pathlib import Path
@@ -14,28 +15,47 @@ from .simulation.absolute_pipeline import Stage, replay
 
 def _packed(train):
     packed = train["packed"]
-    fields(packed, "training.packed", ("microbatches", "positions_per_dp"),
-           ("microbatch_positions",))
+    wave_fields = ("microbatch_positions", "microbatch_cp", "microbatch_head_rows")
+    fields(packed, "training.packed", ("microbatches", "positions_per_dp"), wave_fields)
     waves = positive(packed["microbatches"], "packed.microbatches", integer=True)
     total = positive(packed["positions_per_dp"], "packed.positions_per_dp", integer=True)
     quantum = train["cp"] * train["micro_batch_size"]
     max_size = train["sequence_length"] * train["micro_batch_size"]
     if total % quantum or not waves * quantum <= total <= waves * max_size:
         raise ValueError("packed positions must fit the microbatches and be divisible by cp * micro_batch_size")
+    for field in wave_fields:
+        if field not in packed:
+            continue
+        values = packed[field]
+        if (not isinstance(values, list) or len(values) != waves
+                or any(type(value) is not int for value in values)):
+            raise ValueError(f"{field} must contain one integer per wave")
     if "microbatch_positions" in packed:
         sizes = packed["microbatch_positions"]
-        if (not isinstance(sizes, list) or len(sizes) != waves
-                or any(type(s) is not int or not 0 < s <= max_size or s % quantum for s in sizes)
-                or sum(sizes) != total):
+        if sum(sizes) != total or any(not 0 < s <= max_size or s % quantum for s in sizes):
             raise ValueError("microbatch_positions must match the count, total, capacity and CP layout")
         mode = "explicit"
     else:
         rows, tail = divmod(total // quantum, waves)
         sizes = [(rows + int(i < tail)) * quantum for i in range(waves)]
         mode = "balanced"
-    return dict(mode=mode, nominal_positions=train["global_batch_size"] * train["sequence_length"],
-                physical_positions=total * train["dp"], positions_per_dp=total,
-                microbatch_positions=sizes)
+    result = dict(mode=mode, nominal_positions=train["global_batch_size"] * train["sequence_length"],
+                  physical_positions=total * train["dp"], positions_per_dp=total,
+                  microbatch_positions=sizes)
+    if "microbatch_cp" in packed:
+        # Position counters are in static DP units. Regroup the same local
+        # rows across a wave, preserving the stage width and total tokens.
+        width = train["dp"] * train["cp"]
+        for cp, size in zip(packed["microbatch_cp"], sizes):
+            if cp <= 0 or width % cp or size // train["cp"] * cp > max_size:
+                raise ValueError("microbatch_cp must divide stage width and fit sequence_length")
+        result["microbatch_cp"] = packed["microbatch_cp"]
+    if "microbatch_head_rows" in packed:
+        if any(not 0 <= m <= size // train["cp"]
+               for m, size in zip(packed["microbatch_head_rows"], sizes)):
+            raise ValueError("microbatch_head_rows must fit each local microbatch")
+        result["microbatch_head_rows"] = packed["microbatch_head_rows"]
+    return result
 
 
 def _training(data):
@@ -78,20 +98,25 @@ def _training(data):
 
 def _workloads(config, packing):
     """Compile each distinct local shape, preserving the global update schedule."""
-    from .model.absolute_flash import build_flash_workload
+    from .model.absolute_flash import build_flash_workload, engram_references
 
     train = config["training"]
     if not packing:
         return [(range(train["waves"]), build_flash_workload(config))]
-    by_length = defaultdict(list)
-    for wave, size in enumerate(packing["microbatch_positions"]):
-        by_length[size // train["micro_batch_size"]].append(wave)
+    by_shape = defaultdict(list)
+    if "microbatch_head_rows" in packing and "head_rows" in config["model"]:
+        raise ValueError("use either model.head_rows or packed.microbatch_head_rows")
+    group_sizes = packing.get("microbatch_cp", repeat(train["cp"]))
+    selected = packing.get("microbatch_head_rows", repeat(None))
+    for wave, (size, cp, head_rows) in enumerate(zip(packing["microbatch_positions"], group_sizes, selected)):
+        by_shape[size // train["cp"], cp, head_rows].append(wave)
     docs = config["model"].get("document_lengths", [train["sequence_length"]])
     if (not isinstance(docs, list) or any(type(n) is not int or n <= 0 for n in docs)
             or sum(docs) != train["sequence_length"]):
         raise ValueError("packed document_lengths must sum to nominal sequence_length")
-    variants = []
-    for length in sorted(by_length, reverse=True):
+    packs = []
+    for (local, cp, head_rows), indices in sorted(by_shape.items(), reverse=True):
+        length = local * cp // train["micro_batch_size"]
         # Document boundaries are a common template, projected onto each pack.
         ends = [0]
         offset = 0
@@ -100,11 +125,21 @@ def _workloads(config, packing):
             ends.append(offset * length // train["sequence_length"])
         actual_docs = [b-a for a, b in zip(ends, ends[1:]) if b > a]
         model = dict(config["model"], document_lengths=actual_docs)
+        if head_rows is not None:
+            model["head_rows"] = head_rows
         # Flash sizes cumulative state from the actual number of microbatches.
-        batch = train["waves"] * train["dp"] * train["micro_batch_size"]
-        actual = dict(train, sequence_length=length, global_batch_size=batch)
-        local = dict(config, training=actual, model=model)
-        variants.append((by_length[length], build_flash_workload(local)))
+        replicas = train["dp"] * train["cp"] // cp
+        batch = train["waves"] * replicas * train["micro_batch_size"]
+        actual = dict(train, sequence_length=length, global_batch_size=batch, cp=cp, dp=replicas)
+        packs.append((indices, actual, model))
+
+    # A shorter local wave can span longer documents after CP regrouping.
+    # Only sparse step state uses this bound. Lookup traffic stays per wave.
+    max_refs = max(engram_references(actual, model) for _, actual, model in packs)
+    variants = []
+    for indices, actual, model in packs:
+        actual["max_engram_references"] = max_refs
+        variants.append((indices, build_flash_workload(dict(config, training=actual, model=model))))
     return variants
 
 
@@ -136,6 +171,8 @@ def predict(config, *, catalog=False, audit=False):
     if packing:
         normalized["model"]["document_lengths"] = config["model"].get(
             "document_lengths", [train["sequence_length"]])
+        if "microbatch_head_rows" in packing:
+            normalized["model"].pop("head_rows")
     model_flops = sum(item["model_flops"] // train["waves"] * len(indices)
                       for indices, item in variants)
     services = Services(normalized, config.get("microbenchmarks"), catalog)
@@ -173,23 +210,28 @@ def predict(config, *, catalog=False, audit=False):
                                             train["world_size"] // train["pp"]),
         warnings=workload["warnings"],
         assumptions=list(workload["assumptions"]) + [
-            "One drained update, symmetric ranks per PP group, balanced static CP.",
+            "One drained update, symmetric ranks per PP group, balanced CP within each wave.",
             "Dense peaks keyed by compute and accumulator, zero launch and link startup, logical HBM traffic.",
             "Conversion instructions use the FP32 vector rate and are excluded from the FLOP bound.",
-            "Independent compute and transfer lanes, FIFO shared directional ports.",
+            "Separate compute and transfer lanes, FIFO shared directional ports.",
             "No additional host processing, allocator fragmentation or cache penalties.",
             "The resource ceiling assumes the specified work and routing.",
         ])
+    if device.get("shared_hbm"):
+        result["assumptions"].append(
+            "No-cache pressure scenario: compute and transfer endpoints share HBM bandwidth "
+            "by max-min fairness. SM interference and cache hits are unmeasured.")
+    else:
+        result["assumptions"].append("Compute and communication have independent HBM bandwidth.")
     if packing:
         result["packing"] = packing
         result["assumptions"].extend([
-            "All DP replicas use the same packed lengths, with fixed balanced CP shards.",
+            "All replicas share each wave's local rows and CP size; contiguous groups reuse the same ranks across PP.",
             "Nominal document boundaries are rescaled to each sequence; per-step sparse state "
-            "uses a longest-pack upper estimate.",
+            "uses the maximum local reference count times the wave count.",
         ])
         result["warnings"].append(
-            "Packed scheduling approximates dynamic CP. It omits per-rank variation, "
-            "changing group membership and migration costs.")
+            "Packed scheduling omits within-wave rank skew, heterogeneous CP groups and migration costs.")
     if audit:
         result["precision_audit"] = [row for stage in stages for row in stage.audit]
     if catalog:

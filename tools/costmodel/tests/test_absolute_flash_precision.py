@@ -18,6 +18,25 @@ def audit(block, name, phase):
 
 
 class FlashPrecisionTests(unittest.TestCase):
+    def test_shared_latent_keys_keep_producer_encoding_for_each_phase(self):
+        for cp, producer in ((1, "index.k"), (2, "index.keys")):
+            training = dict(world_size=8, sequence_length=256, global_batch_size=8, micro_batch_size=1,
+                            pp=4, vpp=1, tp=1, cp=cp, dp=2//cp, ep=2)
+            policy = {producer: dict(forward=dict(output="fp32"), recompute=dict(output="bf16"))}
+            model = dict(index_projection="latent", index_cache=False, recompute="full",
+                         precision_policy=dict(operators=policy))
+            layers = build_flash_workload(dict(training=training, model=model))["blocks"][1:]
+            for layer in (2, 20, 24, 28, 32, 36):
+                with self.subTest(cp=cp, layer=layer):
+                    forward = audit(layers[layer], "index.scan", "forward")
+                    replay = audit(layers[layer], "index.scan", "recompute")
+                    self.assertEqual(forward["inputs"]["k"]["source"], "fp32")
+                    self.assertEqual(forward["conversion_bytes"], 6*128*(128 if layer == 2 else 256))
+                    self.assertEqual(replay["inputs"]["k"]["source"], "bf16")
+                    self.assertEqual(replay["conversion_bytes"], 0)
+            send, = [c for c in layers[20]["forward"]["comm"] if c["name"] == "index.keys.send"]
+            self.assertEqual(send["bytes"], 256*128*(4 if cp == 1 else 2)//cp)
+
     def test_expert_input_uses_producer_layout_once(self):
         for ep, name, alignment in ((1, "expert.permute", 8), (16, "expert.dispatch", 1)):
             policy = {name: dict(forward=dict(output="fp32"))}

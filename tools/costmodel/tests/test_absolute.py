@@ -223,6 +223,54 @@ class AbsolutePrediction(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "effective_tokens_per_step"):
             predict(self.config)
 
+    def test_wave_cp_and_head_rows_conserve_tokens(self):
+        train = self.config["training"]
+        train.update(world_size=16, cp=8, sequence_length=256, global_batch_size=8)
+        packed = train["packed"] = dict(microbatches=2, positions_per_dp=512,
+                                        microbatch_cp=[8, 4], microbatch_head_rows=[0, 20])
+        varied = predict(self.config, audit=True)
+        self.assertEqual(varied["packing"]["physical_positions"], 1024)
+        rows = [r for r in varied["precision_audit"] if r["phase"] == "forward"]
+        for name, port, expected in (("head.output", "x", [1, 20]),
+                                     ("attention.q1", "x", [32, 32])):
+            actual = [r["inputs"][port]["shape"][0] for r in rows if r["name"] == name
+                      and r["layer"] in (0, 40)]
+            self.assertEqual(actual, expected)
+        self.assertEqual([r["wire"]["elements"] for r in rows
+                          if r["name"] == "compressed.kv" and r["layer"] == 2], [128*512, 64*512])
+        flops = 0
+        for cp, kept in ((8, 0), (4, 20)):
+            single = deepcopy(self.config)
+            single["training"].pop("packed")
+            single["training"].update(sequence_length=32*cp, cp=cp, global_batch_size=16//cp)
+            single["model"]["head_rows"] = kept
+            flops += predict(single)["model_flops"]
+        self.assertEqual(varied["model_flops"], flops)
+        with self.assertRaisesRegex(ValueError, "either model.head_rows"):
+            predict(dict(self.config, model=dict(self.config["model"], head_rows=1)))
+        fixed = dict(train, packed=dict(microbatches=2, positions_per_dp=512))
+        with self.assertRaisesRegex(ValueError, "model.head_rows must be int"):
+            predict(dict(self.config, training=fixed, model=dict(head_rows=[1, 2])))
+        for field, values in (("microbatch_cp", [0, 4]), ("microbatch_cp", [8, 16]),
+                              ("microbatch_cp", [3, 4]), ("microbatch_head_rows", [5]),
+                              ("microbatch_head_rows", [0, 33]), ("microbatch_head_rows", [True, 8])):
+            with self.subTest(field=field, values=values), self.assertRaises(ValueError):
+                predict(dict(self.config, training=dict(train, packed=dict(packed, **{field: values}))))
+
+    def test_sparse_update_uses_largest_lookup_count_across_cp_groups(self):
+        packed = dict(microbatches=2, positions_per_dp=104, microbatch_positions=[56, 48],
+                      microbatch_cp=[1, 8])
+        train = dict(framework="titan", world_size=8, ep=2, cp=8, sequence_length=64,
+                     global_batch_size=2, packed=packed)
+        config = dict(training=train, hardware=dict(gpu="H200"), model=dict(document_lengths=[8]*8))
+        rows = [r for r in predict(config, audit=True)["precision_audit"] if r["layer"] == 1]
+        # Seven singleton documents have no history. Eight length-six documents
+        # produce 96 local references, even though the wave has fewer local rows.
+        lookups = [r["inputs"]["values"]["shape"] for r in rows if r["name"] == "engram.lookup"]
+        self.assertEqual(lookups, [[0, 256], [96, 256]])
+        update, = [r for r in rows if r["name"] == "engram.adamw"]
+        self.assertEqual(update["output_shape"], [2*96, 256])
+
     def test_interleaved_update_and_short_tail(self):
         self.config["hardware"]["gpu"] = "B300"
         self.config["training"].update(framework="megatron", world_size=160, cp=8, pp=10, vpp=2,

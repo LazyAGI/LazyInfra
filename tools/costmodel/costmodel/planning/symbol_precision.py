@@ -70,6 +70,8 @@ def _conversion_stage(stage, op):
                src_encoding=op["src_encoding"], dst_encoding=op["dst_encoding"],
                instructions=op["instructions"], bytes=op["bytes"],
                scale_bytes=op["scale_bytes"], padding_bytes=op["padding_bytes"])
+    if "quantization" in op:
+        key["quantization"] = op["quantization"]
     return dict(key=key, location=op["name"], discrete=stage.get("discrete", {}),
                 peaks=stage.get("peaks", {}), essential=({"FP32": op["flops"], "HBM": op["bytes"]},))
 

@@ -33,15 +33,17 @@ def _options(t, overrides):
                     engram_shards=ranks, engram_trainable=True, engram_offload="none",
                     vision_enabled=bool(overrides.get("vision_grids") or overrides.get("vision_local")),
                     vision_grids=[], vision_local={}, vision_total_rows=0, head_rows=positions//t["cp"],
-                    vision_frozen=True, dynamic_ep=False, keep_dense_layers=0,
+                    vision_frozen=True, dynamic_ep=False, hybrid_ep_metadata=False, keep_dense_layers=0,
                     keep_expert_layers=0, dense_across=False, dense_grad_accum=False,
+                    dense_grad_scope="all",
                     gradient_dtype="fp32", weight_comm="bf16", expert_weight_comm="bf16",
                     ep_dispatch="bf16", document_lengths=[t["sequence_length"]],
                     attention_padding=False, expert_alignment=1, index_cache=True,
                     engram_row_comm="bf16", expert_packet_cache_bytes=0, ep_protocol="assignment",
                     expert_grad_accum=False, router_precision="bf16", output_precision="bf16",
                     gradient_comm="fp32", expert_gradient_comm="fp32", output_forward_precision="bf16",
-                    moe_output_in_fp32=False, precision_policy={})
+                    moe_output_in_fp32=False, precision_policy={}, expert_gate_up=False,
+                    joint_ce=False, index_projection="hidden", engram_projection="sum")
     unknown = set(overrides) - set(defaults)
     if unknown:
         raise ValueError("unsupported model keys: " + ", ".join(sorted(unknown)))
@@ -57,6 +59,8 @@ def _options(t, overrides):
     codecs = ("bf16", "fp8", "fp4")
     floats = ("bf16", "fp32")
     for key, choices in dict(precision=("bf16", "fp8"), optimizer=("adamw", "muon"),
+                             dense_grad_scope=("all", "transformer"),
+                             index_projection=("hidden", "latent"), engram_projection=("sum", "concat"),
                              gradient_dtype=floats, weight_comm=codecs, ep_protocol=("assignment", "rank", "node"),
                              gradient_comm=floats, expert_gradient_comm=floats,
                              router_precision=floats, output_precision=floats, output_forward_precision=floats,
@@ -278,18 +282,38 @@ def _attention(block, sources, objects):
             objects["index"] = block, set()
             width = S["index_heads"] * S["index_width"]
             replay = None if block.model["index_cache"] else "index"
-            for part in ("q", "k"):
-                block.linear("index." + part, m, H, width, replay, frozen=True, dtype="bf16",
-                             input_id="attention.input")
-            size = domain["groups"] * width * 2
-            block.comm("forward", "index.keys", "cp", "all_gather", size, cp, region=replay,
-                       _packet=packet((domain["groups"], width), identity="index.keys", source="index.k"))
+            latent = block.model["index_projection"] == "latent"
+            key_width = S["index_width"] if latent else width
+            size = domain["groups"] * key_width * 2
+            # With CP1 the local K projection already is the entire key bank.
+            key_name = "index.k" if latent and cp == 1 else "index.keys"
+            inputs = dict(q=tensor("index.q", (m, width)),
+                          k=tensor(key_name, (domain["groups"], key_width)))
+            if latent:
+                block.linear("index.q", m, q, width, replay, frozen=True, dtype="bf16",
+                             input_id="attention.norm")
+                block.linear("index.weights", m, H, S["index_heads"], replay, frozen=True,
+                             dtype="bf16", input_id="attention.input")
+                inputs["weights"] = tensor("index.weights", (m, S["index_heads"]))
+                if layer == kv:
+                    objects["index.keys"] = block, set()
+                    block.shared_keys = {}
+                    block.linear("index.k", ceildiv(domain["groups"], cp), d, key_width, replay,
+                                 frozen=True, dtype="bf16", useful_rows=domain["groups"])
+                else:
+                    block.shared_keys = objects["index.keys"][0].shared_keys
+            else:
+                for part in ("q", "k"):
+                    block.linear("index." + part, m, H, width, replay, frozen=True, dtype="bf16",
+                                 input_id="attention.input")
+            if not latent or _source_exchange(block, objects, "index.keys", layer, ceildiv(size, cp)):
+                block.comm("forward", "index.keys", "cp", "all_gather", size, cp, region=replay,
+                           _packet=packet((domain["groups"], key_width), identity="index.keys", source="index.k"))
             scans = ceildiv(S["index_heads"] * domain["scans"], cp)
             dims = WorkDomain(dict(pairs=scans, d=S["index_width"], m=m))
             block.op("forward", "index.scan", IndexOp().work(dims, {}).flops,
                      2*m*width + size + 4*m*S["topk"], [m, width, scans], "bf16", replay,
-                     inputs=dict(q=tensor("index.q", (m, width)),
-                                 k=tensor("index.keys", (domain["groups"], width))),
+                     inputs=inputs,
                      output=tensor("index.selected", (0,)), native_inputs=False)
             block.useful_flops += 2 * width * domain["comparisons"]
             block.workspace(2*m*width + size)
@@ -349,7 +373,19 @@ def _experts(block, node_size):
              [m, experts, choices], inputs=dict(scores=tensor("router", (m, experts), router_dtype)),
              output=tensor("routes", (assignments,), "fp32"))
     block.save(8*assignments)
-    if block.model["dynamic_ep"]:
+    if block.model["hybrid_ep_metadata"]:
+        # Agree on the EP group's maximum local rows before gathering the
+        # padded bool map. Symmetric ranks have the same m. Backward uses
+        # the dispatch handle, while full recomputation builds a fresh one.
+        slots = ceildiv(m, 16) * 16
+        block.comm("forward", "expert.token_max", "ep", "all_reduce", 8, ep, region="moe",
+                   reduction="max", dtype="int64")
+        block.comm("forward", "expert.routing_map", "ep", "all_gather",
+                   slots * experts * ep, ep, region="moe", dtype="bool")
+        if ep > 1:
+            block.workspace(slots * experts * (1 + ep),
+                            ("forward", "backward") if block.replay("moe") else ("forward",))
+    elif block.model["dynamic_ep"]:
         block.comm("forward", "expert.counts", "ep", "all_to_all", 4*experts, ep)
     routes = _expert_routes(block, node_size)
     # Without an exchange the permutation writes the padded GEMM input
@@ -376,19 +412,24 @@ def _experts(block, node_size):
     for kind, rows, matrices in (("expert", padded, local), ("shared", m, 1)):
         routed = kind == "expert"
         useful = (assignments if routed else m) * block.training["cp"]
-        for name, k, n in (("gate", H, I), ("up", H, I)):
-            block.linear(kind + "." + name, rows, k, n, "moe", matrices=matrices,
-                         expert=routed, useful_rows=useful, input_id=source if routed else "moe.input")
-        inputs = {key: tensor(kind + "." + key, (rows, I)) for key in ("gate", "up")}
+        fused = routed and block.model["expert_gate_up"]
+        projections = {"gate_up": 2*I} if fused else {"gate": I, "up": I}
+        inputs = {}
+        for name, width in projections.items():
+            projection = kind + "." + name
+            block.linear(projection, rows, H, width, "moe", matrices=matrices,
+                         expert=routed, useful_rows=useful, input_id=source if routed else "moe.input",
+                         muon_parts=2 if fused else 1)
+            inputs[name] = tensor(projection, (rows, width))
         block.op("forward", kind + ".swiglu", 3*rows*I, 6*rows*I, [rows, I], region="moe",
                  inputs=inputs, output=tensor(kind + ".swiglu", (rows, I)))
         block.op("backward", kind + ".swiglu.grad", 8*rows*I, 10*rows*I, [rows, I],
                  inputs=dict(inputs, dy=tensor(kind + ".down.dx", (rows, I))),
-                 output=tensor(kind + ".swiglu.dx", (2, rows, I)),
-                 views={kind + "." + key + ".dy": (rows, I) for key in ("gate", "up")})
+                 output=tensor(kind + ".swiglu.dx", (rows, 2*I) if fused else (2, rows, I)),
+                 views={kind + "." + key + ".dy": (rows, width) for key, width in projections.items()})
         block.linear(kind + ".down", rows, I, H, "moe", matrices=matrices,
                      expert=routed, useful_rows=useful, input_id=kind + ".swiglu")
-        for value in ("gate", "up", "swiglu"):
+        for value in (*projections, "swiglu"):
             block.save_value(kind + "." + value, "moe")
         if routed:
             source = "expert.down"
@@ -415,6 +456,16 @@ def _experts(block, node_size):
                      output=tensor("expert.inverse" if routes else "expert.down.dy", shape))
 
 
+def engram_references(training, model):
+    """Local sparse lookups for one microbatch, including padded concat slots."""
+    batch, cp = training["micro_batch_size"], training["cp"]
+    if model.get("engram_projection") == "concat":
+        rows = training["sequence_length"] * batch // cp
+        return rows * (S["gram"] - 1) * S["gram_heads"]
+    refs = sum(max(0, n - offset) for n in model["document_lengths"] for offset in range(1, S["gram"]))
+    return ceildiv(refs * S["gram_heads"] * batch, cp)
+
+
 def _engram(block, length):
     """Sparse requests and updates, including the owner-side CPU path."""
     opts, t, m = block.model, block.training, block.rows
@@ -423,10 +474,13 @@ def _engram(block, length):
     host = opts["engram_offload"]
     owned_rows = ceildiv(length, shards)
     params = owned_rows * width
-    refs = sum(max(0, n - offset) for n in opts["document_lengths"] for offset in range(1, S["gram"]))
-    refs = ceildiv(refs * S["gram_heads"] * t["micro_batch_size"], t["cp"])
+    refs = engram_references(t, opts)
+    concat = opts["engram_projection"] == "concat"
+    columns = (S["gram"] - 1) * S["gram_heads"] if concat else 1
+    input_width = width * columns
+    output_width = H * (S["streams"] + 1) if concat else H
     steps = t["global_batch_size"] // (t["dp"] * t["micro_batch_size"])
-    touched = min(owned_rows, refs * steps * (block.ranks // shards))
+    touched = min(owned_rows, t.get("max_engram_references", refs) * steps * (block.ranks // shards))
     weights = 2*params
     grad = encoded_bytes(touched * width, opts["gradient_dtype"]) + 8*touched if trainable else 0
     state = 12*params if trainable else 0
@@ -450,14 +504,15 @@ def _engram(block, length):
                    _packet=packet((refs, width), codec=opts["engram_row_comm"]))
     block.comm("forward", "engram.reply", "dp", "all_to_all", response, shards,
                _packet=packet((refs, width), codec=opts["engram_row_comm"], identity="engram.reply"))
-    block.op("forward", "engram.lookup", refs*width, request + 4*refs*width + 2*m*width,
+    block.op("forward", "engram.lookup", refs*width, request + 4*refs*width + 2*m*input_width,
              [refs, width, m], inputs=dict(values=tensor("engram.reply", (refs, width))),
-             output=tensor("engram.lookup", (m, width)))
-    block.save(2*m*width + request)
+             output=tensor("engram.lookup", (m, input_width)))
+    block.save_value("engram.lookup")
+    block.save(request)
     block.workspace(2*(request + 2*refs*width))
     if not trainable:
-        block.linear("engram.gate", m, width, H, "engram", dtype="bf16", input_grad=False,
-                     input_id="engram.lookup")
+        block.linear("engram.gate", m, input_width, output_width, "engram", dtype="bf16",
+                     input_grad=False, input_id="engram.lookup")
         return
     sparse_grad = encoded_bytes(refs*width, opts["gradient_dtype"]) + request
     sparse_packet = packet((refs, width), opts["gradient_dtype"], metadata=request)
@@ -475,10 +530,10 @@ def _engram(block, length):
                                                              opts["gradient_dtype"])),
                  output=tensor("engram.updated", (touched, width)))
     block.comm("backward", "engram.grad", "dp", "all_to_all", sparse_grad, shards, _packet=sparse_packet)
-    block.op("backward", "engram.scatter", refs*width, 2*m*width + sparse_grad,
-             [refs, width, m], inputs=dict(dy=tensor("engram.gate.dx", (m, width))),
+    block.op("backward", "engram.scatter", refs*width, 2*m*input_width + sparse_grad,
+             [refs, width, m], inputs=dict(dy=tensor("engram.gate.dx", (m, input_width))),
              output=tensor("engram.scatter", (refs, width), opts["gradient_dtype"]))
-    block.linear("engram.gate", m, width, H, "engram", dtype="bf16", input_id="engram.lookup")
+    block.linear("engram.gate", m, input_width, output_width, "engram", dtype="bf16", input_id="engram.lookup")
 
 
 def _transformer(block, sources, objects, node_size):
@@ -604,7 +659,7 @@ def _head(block):
         block.workspace(2*block.rows*H)
     block.linear("head.output", m, H, V, dtype=block.model["output_precision"], input_id=source,
                  forward_dtype=block.model["output_forward_precision"], matrix=False,
-                 useful_rows=selected*block.training["cp"])
+                 useful_rows=selected*block.training["cp"], dx_first=block.model["joint_ce"])
     logits = encoded_bytes(m*V, block.model["output_precision"])
     scores = dict(logits=tensor("head.output", (m, V), block.model["output_precision"]))
     block.op("forward", "loss.cross_entropy", 3*m*V, logits + 12*m, [m, V],
@@ -662,6 +717,9 @@ def build_flash_workload(config):
     else:
         assumptions.append("EP combines vectors per destination using uniform sampling without replacement; "
                            "node mode includes local fan-out and reduction. No routing trace is assumed.")
+    if model["hybrid_ep_metadata"] and training["ep"] > 1:
+        assumptions.append("HybridEP MAX and bool routing-map gather use local rows as the symmetric "
+                           "group maximum. Full replay rebuilds metadata; host synchronization is unpriced.")
     if model["engram_offload"] != "none":
         warnings.append("Engram includes host transfer payloads. CPU lookup, update and queue service are unpriced.")
     if model["optimizer"] == "muon":

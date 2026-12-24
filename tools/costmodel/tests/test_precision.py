@@ -17,6 +17,34 @@ def kinds(result):
 
 
 class PrecisionTests(unittest.TestCase):
+    def test_disabled_layout_flags_preserve_source_scale_groups(self):
+        spec = dict(materialize_qdq=False, transpose_copy=False)
+        inputs = dict(x=tensor(dtype="fp8", encoding=dict(group=4)))
+        result = PrecisionCompiler().compile("linear", "forward", inputs, (3, 2), 60,
+                                              defaults=dict(inputs=dict(x=spec)))
+        self.assertEqual(kinds(result), ["Dequantize"])
+
+    def test_materialized_qdq_and_layout_copy(self):
+        spec = dict(format="e2m1", group=4, materialize_qdq=True, transpose_copy=True)
+        rule = dict(inputs={"w": spec}, compute="bf16", cache_weights=True)
+        compiler = PrecisionCompiler()
+        inputs = dict(w=tensor((2, 3, 5), identity="w", weight=True))
+        result = compiler.compile("linear", "dx", inputs, (2, 5), 60, defaults=rule)
+        self.assertEqual(kinds(result), ["QDQ", "TransposeCopy"])
+        self.assertEqual(result["audit"]["conversion_bytes"], 8*30)
+        self.assertEqual(result["audit"]["conversion_instructions"], 7*30)
+        self.assertEqual(result["workspace_bytes"], 2*30)
+        self.assertEqual(result["weight_cache_bytes"], 2*30)
+        reused = compiler.compile("linear", "dx", inputs, (2, 5), 60, defaults=rule)
+        self.assertEqual(kinds(reused), [])
+        spec["transpose_copy"] = False
+        direct = compiler.compile("linear", "dx", inputs, (2, 5), 60, defaults=rule)
+        self.assertEqual(kinds(direct), ["QDQ"])
+        for bad in (dict(fuse=True), dict(format="bf16"), dict(transpose_copy=1)):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                compiler.compile("linear", "dx", inputs, (2, 5), 60, defaults=rule,
+                                 override=dict(inputs=dict(w=bad)))
+
     def test_quantized_output_workspace_overlaps_live_casts(self):
         inputs = dict(x=tensor((2, 3)), w=tensor((3, 5), identity="w"))
         result = PrecisionCompiler().compile("linear", "forward", inputs, (2, 5), 60,

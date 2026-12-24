@@ -21,6 +21,10 @@ class Block:
 
     def __init__(self, training, model, layer, kind):
         self.training = training
+        # Scope the policy before pricing storage, DW accumulation and
+        # synchronization, without changing the policy of adjacent blocks.
+        if kind != "transformer" and model["dense_grad_scope"] == "transformer":
+            model = dict(model, dense_grad_accum=False)
         self.model = model
         self.rows = training["sequence_length"] * training["micro_batch_size"] // training["cp"]
         self.ranks = training["world_size"] // training["pp"]
@@ -40,6 +44,7 @@ class Block:
         self.useful_flops = 0  # whole microbatch across CP and TP
         self.groups = {}
         self.saved = {}
+        self.shared_keys = None
         self.weight_buckets = {}
         self.packet_cache = 0
         self.expanded = {"forward": 0, "backward": 0}
@@ -89,12 +94,15 @@ class Block:
         position = 0 if extra.get("timing") == "before" else len(self.record[phase]["ops"])
         entry = dict(name=name, domain=domain, collective=collective, bytes=size,
                      group_size=group, stride=stride, before_op=position, **extra)
+        if domain == "cp" and "microbatch_cp" in self.training.get("packed", {}):
+            entry["cp_size"] = self.training["cp"]
         self.record[phase]["comm"].append(entry)
         if phase == "forward" and self.replay(region):
             self.record["recompute"]["comm"].append(
                 dict(entry, before_op=len(self.record["recompute"]["ops"])))
 
-    def parameter(self, name, k, n, matrices=1, expert=False, frozen=False, matrix=True, inactive=False):
+    def parameter(self, name, k, n, matrices=1, expert=False, frozen=False, matrix=True, inactive=False,
+                  muon_parts=1):
         """Local expanded parameter before FSDP. Trainable state has an FP32 master."""
         elements = matrices * k * n
         group = "expert" if expert else "dense"
@@ -127,7 +135,7 @@ class Block:
                             state=tensor(name + ".state", (local, state_width//4), "fp32")),
                 output=tensor(name + ".updated_state", (local, state_width//4), "fp32"))
         if muon:
-            self._muon(name, k, n, matrices, opt_shard)
+            self._muon(name, k, n // muon_parts, matrices * muon_parts, opt_shard)
             inventory["muon"] = inventory.get("muon", 0) + elements
 
     def _muon(self, name, k, n, matrices, shards):
@@ -159,9 +167,9 @@ class Block:
 
     def linear(self, name, m, k, n, region=None, matrices=1, expert=False,
                frozen=False, input_grad=True, dtype=None, useful_rows=None, input_id=None,
-               forward_dtype=None, matrix=True, dy_id=None):
+               forward_dtype=None, matrix=True, dy_id=None, muon_parts=1, dx_first=False):
         """A packed activation matrix and a batch of independent GEMM weights."""
-        self.parameter(name, k, n, matrices, expert, frozen, matrix=matrix)
+        self.parameter(name, k, n, matrices, expert, frozen, matrix=matrix, muon_parts=muon_parts)
         useful_rows = m * self.training["cp"] if useful_rows is None else useful_rows
         operations = 1 if frozen else 2 + int(input_grad)
         self.useful_flops += operations * gemm(useful_rows, k, n).flops
@@ -169,7 +177,10 @@ class Block:
             return  # This CP shard has no rows, but other shards can own work.
         work = gemm(m, k, n).flops
         x = tensor(input_id or name + ".input", (m, k))
-        w = tensor(name + ".weight", (matrices, k, n), weight=True)
+        # A fused routed bank exposes a transposed [expert, out, in]
+        # operand. Preserve its logical reduction axis for scale grouping.
+        bank = (matrices, n, k) if expert and self.model["expert_gate_up"] else (matrices, k, n)
+        w = tensor(name + ".weight", bank, weight=True)
         compute = dtype or self.model["precision"]
         forward = dict(compute=forward_dtype or compute, output="fp32" if compute == "fp32" else "bf16")
         y = tensor(name, (m, n), forward["output"])
@@ -188,6 +199,10 @@ class Block:
             self.op("backward", name + ".dw", work, 0, [matrices, k, m, n],
                     inputs=dict(x=x, dy=dy), output=tensor(name + ".dw", w["shape"], dw["output"]),
                     matmul=dw, direction="dw", policy_name=name, accumulate_local=shards == 1 or delayed)
+            if dx_first and input_grad:
+                # finish() reverses backward registrations.
+                ops = self.record["backward"]["ops"]
+                ops[-2], ops[-1] = ops[-1], ops[-2]
 
     def _sync(self, group, inventory):
         expert = group == "expert"

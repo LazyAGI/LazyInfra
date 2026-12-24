@@ -41,6 +41,16 @@ def find(plan, operation):
 
 
 class NativePrecisionTests(unittest.TestCase):
+    def test_standalone_qdq_reuses_symbolic_operand_ledger(self):
+        rule = dict(inputs=dict(x=dict(FP4, materialize_qdq=True, transpose_copy=True)))
+        plan = compile_plan(example(forward=rule))
+        op, = find(plan, "Linear")
+        self.assertEqual([s["key"]["kernel"] for s in op.stages], ["QDQ", "TransposeCopy", "Linear"])
+        self.assertEqual(op.stages[0]["key"]["quantization"]["group"], 2)
+        self.assertEqual(op.cost.requested, 62 + 2*6*4)
+        self.assertEqual(op.attrs["precision"]["workspace_bytes"], 2*6*2)
+        self.assertEqual(loads(dumps(plan)), plan)
+
     def test_alignment_reserves_space_without_writing_slack(self):
         for inputs, internal in (({}, 0), ({"x": "fp8"}, 52)):
             output = dict(format="bf16", alignment=128)
