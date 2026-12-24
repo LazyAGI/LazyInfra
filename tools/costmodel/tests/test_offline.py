@@ -7,10 +7,10 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 
-from costmodel.contracts import dumps, loads
+from costmodel.common.contracts import NodeId, digest, dumps, loads
 from costmodel.offline import CostModel
-from costmodel.search import SearchSession
-from costmodel.transactions import ResultStore
+from costmodel.search.search import SearchSession
+from costmodel.search.transactions import Policy, ResultStore
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -18,6 +18,27 @@ EXAMPLE = ROOT / "examples" / "f5.json"
 
 
 class OfflineTests(unittest.TestCase):
+    def test_search_exports(self):
+        from costmodel import search
+
+        self.assertIs(search.CostModel, CostModel)
+        self.assertIs(search.SearchSession, SearchSession)
+
+    def test_original_snapshot_format(self):
+        from costmodel import contracts
+
+        # The original on-disk type names also participate in content keys.
+        payload = (
+            '["D01.v1",["list",[["record","costmodel.contracts.NodeId",[["index",3]]],'
+            '["record","costmodel.transactions.Policy",[["batch",1],["seed",0],'
+            '["attempts",2],["lease_ns",300000000000]]]]]]'
+        )
+        records = (NodeId(3), Policy())
+        self.assertEqual(loads(payload), records)
+        self.assertEqual(contracts.loads(payload), records)
+        self.assertEqual(contracts.dumps(records), payload)
+        self.assertEqual(contracts.digest(records), digest(records))
+
     def cli(self, *args, cwd=ROOT, expected_exit=0):
         entry = ["-m", "costmodel.offline"] if cwd == ROOT else [ROOT / "costmodel" / "offline.py"]
         result = subprocess.run(
@@ -52,7 +73,13 @@ class OfflineTests(unittest.TestCase):
             data = loads((directory / "snapshot.json").read_text(encoding="utf-8"))
             self.assertEqual(data["search"].evaluations[key].summary, row["summary"])
             schedule = directory / "schedule.json"
-            schedule.write_text(dumps(data["search"].plans[key].schedule), encoding="utf-8")
+            saved_schedule = data["search"].plans[key].schedule
+            # The same schedule must still lock a search saved by the flat package.
+            self.assertEqual(
+                digest(saved_schedule),
+                "27715415d3bdf07ec0e60ad8be22de50e52af83523b02c370362d9c025c0060e",
+            )
+            schedule.write_text(dumps(saved_schedule), encoding="utf-8")
             locked = self.cli("--input", "examples/f5.json", "--schedule", schedule)
             self.assertEqual(json.loads(locked.stdout)["replay_checks"], report["replay_checks"])
 

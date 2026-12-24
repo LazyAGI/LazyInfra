@@ -7,10 +7,10 @@ import json
 from pathlib import Path
 from statistics import mean, median
 
-from .calibration import ratio
-from .projection_graph import fields, ns, phases, pipeline, sequence
-from .stage_engine import simulate
-from .stage_services import MS, services
+from .baseline.projection_graph import fields, phases, pipeline, sequence
+from .baseline.stage_engine import simulate
+from .baseline.stage_services import services
+from .common.units import NS_PER_MS, ms_to_ns, ratio
 
 
 def calibrate(curves, calibration):
@@ -56,18 +56,18 @@ def _step(index, step, platform, curves, model):
         result = simulate(platform, f"step{index}.{label}", curves, tasks)
         if label == "before":
             for key, expected in anchors.items():
-                if ns(result["ends_ms"][key]) != expected:
+                if ms_to_ns(result["ends_ms"][key]) != expected:
                     raise ValueError(f"{key}: inconsistent baseline timing or lane contention")
         record[label] = {key: result[key] for key in (
             "endpoint_ns", "endpoint_ms", "critical_path", "nodes", "cross_edges",
             "coverage", "lookups", "d08_matches_full", "graph_sha256",
         )}
     baseline = record["before"]["endpoint_ns"]
-    wall = ns(step["wall_ms"]) if "wall_ms" in step else baseline
+    wall = ms_to_ns(step["wall_ms"]) if "wall_ms" in step else baseline
     if wall < baseline:
         raise ValueError("step wall time is shorter than its modeled window")
     delta = record["after"]["endpoint_ns"] - baseline
-    record.update(baseline_ms=wall / MS, predicted_ms=(wall + delta) / MS, delta_ns=delta)
+    record.update(baseline_ms=wall / NS_PER_MS, predicted_ms=(wall + delta) / NS_PER_MS, delta_ns=delta)
     return record
 
 
@@ -87,22 +87,22 @@ def project(config):
     model, _, _ = services(platform, curves)
     steps = [_step(i, step, platform, curves, model) for i, step in enumerate(config["steps"])]
     if "target_wall_ms" in config:
-        baseline = [ns(ms) for ms in sequence(config["target_wall_ms"], "target_wall_ms")]
+        baseline = [ms_to_ns(ms) for ms in sequence(config["target_wall_ms"], "target_wall_ms")]
         delta = round(Fraction(sum(s["delta_ns"] for s in steps), len(steps)))
         predicted = [wall + delta for wall in baseline]
     else:
-        baseline = [ns(s["baseline_ms"]) for s in steps]
+        baseline = [ms_to_ns(s["baseline_ms"]) for s in steps]
         predicted = [wall + s["delta_ns"] for wall, s in zip(baseline, steps)]
     if min(baseline + predicted) <= 0:
         raise ValueError("expected positive baseline and predicted step times")
     total, forecast = sum(baseline), sum(predicted)
     return dict(formal=False, d03_status="PENDING", Q1_Q5="NOT_RUN",
                 baseline_sum_ns=total, predicted_sum_ns=forecast,
-                baseline_ms=total / len(baseline) / MS,
-                predicted_ms=forecast / len(baseline) / MS,
+                baseline_ms=total / len(baseline) / NS_PER_MS,
+                predicted_ms=forecast / len(baseline) / NS_PER_MS,
                 gain_pct=100 * (total / forecast - 1),
-                target_step_baselines_ms=[v / MS for v in baseline],
-                target_step_predictions_ms=[v / MS for v in predicted],
+                target_step_baselines_ms=[v / NS_PER_MS for v in baseline],
+                target_step_predictions_ms=[v / NS_PER_MS for v in predicted],
                 steps=steps)
 
 

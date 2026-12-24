@@ -1,6 +1,6 @@
 # 训练 Cost Model 使用说明
 
-[简介与快速开始](README.md) · [设计概览](DESIGN.md)
+[简介与快速开始](README.md) · [架构与源码导航](DESIGN.md)
 
 从仓库根目录进入工具目录。以下命令使用 Python 3.9+ 标准库，分析结果以 JSON 写到标准输出。
 
@@ -105,7 +105,11 @@ PY
 - `evaluations` 按候选键组织。样例的 `records[0].status` 为 `COMPLETE`，6 次更新共 42 ns，其中后 3 次计入 `metrics`，所以 `step_ns = 21 / 3 = 7`。JSON 中的分数字符串（如 `"9/350"`）保留精确值。
 - `capacity` 逐资源列出峰值、预算和修正。合成样例缺少校准修正，候选仍为 `PENDING`。未提供独立测量记录时，`Q` 中的五项检查均为 `NOT_RUN`，`formal_ranking` 为空。可在 `missing` 和 `gaps` 中查原因。
 
-需要保留回放细节时，`--export` 接受一个新文件名，已有文件会被拒绝。导出快照包含计划与运行记录。要锁定调度，`--schedule` 需要用 [contracts.dumps](costmodel/contracts.py) 单独编码的完整 `Schedule`，并配套相同训练配置。已有独立实测资料时，`--records` 指定含 `study.json`、`errors.json`、`blind.json` 的目录，按[证据检查逻辑](costmodel/evidence.py)核验范围、误差与盲测记录。
+### 导出与复现
+
+- `--export` 将计划与运行记录写入新文件。已有文件会被拒绝。
+- `--schedule` 用于锁定调度。传入用 `costmodel.common.contracts.dumps` 单独编码的完整 `Schedule`，并配套相同训练配置。[快照编解码](costmodel/common/contracts.py) · [导出与回放示例](tests/test_offline.py)
+- `--records` 指定含 `study.json`、`errors.json`、`blind.json` 的独立测量记录目录。工具会核验适用范围、误差与盲测记录。[证据检查逻辑](costmodel/validation/evidence.py)
 
 ## 复核与排错
 

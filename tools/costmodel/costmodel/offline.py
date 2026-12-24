@@ -11,9 +11,9 @@ ROOT = Path(__file__).resolve().parents[1]
 if __package__ in (None, ""):
     sys.path.insert(0, str(ROOT))
 
-from costmodel.contracts import Failure, Record, digest, dumps, loads
-from costmodel.evidence import local_audit, prediction, read_records
-from costmodel.search import CostModel
+from costmodel.common.contracts import Failure, Record, digest, dumps, loads
+from costmodel.search.search import CostModel
+from costmodel.validation.evidence import local_audit, prediction, read_records
 
 
 @dataclass(frozen=True)

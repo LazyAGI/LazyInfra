@@ -1,7 +1,7 @@
 """Cross-rank waits, lane ordering and optional graph reduction."""
 import unittest
 
-from costmodel.stage_engine import simulate
+from costmodel.baseline.stage_engine import simulate
 
 
 class StageEngineTests(unittest.TestCase):
@@ -16,6 +16,11 @@ class StageEngineTests(unittest.TestCase):
             dict(id="barrier", rank=2, parents=["join"], duration_ms=0),
             dict(id="tail", rank=2, duration_ms=2),
         ]
+
+    def test_original_simulate_entry(self):
+        from costmodel import stage_engine
+
+        self.assertIs(stage_engine.simulate, simulate)
 
     def test_three_rank_critical_path(self):
         direct = simulate("probe", "three ranks", self.curves, self.tasks, sparse=False)

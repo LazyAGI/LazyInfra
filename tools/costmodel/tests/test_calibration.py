@@ -2,8 +2,8 @@
 from fractions import Fraction
 import unittest
 
-from costmodel.calibration import line
-from costmodel.performance import PerformanceModel
+from costmodel.hardware.calibration import line
+from costmodel.hardware.performance import PerformanceModel
 
 
 def demand(size):
