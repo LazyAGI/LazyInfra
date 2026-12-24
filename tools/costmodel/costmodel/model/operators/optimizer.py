@@ -3,8 +3,9 @@ from collections.abc import Mapping
 from fractions import Fraction
 from math import prod
 
-from ..common.contracts import InputError, count
-from .graph import MathWork, PortKey, ReplayRule
+from ...common.contracts import InputError, count
+from ..graph import MathWork, PortKey, ReplayRule
+from .common import gemm
 
 
 def consistency(update, options):
@@ -36,6 +37,8 @@ def _state(ref, opts):
 
 
 class UpdateBuilder:
+    __snapshot_module__ = "costmodel.update"
+
     @staticmethod
     def initialize(builder, ref, version, optimizer):
         opts = optimizer if isinstance(optimizer, Mapping) else {"kind": optimizer}
@@ -64,9 +67,9 @@ class UpdateBuilder:
         token = predecessor
         for iteration, coeff in enumerate(coefficients):
             attrs = dict(context, iteration=iteration, coefficients=coeff)
-            for op, cost in (("Gram", 2*a*a*b), ("GramSquare", 2*a*a*a), ("LeftMultiply", 2*a*a*b)):
-                token = builder.effect(op, {"previous": token}, name, version, attrs,
-                                       MathWork(cost * matrices, expression="2*m*k*n*matrices"))
+            for op, shape in (("Gram", (a, b, a)), ("GramSquare", (a, a, a)), ("LeftMultiply", (a, a, b))):
+                work = gemm(*shape, matrices=matrices, expression="2*m*k*n*matrices")
+                token = builder.effect(op, {"previous": token}, name, version, attrs, work)
                 if op == "Gram" and columns > 1:
                     token = builder.effect("GramSum", {"partial": token}, name, version, attrs,
                                            MathWork(counts={"elements": a*a*matrices}))

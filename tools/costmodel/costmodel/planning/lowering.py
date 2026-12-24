@@ -8,7 +8,8 @@ from ..common.contracts import Incompatible, Record, freeze, require
 from ..common.encoding import align, byte_size
 from ..model.graph import DimExpr, MathWork, WorkDomain
 from ..model.operators import default_registry
-from ..model.operators.ops import GroupedMatmulOp, LinearOp, SparseAttentionOp
+from ..model.operators.attention import SparseAttentionOp
+from ..model.operators.linear import GroupedMatmulOp, LinearOp
 from .recovery import KernelModel as Requirements, KernelPlanner as Readers
 
 

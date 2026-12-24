@@ -3,7 +3,12 @@ from bisect import bisect_left
 from math import prod
 
 from ...common.contracts import InputError, freeze
-from ..graph import Module, ParameterRef, TensorSpec
+from ..graph import Module, ParameterRef
+from ..operators.common import input_tensor
+from ..operators.embedding import engram_lookup, engram_rows
+from ..operators.residual import add
+from ..operators.tensor import segment
+from ..operators.vision import merge_patches, scatter_patches
 
 STRUCTURE = freeze({
     "num_hidden_layers": 40, "hidden_size": 5120, "vocab_size": 129280, "tied": False,
@@ -35,29 +40,13 @@ def _read(b, name, shape, frozen=False, category="ordinary"):
     return b.store.read(_declare(b, name, shape, frozen, category), b.metadata["version"])
 
 
-def _input(b, name, shape, dtype="int32"):
-    return b.source(name, TensorSpec(shape, dtype, False))
-
-
 def _linear(b, name, x, n, frozen=False):
     w = _read(b, name, (x.spec.shape[1], n), frozen)
     return b.apply("Linear", {"x": x, "w": w})["y"]
 
 
-def _segment(b, x, kind, rows, refs, nonempty=None):
-    mapping = _input(b, kind, (refs, 2))
-    attrs = {"kind": kind, "rows": rows, "references": refs}
-    if nonempty is not None:
-        attrs["nonempty"] = nonempty
-    return b.apply("Segment", {"x": x, "map": mapping}, attrs)["y"]
-
-
 def _view(b, x, shape, **attrs):
     return b.apply("View", {"x": x}, dict(attrs, shape=shape))["y"]
-
-
-def _add(b, left, right):
-    return b.apply("Add", {"left": left, "right": right})["y"]
 
 
 def _group(b, name, x, n, rows, offsets, category):
@@ -179,18 +168,8 @@ def _access(b, load, update, sources):
         attention[i] = {"window": windows, "selected": selected, "groups": count,
                         "comparisons": comparisons, "scan": scans}
     for layer, length in STRUCTURE["engram"]:
-        rows = []
-        nonempty = 0
-        for pos in update.positions:
-            indices = entries.get(pos, {}).get(layer, {}).get("rows")
-            if indices is None:
-                b.pending("missing_engram", f"layer.{layer}.engram", pos)
-                break
-            if len(indices) > min(pos[-1], 3)*8 or any(row >= length for row in indices):
-                raise InputError("engram_range", f"layer.{layer}.engram", pos)
-            rows.extend(indices)
-            nonempty += bool(indices)
-        tables[layer] = tuple(rows), nonempty
+        tables[layer] = engram_rows(b, entries, update.positions, layer, length,
+                                    STRUCTURE["gram"], STRUCTURE["gram_heads"])
     b.metadata.update({"attention": attention, "tables": tables})
 
 
@@ -208,20 +187,20 @@ class Attention(Module):
             local = _linear(b, self.path + ".kv", x, 512)
             if kv == layer:
                 proj = _linear(b, self.path + ".compressed", x, 512)
-                shared["kv", layer] = _segment(b, proj, "compress", a["groups"], a["groups"]*ratio)
+                shared["kv", layer] = segment(b, proj, "compress", a["groups"], a["groups"]*ratio)
             if candidate == layer:
-                shared["candidate", layer] = _input(b, "blocks", (m, 2048))
+                shared["candidate", layer] = input_tensor(b, "blocks", (m, 2048))
             if idx == layer:
                 qi = _linear(b, self.path + ".index_q", x, 4096, frozen=True)
                 ki = _linear(b, self.path + ".index_k", x, 4096, frozen=True)
-                keys = _segment(b, ki, "index_compress", a["groups"], a["groups"]*ratio)
+                keys = segment(b, ki, "index_compress", a["groups"], a["groups"]*ratio)
                 candidates = shared["candidate", candidate] if candidate is not None else (
-                    _input(b, "complete", (a["comparisons"],)))
+                    input_tensor(b, "complete", (a["comparisons"],)))
                 shared["index", layer] = b.apply(
                     "Index", {"q": qi, "keys": keys, "candidates": candidates},
                     {"pairs": 32*a["comparisons"], "scan": 32*a["scan"], "heads": 32,
                      "width": 128, "k": 512, "layer": layer})["index"]
-            index = shared["index", idx] if ratio else _input(b, "sliding", (m, 0))
+            index = shared["index", idx] if ratio else input_tensor(b, "sliding", (m, 0))
             refs = {"q": q, "kv": local, "index": index, "mask": inputs["mask"],
                     "compressed": shared.get(("kv", kv))}
             pairs = (a["window"] + a["selected"])*64
@@ -230,7 +209,7 @@ class Attention(Module):
                 "compressed_pairs": a["selected"]*64, "layer": layer, "kv_rows": m+a["groups"],
             })["y"]
             groups = _view(b, y, (8*m, 4096))
-            offsets = _input(b, "groups", (9,), "int64")
+            offsets = input_tensor(b, "groups", (9,), "int64")
             grouped = _group(b, self.path + ".o1", groups, 1024, (m,)*8, offsets, "ordinary")
             return {"y": _linear(b, self.path + ".o2", _view(b, grouped, (m, 8192)), H)}
 
@@ -258,7 +237,7 @@ class MoE(Module):
             hidden = b.apply("SwiGLU", {"gate": gate, "up": up})["y"]
             shared = _linear(b, b.path + ".down", hidden, H)
         with b.module(self.path):
-            return {"y": _add(b, routed, shared)}
+            return {"y": add(b, routed, shared)}
 
 
 class ResidualMix(Module):
@@ -276,10 +255,8 @@ class Engram(Module):
         rows, nonempty = b.metadata["tables"][layer]
         with b.module(self.path):
             table = _read(b, self.path + ".table", (dict(STRUCTURE["engram"])[layer], 256), category="engram")
-            ids = _input(b, "engram_ids", (len(rows),))
-            values = b.apply("Embedding", {"table": table, "ids": ids}, {"indices": rows})["y"]
-            summed = _segment(b, values, "ngram", x.spec.shape[0], len(rows), nonempty)
-            return {"y": _add(b, x, _linear(b, self.path + ".gate", summed, H))}
+            summed = engram_lookup(b, table, rows, x.spec.shape[0], nonempty)
+            return {"y": add(b, x, _linear(b, self.path + ".gate", summed, H))}
 
 
 class FlashBlock(Module):
@@ -298,10 +275,10 @@ class FlashBlock(Module):
             if self.engram:
                 x = self.engram.build(b, {"layer": self.layer, "x": x})["y"]
             refs = dict(inputs, layer=self.layer, x=x)
-            x = _add(b, x, self.attention.build(b, refs)["y"])
+            x = add(b, x, self.attention.build(b, refs)["y"])
             y = self.moe.build(b, dict(refs, x=x, route=inputs["update"].routes[self.layer]))["y"]
             delta = _view(b, y, (y.spec.shape[0], 4, H), strides=(H, 0, 1))
-            return {"state": _add(b, mix["next"], delta)}
+            return {"state": add(b, mix["next"], delta)}
 
 
 class Vision(Module):
@@ -309,20 +286,20 @@ class Vision(Module):
         image, frozen = inputs["image"], inputs["frozen"]
         m = prod(image.grid)
         with b.module(self.path):
-            patches = b.source("patches", TensorSpec((m, 14*14*3), b.metadata["dtype"], False))
+            patches = input_tensor(b, "patches", (m, 14*14*3), b.metadata["dtype"])
             x = _linear(b, "vision.patch", patches, 1024, frozen)
             for i in range(32):
                 with b.module(f"{self.path}.{i}"):
                     q = _linear(b, f"vision.{i}.q", x, 1024, frozen)
                     kv = _linear(b, f"vision.{i}.kv", x, 1024, frozen)
                     attn = b.apply("SparseAttention", {
-                        "q": q, "kv": kv, "mask": _input(b, "visual_mask", (m,), "bool"),
-                        "index": _input(b, "visual_indices", (m, m)),
+                        "q": q, "kv": kv, "mask": input_tensor(b, "visual_mask", (m,), "bool"),
+                        "index": input_tensor(b, "visual_indices", (m, m)),
                     }, {"d": 64, "heads": 16, "pairs": 16*m*m, "kv_rows": m})["y"]
                     x = _linear(b, f"vision.{i}.o", attn, 1024, frozen)
                     hidden = _linear(b, f"vision.{i}.up", x, 2816, frozen)
                     x = _linear(b, f"vision.{i}.down", hidden, 1024, frozen)
-            merged = _segment(b, x, "patch_merge", len(image.merge), m)
+            merged = merge_patches(b, x, image)
             return {"y": _linear(b, "vision.project", merged, H)}
 
 
@@ -347,15 +324,14 @@ class FlashModel(Module):
             return {}
         m = update.tokens
         with b.module("embedding"):
-            ids = _input(b, "tokens", (m,))
+            ids = input_tensor(b, "tokens", (m,))
             table = _read(b, "input", (V, H))
             x = b.apply("Embedding", {"table": table, "ids": ids})["y"]
             for i, image in enumerate(images):
                 features = Vision(f"vision.image{i}").build(
                     b, {"image": image, "frozen": vision["frozen"]})["y"]
-                scatter = _segment(b, features, "patch_positions", m, len(image.positions), len(image.positions))
-                x = _add(b, x, scatter)
-            mask = _input(b, "valid", (m,), "bool")
+                x = scatter_patches(b, x, features, image.positions)
+            mask = input_tensor(b, "valid", (m,), "bool")
             state = _view(b, x, (m, 4, H), strides=(H, 0, 1))
         shared = {}
         for block in self.blocks:
@@ -363,5 +339,5 @@ class FlashModel(Module):
         with b.module("head"):
             hidden = b.apply("Reduce", {"x": state}, {"axis": 1})["y"]
             u = b.metadata["supervised"]
-            supervised = _segment(b, hidden, "supervised", u, u)
+            supervised = segment(b, hidden, "supervised", u, u)
             return {"y": _linear(b, "output", supervised, V)}

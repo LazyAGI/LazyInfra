@@ -79,7 +79,13 @@ python3 -B -m costmodel.offline --without-services
 | `catalogs` | 布局、算子和通信实现规则。修改设备或张量形状后，同步检查规则及 `performance.points` 中的服务键、版本与耗时（ns）。 |
 | `constraints`、`budget` | 顶层 `constraints` 控制训练与调度选择，`budget.candidates` 限制评估数量。默认只评估一个。设备预留量另填在 `task.constraints.reserve_bytes`。 |
 
-单卡样例的 `task.model` 取值为 `"F5"`，由 `ModelAnalyzer` 展开成只有一层的 `ProjectionModel`。修改层或参数时，从[模型结构](costmodel/model/architectures/)查找调用位置。要核对多个模型共用的形状推导、计算量或梯度规则，查看[算子定义](costmodel/model/operators/)。
+单卡样例的 `task.model` 取值为 `"F5"`，由 `ModelAnalyzer` 展开成只有一层的 `ProjectionModel`。修改层或参数时，从[模型结构](costmodel/model/architectures/)查找调用位置。核对形状推导、计算量或梯度时，可[按功能查找算子](DESIGN.md#按功能查找算子)。
+
+### 复用或扩展算子
+
+复用已有算子时，在模型的 `build` 中调用 `b.apply("Linear", {"x": x, "w": w})["y"]`。其中 `b` 是构图器，`x` 和 `w` 是同一张图中的输入和权重。多个模型可以共用同一个注册表。[投影模型](costmodel/model/architectures/projection.py) · [复用测试](tests/test_operator_reuse.py)
+
+新增算子时，在对应功能文件中实现 `OpDef` 的 `schema`、`infer` 和 `work`，需要求导时补充 `vjp`。把定义加入 `default_registry()`，或在 Python 中把自定义的 `OpRegistry` 传给 `ModelAnalyzer(registry)`。从符号工作量进一步估算步时，还需匹配实现目录和服务数据。[算子接口](costmodel/model/operators/registry.py) · [公共规则](costmodel/model/operators/common.py) · [注册入口](costmodel/model/operators/__init__.py)
 
 ### 给每张卡预留 1 MiB
 

@@ -13,6 +13,12 @@ class OpDef(ABC):
     __slots__ = ()
     version = 1
 
+    def __init_subclass__(cls):
+        super().__init_subclass__()
+        # Built-in definitions share the original namespace in saved task manifests.
+        if cls.__module__.startswith(__package__ + "."):
+            cls.__snapshot_module__ = "costmodel.ops"
+
     def __setattr__(self, name, value):
         raise TypeError("operator definitions are read-only")
 

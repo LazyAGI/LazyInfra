@@ -20,7 +20,7 @@
 | [task](costmodel/task/) | 固定比较条件，把负载、模型图、设备和实现目录组合成任务快照 | [prepare.py](costmodel/task/prepare.py) |
 | [model](costmodel/model/) | 选择模型结构，构建前向、损失、反向和参数更新的符号图 | [model.py](costmodel/model/model.py) · [builder.py](costmodel/model/builder.py) · [graph.py](costmodel/model/graph.py) |
 | [model/architectures](costmodel/model/architectures/) | 定义各模型的层、参数与算子调用顺序 | [projection.py](costmodel/model/architectures/projection.py) · [flash.py](costmodel/model/architectures/flash.py) |
-| [model/operators](costmodel/model/operators/) | 注册可复用的算子定义，推导形状、工作量与梯度 | [registry.py](costmodel/model/operators/registry.py) · [ops.py](costmodel/model/operators/ops.py) |
+| [model/operators](costmodel/model/operators/) | 按功能组织算子与组合逻辑，复用形状和工作量规则 | [默认注册表](costmodel/model/operators/__init__.py) · [注册接口](costmodel/model/operators/registry.py) · [公共规则](costmodel/model/operators/common.py) |
 | [hardware](costmodel/hardware/) | 描述设备与拓扑，查询单事件时长和资源需求 | [hardware.py](costmodel/hardware/hardware.py) · [performance.py](costmodel/hardware/performance.py) |
 | [planning](costmodel/planning/) | 推导逐卡操作与依赖，绑定执行流和同步信号 | [compiler.py](costmodel/planning/compiler.py) · [executable.py](costmodel/planning/executable.py) |
 | [simulation](costmodel/simulation/) | 推进全局时钟，处理共享资源争用与内存分配 | [simulator.py](costmodel/simulation/simulator.py) |
@@ -29,7 +29,33 @@
 | [validation](costmodel/validation/) | 核对服务覆盖、盲测和版本适用范围 | [evidence.py](costmodel/validation/evidence.py) |
 | [baseline](costmodel/baseline/) | 为 `projection` 生成前后两套计划，按阶段曲线回放 | [projection_graph.py](costmodel/baseline/projection_graph.py) · [stage_engine.py](costmodel/baseline/stage_engine.py) |
 
-## 两个模型怎样复用一个算子
+## 按功能查找算子
+
+下表列出 `default_registry()` 注册的 17 个算子。构图器按名称和版本查找定义。各功能模块共用形状检查、输出规格推导和矩阵乘计数逻辑，例如线性投影、分组矩阵乘和优化器中的矩阵乘都调用 `gemm`。[公共规则](costmodel/model/operators/common.py) · [注册入口](costmodel/model/operators/__init__.py)
+
+| 功能 | 注册名 | 实现 |
+| --- | --- | --- |
+| 词表与特征查表 | `Embedding` | [embedding.py](costmodel/model/operators/embedding.py) |
+| 线性投影与分组矩阵乘 | `Linear`、`GroupedMatmul` | [linear.py](costmodel/model/operators/linear.py) |
+| 注意力与候选索引 | `SparseAttention`、`Index` | [attention.py](costmodel/model/operators/attention.py) |
+| 专家路由、分发与合并 | `Router`、`Dispatch`、`Combine` | [moe.py](costmodel/model/operators/moe.py) |
+| 激活 | `SwiGLU` | [activation.py](costmodel/model/operators/activation.py) |
+| 归一化 | `RMSNorm` | [normalization.py](costmodel/model/operators/normalization.py) |
+| 残差相加与多路混合 | `Add`、`Mix` | [residual.py](costmodel/model/operators/residual.py) |
+| 张量归约、视图、复制与分段聚合 | `Reduce`、`View`、`Copy`、`Segment` | [tensor.py](costmodel/model/operators/tensor.py) |
+| 损失与梯度 | `Loss` | [loss.py](costmodel/model/operators/loss.py) |
+
+### 从模型功能追到算子
+
+- Flash 从 token ID 开始建图。**Engram** 调用 `engram_lookup` 查表并用 `Segment` 聚合，再通过线性投影加到残差上。[查表与聚合](costmodel/model/operators/embedding.py) · [Flash 结构](costmodel/model/architectures/flash.py)
+- **稀疏注意力**按可见配对数计算工作量，`rotary` 仅作为 `SparseAttention` 的属性。上下文并行（CP）的通信由规划层生成。[注意力规则](costmodel/model/operators/attention.py) · [CP 通信规划](costmodel/planning/patterns.py)
+- **多路残差**在 `ResidualMix` 中组合。查看 mHC 风格的混合开销时，先看 `View` 和 `Linear` 如何生成系数，再看 `Mix` 如何统计混合与迭代归一化的工作量。[模型组合](costmodel/model/architectures/flash.py) · [残差规则](costmodel/model/operators/residual.py)
+- **视觉编码**在 `Vision` 中组合线性投影与注意力。图像块合并与特征回填复用 `Segment`。[视觉模块](costmodel/model/architectures/flash.py) · [图像块处理](costmodel/model/operators/vision.py)
+- **优化器**的入口是 `UpdateBuilder`。它根据梯度和参数组构建更新图，处理溢出、逐元素或矩阵更新与新版本发布。[优化器实现](costmodel/model/operators/optimizer.py)
+
+若要单独估算分词、PLE、RoPE 或其融合版本、线性注意力、GDN、图像解码等操作的开销，需要补充相应的计算规则和服务数据。
+
+### 两个模型怎样复用一个算子
 
 `ModelAnalyzer` 按任务选择模型结构。模型通过 `GraphBuilder.apply("Linear", …)` 发起调用，构图器从 `OpRegistry` 查找 `LinearOp`。两种结构复用相同的形状推导、计算量和反向规则，各自声明权重。即使权重形状相同，每次调用也会生成独立的 `OpNode`，记录模块路径、输入、属性与输出。[算子复用测试](tests/test_operator_reuse.py)
 
@@ -81,7 +107,11 @@
 ```mermaid
 flowchart TB
     Architecture["model/architectures · 模型结构"] --> Builder["GraphBuilder · 构建训练图"]
-    Operators["model/operators · 算子注册表"] --> Builder
+    Common["operators/common · 公共规则"] --> Operators["按功能组织的算子定义"]
+    Operators --> Registry["OpRegistry · 名称与版本"]
+    Registry --> Builder
+    Common --> Update["UpdateBuilder · 优化器更新"]
+    Update --> Builder
     Builder --> Prep["CostModel.prepare · 任务快照"]
     Offline["offline.analyze"] --> Prep
     Prep --> Search["SearchSession · 配置与调度"]

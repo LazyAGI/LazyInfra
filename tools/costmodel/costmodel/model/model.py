@@ -6,9 +6,11 @@ from functools import partial
 from ..common.contracts import InputError, digest
 from .architectures import FlashModel, ProjectionModel
 from .builder import GradBuilder, GraphBuilder
-from .graph import Module, TensorSpec
+from .graph import Module
 from .operators import MissingOperation, default_registry
-from .update import UpdateBuilder
+from .operators.common import input_tensor
+from .operators.optimizer import UpdateBuilder
+from .operators.tensor import segment
 
 
 class ModelAnalyzer:
@@ -81,11 +83,10 @@ class ModelAnalyzer:
             if rows != u:
                 if rows != update.tokens:
                     raise InputError("supervised_rows", "loss", rows, u)
-                mapping = b.source("supervised", TensorSpec((u,), "int32", False))
-                y = b.apply("Segment", {"x": y, "map": mapping},
-                            {"rows": u, "references": u, "kind": "supervised"})["y"]
-            labels = b.source("labels", TensorSpec((u,), "int32", False))
-            weights = b.source("weights", TensorSpec((u,), "FP32", False))
+                mapping = input_tensor(b, "supervised", (u,))
+                y = segment(b, y, "supervised", u, u, mapping=mapping)
+            labels = input_tensor(b, "labels", (u,))
+            weights = input_tensor(b, "weights", (u,), "FP32")
             loss_kind = task.get("loss", "cross_entropy")
             if isinstance(loss_kind, Mapping):
                 loss_kind = loss_kind.get("kind", "cross_entropy")

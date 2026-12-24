@@ -2,7 +2,7 @@
 
 把一段跨卡通信提速一倍，整步训练能快多少？这个工具在 CPU 上回放计算、通信与等待，估算训练步时、吞吐和显存峰值。可以从各卡已有的耗时记录出发，也可以从训练配置构建符号图、搜索调度方案。
 
-[架构与源码导航](DESIGN.md) · [使用说明](USAGE.md)
+[架构与源码导航](DESIGN.md) · [按功能查找算子](DESIGN.md#按功能查找算子) · [使用说明](USAGE.md)
 
 ![训练 Cost Model 总体架构。搜索器提出候选配置，编译器生成执行计划，仿真器回放事件，评估器把容量和步时结果交回搜索器。](figures/system.png)
 
@@ -34,7 +34,7 @@ python3 -B -m costmodel.projection examples/projection.json
 python3 -B -m costmodel.offline
 ```
 
-[单卡输入](examples/f5.json) 用两个 token 做一次小型线性投影。可以对照 [ProjectionModel 的结构](costmodel/model/architectures/projection.py) 与 [Linear 的计算量规则](costmodel/model/operators/ops.py)，手算这次前向投影的计算量为 `2 × 2 × 3 × 5 = 60` FLOP。
+[单卡输入](examples/f5.json) 用两个 token 做一次小型线性投影。可以对照 [ProjectionModel 的结构](costmodel/model/architectures/projection.py) 与 [Linear 的计算量规则](costmodel/model/operators/linear.py)，手算这次前向投影的计算量为 `2 × 2 × 3 × 5 = 60` FLOP。
 
 展开 `evaluations` 中唯一的候选，可看到 `step_ns = 7`，设备峰值为 356 B，回放记录状态为 `COMPLETE`。默认只评估一个候选，剩余分支尚未搜索，所以顶层状态是 `INCOMPLETE`。
 
