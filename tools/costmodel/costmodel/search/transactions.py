@@ -8,9 +8,10 @@ from uuid import uuid4
 
 from ..common.contracts import Failure, InputError, Record, count, digest, freeze
 from ..evaluation.evaluation import Evaluation
+from ..evaluation.replay import CandidateRunner
 from ..planning.executable import ExecutablePlan
 from .invalidation import rescreen, seed_revision
-from .search import SearchState, _candidate_runner
+from .search import SearchState
 from .search_journal import Journal, StoredFrontier
 from .selection import Outcome, cutoff, finalists
 
@@ -50,7 +51,7 @@ class Ticket(Record):
 
 def _worker(prepared, job):
     # One process owns the complete plan, including every rank and replay sequence.
-    return _candidate_runner(prepared, job.plan).evaluate(job.plan)
+    return CandidateRunner(prepared, job.plan).evaluate(job.plan)
 
 
 class ResultStore:
@@ -320,14 +321,11 @@ class ResultStore:
             return
         if not isinstance(evaluation, Evaluation) or evaluation.plan != job.plan.fingerprint:
             raise ValueError("foreign evaluation")
-        reference = _candidate_runner(self.session.prepared, job.plan).reference
-        cap = reference.simulation.get("cycle_cap", 30)
-        sequences = tuple(s if s.pressure else replace(s, cycles=cap) for s in reference.sequences)
-        timed = replace(reference, sequences=sequences, expert_rows=reference.expert_rows or
-                        job.plan.base.training.get("expert_rows", {}))
+        runner = CandidateRunner(self.session.prepared, job.plan)
+        timed = runner.timed_reference(job.plan)
         # Evaluation may return before window expansion on a deterministic failure.
         if evaluation.reference != timed and not (
-                not evaluation.records and evaluation.reference == reference):
+                not evaluation.records and evaluation.reference == runner.reference):
             raise ValueError("foreign evaluation")
 
     def commit(self, lease, evaluation, *, _prior_summary=None):

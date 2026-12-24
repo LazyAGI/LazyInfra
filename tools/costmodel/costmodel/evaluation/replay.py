@@ -1,7 +1,7 @@
 """Shared replay entry point and one isolated multi-sequence evaluation."""
 from dataclasses import replace
 
-from ..common.contracts import Failure, digest
+from ..common.contracts import Failure, InputError, digest
 from ..planning.compiler import CostModel as Compiler
 from ..planning.executable import PlanCompiler
 from ..planning.schedule import Device
@@ -40,8 +40,9 @@ class _WindowSimulator(Simulator):
         return _TimedRun(self, plan, sequence, simulation).run()
 
 
-def _memory(prepared):
-    conditions = prepared.snapshot.conditions
+def _memory(prepared, overrides):
+    if overrides is None:
+        overrides = prepared.snapshot.conditions.get("pools", {})
     pools, domains, limits, nodes = {}, {}, {}, {}
     hosts = prepared.machine.hosts
     for index, host in enumerate(hosts.values()):
@@ -60,12 +61,12 @@ def _memory(prepared):
         numa = device.get("numa")
         if numa in hosts:
             domains[rank, "host"] = (tuple(hosts).index(numa), "host")
-    for loc, settings in conditions.get("pools", {}).items():
+    for loc, settings in overrides.items():
         entry = dict(pools.get(loc, {}), **settings)
         if "capacity" not in entry:
             entry["capacity"] = limits[loc]
         if limits.get(loc) is not None and entry["capacity"] != limits[loc]:
-            raise ValueError("pool capacity must match physical memory")
+            raise InputError("capacity", str(loc), entry["capacity"], limits[loc])
         limits[loc] = entry["capacity"]
         if entry.get("pinned") is not None:
             limits[(*loc, "pinned")] = entry["pinned"]
@@ -79,7 +80,7 @@ def _memory(prepared):
     return pools, domains, limits, nodes
 
 
-def _sequences(prepared):
+def _sequences(prepared, fetches):
     settings = prepared.snapshot.conditions
     limits = settings["limits"]
     budget = Limits(limits["events"], limits["resident"], limits["host_bytes"], limits["time_ns"])
@@ -88,20 +89,39 @@ def _sequences(prepared):
         for j, u in enumerate(sequence.updates):
             graph = prepared.graph.at(i,j)
             work = graph.effective_flops if not graph.gaps else None
+            bindings = dict(settings.get("bindings", {}).get((i, j), {}))
+            for command, rank in fetches.items():
+                entry = bindings.get(command, {})
+                slots = {**entry.get("slots", {}), ("fetch", rank): 1}
+                bindings[command] = dict(entry, slots=slots)
             updates.append(dict(overflow=u.overflow, routes=u.routes, tokens=u.tokens,
-                                effective_flops=work, bindings=settings.get("bindings", {}).get((i,j), {})))
+                                effective_flops=work, bindings=bindings))
         yield ReplaySequence(updates, index=i, weight=sequence.weight, pressure=sequence.pressure,
                              prefix=sequence.prefix, limits=budget)
 
 
-def _prepared(prepared):
+def _prepared(prepared, plan):
     settings = prepared.snapshot.conditions
-    pools, domains, limits, nodes = _memory(prepared)
+    training = plan.base.training if plan is not None else {}
+    pools, domains, limits, nodes = _memory(prepared, training.get("pools"))
+    runtime = dict(settings.get("runtime", {}))
+    fetches = {}
+    limit = training.get("inflight")
+    if limit is not None:
+        if type(limit) is not int or limit < 1:
+            raise InputError("inflight", "training", limit, "positive integer")
+        # Fetches reserve a rank-local slot even when prefetched.
+        slots = dict(runtime.get("slots") or {})
+        for rank, program in plan.ranks.items():
+            slots["fetch", rank] = limit
+            for fetch in program.fetches:
+                fetches[fetch.command] = rank
+        runtime["slots"] = slots
     sim = _WindowSimulator(prepared.machine, prepared.performance, pools=pools, domains=domains,
-                           catalog=prepared.catalog, **settings.get("runtime", {}))
+                           catalog=prepared.catalog, **runtime)
     version = prepared.keys.prediction
     coverage = settings.get("coverage") or {}
-    ref = Reference(tuple(_sequences(prepared)), len(prepared.machine.devices),
+    ref = Reference(tuple(_sequences(prepared, fetches)), len(prepared.machine.devices),
                     tuple(prepared.reference_peaks.values()), limits,
                     prepared.snapshot.constraints["reserve_bytes"], coverage.get("corrections", {}),
                     version, coverage.get("version"), simulation=settings["simulation"],
@@ -113,17 +133,26 @@ def _prepared(prepared):
 
 class CandidateRunner:
     """Use prepared defaults or inject a fully declared simulator and reference."""
-    def __init__(self, prepared=None, *, simulator=None, reference=None):
+    def __init__(self, prepared=None, plan=None, *, simulator=None, reference=None):
         self.prepared = prepared
         self.evaluator = Evaluator()
+        if simulator is not None:
+            simulator = _WindowSimulator(**vars(simulator))
         if prepared is not None:
-            default, frozen = _prepared(prepared)
+            default, frozen = _prepared(prepared, plan)
             simulator = simulator or default
             reference = reference or frozen
         if simulator is None or reference is None:
             raise ValueError("need a prepared task or simulator and reference")
-        self.simulator = _WindowSimulator(**vars(simulator))
+        self.simulator = simulator
         self.reference = reference
+
+    def timed_reference(self, plan):
+        ref = self.reference
+        cap = ref.simulation.get("cycle_cap", 30)
+        sequences = tuple(s if s.pressure else replace(s, cycles=cap) for s in ref.sequences)
+        return replace(ref, sequences=sequences,
+                       expert_rows=ref.expert_rows or plan.base.training.get("expert_rows", {}))
 
     def evaluate(self, plan):
         ref = self.reference
@@ -136,11 +165,8 @@ class CandidateRunner:
             mismatch = self.validate(plan.base, plan.schedule)
             if mismatch:
                 return self.evaluator.evaluate(mismatch, (), ref)
-        cap = ref.simulation.get("cycle_cap", 30)
-        sequences = tuple(s if s.pressure else replace(s, cycles=cap) for s in ref.sequences)
-        ref = replace(ref, sequences=sequences,
-                      expert_rows=ref.expert_rows or plan.base.training.get("expert_rows", {}))
-        records = [self.simulator.run(plan, s, ref.simulation) for s in sequences]
+        ref = self.timed_reference(plan)
+        records = [self.simulator.run(plan, s, ref.simulation) for s in ref.sequences]
         return self.evaluator.evaluate(plan, records, ref)
 
     def validate(self, base, schedule):
@@ -181,10 +207,13 @@ class CostModel(Compiler):
         issue = prepared.require_registry(self.registry)
         if isinstance(issue, Failure):
             return Evaluator().evaluate(issue, (), Reference((), 0))
-        try:
-            runner = CandidateRunner(prepared)
-        except (KeyError, ValueError, TypeError, IndexError) as exc:
-            error = Failure("INVALID_INPUT", "configuration", "replay", actual=str(exc))
-            return Evaluator().evaluate(error, (), Reference((), 0))
         plan = PlanCompiler(prepared, registry=self.registry).bind(base, schedule)
-        return runner.evaluate(plan)
+        try:
+            runner = CandidateRunner(prepared, None if isinstance(plan, Failure) else plan)
+        except InputError as exc:
+            error = replace(exc.failure, work=base.work)
+        except (KeyError, ValueError, TypeError, IndexError, AttributeError) as exc:
+            error = Failure("INVALID_INPUT", "configuration", "replay", work=base.work, actual=str(exc))
+        else:
+            return runner.evaluate(plan)
+        return Evaluator().evaluate(error, (), Reference((), 0))

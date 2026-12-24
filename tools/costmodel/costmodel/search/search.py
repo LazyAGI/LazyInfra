@@ -6,7 +6,7 @@ from time import monotonic
 from ..common.contracts import Failure, Incompatible, InputError, Record, count, digest, freeze
 from ..common.units import NS_PER_SECOND
 from ..evaluation.evaluation import Evaluation
-from ..evaluation.replay import CandidateRunner, CostModel as ReplayModel, _memory
+from ..evaluation.replay import CandidateRunner, CostModel as ReplayModel
 from ..planning.executable import PlanCompiler
 from ..planning.schedule import Schedule, SchedulePlanner
 from .bounds import BoundEstimator
@@ -171,41 +171,6 @@ class SearchResult(Record):
 
     def timeline(self, key):
         return self.evaluations[key].timeline(self.plans[key])
-
-
-def _candidate_runner(prepared, plan):
-    """Pool choices live in the plan key. Reuse the prepared comparison and graph."""
-    training = plan.base.training
-    runner = CandidateRunner(prepared)
-    if training.get("pools") is not None:
-        conditions = dict(prepared.snapshot.conditions,pools=training["pools"])
-        view = replace(prepared,snapshot=replace(prepared.snapshot,conditions=conditions))
-        pools,domains,limits,nodes = _memory(view)
-        runner.simulator = type(runner.simulator)(**dict(vars(runner.simulator),pools=pools,
-                                                        domains=domains))
-        runner.reference = replace(runner.reference,budgets=limits,nodes=nodes)
-    if training.get("inflight") is not None:
-        # Slots apply to fetch commands, including prefetch reservations.
-        limit = count(training["inflight"],"inflight")
-        if limit < 1:
-            raise InputError("inflight","training",limit,"positive")
-        extra = {("fetch",r):limit for r in plan.ranks}
-        slots = {**runner.simulator.slots,**extra}
-        runner.simulator = type(runner.simulator)(**dict(vars(runner.simulator),slots=slots))
-        sequences = []
-        for seq in runner.reference.sequences:
-            updates = []
-            for update in seq.updates:
-                bindings = dict(update.get("bindings",{}))
-                for rank,program in plan.ranks.items():
-                    for fetch in program.fetches:
-                        entry = bindings.get(fetch.command,{})
-                        request = {**entry.get("slots",{}),("fetch",rank):1}
-                        bindings[fetch.command] = dict(entry,slots=request)
-                updates.append(dict(update,bindings=bindings))
-            sequences.append(replace(seq,updates=updates))
-        runner.reference = replace(runner.reference,sequences=sequences)
-    return runner
 
 
 class SearchSession:
@@ -397,7 +362,7 @@ class SearchSession:
                 return job
 
     def evaluate(self, job):
-        return _candidate_runner(self.prepared,job.plan).evaluate(job.plan)
+        return CandidateRunner(self.prepared, job.plan).evaluate(job.plan)
 
     def _assessment(self):
         frontier = tuple(Region("FRONTIER",item.bound,item.split,item)
@@ -470,19 +435,6 @@ class SearchSession:
 
 
 class CostModel(ReplayModel):
-    def replay(self, prepared, base, schedule):
-        if any(isinstance(v,Failure) for v in (prepared,base,schedule)):
-            return super().replay(prepared,base,schedule)
-        if not set(base.training).intersection(("pools","inflight")):
-            return super().replay(prepared,base,schedule)
-        registry = prepared.require_registry(self.registry)
-        if isinstance(registry,Failure):
-            return super().replay(prepared,base,schedule)
-        plan = PlanCompiler(prepared,registry=registry).bind(base,schedule)
-        if isinstance(plan,Failure):
-            return CandidateRunner(prepared).evaluate(plan)
-        return _candidate_runner(prepared,plan).evaluate(plan)
-
     def optimize(self, prepared, constraints=None, budget=None):
         if isinstance(prepared,Failure):
             return prepared

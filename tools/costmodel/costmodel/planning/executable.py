@@ -372,6 +372,9 @@ def _build(base, schedule):
 class StreamBinder:
     def bind(self, base, schedule):
         try:
+            checked = BaseVerifier().checkBase(base)
+            if isinstance(checked, Failure):
+                return replace(checked, causes=(checked.location, checked.actual))
             return _build(base, schedule)
         except Incompatible as exc:
             return _fail(exc, base)
@@ -388,11 +391,10 @@ class PlanVerifier(BaseVerifier):
             if base is not None and base is not actual:
                 require(actual.fingerprint == base.fingerprint, "base", "executable",
                         (actual.fingerprint, base.fingerprint))
-            checked = self.checkBase(actual)
-            if isinstance(checked, Failure):
-                return replace(checked, causes=(checked.location, checked.actual))
-            # Re-derive every implied event from immutable IR, including its price.
-            expected = _build(actual, plan.schedule)
+            # A supplied executable can differ from the plan implied by its IR.
+            expected = StreamBinder().bind(actual, plan.schedule)
+            if isinstance(expected, Failure):
+                return expected
             require(set(plan.ranks) == set(expected.ranks), "coverage", "ranks", tuple(plan.ranks))
             for rank, program in plan.ranks.items():
                 ref = expected.ranks[rank]
@@ -432,8 +434,7 @@ class PlanCompiler(BaseCompiler):
                 for rank, caps in schedule.devices.items():
                     actual = Device.from_machine(self.prepared.machine, rank)
                     require(caps == actual, "capabilities", rank, caps, actual)
-            plan = StreamBinder().bind(base, schedule)
-            return PlanVerifier().checkExecutable(plan, base)
+            return StreamBinder().bind(base, schedule)
         except Incompatible as exc:
             return _fail(exc, base)
         except (ValueError, TypeError, KeyError, AttributeError, IndexError) as exc:

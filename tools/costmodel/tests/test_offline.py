@@ -1,4 +1,5 @@
 """Exercise the installed-by-checkout entry points with only synthetic inputs."""
+from dataclasses import replace
 from importlib.util import find_spec
 import json
 from pathlib import Path
@@ -8,9 +9,11 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from costmodel.common.contracts import NodeId, digest, dumps, loads
+from costmodel.evaluation.replay import CostModel as ReplayModel
 from costmodel.offline import CostModel
 from costmodel.search.search import SearchSession
 from costmodel.search.transactions import Policy, ResultStore
+from costmodel.simulation.simulator import Simulator
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -96,6 +99,42 @@ class OfflineTests(unittest.TestCase):
         self.assertTrue(report["local_gaps"])
         self.assertEqual(report["gaps"][0]["reason"], "synthetic_only")
         self.assertEqual(report["formal_ranking"], [])
+
+    def test_replay_uses_the_same_candidate_settings_as_search(self):
+        raw = json.loads(EXAMPLE.read_text())
+        model = CostModel()
+        task = model.prepare(raw["task"], raw["hardware"], raw["catalogs"])
+        budget = {"candidates": 1}
+        result = model.optimize(task, {"training": {"inflight": 1}}, budget)
+        key, = result.evaluations
+        plan = result.plans[key]
+        replay = model.replay(task, plan.base, plan.schedule)
+        self.assertEqual(replay.summary, result.evaluations[key].summary)
+        self.assertEqual(replay.step_ns, 7)
+
+        for training in ({"inflight": 0}, {"pools": {(0, "device"): {"capacity": 1}}}):
+            with self.subTest(training=training):
+                failure = model.optimize(task, {"training": training}, budget)
+                self.assertEqual(failure.status, "INVALID_INPUT")
+                base = model.compile(task, training)
+                schedule = replace(plan.schedule, base=base.fingerprint)
+                for api in (model, ReplayModel()):
+                    rejected = api.replay(task, base, schedule)
+                    self.assertEqual(rejected.status, failure.status)
+                    self.assertEqual(rejected.reasons[0].reason, failure.reason)
+                    self.assertEqual(rejected.work, base.work)
+                    self.assertIsNone(rejected.step_ns)
+
+    def test_external_executable_is_checked_at_simulation_entry(self):
+        raw = json.loads(EXAMPLE.read_text())
+        model = CostModel()
+        task = model.prepare(raw["task"], raw["hardware"], raw["catalogs"])
+        session = SearchSession(task, {"training": {}}, {"candidates": 1})
+        plan = session.next_work().plan
+        failure = Simulator().run(replace(plan, terminals=())).failure
+        self.assertEqual((failure.status, failure.reason), ("REJECTED", "terminal"))
+        stale = model.replay(task, plan.base, replace(plan.schedule, base="stale"))
+        self.assertEqual((stale.status, stale.reasons[0].reason), ("REJECTED", "base"))
 
     def test_invalid_input_and_existing_export(self):
         raw = json.loads(EXAMPLE.read_text(encoding="utf-8"))

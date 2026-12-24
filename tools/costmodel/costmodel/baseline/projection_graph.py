@@ -2,8 +2,8 @@
 
 from collections import defaultdict
 
+from ..common.dag import full_times, graph
 from ..common.units import NS_PER_MS, ms_to_ns
-from .stage_engine import full_times, graph
 from .stage_services import bind
 
 _FIXED = object()

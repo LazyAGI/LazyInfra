@@ -3,7 +3,7 @@ from dataclasses import dataclass, field, replace
 
 from ..common.contracts import Record, digest, freeze
 from ..evaluation.evaluation import Evaluation, Evaluator
-from .search import _candidate_runner
+from ..evaluation.replay import CandidateRunner
 
 
 # Ordered DAG. A changed message algorithm invalidates the local partition only
@@ -138,7 +138,7 @@ def rescreen(prepared, job, previous):
             or old.reference.task != prepared.keys.comparison
             or digest((previous.keys.prediction, old.plan)) != reuse_keys(prepared, job.plan).prediction):
         return None
-    runner = _candidate_runner(prepared, job.plan)
+    runner = CandidateRunner(prepared, job.plan)
     reference = replace(runner.reference, sequences=old.reference.sequences,
                         expert_rows=old.reference.expert_rows)
     return Evaluator().evaluate(job.plan, old.records, reference)
