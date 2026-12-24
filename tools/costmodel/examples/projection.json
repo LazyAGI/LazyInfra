@@ -1,0 +1,49 @@
+{
+  "platform": "synthetic",
+  "curves": {
+    "scatter": [[4, 4]],
+    "matrix": [[4, 4]],
+    "rows": [[2, 1]],
+    "broadcast": [[1, 1]],
+    "rival": [[1, 3]]
+  },
+  "calibration": {
+    "faster_scatter": {
+      "base": "scatter",
+      "mode": "ratio",
+      "pairs": [[4, 6, 3], [4, 8, 4]]
+    }
+  },
+  "steps": [
+    {
+      "phases": [
+        {
+          "name": "exchange",
+          "rank_ms": [8, 10, 8, 10],
+          "groups": [{"width": 2, "after_width": 1}],
+          "terms": [{"service": "scatter", "work": 4, "after_service": "faster_scatter"}]
+        },
+        {
+          "name": "update",
+          "rank_ms": [10, 10, 10, 10],
+          "terms": [
+            {
+              "parallel": [
+                {"ranks": [0], "terms": [{"service": "matrix", "work": 4}]},
+                {"ranks": [2], "terms": [{"service": "rival", "work": 1}]}
+              ],
+              "after_parallel": [
+                {
+                  "ranks": [0, 1],
+                  "broadcast": {"service": "broadcast", "work": 1},
+                  "terms": [{"service": "rows", "work": 2}]
+                },
+                {"ranks": [2], "terms": [{"service": "rival", "work": 1}]}
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
