@@ -10,7 +10,9 @@
 
 *图 1　搜索器提出候选配置，编译器生成逐卡执行计划，仿真器记录各卡运行过程。评估器算出步时和容量，供搜索器筛选后续分支。*
 
-已有训练配置、硬件描述和算子实现时，用 [offline](costmodel/offline.py) 在满足各卡显存约束的候选中寻找最短稳态步时。已有各卡的阶段耗时或流水线时间窗时，用 [projection](costmodel/projection.py) 直接构建基线和改动后的两张图，比较关键路径与吞吐。两条路径共用计划编译器和离散事件仿真器。
+图 1 描述 [offline](costmodel/offline.py) 的搜索流程。给定模型、负载、硬件和实现目录后，搜索器按稳态步时比较满足容量与资格要求的候选。[projection](costmodel/projection.py) 从已有阶段耗时或流水线时间窗构建两张图，复用计划绑定和离散事件仿真器，比较改动前后的关键路径。
+
+[absolute](costmodel/absolute.py) 直接估算一份 Flash 配置。它按物理流水段选择代表卡，展开微批和虚拟段，用设备峰值、给定效率或独立原语测量为计算和通信定价，再排出一次更新。它与 `projection` 共用固定时长任务的依赖排序和关键路径计算。[Flash 工作量](costmodel/model/absolute_flash.py) · [原语定价](costmodel/hardware/roofline.py) · [流水排程](costmodel/simulation/absolute_pipeline.py) · [公共 DAG](costmodel/common/dag.py)
 
 ### 按软件层查找源码
 
@@ -100,9 +102,9 @@
 
 *图 4　步时下界限制了一个分支可能达到的最快速度。只有满足资格要求的可行解才能用于速度剪枝。*
 
-`SearchSession` 外层选择并行切分、放置和实现策略，内层搜索逐卡调度。对于每个已评估的候选，`offline` 再按原训练配置编译并回放，核对结果摘要。搜索预算耗尽时，`coverage` 和 `stopped` 说明已评估的范围与停止原因。单卡示例即使完成了一次回放，仍可能有未搜索的分支。
+`SearchSession` 外层选择并行切分、放置和实现策略，内层搜索逐卡调度。搜索和直接回放通过同一个 `CandidateRunner` 应用候选的内存池与取回并发限制。`offline` 对每个已评估候选独立编译并回放，核对摘要。`coverage` 和 `stopped` 给出评估范围与停止原因。[回放逻辑](costmodel/evaluation/replay.py)
 
-## 两个入口如何共用执行计划
+## offline 与 projection 如何共用执行计划
 
 ```mermaid
 flowchart TB

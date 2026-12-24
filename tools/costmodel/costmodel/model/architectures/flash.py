@@ -42,7 +42,7 @@ def _read(b, name, shape, frozen=False, category="ordinary"):
 
 def _linear(b, name, x, n, frozen=False):
     w = _read(b, name, (x.spec.shape[1], n), frozen)
-    return b.apply("Linear", {"x": x, "w": w})["y"]
+    return b.apply("Linear", {"x": x, "w": w}, role=name.rsplit(".", 1)[-1])["y"]
 
 
 def _view(b, x, shape, **attrs):
@@ -51,7 +51,8 @@ def _view(b, x, shape, **attrs):
 
 def _group(b, name, x, n, rows, offsets, category):
     w = _read(b, name, (len(rows), x.spec.shape[1], n), category=category)
-    return b.apply("GroupedMatmul", {"x": x, "weights": [w], "offsets": offsets}, {"rows": rows})["y"]
+    return b.apply("GroupedMatmul", {"x": x, "weights": [w], "offsets": offsets},
+                   {"rows": rows}, role=name.rsplit(".", 1)[-1])["y"]
 
 
 def _structure(b, model):

@@ -210,7 +210,8 @@ class _Packets:
             self.blocks[tag] += 1
             channel = index % self.width
             protocol = spec.get("protocol", kind)
-            wire = encoded(n, 8, spec.get("format"))
+            # Tensor encoding already happened at the shard boundary.
+            wire = n if not control and "wire_format" in self.request.attributes else encoded(n, 8, spec.get("format"))
             wire = align(wire + spec.get("header", 0) + spec.get("metadata", 0),
                          spec.get("alignment", 1))
             group = self.request.group

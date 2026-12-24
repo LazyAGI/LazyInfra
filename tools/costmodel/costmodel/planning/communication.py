@@ -7,6 +7,7 @@ from ..common.contracts import Failure, Incompatible, MaterializationId, freeze,
 from ..common.encoding import byte_size
 from .exchange import ExchangePlans, ExchangeRule, Request, ordered, pieces
 from .mesh import Index
+from .symbol_precision import enabled, encode_requests
 
 
 def _blocks(material):
@@ -273,6 +274,8 @@ class CommunicationPlanner:
         for pattern in cfg.get("patterns",()):
             reqs.extend(pattern.requests)
         reqs.extend(cfg.get("requests",()))
+        if enabled(s.graph):
+            reqs = encode_requests(recovery, reqs)
         return self._dependencies(recovery, reqs)
 
     @staticmethod

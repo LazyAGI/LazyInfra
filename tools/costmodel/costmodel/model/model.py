@@ -11,6 +11,39 @@ from .operators import MissingOperation, default_registry
 from .operators.common import input_tensor
 from .operators.optimizer import UpdateBuilder
 from .operators.tensor import segment
+from .precision import BITS, PrecisionCompiler, validate_policy, validate_ports
+
+
+def precision_target(graph, node):
+    """A VJP uses the selector of its forward call and its own operand ports."""
+    phase = graph.metadata.get("precision_gradients", {}).get(node.id, node.phase)
+    if node.forward is not None:
+        node = graph.calls[node.forward.index]
+    if phase == "update":
+        phase = "optimizer"
+    role = graph.metadata.get("precision_roles", {}).get(node.id)
+    return node, phase, f"{node.module}.{node.op}", role
+
+
+def _precision_calls(graph):
+    instances = graph.metadata.get("precision_instances", {})
+    local = {key: {} for key in instances}
+    for node in graph.calls:
+        if node.phase == "source":
+            continue
+        origin, phase, name, role = precision_target(graph, node)
+        ports = set()
+        for key, ref in node.inputs.items():
+            if ref is None or hasattr(ref, "spec") and ref.spec.dtype.lower() in BITS:
+                ports.update((key.name, str(key)))
+        yield name, phase, ports
+        if role:
+            yield role, phase, ports
+        if origin.id in local:
+            local[origin.id].setdefault(phase, set()).update(ports)
+    for key, directions in instances.items():
+        _, _, name, role = precision_target(graph, graph.calls[key.index])
+        validate_ports(role or name, directions, [local[key]])
 
 
 class ModelAnalyzer:
@@ -40,11 +73,16 @@ class ModelAnalyzer:
         dtype = task.get("precision", "BF16")
         if isinstance(dtype, Mapping):
             dtype = dtype.get("storage", dtype.get("parameter", "BF16"))
+        precision = spec.get("precision_policy", task.get("precision_policy"))
+        if precision is not None:
+            PrecisionCompiler(precision)
         graphs = {}
         for s, sequence in enumerate(workload.sequences):
             version = 0
             for t, update in enumerate(sequence.updates):
                 b = GraphBuilder(self.registry)
+                if precision:
+                    b.metadata["precision_policy"] = precision
                 b.store.initialize = partial(UpdateBuilder.initialize,
                                              optimizer=task.get("optimizer", "elementwise"))
                 b.metadata.update({
@@ -70,6 +108,10 @@ class ModelAnalyzer:
         first = graphs.pop((0, 0))
         extra_gaps = tuple(replace(gap, location=f"sequence[{s}].update[{t}].{gap.location}")
                            for (s, t), graph in graphs.items() for gap in graph.gaps)
+        attempts = (first, *graphs.values())
+        if (precision or any(g.metadata.get("precision_instances") for g in attempts)) and not (
+                first.gaps or extra_gaps):
+            validate_policy(precision or {}, (call for g in attempts for call in _precision_calls(g)))
         return replace(first, attempts=graphs, gaps=first.gaps + extra_gaps)
 
     @staticmethod

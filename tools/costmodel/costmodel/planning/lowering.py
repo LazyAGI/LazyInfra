@@ -9,7 +9,7 @@ from ..common.encoding import align, byte_size
 from ..model.graph import DimExpr, MathWork, WorkDomain
 from ..model.operators import default_registry
 from ..model.operators.attention import SparseAttentionOp
-from ..model.operators.linear import GroupedMatmulOp, LinearOp
+from ..model.operators.linear import GROUPED_OPS, LINEAR_OPS, MATRIX_DIRECTIONS, GroupedMatmulOp, LinearOp
 from .recovery import KernelModel as Requirements, KernelPlanner as Readers
 
 
@@ -84,11 +84,11 @@ class CostExpr(Record):
                 require(issued[name] >= size,"shape",(self.op,name),issued[name],size)
         valid, emitted = WorkDomain(dims), WorkDomain(issued)
         payload = buffer = 0
-        if self.op in ("GroupedMatmul","GroupedDX","GroupedDW"):
+        if self.op in GROUPED_OPS:
             definition = GroupedMatmulOp()
             payload = byte_size((sum(dims["rows"]),dims["k"]),self.dtype)
             buffer = byte_size((sum(issued["rows"]),issued["k"]),self.dtype)
-        elif self.op in ("Linear","LinearDX","LinearDW"):
+        elif self.op in LINEAR_OPS:
             definition = LinearOp()
             payload = byte_size((dims["m"],dims["k"]),self.dtype)
             buffer = byte_size((issued["m"],issued["n"]),self.dtype)
@@ -180,8 +180,7 @@ class KernelModel(Requirements):
         dynamic = expr.symbols or expr.branches
         if expr.symbols:
             result = BoundCost(domain,domain,node.work,MathWork(expression="dynamic"))
-        elif node.key in self.registry.definitions or local.op in (
-                "LinearDX","LinearDW","GroupedDX","GroupedDW"):
+        elif node.key in self.registry.definitions or MATRIX_DIRECTIONS.get(local.op) in ("dx", "dw"):
             result = expr.evaluate(registry=self.registry)
         else:
             work = node.work
@@ -246,7 +245,7 @@ class KernelPlanner(Readers):
                 if observed is not None and local.choice.declaration.get("expert") and "rows" in local.domain.dims:
                     require(len(observed)==len(local.domain["rows"]),"expert_rows",local.key)
                     local = replace(local,domain=WorkDomain(dict(local.domain.dims,rows=observed)))
-                base = self.gemm if local.op in ("Linear","LinearDX","LinearDW") else self.default
+                base = self.gemm if local.op in LINEAR_OPS else self.default
                 model = self.models.get((spec["id"],spec["version"]),base)
                 plan = model.describe(local,spec,local.device)
                 covered = [plan]

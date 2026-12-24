@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from ..common.contracts import Record, StorageId, require
 from ..common.encoding import BITS, byte_size
 from ..model.graph import MathWork
+from ..model.precision import layout
 
 
 @dataclass(frozen=True)
@@ -146,6 +147,7 @@ class StoragePlanner:
         self.formats = cfg.get("formats",{})
         self.retained = set(values.retained)
         self.physical = {}
+        self.access_bytes = {}
         per_rank = defaultdict(list)
         for key,t in accesses.items():
             per_rank[key.rank].append(key)
@@ -159,12 +161,15 @@ class StoragePlanner:
                 self.states[rank,name,role] = sid
         for key,t in accesses.items():
             self._writes(key,t)
+        self.precision_buffers = {}
         for key,t in accesses.items():
-            self._access(key,t)
             for category, n, until in scratch.get(key,()):
                 if n:
                     sid = self._new(key.rank,"device",category,n,key)
                     self.uses[sid].extend((key,*until))
+                    if category.startswith("precision_") and "precision" in t.attrs:
+                        self.precision_buffers[t.attrs["precision"]["precision_id"], category] = sid
+            self._access(key,t)
         # Async source references survive submission until that endpoint has drained.
         complete = {(t.attrs["index"],k.rank):k for k,t in accesses.items()
                     if k.purpose=="complete" and "index" in t.attrs}
@@ -231,18 +236,37 @@ class StoragePlanner:
                     shape = (self.s.parameters[t.attrs["name"],key.rank].resident.extent,)
                 if t.attrs.get("emitted_rows") is not None and shape:
                     shape = (t.attrs["emitted_rows"],*shape[1:])
-                n = byte_size(shape,v.dtype,fmt)
-                sid = self._new(key.rank,m.domain,category,n,key,False,name,v.dtype,t.attrs.get("expr"))
+                spec = t.attrs.get("storage_formats", {}).get(port)
+                dtype = v.dtype
+                if spec:
+                    physical = layout(shape, spec["format"], spec)
+                    n, dtype = physical["bytes"], physical["dtype"].upper()
+                else:
+                    n = byte_size(shape,v.dtype,fmt)
+                sid = self._new(key.rank,m.domain,category,n,key,False,name,dtype,t.attrs.get("expr"))
+                if spec:
+                    self.access_bytes[sid] = physical["access_bytes"]
             self.bindings[m] = sid
             self.physical[m] = shape
 
     def _access(self,key,t):
+        audit = t.attrs.get("precision", {})
         for mode,ports in (("read",t.reads),("write",t.writes)):
             for port,m in ports.items():
                 v = m.shard.version
                 if v.dtype == "effect":
                     continue
                 require(m in self.bindings,"no_producer",key,port)
+                if mode == "read" and audit:
+                    name = port[-1] if port[0] == t.attrs["local"] else f"{port[0][0]}.{port[-1]}"
+                    trace = audit["inputs"].get(name)
+                    if trace and trace["reused"]:
+                        category = "precision_weight_cache" if trace["weight"] else "precision_cache"
+                        sid = self.precision_buffers[trace["producer"], category]
+                        n = trace["result"]["access_bytes"]
+                        self.accesses[key].append(Access(m, sid, port, mode, (0,n), n, n))
+                        self.uses[sid].append(key)
+                        continue
                 sid = self.bindings[m]
                 item = self.objects[sid]
                 shape = tuple(i.valid for i in m.shard.indices)
@@ -266,13 +290,21 @@ class StoragePlanner:
                 control = key.operation in ("View","Element","Parameter","Input")
                 logical = 0 if control else byte_size(shape,v.dtype)
                 count = spec.get("count",1)
-                default = logical if m in self.views or sliced else item.size
+                default = logical if m in self.views or sliced else self.access_bytes.get(sid, item.size)
                 requested = 0 if control else spec.get("bytes",default)*count
                 observed = spec.get("actual") if spec.get("scope") and spec.get("verified") else None
                 record = Access(m,sid,port,mode,interval,logical,requested,count,
                                 lines,observed,spec.get("scope"))
                 self.accesses[key].append(record)
                 self.uses[sid].append(key)
+        # Each materialized conversion result is written once and consumed once.
+        # Subsequent cache hits are ordinary reads on the consuming instruction.
+        for kind, size in audit.get("intermediates", ()):
+            if size:
+                category = "precision_" + kind
+                sid = self.precision_buffers[audit["precision_id"], category]
+                for mode in ("write", "read"):
+                    self.accesses[key].append(Access(None, sid, category, mode, (0,size), size, size))
         owner = t.attrs.get("state")
         if key.operation in ("Elementwise","MatrixUpdate","Refresh","Initialize","PreviousState"):
             for (rank,name,role),sid in self.states.items():
@@ -348,7 +380,8 @@ class CostBuilder:
                     params[param.name] = ParameterCost(param.name,prod(param.shape),prod(pl.shape),
                                                        pl.resident.valid,param.dtype,
                                                        storage.states[key.rank,param.name,"weight"],fmt)
-                details[port] = PortCost(mode,valid,physical,v.dtype,prod(valid),prod(physical),
+                dtype = obj.dtype if "storage_formats" in template.attrs or "precision" in template.attrs else v.dtype
+                details[port] = PortCost(mode,valid,physical,dtype,prod(valid),prod(physical),
                                          byte_size(valid,v.dtype),obj.size,material)
             fields.append(details)
         indexes = {exchanges.bindings[m] for m in (*template.reads.values(),*template.writes.values())

@@ -23,7 +23,8 @@ class ProjectionModel(Module):
                 ref = b.store.declare(ParameterRef(name, (n, k) if transpose else (k, n), dtype,
                                                    layer.get("frozen", False), layer.get("group", "default")))
                 w = b.store.read(ref, b.metadata["version"])
-                x = b.apply("Linear", {"x": x, "w": w}, {"transpose_w": transpose})["y"]
+                x = b.apply("Linear", {"x": x, "w": w}, {"transpose_w": transpose},
+                            precision=layer.get("precision"))["y"]
                 if layer.get("norm"):
                     gamma = b.store.declare(ParameterRef(f"gamma{i}", (n,), dtype,
                                                          layer.get("freeze_norm", False)))

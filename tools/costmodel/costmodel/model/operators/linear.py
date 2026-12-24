@@ -4,6 +4,12 @@ from .common import derived, discrete, gemm, require, result
 from .registry import OpDef
 
 
+# VJP names also identify the corresponding matrix direction for policy binding.
+LINEAR_OPS = {"Linear": "forward", "LinearDX": "dx", "LinearDW": "dw"}
+GROUPED_OPS = {"GroupedMatmul": "forward", "GroupedDX": "dx", "GroupedDW": "dw"}
+MATRIX_DIRECTIONS = {**LINEAR_OPS, **GROUPED_OPS}
+
+
 class LinearOp(OpDef):
     def schema(self):
         return OpSchema((Port("x"), Port("w"), Port("bias", optional=True)), (Port("y"),),

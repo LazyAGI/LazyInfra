@@ -10,6 +10,8 @@ from .graph import (Attr, Contribution, DimExpr, EffectRef, GradMap, InputPack, 
                     OpNode, OutputPack, ParameterRef, PortKey, ReplayRule, ScalarRef,
                     TensorPlaceholder, TensorSpec, TrainingGraph, Use, ValueTable, WorkDomain, Zero)
 from .operators import MissingOperation, default_registry
+from .operators.linear import MATRIX_DIRECTIONS
+from .precision import PrecisionCompiler
 
 
 class ParameterStore:
@@ -188,7 +190,12 @@ class GraphBuilder:
                 entries.append((key, ref))
         return InputPack(entries)
 
-    def apply(self, op_key, inputs, attrs=None):
+    def apply(self, op_key, inputs, attrs=None, *, precision=None, role=None):
+        """Apply an operator, optionally overriding precision by training direction."""
+        if role is not None and (not isinstance(role, str) or not role or "*" in role):
+            raise InputError("precision_role", self.path, role)
+        if precision is not None:
+            PrecisionCompiler({"default": precision})
         try:
             definition = self.registry.resolve(op_key)
         except MissingOperation as exc:
@@ -218,6 +225,10 @@ class GraphBuilder:
                                definition.work(inference.domain, attrs), version=definition.version,
                                constraints=inference.constraints)
         self.calls[-1] = replace(self.calls[-1], replay=definition.replay_rule(self.calls[-1]))
+        if precision is not None:
+            self.metadata.setdefault("precision_instances", {})[self.calls[-1].id] = freeze(precision)
+        if role and (self.metadata.get("precision_policy") or precision):
+            self.metadata.setdefault("precision_roles", {})[self.calls[-1].id] = f"{self.path}.{role}"
         for new, base in (inference.aliases or {}).items():
             self.aliases[pack_out[new].value_id] = pack[base].value_id
         return pack_out
@@ -264,8 +275,13 @@ class GradContext:
 
     def grad(self, key, op, inputs, work, attrs=None, domain=None):
         output = self.spec(key).gradient()
-        return self.builder.append(op, inputs, attrs or {}, {"grad": output},
+        grad = self.builder.append(op, inputs, attrs or {}, {"grad": output},
                                    domain or self.call.domain, work, forward=self.call.id)["grad"]
+        meta = self.builder.metadata
+        if meta.get("precision_policy") or meta.get("precision_instances"):
+            phase = MATRIX_DIRECTIONS.get(op, "dw" if self.spec(key).parameter else "dx")
+            meta.setdefault("precision_gradients", {})[grad.value_id.node] = phase
+        return grad
 
 
 class GradBuilder:

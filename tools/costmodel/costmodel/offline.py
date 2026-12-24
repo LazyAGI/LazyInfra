@@ -80,6 +80,17 @@ def summary(analysis):
                          capacity=[dict(resource=k,peak_B=c.peak,budget_B=c.budget,
                                         correction_B=c.correction,corrected_B=c.corrected,
                                         status=c.status,reason=c.reason) for k,c in ev.capacity.items()])
+        audits = []
+        instructions = plan.base.instructions
+        for ident in plan.base.order:
+            item = instructions[ident]
+            entries = item.attrs.get("precision_transfers", ())
+            if "precision" in item.attrs:
+                entries = (item.attrs["precision"],)
+            audits.extend(dict(entry, rank=ident.rank, wave=item.wave, operation=ident.operation,
+                               purpose=ident.purpose, call=ident.call) for entry in entries)
+        if audits:
+            rows[key]["precision_audit"] = audits
     assessment = result.assessment
     return dict(schema=analysis.schema, status=result.status,source=result.source,keys=result.keys,
                 graph=digest(analysis.prepared.graph), work=result.work, coverage=result.coverage,

@@ -8,6 +8,7 @@ from ..common.contracts import Incompatible, InstructionId, Record, SignalId, di
 from ..model.graph import MathWork
 from .exchange import ordered
 from .storage_plan import CostBuilder, OpCost, StoragePlanner
+from .symbol_precision import enabled, lower_precision
 
 
 @dataclass(frozen=True)
@@ -92,6 +93,8 @@ class DependencyBuilder:
         self._migrations()
         self._readers()
         linear = self._reader_order()
+        if enabled(s.graph):
+            lower_precision(self, recovery, linear)
         templates = {k:self.templates[k] for k in linear}
         storage = StoragePlanner().plan(recovery,templates,self.scratch)
         for before,after,sid in storage.aliases:
