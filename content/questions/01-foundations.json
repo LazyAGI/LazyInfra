@@ -7,7 +7,9 @@
     {"text": "从输入编号到词表分数，张量的每一维代表什么？哪些中间结果要留到反向？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/82#issuecomment-7828692424"]},
     {"text": "手算得到的梯度是正确答案的概率减 1，怎样用自动求导核对？这里把单个权重当分数省略了哪些计算？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/3#issuecomment-7579838836"]},
     {"text": "同一批里，两条样本对权重 w 分别给出 +0.5 和 −0.5 的梯度。如果用无动量、无权重衰减的 SGD 更新一次，w 会怎么变？分成两次更新，结果还一样吗？"},
-    {"text": "本步反向算出的梯度恰好为零，AdamW 还会改变权重吗？过去的梯度和权重衰减各会起什么作用？"}
+    {"text": "本步反向算出的梯度恰好为零，AdamW 还会改变权重吗？过去的梯度和权重衰减各会起什么作用？"},
+    {"text": "AdamW 会把每一步的旧梯度都存下来吗？它保存的两份移动平均怎样吸收新梯度、减弱早先梯度的影响？其中“梯度平方的平均”与“平均梯度的平方”有什么区别？"},
+    {"text": "权重衰减让参数向零缩小一点，为什么有助于减轻过拟合？这是否意味着参数越小越好，或者参数大就一定过拟合？"}
   ],
   "1.2": [
     {"text": "两张卡各有 1536 和 1024 个有效标签，平均损失为 1 和 3，为什么全局平均是 1.8？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/82#discussion_r4972527079", "https://github.com/LazyAGI/LazyInfra/pull/42#discussion_r4940098750"]},
@@ -16,11 +18,14 @@
     {"text": "同步完梯度后，两张卡各自更新权重，什么条件下它们会保持一致？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/82#discussion_r4972526477"]},
     {"text": "八张卡中每两张合作处理同一份输入，算全局批量时该乘 8 还是 4？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/42#discussion_r4940101720", "https://github.com/LazyAGI/LazyInfra/pull/3#issuecomment-7579838836"]},
     {"text": "补齐、激活重算和长序列注意力分别增加了哪些计算？它们会怎样影响 MFU 和 HFU？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/3#discussion_r4882609214", "https://github.com/LazyAGI/LazyInfra/pull/3#discussion_r4882609219", "https://github.com/LazyAGI/LazyInfra/pull/82#discussion_r4972526675"]},
-    {"text": "一步处理 1,000 个有效标签、耗时 1 秒，另一步处理 3,000 个、耗时 2 秒。想报告这两步合起来的吞吐，为什么直接平均两次的每秒标签数会算偏？"}
+    {"text": "一步处理 1,000 个有效标签、耗时 1 秒，另一步处理 3,000 个、耗时 2 秒。想报告这两步合起来的吞吐，为什么直接平均两次的每秒标签数会算偏？"},
+    {"text": "一次线性投影处理 3 个位置，每个位置有 4 个特征，给 2 个候选打分，为什么参数量是 4×2=8，而不是 3×4×2？前向的 48 FLOP 怎样换算成每位置约 2P？"},
+    {"text": "在“从三次矩阵乘推导 6P”的算例中，前向、输入梯度和权重梯度各约需 48 FLOP。反向的两次乘法，是分别更新权重和词嵌入吗？求输入梯度与把输入本身当作可训练参数有什么区别？"}
   ],
   "1.3": [
     {"text": "已经有 BF16 权重，为什么有的训练配置还要留一份 FP32 主权重？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/3#issuecomment-7579838836"]},
     {"text": "一份激活只有 16 MiB，为什么总量能达到几 GiB？怎样按张量同时存活的时间估算峰值？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/3#issuecomment-7579838836", "https://github.com/LazyAGI/LazyInfra/pull/82#issuecomment-7828692424"]},
-    {"text": "第一次前向和反向都跑完了，却在第一次 optimizer.step() 时显存不足。AdamW 此时可能才分配哪些张量？为什么只测前向和反向会漏掉它们？"}
+    {"text": "第一次前向和反向都跑完了，却在第一次 optimizer.step() 时显存不足。AdamW 此时可能才分配哪些张量？为什么只测前向和反向会漏掉它们？"},
+    {"text": "10 亿个 BF16 参数为什么占 2 GB，换成 GiB 后却不是 2？从位数、字节数到容量单位，怎样算清这笔账，避免比较模型占用与设备容量时混用单位？"}
   ]
 }

@@ -8,7 +8,8 @@
     {"text": "两张压测表里小模型反而更慢，先要核对哪些硬件、请求分布和统计口径，才能比较结果？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/16#discussion_r4871026309", "https://github.com/LazyAGI/LazyInfra/pull/101#issuecomment-7836635421"]},
     {"text": "Prefill 处理的是什么？只处理 system prompt 吗？"},
     {"text": "用 3 个 token 做 Prefill 时，3×3 的矩阵是干什么用的？"},
-    {"text": "「喜欢」这个词的 Q、K、V，和它前面「猫」的 Q、K、V 有关系吗？"}
+    {"text": "「喜欢」这个词的 Q、K、V，和它前面「猫」的 Q、K、V 有关系吗？"},
+    {"text": "生成流程选出 EOS 后，必须把它再送回模型、算完它的注意力才能停止吗？三次输出只把前两个送回模型的例子，怎样说明停止判断与模型前向的先后关系？如果没有生成 EOS，却已达到输出上限，又会怎样结束？"}
   ],
   "15.2": [
     {"text": "两段输入只有中间一个词不同，为什么后面完全相同的一块 KV 也不能复用？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/16#discussion_r4871026352", "https://github.com/LazyAGI/LazyInfra/pull/101#issuecomment-7836635421"]},

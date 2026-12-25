@@ -4,14 +4,17 @@
     {"text": "在全局进程 0 和 2 组成的小组里，组内编号 1 对应谁？它和本机 GPU 编号有什么关系？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/35#issuecomment-7757028969"]},
     {"text": "指定了 CUDA_VISIBLE_DEVICES=1，为什么程序中看到的是 0 号卡？怎样用 UUID 核实实际设备？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/35#issuecomment-7757028969"]},
     {"text": "两批图片的特征形状和数据类型都一样，发送顺序弄反了，程序为什么还能跑完？怎样查出哪批图片配错了问题？"},
-    {"text": "一张 GPU 只能对应一个训练进程吗？看到 world size 是 2，就能确定两个进程用的是两张不同的卡吗？"}
+    {"text": "一张 GPU 只能对应一个训练进程吗？看到 world size 是 2，就能确定两个进程用的是两张不同的卡吗？"},
+    {"text": "同一进程组的成员最终都调用了 AllReduce 和 AllGather，只是先后顺序不同，为什么仍可能等待或报错？“都参加过这些操作”与“参加同一次集合通信”差在哪里？"}
   ],
   "6.2": [
     {"text": "同一台机器里两张 GPU 到网卡的距离不同，数据出机前各会经过哪些链路？怎样从拓扑图读出来？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/5#issuecomment-7578074005"]},
     {"text": "InfiniBand 和 RoCEv2 分别怎样承载跨机传输？哪一种走以太网？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/5#issuecomment-7578074005"]},
     {"text": "两台机器各有两张卡，机内先求和再跨机，能少传多少字节？什么情况下收益很小？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/35#discussion_r4942749514"]},
     {"text": "A、B、C、D 依次相连，每个方向带宽都是 10 GB/s。A 给 C、B 给 D 同时各发 10 GB，把第二路改成 D 给 B，耗时下界会变吗？"},
-    {"text": "机内路径和跨机路径的概念我大概理解了，但是这些知识在实际训练中是怎么用的？为什么需要了解 GPU 和网卡之间具体是怎么连接的？"}
+    {"text": "机内路径和跨机路径的概念我大概理解了，但是这些知识在实际训练中是怎么用的？为什么需要了解 GPU 和网卡之间具体是怎么连接的？"},
+    {"text": "RDMA 能直接访问“对端注册内存”，为什么不等于可以任意读写另一台机器的内存？传输前要准备哪些地址范围和访问权限，CPU 的准备工作与网卡搬运数据怎样分开？"},
+    {"text": "RDMA 的注册缓冲区一定在 GPU 显存中吗？沿发送端到接收端追踪 GPU 数据，经主机内存中转与使用 GPUDirect RDMA 各走什么路径，后者省掉了哪些搬运？"}
   ],
   "6.3": [
     {"text": "看到两张卡上各有四个数，怎样判断它们是完整副本、不同分片还是待求和的部分结果？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/35#discussion_r4942749519"]},
