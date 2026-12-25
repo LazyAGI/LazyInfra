@@ -3,7 +3,9 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from fractions import Fraction
 
-from ..common.contracts import AllocationId, ExecutionId, Record, SignalId, sort_key
+from ..common.contracts import AllocationId, ExecutionId, Record, freeze, sort_key
+from ..planning.lowering import total
+from ..simulation.run_record import signal_owner
 from .steady import divided
 
 
@@ -95,6 +97,37 @@ def union_ns(intervals):
     return total
 
 
+def composition(prediction, path, *, sequence=0, attempt=0, cycle=0, rank=None, wave=None):
+    """Attribute completed launches once. A cross-boundary fusion belongs to its enclosing group."""
+    graph = prediction.prepared.graph.at(sequence, attempt)
+    members = set(graph.metadata["compositions"][path]["nodes"])
+    members.update(n.id.index for n in graph.calls if n.forward and n.forward.index in members)
+    record = prediction.evaluation.records[sequence]
+    instructions = prediction.plan.base.instructions
+    ends = {c.instance: c.time_ns for c in record.select("finish")}
+    intervals, shared = {}, []
+    for c in record.select("start"):
+        event = c.instance
+        key = event.instruction
+        if ((event.cycle, event.attempt) != (cycle, attempt) or rank is not None and key.rank != rank
+                or wave is not None and event.microbatch != wave):
+            continue
+        covered = {k[0] if isinstance(k, tuple) else k.index
+                   for k in instructions[key].attrs.get("covered", ())}
+        if covered and covered <= members:
+            if event not in ends:
+                return None
+            intervals[event] = c.time_ns, ends[event]
+        elif covered & members:
+            shared.append(event)
+    if not intervals:
+        return freeze(dict(events={}, shared=shared)) if shared else None
+    span = max(b for _, b in intervals.values()) - min(a for a, _ in intervals.values())
+    work = total(instructions[e.instruction].cost.executedWork for e in intervals)
+    return freeze(dict(events=intervals, shared=shared, work=work, elapsed_ns=span,
+                       work_ns=sum(b - a for a, b in intervals.values()), union_ns=union_ns(intervals.values())))
+
+
 def activity_tags(template, part):
     if part in ("save", "restore", "wait", "record", "launch", "tail"):
         return (part,)
@@ -103,7 +136,7 @@ def activity_tags(template, part):
         return tuple(tags)
     if template.kind in ("collective", "p2p", "communication", "exchange"):
         return ("comm",)
-    if template.kind in ("copy", "H2D", "D2H") or template.id.operation in ("H2D", "D2H"):
+    if template.kind in ("copy", "H2D", "D2H") or template.attrs.get("protocol") in ("H2D", "D2H"):
         return ("copy",)
     if template.kind == "control":
         return ()
@@ -133,13 +166,6 @@ class Attribution(Record):
     blocked_ns: int
 
 
-def _source(signal):
-    if isinstance(signal, SignalId):
-        return signal.execution
-    if isinstance(signal, tuple) and signal[0] == "finished":
-        return signal[1]
-
-
 def _constraints(record):
     finished = {c.instance: c.time_ns for c in record.select("finish")}
     submitted = {c.instance: c.time_ns for c in record.select("submitted")}
@@ -154,14 +180,14 @@ def _constraints(record):
         elif c.kind == "register":
             prior[eid] = previous
         elif c.kind == "allocate":
-            memory[d["allocation"]] = tuple(_source(s) for s in d["accesses"])
+            memory[d["allocation"]] = tuple(signal_owner(s) for s in d["accesses"])
         elif c.kind == "submit":
             prior_submit = last_thread.get(d["thread"])
             if prior_submit is not None and submitted.get(prior_submit) == c.time_ns:
                 releases[eid].append((c.time_ns, "thread", prior_submit))
             last_thread[d["thread"]] = eid
         elif c.kind == "wake":
-            owner = _source(d["signal"])
+            owner = signal_owner(d["signal"])
             t = finished.get(owner, record.signals.get(d["signal"], c.time_ns))
             label = d["port"]
             releases[eid].append((t, label, owner))
@@ -183,7 +209,7 @@ def _constraints(record):
     return releases, finished
 
 
-def attribution(record, start_ns=0, end_ns=None):
+def _critical(record, start_ns=0, end_ns=None):
     """Wait and slowdown are diagnostics, never additional terms in the step time."""
     end_ns = record.endpoints[-1] if end_ns is None and record.endpoints else end_ns
     end_ns = record.time_ns if end_ns is None else end_ns
@@ -214,49 +240,55 @@ def attribution(record, start_ns=0, end_ns=None):
         chain.append(node)
         prior = latest.get(node)
         node = prior[0] if prior else None
+    return terminal, chain, latest, causes, waits, end_ns
+
+
+def critical_path(record, start_ns=0, end_ns=None):
+    chain = _critical(record, start_ns, end_ns)[1]
+    ends = {c.instance: c for c in record.select("finish")}
+    return tuple(ends[key] for key in reversed(chain))
+
+
+def attribution(record, start_ns=0, end_ns=None):
+    terminal, chain, latest, causes, waits, end_ns = _critical(record, start_ns, end_ns)
+    seen = set(chain)
     # Recover actual exclusive progress from simulation interval demand and rate changes.
-    slices = defaultdict(list)
+    windows = []
+    users = defaultdict(list)
     slowdown = Counter()
     contributions = Counter()
     occupied = []
     for c in record.select("interval"):
         part = c.detail["part"]
         a, b = max(start_ns, part.start_ns), min(end_ns, part.end_ns)
-        if a >= b or not part.speed:
+        if a >= b:
             continue
-        eid = c.instance
-        if eid in seen:
-            contributions[eid] += b - a
+        windows.append((c, part, a, b))
+        if not part.speed:
+            continue
+        if c.instance in seen:
+            contributions[c.instance] += b - a
             occupied.append((a,b))
-        slowdown[eid] += (b - a) * max(Fraction(0), 1 - part.speed)
-        if part.rates:
-            slices[a, b].append((eid, {k for k, v in part.rates.items() if v}))
+        slowdown[c.instance] += (b - a) * max(Fraction(0), 1 - part.speed)
+        for resource, rate in part.rates.items():
+            if rate:
+                users[a, b, resource].append(c.instance)
+    # Peer attribution and rate changes use the same interval/resource index.
     peers = defaultdict(set)
-    for concurrent in slices.values():
-        resources = defaultdict(list)
-        for eid, names in concurrent:
-            for key in names:
-                resources[key].append(eid)
-        for members in resources.values():
-            for eid in members:
-                peers[eid].update(other for other in members if other != eid)
-    # Rate changes are keyed by raw interval ordinal. The event journal advances
-    # every in-flight stage together, so adjacent frames have the same cut times.
     changes = {}
     before = {}
-    for c in record.select("interval"):
-        p = c.detail["part"]
-        if p.end_ns <= start_ns or p.start_ns >= end_ns:
-            continue
-        left = max(start_ns,p.start_ns)
-        right = min(end_ns,p.end_ns)
-        group = slices[left,right]
-        sharing = {k:tuple(e for e,names in group if e != c.instance and k in names) for k in p.rates}
-        previous = before.get(c.instance)
-        if previous is None or previous != (p.speed,p.rates,sharing):
-            changes[c.ordinal] = dict(at_ns=left, event=c.instance, previous=previous,
-                                      speed=p.speed, rates=p.rates, sharing=sharing)
-        before[c.instance] = p.speed,p.rates,sharing
+    for c, part, a, b in windows:
+        eid = c.instance
+        sharing = {}
+        for resource, rate in part.rates.items():
+            sharing[resource] = tuple(other for other in users[a, b, resource] if other != eid)
+            if part.speed and rate:
+                peers[eid].update(sharing[resource])
+        previous = before.get(eid)
+        before[eid] = part.speed, part.rates, sharing
+        if previous != before[eid]:
+            changes[c.ordinal] = dict(at_ns=a, event=eid, previous=previous,
+                                      speed=part.speed, rates=part.rates, sharing=sharing)
     waits_on_chain = [waits[e] for e in chain if e in waits and latest.get(e)]
     blocked = union_ns(occupied + waits_on_chain) - union_ns(occupied)
     return Attribution(terminal, chain, latest, causes, waits, slowdown,

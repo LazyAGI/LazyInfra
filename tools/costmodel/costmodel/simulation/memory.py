@@ -1,11 +1,10 @@
 """Transactional per-domain allocation and generation-checked storage lifetimes."""
 from dataclasses import dataclass, field, replace
+from operator import attrgetter
+from typing import Optional
 
 from ..common.contracts import AllocationId, Record, count, sort_key
-
-
-def _align(size, unit):
-    return (size + unit - 1) // unit * unit
+from ..common.encoding import align
 
 
 @dataclass(frozen=True)
@@ -14,7 +13,7 @@ class PoolPolicy(Record):
     split: int = 1
     growth: int = 1
     minimum: int = 1
-    quota: object = None
+    quota: Optional[int] = None
     blocking: bool = False
     return_empty: bool = False
     transferable: bool = False
@@ -25,8 +24,6 @@ class PoolPolicy(Record):
         super().__post_init__()
         if not min(self.align, self.split, self.growth, self.minimum):
             raise ValueError("pool units must be positive")
-        if self.quota is not None:
-            count(self.quota, "quota")
 
 
 @dataclass(frozen=True)
@@ -43,9 +40,7 @@ class MemoryRequest(Record):
     capture: object = None
     outside: bool = False
 
-    @property
-    def location(self):
-        return self.device, self.domain, self.pool, self.ordinal
+    location = property(attrgetter("device", "domain", "pool", "ordinal"))
 
 
 @dataclass(frozen=True)
@@ -58,12 +53,6 @@ class Reservation(Record):
     returns: tuple = ()
     required: object = None
     actual: object = None
-
-    def resolve(self, release_possible):
-        """Only a wait-graph owner can rule out or confirm all future releases."""
-        if self.status != "WAIT" or release_possible is True:
-            return self
-        return replace(self, status="PENDING" if release_possible is None else "FAILED")
 
 
 @dataclass(frozen=True)
@@ -144,13 +133,8 @@ class MemoryPool:
         self.peak = self.pinned_peak = self.live_peak = self.peak_snapshot = None
         self._record(0, ())
 
-    @property
-    def location(self):
-        return self.device, self.domain
-
-    @property
-    def blocks(self):
-        return self.state.blocks
+    location = property(attrgetter("device", "domain"))
+    blocks = property(attrgetter("state.blocks"))
 
     def _totals(self, state):
         reserved = sum(s.size for s in state.segments.values())
@@ -201,7 +185,7 @@ class MemoryPool:
     def _grow(self, state, request, size, returns):
         name = request.pool
         policy = self.pools[name]
-        growth = size if policy.ideal or request.outside else _align(max(size, policy.minimum), policy.growth)
+        growth = size if policy.ideal or request.outside else align(max(size, policy.minimum), policy.growth)
         # Try a fresh segment before evicting cached segments. Never move live blocks.
         candidates = sorted((s.pool != name, s.pool, i) for i, s in state.segments.items()
                             if s.empty and self.pools[s.pool].return_empty
@@ -217,8 +201,7 @@ class MemoryPool:
             available = sum(n for s in state.segments.values() if s.pool == name for _, n in s.free)
             if not request.outside and available >= size:
                 pressure = "fragmentation"
-            return pressure, growth
-        return None, growth
+        return pressure, growth
 
     def _holders(self, pressure, request):
         if pressure in ("quota", "fragmentation"):
@@ -232,7 +215,7 @@ class MemoryPool:
         policy = self.pools[request.pool]
         if request.storage is not None and any(b.storage == request.storage for b in state.blocks.values()):
             raise ValueError("duplicate live storage; views must retain the existing allocation")
-        size = request.size if policy.ideal or request.outside else _align(request.size, policy.align)
+        size = request.size if policy.ideal or request.outside else align(request.size, policy.align)
         match = None
         if size and not request.outside and not policy.ideal:
             match = min(((n, i, offset) for i, seg in state.segments.items() if seg.pool == request.pool
@@ -270,15 +253,6 @@ class MemoryPool:
 
     def reserve(self, request, **options):
         return MemorySystem([self]).reserve_group([request], **options)
-
-    def retain(self, aid, accesses, time_ns=0, active=()):
-        block = self.blocks.get(aid)
-        if not block:
-            return False
-        uses = sorted(set(block.accesses).union(accesses), key=sort_key)
-        self.blocks[aid] = replace(block, accesses=uses)
-        self._record(time_ns, active)
-        return True
 
     def release(self, aid, time_ns=0, active=(), *, access=None, capture=None):
         """Drop one last-use token, a capture, or the owner. Return True only on reclamation."""
@@ -327,13 +301,12 @@ class MemoryPool:
 
 
 class MemorySystem:
-    def __init__(self, pools=(), on_trial=None):
+    def __init__(self, pools=()):
         self.domains = {}
         for pool in pools:
             if pool.location in self.domains:
                 raise ValueError("duplicate physical domain")
             self.domains[pool.location] = pool
-        self.on_trial = on_trial
 
     def pool(self, aid):
         return self.domains[aid.device, aid.domain]
@@ -361,9 +334,6 @@ class MemorySystem:
             result = Reservation("START", allocations, returns=returns)
         if result.status != "START" and prefetch:
             result = replace(result, status="FALLBACK")
-        if self.on_trial:
-            trial = [self.domains[k].snapshot(time_ns, active, state) for k, state in trials.items()]
-            self.on_trial(time_ns, tuple(ordered), result, trial, tuple(returns))
         if result.status == "START":
             # Publish only after the entire discrete and memory transaction is visible.
             if commit_slots:

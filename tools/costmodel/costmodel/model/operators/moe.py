@@ -1,22 +1,23 @@
 """Expert routing, dispatch and weighted output combination."""
 from math import prod
 
-from ..graph import GradMap, MathWork, OpSchema, Port, ReplayRule, TensorSpec
+from ..graph import Extent, GradMap, MathWork, OpSchema, Port, ReplayRule, TensorSpec
 from .common import derived, discrete, require, result
-from .registry import OpDef
+from .registry import BuiltinOp
 
 
-class RouterOp(OpDef):
-    def schema(self):
-        return OpSchema((Port("scores"), discrete("mask")), (discrete("ids"), Port("gates"), discrete("counts")),
-                        {"experts": "count", "choices": "count", "random": "bool", "statistics": "bool",
-                         "layer": "count"})
+class RouterOp(BuiltinOp):
+    traits = dict(router=True)
+    signature = OpSchema((Port("scores"), discrete("mask")), (discrete("ids"), Port("gates"), discrete("counts")),
+                         {"experts": "count", "choices": "count", "random": "bool", "statistics": "bool",
+                          "layer": "count"})
 
     def infer(self, specs, attrs):
         scores = specs["scores"]
         m, e = scores.shape
-        k = attrs.get("choices", 6)
-        require(specs["mask"].shape == (m,) and e == attrs.get("experts", e) and 0 < k <= e,
+        k = attrs.get("choices")
+        require(type(attrs.get("layer", 0)) is int and type(e) is int and type(k) is int and 0 < k <= e and
+                specs["mask"].shape == (m,) and e == attrs.get("experts", e),
                 "Router.scores")
         return result({"ids": TensorSpec((m, k), "int32", False),
                        "gates": derived((m, k), scores), "counts": TensorSpec((e,), "int32", False)},
@@ -38,20 +39,21 @@ class RouterOp(OpDef):
         return GradMap({k: ctx.grad(k, "RouterGrad", reads, work) for k in requested})
 
 
-class DispatchOp(OpDef):
-    def schema(self):
-        return OpSchema((Port("x"), discrete("ids"), discrete("counts")),
-                        (Port("y"), discrete("offsets"), discrete("inverse")),
-                        {"rows": "tuple", "layer": "count", "order": "str"})
+class DispatchOp(BuiltinOp):
+    traits = dict(route_port="expert_input")
+    signature = OpSchema((Port("x"), discrete("ids"), discrete("counts")),
+                         (Port("y"), discrete("offsets"), discrete("inverse")),
+                         {"rows": "tuple", "layer": "count", "order": "str"})
 
     def infer(self, specs, attrs):
         x, ids, counts = specs["x"], specs["ids"], specs["counts"]
         m, h = x.shape
         rows = attrs.get("rows", ())
         size = prod(ids.shape)
-        require(counts.shape == (len(rows),) and ids.shape[0] == m and sum(rows) == size and
-                all(type(n) is int and 0 <= n <= m for n in rows), "Dispatch.counts")
-        return result({"y": derived((size, h), x), "offsets": TensorSpec((len(rows)+1,), "int64", False),
+        if not isinstance(rows, Extent):
+            require(counts.shape == (len(rows),) and ids.shape[0] == m and sum(rows) == size and
+                    all(type(n) is int and 0 <= n <= m for n in rows), "Dispatch.counts")
+        return result({"y": derived((size, h), x), "offsets": TensorSpec((counts.shape[0]+1,), "int64", False),
                        "inverse": TensorSpec((size, 3), "int32", False)}, rows=rows, size=size, h=h, m=m)
 
     def work(self, domain, attrs):
@@ -61,13 +63,14 @@ class DispatchOp(OpDef):
         d = ctx.call.domain
         reads = {"dy": output_grads["y"], "inverse": ctx.result("inverse")}
         work = MathWork(counts={"scatter": d["size"]*d["h"], "add": (d["size"]-d["m"])*d["h"]})
-        return GradMap({k: ctx.grad(k, "DispatchGrad", reads, work) for k in requested})
+        return GradMap({k: ctx.grad(k, "DispatchGrad", reads, work, route_port="token_gradient")
+                        for k in requested})
 
 
-class CombineOp(OpDef):
-    def schema(self):
-        return OpSchema((Port("x"), Port("gates"), discrete("inverse")), (Port("y"),),
-                        {"axis": "int", "accumulate": "str"})
+class CombineOp(BuiltinOp):
+    traits = dict(route_port="weighted_output")
+    signature = OpSchema((Port("x"), Port("gates"), discrete("inverse")), (Port("y"),),
+                         {"axis": "int", "accumulate": "str"})
 
     def infer(self, specs, attrs):
         x, g = specs["x"], specs["gates"]
@@ -89,5 +92,6 @@ class CombineOp(OpDef):
             reads = {other: ctx.primal(other), "inverse": ctx.primal("inverse"), "dy": output_grads["y"]}
             work = MathWork(counts={"dot": slots, "mul": slots*h, "add": slots*max(0, h-1)}
                             if gate_grad else {"mul": slots*h})
-            grads[key] = ctx.grad(key, "GateGrad" if gate_grad else "ExpertGrad", reads, work)
+            grads[key] = ctx.grad(key, "GateGrad" if gate_grad else "ExpertGrad", reads, work,
+                                  route_port="gate_gradient" if gate_grad else "expert_gradient")
         return GradMap(grads)

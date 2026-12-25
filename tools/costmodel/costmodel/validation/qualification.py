@@ -9,7 +9,7 @@ from fractions import Fraction
 from itertools import combinations
 from statistics import median
 
-from ..common.contracts import Record, digest, freeze
+from ..common.contracts import InputError, Record, digest, freeze
 from ..common.units import ratio
 from ..search.decisions import Column, decision_key
 from .validation import Issue, observe, percentile, semantics, verdict
@@ -31,13 +31,11 @@ def _prefix(key, issues):
 def _choices(columns, supplied):
     if supplied.keys() != columns.keys():
         return None
-    values = []
-    for key, options in columns.items():
-        col = Column(FAMILY.get(key, "storage"), key, options)
-        if supplied[key] not in col.values:
-            return None
-        values.append(col.choose(supplied[key]))
-    return tuple(values)
+    try:
+        return tuple(Column(FAMILY.get(key, "storage"), key, values).choose(supplied[key])
+                     for key, values in columns.items())
+    except InputError:
+        return None
 
 
 def _parallel(choices):
@@ -175,7 +173,8 @@ def _classes(study, group, resources, pairs):
     assigned = set()
     for name, spec in study.get("classes", {}).items():
         keys = spec.get("resources", ())
-        valid = len(keys)>1 and not assigned.intersection(keys) and set(keys) <= resources.keys()
+        members = set(keys)
+        valid = len(keys)>1 and assigned.isdisjoint(members) and members <= resources.keys()
         for field in EQUIVALENCE:
             values = {resources.get(k, {}).get(field) for k in keys}
             valid &= len(values) == 1 and None not in values
@@ -183,14 +182,13 @@ def _classes(study, group, resources, pairs):
         tol = spec.get("tolerance", {})
         for ident in pairs:
             positions = {v.get("position") for v in swaps.get(ident, {}).values()}
-            if positions != set(keys):
-                valid = False
+            valid &= positions == members
         for key in keys:
             for ident, (candidate, observed) in pairs.items():
                 reading = swaps.get(ident, {}).get(key, {})
                 peak = observed.peaks.get(key)
                 predicted = candidate.get("peaks", {}).get(key)
-                if peak is None or predicted is None or reading.get("position") not in set(keys)-{key}:
+                if peak is None or predicted is None or reading.get("position") not in members-{key}:
                     valid = False
                     continue
                 for metric, baseline in (("peak",peak),("error",peak-predicted)):
@@ -199,9 +197,8 @@ def _classes(study, group, resources, pairs):
         if not valid or not pairs:
             issues.append(Issue((group, name), "exchangeability"))
             continue
-        assigned.update(keys)
-        for key in keys:
-            classes[key] = ("shared", name)
+        assigned.update(members)
+        classes.update(dict.fromkeys(keys, ("shared", name)))
     return classes, issues
 
 
@@ -235,7 +232,7 @@ class Estimate(Record):
 
 
 def _estimate(study, group, keys, observations):
-    issues, residuals, pairs = [], [], {}
+    issues, pairs = [], {}
     resources = study["scope"]["resources"]
     rows = {}
     for key in keys:
@@ -250,12 +247,11 @@ def _estimate(study, group, keys, observations):
                 observations[key].get("semantic") != "PASS" or observed.first_failure):
             issues.append(Issue((key,), "error_pair"))
         else:
-            error = abs(ratio(forecast)-observed.step_ms) / ratio(forecast)
-            residuals.append(error)
-            rows[key] = (ratio(forecast),observed.step_ms,error)
-    enough = len(residuals) == len(keys) and len(keys) >= 20
+            value = ratio(forecast)
+            rows[key] = (value, observed.step_ms, abs(value-observed.step_ms) / value)
+    enough = len(rows) == len(keys) and len(keys) >= 20
     if not enough:
-        issues.append(Issue((group,), "error_count", max(len(keys),20), len(residuals)))
+        issues.append(Issue((group,), "error_count", max(len(keys),20), len(rows)))
     corrections = {}
     for rid in resources:
         deltas = []
@@ -271,7 +267,7 @@ def _estimate(study, group, keys, observations):
             corrections[rid] = max(0, max(deltas))
     classes, gaps = _classes(study, group, resources, pairs)
     issues.extend(gaps)
-    p95 = percentile(residuals) if enough else None
+    p95 = percentile(error for _, _, error in rows.values()) if enough else None
     paired = [(key,study["candidates"][key],observations.get(key)) for key in keys]
     version = digest((study["scope"], group, paired, corrections, p95, classes))
     return Estimate(corrections,p95,tuple(rows.items()),classes,issues,version)
@@ -324,9 +320,7 @@ class SealedDomain(Record):
     issues: tuple
     schema: str = "D12.v1"
 
-    @property
-    def fingerprint(self):
-        return digest(self)
+    fingerprint = property(digest)
 
     @property
     def top(self):
@@ -436,16 +430,15 @@ def _group(domain, group, observations, selected):
         stress = key in domain.roles["stress"]
         measurement, gaps = _read(domain.study, key, observations, stress)
         issues.extend(gaps)
-        if gaps:
-            unresolved.append(key)
         if measurement is None:
+            unresolved.append(key)
             continue
         observed[key] = measurement
         prediction = domain.predictions[key]
         failures, critical, exceeded, eligible = _coverage(
             key, measurement, prediction, estimate.classes, observations[key], stress)
         issues.extend(failures)
-        if any(i.status == "PENDING" for i in failures) and key not in unresolved:
+        if gaps or any(i.status == "PENDING" for i in failures):
             unresolved.append(key)
         for resource in critical:
             near[resource].append(key)
@@ -561,18 +554,18 @@ def evaluate(domain, blind, subset=None):
     selected = tuple(k for k in keys if k in requested or k in domain.roles["stress"])
     ranking = tuple(k for k in domain.ranking if k in requested)
     groups = {key:_group(domain,key,blind,selected) for key in study["groups"]}
-    speed, families = {}, {}
-    for key, group in groups.items():
+    speed = {}
+    for group in groups.values():
         issues.extend(group.issues)
         speed.update(group.speed)
-        for ident in group.speed:
-            families[ident] = _parallel(candidates[ident]["choices"])
+    families = {key: _parallel(candidates[key]["choices"]) for key in speed}
     table = directions(speed,families)
     multiple = len({_parallel(g["parallel"]) for g in study["groups"].values()})>1
     issues.extend(direction_issues(table,multiple))
     winner = shortlist = None
-    if len(ranking)<3 or not all(key in speed for key in ranking[:3]):
-        issues.append(Issue(("top",), "unmeasured", ranking[:3], tuple(k for k in ranking[:3] if k in speed)))
+    measured = tuple(k for k in ranking[:3] if k in speed)
+    if len(measured) < 3:
+        issues.append(Issue(("top",), "unmeasured", ranking[:3], measured))
     if speed and ranking and ranking[0] in speed:
         best = min(t for _,t in speed.values())
         observed_loss = speed[ranking[0]][1]/best
@@ -582,8 +575,8 @@ def evaluate(domain, blind, subset=None):
         # Withhold reported losses until the entire selected set has matched records.
         if not any(i.status=="PENDING" for i in issues):
             winner = observed_loss
-            if len(ranking)>=3 and all(key in speed for key in ranking[:3]):
-                shortlist = min(speed[k][1] for k in ranking[:3])/best
+            if len(measured) == 3:
+                shortlist = min(speed[k][1] for k in measured)/best
     status = verdict(issues)
     costs = _cost(study, blind, speed, ranking, status=="PASS")
     return Report(study.get("source"), status, study["scope"], groups, ranking, table,

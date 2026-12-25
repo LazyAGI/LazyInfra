@@ -19,17 +19,6 @@ class Capacity(Record):
     failure: object
 
 
-def amount(snapshot, key):
-    if (snapshot.device, snapshot.domain) != key[:2]:
-        return None
-    if len(key) == 2:
-        return snapshot.total
-    if key[2] == "pinned":
-        return snapshot.pinned
-    if key[2] == "pool" and key[3] in snapshot.pools:
-        return snapshot.pools[key[3]]["reserved"]
-
-
 def failed_resource(failure):
     if not failure or failure.status != "REJECTED":
         return None
@@ -65,8 +54,9 @@ def assess_capacity(records, reference, *, complete=True):
             resources.setdefault(key, None)
             if snap.pinned:
                 resources.setdefault((*key, "pinned"), None)
-            for k in (key, (*key, "pinned"), *((*key, "pool", p) for p in snap.pools)):
-                value = amount(snap, k)
+            amounts = {key: snap.total, (*key, "pinned"): snap.pinned}
+            amounts.update(((*key, "pool", name), pool["reserved"]) for name, pool in snap.pools.items())
+            for k, value in amounts.items():
                 observed.setdefault(k, set()).add(r.sequence)
                 if k not in peaks or peaks[k][0] < value:
                     peaks[k] = value, r.sequence, snap

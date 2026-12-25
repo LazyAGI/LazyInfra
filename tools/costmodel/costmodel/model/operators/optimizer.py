@@ -4,6 +4,7 @@ from fractions import Fraction
 from math import prod
 
 from ...common.contracts import InputError, count
+from ...common.encoding import byte_size
 from ..graph import MathWork, PortKey, ReplayRule
 from .common import gemm
 
@@ -27,6 +28,10 @@ def reduction(denominator, averaging):
     return Fraction(averaging), 1 / Fraction(denominator)
 
 
+def norm_work(size):
+    return MathWork(counts={"square": size, "add": max(0, size-1), "finite": size})
+
+
 def _state(ref, opts):
     fields = {"weight": ref.dtype}
     if not ref.frozen:
@@ -48,7 +53,7 @@ class UpdateBuilder:
         with builder.module("initialization"):
             return builder.effect("Initialize" if first else "PreviousState", {}, ref.name, version,
                                   {"objects": state, "cold_start_only": first},
-                                  phase="initialize" if first else "source")
+                                  phase="initialize" if first else "source", control=True, state_access="initialize")
 
     @staticmethod
     def _matrix(builder, name, ref, opts, predecessor, version):
@@ -67,12 +72,15 @@ class UpdateBuilder:
         token = predecessor
         for iteration, coeff in enumerate(coefficients):
             attrs = dict(context, iteration=iteration, coefficients=coeff)
-            for op, shape in (("Gram", (a, b, a)), ("GramSquare", (a, a, a)), ("LeftMultiply", (a, a, b))):
+            for op, shape, sliced in (("Gram", (a, b, a), True), ("GramSquare", (a, a, a), False),
+                                      ("LeftMultiply", (a, a, b), True)):
                 work = gemm(*shape, matrices=matrices, expression="2*m*k*n*matrices")
-                token = builder.effect(op, {"previous": token}, name, version, attrs, work)
+                token = builder.effect(op, {"previous": token}, name, version, attrs, work,
+                                       split_columns=sliced)
                 if op == "Gram" and columns > 1:
                     token = builder.effect("GramSum", {"partial": token}, name, version, attrs,
-                                           MathWork(counts={"elements": a*a*matrices}))
+                                           MathWork(counts={"elements": a*a*matrices}),
+                                           tp_reduce_bytes=a*a*matrices*4)
             token = builder.effect("MatrixCoefficients", {"previous": token}, name, version, attrs,
                                    MathWork(counts={"mix": a*b*matrices}))
         return token
@@ -102,10 +110,8 @@ class UpdateBuilder:
         new_version = version + int(not overflow)
         builder.metadata.update({"states": states, "version": version, "published": new_version,
                                  "skipped": overflow, "successes": int(not overflow)})
-        initial = dict(builder.store.ready)
-        for name, ref in parameters.items():
-            if name not in initial:
-                initial[name] = self.initialize(builder, ref, version, opts)
+        initial = {name: builder.store.ready.get(name) or self.initialize(builder, ref, version, opts)
+                   for name, ref in parameters.items()}
         builder.phase = "update"
         aggregated = {}
         with builder.module("update"):
@@ -115,31 +121,43 @@ class UpdateBuilder:
                 normalized = builder.append(
                     "Aggregate", {"gradient": grad, "ready": initial[name]}, attrs,
                     {"gradient": grad.spec}, work=MathWork(counts={"normalize": prod(value.spec.shape)}),
-                    replay=ReplayRule(False, (), ("gradient",)))["gradient"]
+                    replay=ReplayRule(False, (), ("gradient",)),
+                    traits=dict(control=True, reduction=True, aggregate=True))["gradient"]
                 aggregated[PortKey("gradient", i)] = normalized
+                builder.metadata.setdefault("aggregation", {})[name] = normalized.value_id.node
             size = sum(prod(parameters[name].shape) for name in owners)
             norm = builder.effect("NormOverflow", aggregated, "global", version,
                                   {"owners": tuple(owners), "overflow": overflow, "unique": size},
-                                  MathWork(counts={"square": size, "add": max(0, size-1), "finite": size}))
+                                  norm_work(size), norm_owners=True,
+                                  reduce_bytes=byte_size((), "FP32") + byte_size((), "bool"))
             if overflow:
-                mark = builder.effect("Skip", {"decision": norm}, "global", version, {"all_ranks": True})
+                mark = builder.effect("Skip", {"decision": norm}, "global", version, {"all_ranks": True},
+                                      control=True, skip=True)
                 mark = builder.effect("LossScale", {"decision": mark}, "loss_scale", version,
-                                      {"rule": opts.get("loss_scale", "hold")})
+                                      {"rule": opts.get("loss_scale", "hold")}, control=True)
                 builder.effect("Publish", {"mark": mark}, "weights", version,
-                               {"all_ranks": True, "skipped": True})
+                               {"all_ranks": True, "skipped": True}, control=True, publish=True, reduce_bytes=1)
                 return
 
             clipped = size if opts.get("clip") is not None else 0
             clip = builder.effect("Clip", {"norm": norm}, "clip", version,
-                                  {"threshold": opts.get("clip")}, MathWork(counts={"clip": clipped}))
+                                  {"threshold": opts.get("clip")}, MathWork(counts={"clip": clipped}),
+                                  control=True)
             ready = {}
             for i, (name, (value, grad, group)) in enumerate(owners.items()):
                 key = PortKey("gradient", i)
                 inputs = {"weight": value, "gradient": aggregated[key], "clip": clip, "state": initial[name]}
                 algorithm = group.get("kind", "elementwise")
+                ref = parameters[name]
+                if algorithm == "muon":
+                    matrix = len(ref.shape) >= 2 and ref.category not in ("engram", "embedding", "output")
+                    algorithm = "muon_matrix" if matrix else "elementwise"
                 if algorithm == "matrix":
                     inputs["matrix"] = self._matrix(builder, name, parameters[name], group, clip, version)
                     op = "MatrixUpdate"
+                elif algorithm == "muon_matrix":
+                    op = "MatrixUpdate"
+                    group = dict(group, shape=ref.shape, iterations=count(group["iterations"]))
                 elif algorithm == "elementwise":
                     op = "Elementwise"
                 else:
@@ -147,12 +165,16 @@ class UpdateBuilder:
                 state = tuple(role for role in states[name] if role != "gradient")
                 updated = builder.effect(op, inputs, name, new_version,
                                          {"read": tuple(states[name]), "write": state, "group": group},
-                                         MathWork(counts={role: prod(value.spec.shape) for role in state}))
+                                         MathWork(counts={role: prod(value.spec.shape) for role in state}),
+                                         state_access="update")
                 if "master" in state and states[name]["master"][0] != value.spec.dtype:
                     updated = builder.effect("Refresh", {"master": updated}, name, new_version,
                                              {"dtype": value.spec.dtype},
-                                             MathWork(counts={"cast": prod(value.spec.shape)}))
-                sync = builder.effect("Synchronize", {"written": updated}, name, new_version)
-                ready[PortKey("ready", i)] = builder.effect("Invalidate", {"written": sync}, name, new_version)
+                                             MathWork(counts={"cast": prod(value.spec.shape)}),
+                                             control=True, state_access="refresh")
+                sync = builder.effect("Synchronize", {"written": updated}, name, new_version,
+                                      control=True, synchronize=True)
+                ready[PortKey("ready", i)] = builder.effect("Invalidate", {"written": sync}, name, new_version,
+                                                           control=True, invalidate=True)
             builder.effect("Publish", ready or {"decision": clip}, "weights", new_version,
-                           {"all_ranks": True, "skipped": False})
+                           {"all_ranks": True, "skipped": False}, control=True, publish=True, reduce_bytes=1)

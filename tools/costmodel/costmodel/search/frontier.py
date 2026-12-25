@@ -1,5 +1,6 @@
 """Persistent-value frontier entries. A range always refers to its original column."""
 from dataclasses import dataclass, replace
+from operator import attrgetter
 from heapq import heapify, heappop, heappush
 
 from ..common.contracts import Record
@@ -26,16 +27,10 @@ class Branch(Record):
         return (self.bound.lower, -len(self.choices), self.score is None, self.score,
                 self.key, 0)
 
-    def child(self, column, i, bound=None):
-        value = column.options[i]
-        choice = column.choose(value)
+    def child(self, column, i):
+        choice = column.choose(column.options[i])
         score = column.scores[choice.ordinal] if column.scores else self.score
-        if bound is None:
-            bound = self.bound
-        else:
-            bound = replace(bound,lower=max(bound.lower,self.bound.lower),
-                            inherited=max(bound.inherited,self.bound.lower))
-        return replace(self,choices=(*self.choices,choice),bound=bound,score=score)
+        return replace(self, choices=(*self.choices, choice), score=score)
 
 
 @dataclass(frozen=True)
@@ -46,29 +41,24 @@ class Remaining(Record):
     cursor: int
     stop: int
 
-    @property
-    def bound(self):
-        return self.parent.bound
-
-    @property
-    def split(self):
-        return self.parent.split
+    bound = property(attrgetter("parent.bound"))
+    split = property(attrgetter("parent.split"))
 
     @property
     def priority(self):
         return (*self.parent.priority[:-1],1,self.number,self.cursor,self.stop)
 
-    def advance(self, bound=None):
+    def advance(self):
         if not 0 <= self.cursor < self.stop <= len(self.column.options):
             raise ValueError("invalid cursor")
-        first = self.parent.child(self.column,self.cursor,bound)
+        first = self.parent.child(self.column,self.cursor)
         if self.cursor+1 == self.stop:
             return (first,)
         return first, replace(self,cursor=self.cursor+1)
 
 
-def successors(parent, column, bound=None):
-    return Remaining(parent,column,len(parent.choices),0,len(column.options)).advance(bound)
+def successors(parent, column):
+    return Remaining(parent,column,len(parent.choices),0,len(column.options)).advance()
 
 
 class Frontier:
@@ -110,12 +100,15 @@ class Frontier:
     def peek(self):
         return self._queue[0][2]
 
+    def _pop(self):
+        heappop(self._queue)
+
     def exchange(self, old, new, reserve=None):
         if old is not self.peek():
             raise ValueError("lost frontier ownership")
         new = tuple(new)
         if reserve and not reserve(old,new):
             return False
-        heappop(self._queue)
+        self._pop()
         self.extend(new)
         return True

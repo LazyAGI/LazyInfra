@@ -47,11 +47,11 @@ def _overlap(record, plan, sequence, model, loads):
         priorities = tuple(plan.ranks[e.instruction.rank].launches[e.instruction].priority for e in entries)
         channels = tuple(p.key.get("channels", 1) for p in profiles)
         identity = (domain, tuple(p.key for p in profiles), priorities, channels, loads.get(domain))
-        if domain not in loads:
+        if domain in loads:
+            result = model.concurrent(profiles, domain, priorities, channels, loads[domain])
+            yield identity, result.id, result.failure.reason if result.failure else None
+        else:
             yield identity, None, "missing_load"
-            continue
-        result = model.concurrent(profiles, domain, priorities, channels, loads[domain])
-        yield identity, result.id, result.failure.reason if result.failure else None
 
 
 @dataclass(frozen=True)
@@ -82,29 +82,44 @@ def local_audit(model, branches, *, loads=None):
             raise ValueError("foreign trace")
         if evaluation.source != "measured" or plan.source != "measured":
             source = "synthetic"
-        instructions = plan.base.instructions
-        for template in instructions.values():
+        specs, tokens, prices = {}, {}, {}
+        def register(stage):
+            key = stage["key"]
+            if id(key) not in tokens:
+                token = digest(key)
+                tokens[id(key)] = token
+                specs[token] = stage
+                shapes[token] = key
+
+        for template in plan.base.instructions.values():
             for stage in template.stages:
-                shapes[digest(stage["key"])] = stage["key"]
+                register(stage)
         for message in plan.messages.values():
             shape = (message.key.kind, message.payload, message.wire, message.path)
             messages[digest(shape)] = shape
         sequences = {seq.index:seq for seq in evaluation.reference.sequences}
         if not evaluation.records:
             gaps[key]["trace"] = "missing_record"
+        has_services = False
         for record in evaluation.records:
             if record.failure:
                 gaps[key][record.failure.location] = record.failure
             for change in record.select("bind"):
                 for stage in change.detail["instruction"].stages:
-                    shapes[digest(stage["key"])] = stage["key"]
+                    register(stage)
             for change in record.select("service"):
+                has_services = True
                 profile = change.detail["profile"]
                 state = change.detail["state"]
-                stage = dict(key=profile.key, discrete=profile.discrete, workspace=profile.workspace)
-                current = model.lookup(stage, state)
-                disabled.update(current.disabled)
-                identity = digest(profile.key)
+                identity = tokens.get(id(profile.key)) or digest(profile.key)
+                if "totals" in specs.get(identity, {}):
+                    if identity not in prices:
+                        prices[identity] = model.lookup(specs[identity], state)
+                    current = prices[identity]
+                else:
+                    stage = dict(key=profile.key, discrete=profile.discrete, workspace=profile.workspace)
+                    current = model.lookup(stage, state)
+                disabled.update(current.disabled or {})
                 if current.failure or profile.basis != current.basis or profile.version != model.version:
                     gaps[key][identity] = current.failure or "stale_service"
                 else:
@@ -114,7 +129,7 @@ def local_audit(model, branches, *, loads=None):
                 combinations[token] = (group,ident)
                 if failure:
                     gaps[key][token] = failure
-        if not any(r.select("service") for r in evaluation.records):
+        if not has_services:
             gaps[key]["services"] = "no_local_evidence"
     return LocalAudit(source, model.version, shapes, bindings, messages, combinations,
                       model.dependencies, disabled, gaps)

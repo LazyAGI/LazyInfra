@@ -7,29 +7,69 @@ from ..common.contracts import Record, require, sort_key
 
 def pipeline_order(stages, waves, stage, method):
     require(0 <= stage < stages and waves > 0, "pipeline", stage, waves, stages)
-    forward = [("F", i) for i in range(waves)]
-    backward = [("B", i) for i in range(waves)]
     if method == "gpipe":
-        return waves, tuple(forward + backward[::-1])
+        forward = [("F", wave) for wave in range(waves)]
+        backward = [("B", wave) for wave in reversed(range(waves))]
+        return waves, tuple(forward + backward)
     require(method == "1f1b", "pipeline", stage, method)
-    warm = min(waves, stages - stage - 1)
-    run = forward[:warm]
-    for i in range(waves - warm):
-        run.extend((forward[warm + i], backward[i]))
-    return warm, tuple(run + backward[waves - warm:])
+    order = chunk_order(stages, 1, waves, stage)
+    return _warm_count(stages, 1, waves, stage), tuple((kind, wave) for kind, wave, _ in order)
 
 
-def _work(t, delay_dw):
-    if t.phase not in ("forward", "backward") or "index" in t.attrs:
-        return None
+def _warm_count(pp, vpp, waves, rank):
+    distance = pp - rank - 1
+    return min(waves, distance) if vpp == 1 else min(waves * vpp, 2 * distance + pp * (vpp - 1))
+
+
+def async_send(train, rank, index):
+    if not train["overlap_p2p_comm"]:
+        return False
+    if train["overlap_p2p_comm_warmup_flush"]:
+        return True
+    pp, vpp, waves = train["pp"], train["vpp"], train["wave_count"]
+    if vpp > 1 and waves > pp and waves % pp:
+        full = waves - waves % pp
+        if index < 2 * full * vpp:
+            waves = full
+        else:
+            index -= 2 * full * vpp
+            waves -= full
+    warm = _warm_count(pp, vpp, waves, rank)
+    return warm <= index < 2 * waves * vpp - warm
+
+
+def chunk_order(pp, vpp, waves, rank):
+    require(0 <= rank < pp and waves > 0, "pipeline", rank, waves, pp)
+    # Drain a short final group separately so a later chunk never waits on
+    # the first backward of a microbatch whose own forward is still queued.
+    tail = waves % pp
+    if vpp > 1 and tail and waves > pp:
+        full = waves - tail
+        return chunk_order(pp, vpp, full, rank) + [
+            (kind, wave + full, logical)
+            for kind, wave, logical in chunk_order(pp, vpp, tail, rank)]
+    # Group by a physical pipeline's worth of microbatches, then change chunk.
+    forward = []
+    backward = []
+    for first in range(0, waves, pp):
+        for chunk in range(vpp):
+            for wave in range(first, min(first + pp, waves)):
+                forward.append(("F", wave, chunk * pp + rank))
+                backward.append(("B", wave, (vpp - 1 - chunk) * pp + rank))
+    warm = _warm_count(pp, vpp, waves, rank)
+    order = forward[:warm]
+    for i in range(len(forward) - warm):
+        order.extend((forward[warm + i], backward[i]))
+    return order + backward[len(forward) - warm:]
+
+
+def delayable(t):
+    """Only independent compute launches may trade dispatch order for longer liveness."""
     spec = t.attrs.get("schedule", {})
-    if t.phase == "forward" and t.id.purpose != "replay":
-        return "F"
-    if delay_dw:
-        require(spec.get("splittable", True), "unsplittable", t.id)
-        if spec.get("weight_gradient", t.id.operation.endswith(("DW", "DGamma", "DBias"))):
-            return "W"
-    return "B"
+    default = t.phase == "backward" and spec.get("weight_gradient", False)
+    return (t.phase in ("forward", "backward") and t.kind == "compute" and "index" not in t.attrs
+            and spec.get("delayable", default) is True and spec.get("splittable", True) is True
+            and "atomic" not in spec and len(t.attrs.get("covered", ())) <= 1)
 
 
 @dataclass(frozen=True)
@@ -43,6 +83,7 @@ class Segment(Record):
     inputs: tuple
     first_call: object
     switch: bool
+    path: object = 0
 
     @property
     def key(self):
@@ -57,13 +98,6 @@ class Segment(Record):
             if cursors.get(group, 0) != serial:
                 return False
         return all(signal in published for signal in self.inputs)
-
-
-def select_segment(segments, submitted, published, cursors):
-    """Only the caller's *visible* snapshots enter this choice."""
-    choices = (s for s in segments if s.instructions[0] not in submitted
-               and s.ready(submitted, published, cursors))
-    return min(choices, key=lambda s: s.key, default=None)
 
 
 @dataclass(frozen=True)
@@ -109,7 +143,7 @@ def _fetches(instructions, rank_order, policy):
     for k in rank_order:
         spec = dict(automatic.get(k, {}))
         spec.update(instructions[k].attrs.get("schedule", {}))
-        if "fetch_for" in spec:
+        if "fetch_for" in spec and (not spec.get("scheduled") or "movement" in policy):
             reader = spec["fetch_for"]
             require(reader in rank_order, "fetch", k, reader)
             reads[reader].append(k)
@@ -125,6 +159,8 @@ def _fetches(instructions, rank_order, policy):
         require(reader in order, "fetch", command, reader)
         t = instructions[command]
         distance = spec.get("distance", policy.get("distance", 0))
+        if policy.get("movement") == "demand":
+            distance = 0
         require(type(distance) is int and distance >= 0, "distance", command, distance)
         i = order.index(reader)
         known = spec.get("known", True) and spec.get("switch", True)
@@ -133,14 +169,16 @@ def _fetches(instructions, rank_order, policy):
         demand = tuple(s for s in instructions[reader].requires if s.instruction not in omit)
         position = spec.get("position", policy.get("fetch_position", "reader"))
         require(position in ("entry", "reader"), "position", command, position)
-        if not known or policy.get("pipeline") == "interleaved" and not spec.get("known", False):
+        if (policy.get("movement") == "demand" or not known or
+                policy.get("pipeline") == "interleaved" and not spec.get("known", False)):
             trigger = None
             position = "reader"
         if position == "entry":
             trigger = None
         elif trigger is not None:
             position = "after"
-        mode = spec.get("trigger", "host" if position == "entry" else "device")
+        mode = "device" if not distance and policy.get("movement") == "demand" else spec.get(
+            "trigger", "host" if position == "entry" else "device")
         require(mode in ("device", "host"), "trigger", command, mode)
         result.append(Fetch(command, reader, trigger, demand, distance, mode, position,
                             spec.get("target", t.allocate), t.attrs.get("group"), t.attrs.get("serial")))
@@ -173,33 +211,26 @@ def _positions(instructions, order, fetches, edges):
         edges.extend(zip(queue, queue[1:]))
         if i:
             edges.extend((k, queue[0]) for k in numbered[i-1])
-        if i < len(numbered):
-            edges.extend((queue[-1], k) for k in numbered[i])
+        edges.extend((f.command, f.reader) for f in items)
         if any(f.position == "entry" for f in items):
             edges.extend((queue[-1], k) for group in numbered[1:] for k in group)
-
-
-def _labels(instructions, ids, policy, stages):
-    labels = {}
-    for k in ids:
-        t = instructions[k]
-        kind = _work(t, policy.get("delay_dw", False))
-        if kind:
-            logical = t.stage[0] + stages * t.stage[1]
-            labels[k] = kind, t.wave, logical
-    return labels
 
 
 class Pipeline:
     """Derived per-base constraints, without any mutable execution state."""
     def __init__(self, base, instructions, policy):
         self.policy = policy
+        require(policy.get("movement", "fixed") in ("fixed", "demand"), "movement", "schedule")
+        for name in ("max_delay", "staging_bytes"):
+            if name in policy:
+                require(type(policy[name]) is int and policy[name] >= 0, "limit", name, policy[name])
         compiled = base.training.get("pipeline", "free")
         self.mode = policy.get("pipeline", compiled)
         require(compiled == "free" or compiled == self.mode, "pipeline", "base", self.mode, compiled)
         require(self.mode in ("free", "1f1b", "gpipe", "interleaved"), "pipeline", "mode", self.mode)
         self.warm = {}
         self.labels = {}
+        self.delayed = set()
         self.fetches = {}
         self.edges = []
         self.orders = {}
@@ -207,7 +238,18 @@ class Pipeline:
         waves = len(base.training.get("waves", ())) or base.training.get("M", 1)
         for rank, ir in base.ranks.items():
             ids = [t.id for t in ir.instructions]
-            labels = _labels(instructions, ids, policy, stages)
+            labels = {}
+            for t in ir.instructions:
+                spec = t.attrs.get("schedule", {})
+                require(type(spec.get("delayable", False)) is bool, "delayable", t.id)
+                if "unit" in spec:
+                    unit = spec["unit"]
+                    require(isinstance(unit, tuple) and len(unit) == 3 and unit[0] in ("F", "B"), "unit", t.id)
+                if t.phase in ("forward", "backward") and "index" not in t.attrs:
+                    kind = "F" if t.phase == "forward" and t.id.purpose != "replay" else "B"
+                    labels[t.id] = kind, t.wave, t.stage[0] + stages * t.stage[1]
+                    if policy.get("delay_dw") and delayable(t):
+                        self.delayed.add(t.id)
             self.labels.update(labels)
             local = ids
             if self.mode in ("1f1b", "gpipe") and labels:
@@ -218,7 +260,7 @@ class Pipeline:
                 groups = defaultdict(list)
                 for key, (kind, wave, logical) in labels.items():
                     require(logical == stage, "virtual", key, logical)
-                    if kind != "W":
+                    if kind == "F" or key not in self.delayed:
                         require((kind, wave) in order, "pipeline", key, (kind, wave))
                         groups[kind, wave].append(key)
                 prior = []
@@ -228,50 +270,51 @@ class Pipeline:
                         self.edges.extend((x, y) for x in prior for y in groups[unit])
                         prior = groups[unit]
                         local.extend(prior)
-                local.extend(k for k in ids if k not in labels or labels[k][0] == "W")
+                local.extend(k for k in ids if k not in labels or k in self.delayed and labels[k][0] == "B")
             self.fetches[rank] = _fetches(instructions, local, policy)
             _positions(instructions, local, self.fetches[rank], self.edges)
 
-    def segments(self, host, instructions):
+    def segments(self, host, instructions, paths, launches):
         """Group contiguous commands by unit and split at declared switch/call boundaries."""
         if self.mode != "interleaved" and not self.policy.get("delay_dw"):
             return ()
         rank = host[0].rank if host else None
-        fetch = {f.command for f in self.fetches.get(rank, ())}
+        fetches = self.fetches.get(rank, ())
+        fetch = {f.command for f in fetches}
         groups = []
-        arrivals = {instructions[f.reader].id: f.demand for f in self.fetches.get(rank, ())}
+        arrivals = {f.reader: f.demand for f in fetches}
         for k in host:
             spec = instructions[k].attrs.get("schedule", {})
-            label = spec.get("unit", self.labels.get(k))
+            label = self.labels.get(k, spec.get("unit"))
             if not label or k in fetch or k.purpose == "receive":
                 continue
-            boundary = (k.purpose == "submit" or spec.get("switch_before"))
+            boundary = (k.purpose == "submit" or spec.get("switch_before") or
+                        self.policy.get("delay_dw") and "atomic" not in spec)
             if not groups or groups[-1][0] != label or boundary or groups[-1][2]:
                 groups.append([label, [], False])
             groups[-1][1].append(k)
-            groups[-1][2] = spec.get("switch", k.purpose == "submit")
+            groups[-1][2] = k in self.delayed or spec.get("switch", k.purpose == "submit")
         result, last, forward = [], {}, defaultdict(list)
         for (kind, wave, logical), keys, switch in groups:
             if kind == "F":
                 forward[wave, logical].extend(s for k in keys for s in instructions[k].provides)
         for label, keys, switch in groups:
             kind, wave, logical = label
-            host_deps, inputs = [], []
-            if label in last:
-                host_deps.append(last[label])
-            if kind in ("B", "W"):
-                inputs.extend(forward[wave, logical])
+            host_deps = []
+            inputs = list(forward[wave, logical]) if kind == "B" else []
+            if keys[0] not in self.delayed:
+                if label in last:
+                    host_deps.append(last[label])
+                last[label] = keys[-1]
             first = None
             for k in keys:
                 t = instructions[k]
-                spec = t.attrs.get("schedule", {})
-                host_deps.extend(spec.get("host_after", ()))
-                inputs.extend(spec.get("wait_device", ()))
+                host_deps.extend(p for p in launches[k].host_after if p not in keys)
+                inputs.extend(launches[k].wait_device)
                 inputs.extend(s for s in arrivals.get(k, t.requires) if s.instruction not in keys
                               and s.instruction not in fetch)
                 if k.purpose == "submit" and first is None:
                     first = t.attrs["group"], t.attrs["serial"]
             result.append(Segment(kind, wave, logical, keys, tuple(dict.fromkeys(host_deps)),
-                                  tuple(dict.fromkeys(inputs)), first, bool(switch)))
-            last[label] = keys[-1]
+                                  tuple(dict.fromkeys(inputs)), first, bool(switch), paths[keys[0]]))
         return tuple(result)

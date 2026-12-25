@@ -10,9 +10,9 @@
 
 *图 1　搜索器提出候选配置，编译器生成逐卡执行计划，仿真器记录各卡运行过程。评估器算出步时和容量，供搜索器筛选后续分支。*
 
-图 1 描述 [offline](costmodel/offline.py) 的搜索流程。给定模型、负载、硬件和实现目录后，搜索器按稳态步时比较满足容量与资格要求的候选。[projection](costmodel/projection.py) 从已有阶段耗时或流水线时间窗构建两张图，复用计划绑定和离散事件仿真器，比较改动前后的关键路径。
-
-[absolute](costmodel/absolute.py) 直接估算一份 Flash 配置。它按物理流水段选择代表卡，展开微批和虚拟段，用设备峰值、给定效率或独立原语测量为计算和通信定价，再排出一次更新。它与 `projection` 共用固定时长任务的依赖排序和关键路径计算。[Flash 工作量](costmodel/model/absolute_flash.py) · [原语定价](costmodel/hardware/roofline.py) · [流水排程](costmodel/simulation/absolute_pipeline.py) · [公共 DAG](costmodel/common/dag.py)
+1. **提取结构**。按模型源码追踪工厂、层、参数共享和条件调用。`CostModel.extract` 封存 `ModelBundle.v1`，含符号维、逻辑图、参数与梯度贡献、定义版本及覆盖范围。该步骤只需模型声明和训练语义。注册表缺少所需算子或梯度定义时返回 `PENDING(missing_semantics)`。[模型分析](costmodel/model/model.py)
+2. **绑定并编译**。`prepare` 结合设备、负载、实现目录与训练选项，实例化逻辑图，再生成更新和版本发布。`PlanCompiler` 生成逐卡指令、数据和信号依赖。形状、路由、精度、通信和恢复策略决定资源需求。[计数负载](costmodel/model/workload.py) · [局部工作声明](costmodel/model/placement.py) · [模板展开](costmodel/planning/templates.py)
+3. **仿真与评估**。直接预测和搜索共用 `CandidateRunner`、`Simulator.run` 与 `Evaluator`。逐原语服务使用硬件峰值、给定效率或独立微测。实测整步和阶段时间只供预测完成后核对。[统一入口](costmodel/prediction.py) · [服务模型](costmodel/hardware/performance.py)
 
 ### 按软件层查找源码
 
@@ -29,7 +29,6 @@
 | [evaluation](costmodel/evaluation/) | 回放候选，计算稳态指标与容量，生成时间线 | [replay.py](costmodel/evaluation/replay.py) · [evaluation.py](costmodel/evaluation/evaluation.py) |
 | [search](costmodel/search/) | 枚举配置和调度分支，计算下界，记录覆盖范围与排名 | [search.py](costmodel/search/search.py) · [bounds.py](costmodel/search/bounds.py) |
 | [validation](costmodel/validation/) | 核对服务覆盖、盲测和版本适用范围 | [evidence.py](costmodel/validation/evidence.py) |
-| [baseline](costmodel/baseline/) | 为 `projection` 生成前后两套计划，按阶段曲线回放 | [projection_graph.py](costmodel/baseline/projection_graph.py) · [stage_engine.py](costmodel/baseline/stage_engine.py) |
 
 ## 按功能查找算子
 
@@ -49,8 +48,8 @@
 
 ### 从模型功能追到算子
 
-- Flash 从 token ID 开始建图。**Engram** 调用 `engram_lookup` 查表并用 `Segment` 聚合，再通过线性投影加到残差上。[查表与聚合](costmodel/model/operators/embedding.py) · [Flash 结构](costmodel/model/architectures/flash.py)
-- **稀疏注意力**按可见配对数计算工作量，`rotary` 仅作为 `SparseAttention` 的属性。上下文并行（CP）的通信由规划层生成。[注意力规则](costmodel/model/operators/attention.py) · [CP 通信规划](costmodel/planning/patterns.py)
+- Flash 从 token ID 开始建图。**Engram** 调用 `Embedding` 查表并用 `Segment` 聚合或用 `View` 拼接，再通过线性投影加到残差上。[查表与聚合](costmodel/model/operators/embedding.py) · [Flash 结构](costmodel/model/architectures/flash.py)
+- **稀疏注意力**按可见配对数计算工作量，`SparseAttention` 将旋转维度计入前反向工作。上下文并行（CP）的通信由规划层生成。[注意力规则](costmodel/model/operators/attention.py) · [CP 通信规划](costmodel/planning/patterns.py)
 - **多路残差**在 `ResidualMix` 中组合。查看 mHC 风格的混合开销时，先看 `View` 和 `Linear` 如何生成系数，再看 `Mix` 如何统计混合与迭代归一化的工作量。[模型组合](costmodel/model/architectures/flash.py) · [残差规则](costmodel/model/operators/residual.py)
 - **视觉编码**在 `Vision` 中组合线性投影与注意力。图像块合并与特征回填复用 `Segment`。[视觉模块](costmodel/model/architectures/flash.py) · [图像块处理](costmodel/model/operators/vision.py)
 - **优化器**的入口是 `UpdateBuilder`。它根据梯度和参数组构建更新图，处理溢出、逐元素或矩阵更新与新版本发布。[优化器实现](costmodel/model/operators/optimizer.py)
@@ -86,7 +85,7 @@
 
 ### 如何计时
 
-一次更新以最后一个必需的完成信号为终点。默认要求连续 3 个周期的归一化边界状态一致，周期平均步时的极差不超过其中位数的 1%，随后再计时 3 个周期。压力序列参与容量检查。速度指标仅汇总计时序列，按序列权重累加分子、分母后相除。
+一次更新以最后一个必需的完成信号为终点。排空模式计至所有必需工作完成。稳态模式默认要求连续 3 个周期的归一化边界状态一致，周期平均步时的极差不超过其中位数的 1%，随后再计时 3 个周期。压力序列参与容量检查。速度指标仅汇总计时序列，按序列权重累加分子、分母后相除。
 
 - `step_ns` = 计时窗口总时长（ns）÷ 尝试更新次数。
 - `tgs` = 有效 token 总数 ÷ 窗口总秒数 ÷ 设备数。
@@ -102,58 +101,41 @@
 
 *图 4　步时下界限制了一个分支可能达到的最快速度。只有满足资格要求的可行解才能用于速度剪枝。*
 
-`SearchSession` 外层选择并行切分、放置和实现策略，内层搜索逐卡调度。搜索和直接回放通过同一个 `CandidateRunner` 应用候选的内存池与取回并发限制。`offline` 对每个已评估候选独立编译并回放，核对摘要。`coverage` 和 `stopped` 给出评估范围与停止原因。[回放逻辑](costmodel/evaluation/replay.py)
+`SearchSession` 外层选择并行切分、放置和实现策略，内层搜索逐卡调度。搜索和直接回放通过同一个 `CandidateRunner` 应用候选的内存池与取回并发限制。`SearchResult` 按候选键关联计划和评估，`coverage` 和 `stopped` 给出评估范围与停止原因。[回放逻辑](costmodel/evaluation/replay.py)
 
-## offline 与 projection 如何共用执行计划
+## 固定配置、搜索与独立比较
 
 ```mermaid
 flowchart TB
-    Architecture["model/architectures · 模型结构"] --> Builder["GraphBuilder · 构建训练图"]
-    Common["operators/common · 公共规则"] --> Operators["按功能组织的算子定义"]
-    Operators --> Registry["OpRegistry · 名称与版本"]
-    Registry --> Builder
-    Common --> Update["UpdateBuilder · 优化器更新"]
-    Update --> Builder
-    Builder --> Prep["CostModel.prepare · 任务快照"]
-    Offline["offline.analyze"] --> Prep
-    Prep --> Search["SearchSession · 配置与调度"]
-    Search --> Training["PlanCompiler.lower · 基础计划"]
-    Project["projection.project"] --> Pair["baseline · 基线与改动后的阶段图"]
-    Training --> Bind["PlanCompiler.bind · 绑定调度"]
-    Pair --> Bind
-    Bind --> Sim["Simulator.run · 事件回放"]
-    Sim --> Record["RunRecord · 执行记录"]
-    Record --> Eval["Evaluator · 稳态步时与容量"]
-    Record --> Check["baseline · 核对终点与关键路径"]
-    Eval --> Result["SearchResult · 覆盖与排名"]
-    Check --> Gain["projection · 吞吐增幅"]
+    Source["模型源码和结构声明"] --> Extract["GraphBuilder 与 GradBuilder"]
+    Registry["算子注册表"] --> Extract
+    Extract --> Package["ModelBundle.v1"]
+    Package --> Prep["准备任务与绑定更新"]
+    Input["负载、并行、硬件和实现目录"] --> Prep
+    Prep --> Fixed["固定候选"]
+    Prep --> Search["SearchSession 候选枚举"]
+    Fixed --> Lower["PlanCompiler.lower"]
+    Search --> Lower
+    Lower --> Bind["SchedulePlanner 与 PlanCompiler.bind"]
+    Bind --> Run["CandidateRunner 与 Simulator.run"]
+    Run --> Eval["Evaluator"]
+    Eval --> Result["独立预测结果"]
+    Eval --> Rank["候选筛选与排序"]
+    Result --> Compare["比较两份结果的有效吞吐"]
 ```
 
-*图 5　箭头表示数据流。模型结构给出调用顺序，算子注册表提供每次调用的计算规则。`offline` 从训练图搜索候选，`projection` 从已有耗时构建计划。*
+*图 5　固定配置和搜索候选在执行计划编译处汇合。*
 
-`common` 统一毫秒和纳秒之间的换算，并按数据类型、分组、填充和对齐计算存储及通信字节数。各层还通过这里定义的标识和版本化记录关联同一份计划。
+结构摘要覆盖模型和定义版本。变更设备、样本或微批可复用结构包，负载和实现变化会影响实例键，实际调度决定计划摘要。装载时校验版本、内容摘要和引用完整性。注册表定义变更后重新提取。
 
-导出的训练快照用 `schema` 标识预处理任务（`D03.v1`）、基础计划（`D05.v1`）、调度和可执行计划（`D06.v1`）、事件记录（`D08.v1`）与候选评估（`D09.v1`）。搜索结果（`D10.v1`）按候选键关联计划与评估。
+导出的 `Prediction.v1` 快照包含预处理任务（`D03.v1`）、基础计划（`D05.v1`）、调度和可执行计划（`D06.v1`）、事件记录（`D08.v1`）与候选评估（`D09.v1`）。搜索结果使用 `D10.v1`。[快照编解码](costmodel/common/contracts.py)
 
-## 从阶段耗时估算跨卡改动的收益
-
-[建图逻辑](costmodel/baseline/projection_graph.py) 先让基线图复现输入的时间，再复用图中未改动的部分。两种输入对应不同假设。
-
-- **阶段总耗时**只给出各卡经过的时间。模型先假设各卡同时到达，扣除已知服务后把余量对半放在服务前后，再根据各卡实际到达时间从后半段扣除同步等待。若剩余时间为负，基线就无法成立。
-- **流水线时间窗**给出每个节点的起止时刻。模型保留本卡空闲且上游数据到达之后的额外发射延迟，以及节点内未替换的工作时长。改动后重新计算跨卡等待。
-
-[阶段回放引擎](costmodel/baseline/stage_engine.py) 把工作表示为有向无环图。每个节点属于一张卡（`rank`）上的一条串行队列（`lane`）。同队列按输入顺序执行，额外前驱表示必须等待的完成信号。跨卡依赖本身只表达等待，传输耗时由显式服务或给定时长提供。
-
-对每个节点取所有前驱的最晚完成时间作为开始时间，源节点从 0 开始。加上本节点时长即可得到完成时间。最晚完成的终点决定步时，沿最晚前驱回溯可得到一条关键路径。改动可能使另一条路径成为瓶颈，因此前后两张图分别求解。
-
-[阶段服务曲线](costmodel/baseline/stage_services.py) 使用工作量和毫秒数配对。同一工作量取中位数，区间内线性插值，区间外按最近端点的单位工作量耗时外推。服务时长换算为整数 ns，至少为 1 ns。曲线体现给定条件下的阶段耗时，其他队列的争用和跨步重叠需要调用方在输入中体现。
-
-相同工作量下，吞吐增幅为 `100 × (基线总时长 / 改动后总时长 − 1)`。例如每步从 4 ms 降至 3 ms，步时减少 25%，吞吐提高约 33.3%。多步比较直接用总时长计算。
+`gain(before, after)` 使用两份独立结果的有效 token 每卡每秒吞吐。工作量和设备数相同时，增幅为 `T_before / T_after − 1`。例如每步从 4 ms 降至 3 ms，步时减少 25%，吞吐提高约 33.3%。
 
 ## 哪些结果可以用于决策
 
-合成样例可核对依赖、单位、内存预算及计算过程。回放摘要一致说明给定输入可复现。把某个阶段的耗时比值或差值迁移到目标平台时，收益还依赖于工作量、重叠和迁移假设。
+合成样例可核对依赖、单位、内存预算及计算过程。回放摘要一致说明给定输入可复现。
 
 训练入口对校准数据另做检查。服务查询会核对硬件、形状、精度、布局、实现版本等信息，测量点还需提供计时条件、预热、重复观测和稳定性证据。缺少匹配时保留缺口和可计算的下界。单凭硬件峰值无法确定实际步时。[校准逻辑](costmodel/hardware/calibration.py)
 
-正式评估还要检查局部服务覆盖、参照负载、盲测误差、候选域及版本范围等证据。未提供记录时，五项检查均为 `NOT_RUN`。跨卡回放始终输出 `formal: false`，适合筛选值得进一步实测的方案。[证据检查](costmodel/validation/evidence.py)
+正式评估还要检查局部服务覆盖、参照负载、盲测误差、候选域及版本范围等证据。未提供记录时，五项检查均为 `NOT_RUN`。静态合成示例输出 `formal=false`，适合筛选值得进一步实测的方案。[证据检查](costmodel/validation/evidence.py)

@@ -1,12 +1,12 @@
 """Finite, prefix-addressed stream decisions for a read-only BasePlan."""
 from collections import defaultdict
 from collections.abc import Mapping
+from functools import cached_property
 from dataclasses import dataclass, replace
-from graphlib import CycleError, TopologicalSorter
-from heapq import heappop, heappush
 
 from ..common.contracts import Failure, Incompatible, Record, digest, freeze, require, sort_key
 from .compiler import Decision
+from .exchange import ordered as topology
 from .pipeline import Pipeline
 
 
@@ -65,9 +65,7 @@ class Schedule(Record):
     def placement(self):
         return freeze({k: lane for lane, seq in self.streams.items() for k in seq})
 
-    @property
-    def fingerprint(self):
-        return digest(self)
+    fingerprint = cached_property(digest)
 
 
 @dataclass(frozen=True)
@@ -83,23 +81,6 @@ class Branches(Record):
     decision: object = None
     children: tuple = ()
     schedule: object = None
-
-
-def topology(edges, preference=sort_key, location="dependencies"):
-    """Stable order and, on failure, a closed instruction chain."""
-    graph = TopologicalSorter(edges)
-    try:
-        graph.prepare()
-    except CycleError as exc:
-        raise Incompatible("cycle", location, tuple(exc.args[1])) from exc
-    queue, result = [], []
-    while graph.is_active():
-        for k in graph.get_ready():
-            heappush(queue, (preference(k), sort_key(k), k))
-        k = heappop(queue)[2]
-        result.append(k)
-        graph.done(k)
-    return tuple(result)
 
 
 def _paths(instructions, edges, estimates):
@@ -202,6 +183,11 @@ class Domain:
         self.policy = freeze(policy)
         self.digest = digest((self.devices, self.policy, estimates or {}))
         self.pipeline = Pipeline(base, ts, policy)
+        joined = {(f.group, f.serial) for items in self.pipeline.fetches.values()
+                  for f in items if f.group is not None}
+        calls = {k: (t.attrs["group"], t.attrs["serial"]) for k, t in ts.items() if k.purpose == "submit"}
+        joined.update(token for k, token in calls.items() if ts[k].attrs.get("runtime", {}).get("joint"))
+        self.joint = {k: ("joint", *token) for k, token in calls.items() if token in joined}
         self.locks = policy.get("locks", {})
         self.counts = self.locks.get("counts", {})
         self.placement = self.locks.get("placement", {})
@@ -218,6 +204,8 @@ class Domain:
         self.allowed = {}
         self._constraints()
         self._streams()
+        if policy.get("delay_dw"):
+            estimates = {k: (estimates or {}).get(k, t.attrs.get("estimate_ns", 1)) for k,t in ts.items()}
         self.paths = _paths(ts, self.device, estimates or {})
         self.known = all(v is not None for v in self.paths.values())
         topology(self.host, location="host")
@@ -334,6 +322,9 @@ class Domain:
 
     def _host_order(self, streams, priorities):
         edges = _copy(self.host)
+        if self.policy.get("topological_submit"):
+            for key, parents in self.device.items():
+                edges[key].update(parents)
         for seq in streams.values():
             _chain(edges, seq)
         level = {k: priorities[lane] for lane, seq in streams.items() for k in seq}
@@ -386,10 +377,18 @@ class Domain:
                 for k in unit:
                     placement[k] = r, remap[old]
             levels.update({(r, remap[lane]): min(values) for lane, values in active.items()})
-        joint = {k: self.device[k] | self.host[k] for k in self.instructions}
+        # Every participant must reach a joint call before any can leave it.
+        groups = defaultdict(list)
+        joint = defaultdict(set)
+        for k in self.instructions:
+            node = self.joint.get(k, k)
+            groups[node].append(k)
+            joint[node].update(self.joint.get(p, p) for p in self.device[k] | self.host[k])
         prefer = self.trial_order if split else sort_key
         try:
-            order = topology(joint, prefer)
+            # Drain a lease's packets before queueing another launch on its engine.
+            nodes = topology(joint, lambda n: (groups[n][0] in self.joint, prefer(groups[n][0])))
+            order = (k for n in nodes for k in groups[n])
         except Incompatible:
             # Cross-stream early submission may legally precede production.
             order = topology(self.device, prefer)
@@ -472,8 +471,36 @@ class SchedulePlanner:
             if caps is None:
                 caps = {r: Device.from_machine(self.machine, r) for r in base.ranks}
             policy = dict(base.training.get("schedule", {}), **self.policy)
+            if policy.get("movement") == "demand":
+                policy.update(distance=0, delay_dw=False)
+            if base.fixed:
+                policy.setdefault("fixed_submit", "movement" not in policy)
+                policy.setdefault("topological_submit", True)
             self._last = Domain(base, caps, policy, self.estimates)
         return self._last
+
+    def movement(self, base, distance=0, delay=0):
+        """A bounded neighbour is a normal schedule, replayable without search."""
+        mode = "fixed" if delay or distance else "demand"
+        policy = dict(self.policy, movement=mode, distance=distance, delay_dw=bool(delay),
+                      max_delay=delay, fetch_position="reader")
+        planner = SchedulePlanner(self.machine, devices=self.devices, policy=policy, estimates=self.estimates)
+        domain = planner.domain(base)
+        return domain.seed(any(domain.pipeline.fetches.values()))
+
+    def initial(self, base):
+        if base.fixed:
+            try:
+                return self.domain(base).seed(False)
+            except Incompatible as exc:
+                return replace(exc.failure, work=base.work)
+        # Follow only the first prefix. Search sessions own exhaustive traversal.
+        step = self.expand(base)
+        if not isinstance(step, Failure) and step.initial:
+            return step.initial[0]
+        while isinstance(step, Branches) and step.decision:
+            step = self.expand(base, step.children[0])
+        return step.schedule if isinstance(step, Branches) else step
 
     def expand(self, base, branch=None):
         """One decision. Children carry exact, serializable prefixes, no execution state."""
@@ -508,18 +535,3 @@ class SchedulePlanner:
             return replace(exc.failure, work=base.work)
         except (TypeError, ValueError, IndexError, KeyError, AttributeError) as exc:
             return Failure("REJECTED", "schema", "schedule", actual=str(exc), work=base.work)
-
-    def schedules(self, base):
-        """Depth-first convenience for finite checks. Search sessions can own the prefixes."""
-        stack, seeds = [None], ()
-        while stack:
-            result = self.expand(base, stack.pop())
-            if isinstance(result, Failure):
-                yield result
-                continue
-            if result.initial:
-                seeds = result.initial
-                yield from seeds
-            if result.schedule is not None and result.schedule not in seeds:
-                yield result.schedule
-            stack.extend(reversed(result.children))

@@ -1,4 +1,5 @@
 """Read-only checks on reference fragments and independent observations."""
+from bisect import bisect_right
 from dataclasses import dataclass
 from fractions import Fraction
 from math import ceil
@@ -126,16 +127,6 @@ def exact_load(predicted, observed):
     return tuple(issues)
 
 
-def _bin(value, limits):
-    bounds = list(map(ratio, limits))
-    if len(bounds) < 2 or bounds != sorted(set(bounds)):
-        raise ValueError("invalid partition")
-    for i, (lo, hi) in enumerate(zip(bounds, bounds[1:])):
-        if lo <= value < hi or value == hi == bounds[-1]:
-            return i
-    return None
-
-
 def _check_window(rows, spec, where):
     cells = [[] for _ in rows]
     for metric in STATISTICS:
@@ -148,11 +139,17 @@ def _check_window(rows, spec, where):
             lo, hi = map(ratio, limits)
             if value is None or not lo <= value <= hi:
                 yield Issue((*where, metric, level), "quantile", limits, value)
+        limits = spec["bins"][metric]
+        bounds = list(map(ratio, limits))
+        if len(bounds) < 2 or bounds != sorted(set(bounds)):
+            raise ValueError("invalid partition")
+        # Only interior boundaries split the range. The final bin includes its upper limit.
         for cell, value in zip(cells, values):
-            ordinal = _bin(value, spec["bins"][metric])
-            if ordinal is None:
-                yield Issue((*where, metric), "out_of_bins", spec["bins"][metric], value)
-            cell.append(ordinal)
+            if bounds[0] <= value <= bounds[-1]:
+                cell.append(bisect_right(bounds, value, 1, len(bounds)-1) - 1)
+            else:
+                yield Issue((*where, metric), "out_of_bins", limits, value)
+                cell.append(None)
     if not spec["joint"]:
         raise ValueError("missing joint bins")
     for joint in spec["joint"]:

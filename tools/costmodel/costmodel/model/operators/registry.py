@@ -4,7 +4,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 
-from ...common.contracts import InputError
+from ...common.contracts import Failure, InputError, digest, freeze
 from ..graph import GradMap, ReplayRule
 
 
@@ -12,15 +12,27 @@ class OpDef(ABC):
     __snapshot_module__ = "costmodel.graph"
     __slots__ = ()
     version = 1
+    traits = MappingProxyType({})
 
     def __init_subclass__(cls):
         super().__init_subclass__()
+        cls.traits = freeze(cls.traits)
         # Built-in definitions share the original namespace in saved task manifests.
         if cls.__module__.startswith(__package__ + "."):
             cls.__snapshot_module__ = "costmodel.ops"
 
     def __setattr__(self, name, value):
         raise TypeError("operator definitions are read-only")
+
+    @property
+    def rule_family(self):
+        # A derived implementation must opt in again, including any configuration
+        # that affects physical compatibility in its own declaration.
+        return vars(type(self)).get("compatible_rules")
+
+    @property
+    def capabilities(self):
+        return digest((self.version, self.rule_family, self.schema(), self.traits))
 
     @abstractmethod
     def schema(self):
@@ -41,15 +53,30 @@ class OpDef(ABC):
         return ReplayRule(not self.schema().writes)
 
 
+class BuiltinOp(OpDef):
+    """Built-in signatures are immutable and shared by all calls."""
+    def schema(self):
+        return self.signature
+
+
 class MissingOperation(InputError):
     """A valid, unresolved semantic key. The analyzer can retain a partial graph."""
 
     __snapshot_module__ = "costmodel.graph"
 
-    def __init__(self, key):
+    def __init__(self, key, location=None):
         super().__init__("unknown_op", str(key), required=key)
         self.key = key
-        self.location = key[0]
+        self.location = location or key[0]
+        if location:
+            self.failure = Failure("PENDING", "missing_semantics", location, required=key)
+
+
+def resolve_at(registry, key, module):
+    try:
+        return registry.resolve(key)
+    except MissingOperation as error:
+        raise MissingOperation(error.key, f"{module}.{error.key[0]}") from error
 
 
 @dataclass(frozen=True)

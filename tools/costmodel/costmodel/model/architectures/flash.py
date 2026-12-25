@@ -1,14 +1,10 @@
 """Flash symbolic modules. Explicit per-layer declarations gate every synthetic expansion."""
-from bisect import bisect_left
-from math import prod
 
 from ...common.contracts import InputError, freeze
-from ..graph import Module, ParameterRef
+from ..graph import Extent, Module, ParameterRef
 from ..operators.common import input_tensor
-from ..operators.embedding import engram_lookup, engram_rows
 from ..operators.residual import add
 from ..operators.tensor import segment
-from ..operators.vision import merge_patches, scatter_patches
 
 STRUCTURE = freeze({
     "num_hidden_layers": 40, "hidden_size": 5120, "vocab_size": 129280, "tied": False,
@@ -50,12 +46,21 @@ def _view(b, x, shape, **attrs):
 
 
 def _group(b, name, x, n, rows, offsets, category):
-    w = _read(b, name, (len(rows), x.spec.shape[1], n), category=category)
+    groups = STRUCTURE["experts"] if isinstance(rows, Extent) else len(rows)
+    w = _read(b, name, (groups, x.spec.shape[1], n), category=category)
     return b.apply("GroupedMatmul", {"x": x, "weights": [w], "offsets": offsets},
                    {"rows": rows}, role=name.rsplit(".", 1)[-1])["y"]
 
 
 def _structure(b, model):
+    for name in ("vision_enabled", "vision_frozen", "engram_trainable", "prediction", "tie_embeddings"):
+        if type(model.get(name, False)) is not bool:
+            raise InputError("structure", "model." + name)
+    if model.get("index_projection", "hidden") not in ("hidden", "latent") or (
+            model.get("engram_projection", "sum") not in ("sum", "concat")):
+        raise InputError("structure", "model.projection")
+    if set(model.get("shared", {})) - {"output"} or model.get("shared", {}).get("output") not in (None, "input"):
+        raise InputError("structure", "model.shared")
     for name, value in model.get("structure", {}).items():
         if (name not in STRUCTURE or freeze(value) != STRUCTURE[name] or
                 type(freeze(value)) != type(STRUCTURE[name])):
@@ -63,11 +68,14 @@ def _structure(b, model):
     if model.get("tie_embeddings") or model.get("shared", {}).get("output") == "input":
         raise InputError("parameter_conflict", "output", "input", "independent")
     sources = list(source_map())
-    layers = model.get("layers", ())
-    if len(layers) > len(sources):
+    layers = model.get("layers")
+    if layers is not None and len(layers) > len(sources):
         raise InputError("layer", "model.layers", len(layers), len(sources))
-    for i, layer in enumerate(layers):
+    for i, layer in enumerate(layers or ()):
         loc = f"model.layers[{i}]"
+        if set(layer) - {"id", "ratio", "kv", "index", "candidate", "share", "window",
+                         "operations", "gradients", "index_gradient"}:
+            raise InputError("structure", loc)
         if layer.get("id") != i:
             raise InputError("layer", loc, layer.get("id"), i)
         if layer.get("ratio", sources[i][0]) != sources[i][0]:
@@ -89,14 +97,14 @@ def _structure(b, model):
         if layer.get("window", 128) != 128:
             raise InputError("structure", loc + ".window", layer["window"], 128)
     b.metadata.update({"sources": tuple(sources), "structure": STRUCTURE})
-    _declare(b, "input", (V, H))
-    _declare(b, "output", (H, V))
+    _declare(b, "input", (V, H), category="embedding")
+    _declare(b, "output", (H, V), category="output")
     for i, length in STRUCTURE["engram"]:
-        _declare(b, f"layer.{i}.engram.table", (length, 256), category="engram")
-    for i in range(40):
+        _declare(b, f"layer.{i}.engram.table", (length, 256), not model.get("engram_trainable", True), "engram")
+    for i in range(len(sources)):
         path = f"layer.{i}"
-        for name, shape in (("gate", (384, H, I)), ("up", (384, H, I)), ("down", (384, I, H))):
-            _declare(b, path + ".moe." + name, shape, category="routed")
+        if layers is None:
+            continue
         required = {"attention", "moe", "mix"}
         if i in dict(STRUCTURE["engram"]):
             required.add("engram")
@@ -110,68 +118,6 @@ def _structure(b, model):
     if model.get("prediction"):
         b.pending("missing_operations", "prediction", "declared auxiliary head and objective")
     return sources
-
-
-def _access(b, load, update, sources):
-    """Count each document separately. Store only source-level logical domains."""
-    entries = load.sparse.get("entries", {})
-    attention, tables = {}, {}
-    # Reuse document masks, especially when packs span many thousands of rows.
-    windows = 0
-    valid_groups = {}
-    for p, pack in enumerate(update.packs):
-        for doc, (start, stop) in enumerate(pack.documents):
-            first = bisect_left(pack.valid, start)
-            last = bisect_left(pack.valid, stop)
-            valid = tuple(x - start for x in pack.valid[first:last])
-            windows += sum(j + 1 - bisect_left(valid, x - 127) for j, x in enumerate(valid))
-            mask = set(valid)
-            for ratio in (1, 2):
-                complete = tuple(j for j in range((stop - start)//ratio)
-                                 if all(j*ratio + k in mask for k in range(ratio)))
-                valid_groups[p, doc, ratio] = complete, set(complete)
-    for i, (ratio, kv, index, candidate) in enumerate(sources):
-        if i not in update.routes:
-            b.pending("missing_routes", f"layer.{i}.moe")
-        if i not in (0, index):
-            continue
-        selected = scans = comparisons = 0
-        for pos in update.positions if ratio else ():
-            raw = entries.get(pos, {}).get(i, {})
-            indices = raw.get("indices")
-            if indices is None:
-                b.pending("missing_sparse", f"layer.{i}.attention", pos)
-                break
-            blocks = raw.get("blocks")
-            if candidate is not None:
-                source = entries.get(pos, {}).get(candidate, {}).get("blocks")
-                if source is None:
-                    b.pending("missing_candidates", f"layer.{i}.attention", pos)
-                    break
-                if blocks is not None and blocks != source:
-                    raise InputError("shared_blocks", f"layer.{i}.attention", blocks, source)
-                blocks = source
-            available = (pos[-1] + 1) // ratio
-            ordered, valid = valid_groups[pos[2], pos[3], ratio]
-            allowed = set(blocks) if blocks is not None else None
-            compressed = tuple(j for j in indices if j < available and j in valid and
-                               (allowed is None or j // 8 in allowed))
-            if len(compressed) > 512 or len(blocks or ()) > 2048:
-                raise InputError("index_range", f"layer.{i}.attention", pos)
-            selected += len(compressed)
-            if blocks is None:
-                comparisons += bisect_left(ordered, available)
-                scans += available
-            else:
-                scans += 8*len(blocks)
-                comparisons += sum(j in valid for block in allowed for j in range(8*block, min(8*block+8, available)))
-        count = sum(len(v[0]) for key, v in valid_groups.items() if key[-1] == ratio)
-        attention[i] = {"window": windows, "selected": selected, "groups": count,
-                        "comparisons": comparisons, "scan": scans}
-    for layer, length in STRUCTURE["engram"]:
-        tables[layer] = engram_rows(b, entries, update.positions, layer, length,
-                                    STRUCTURE["gram"], STRUCTURE["gram_heads"])
-    b.metadata.update({"attention": attention, "tables": tables})
 
 
 class Attention(Module):
@@ -191,14 +137,21 @@ class Attention(Module):
                 shared["kv", layer] = segment(b, proj, "compress", a["groups"], a["groups"]*ratio)
             if candidate == layer:
                 shared["candidate", layer] = input_tensor(b, "blocks", (m, 2048))
+            latent = b.metadata.get("index_projection") == "latent"
+            if latent and kv == layer:
+                shared["keys", layer] = _linear(b, self.path + ".index_k", shared["kv", layer], 128, frozen=True)
             if idx == layer:
-                qi = _linear(b, self.path + ".index_q", x, 4096, frozen=True)
-                ki = _linear(b, self.path + ".index_k", x, 4096, frozen=True)
-                keys = segment(b, ki, "index_compress", a["groups"], a["groups"]*ratio)
+                qi = _linear(b, self.path + ".index_q", low if latent else x, 4096, frozen=True)
+                if latent:
+                    keys = shared["keys", kv]
+                else:
+                    ki = _linear(b, self.path + ".index_k", x, 4096, frozen=True)
+                    keys = segment(b, ki, "index_compress", a["groups"], a["groups"]*ratio)
                 candidates = shared["candidate", candidate] if candidate is not None else (
                     input_tensor(b, "complete", (a["comparisons"],)))
+                weights = _linear(b, self.path + ".index_weights", x, 32, frozen=True) if latent else None
                 shared["index", layer] = b.apply(
-                    "Index", {"q": qi, "keys": keys, "candidates": candidates},
+                    "Index", {"q": qi, "keys": keys, "candidates": candidates, "weights": weights},
                     {"pairs": 32*a["comparisons"], "scan": 32*a["scan"], "heads": 32,
                      "width": 128, "k": 512, "layer": layer})["index"]
             index = shared["index", idx] if ratio else input_tensor(b, "sliding", (m, 0))
@@ -219,10 +172,11 @@ class MoE(Module):
     def build(self, b, inputs):
         x, layer, route = inputs["x"], inputs["layer"], inputs["route"]
         with b.module(self.path):
-            scores = _linear(b, self.path + ".scores", x, 384)
+            experts = STRUCTURE["experts"]
+            scores = _linear(b, self.path + ".scores", x, experts)
             router = b.apply("Router", {"scores": scores, "mask": inputs["mask"]},
-                             {"layer": layer, "choices": 6, "experts": 384, "statistics": True})
-            rows = route.histogram
+                             dict(layer=layer, choices=STRUCTURE["choices"], experts=experts, statistics=True))
+            rows = route
             packed = b.apply("Dispatch", {"x": x, "ids": router["ids"], "counts": router["counts"]},
                              {"rows": rows, "layer": layer, "order": "expert/position/slot"})
 
@@ -253,11 +207,19 @@ class ResidualMix(Module):
 class Engram(Module):
     def build(self, b, inputs):
         layer, x = inputs["layer"], inputs["x"]
-        rows, nonempty = b.metadata["tables"][layer]
+        rows, nonempty = Extent(f"refs.{layer}"), Extent(f"occupied.{layer}")
         with b.module(self.path):
-            table = _read(b, self.path + ".table", (dict(STRUCTURE["engram"])[layer], 256), category="engram")
-            summed = engram_lookup(b, table, rows, x.spec.shape[0], nonempty)
-            return {"y": add(b, x, _linear(b, self.path + ".gate", summed, H))}
+            table = b.store.read(b.store.parameters[self.path + ".table"])
+            ids = input_tensor(b, "engram_ids", (rows,))
+            values = b.apply("Embedding", {"table": table, "ids": ids})["y"]
+            if b.metadata["engram_projection"] == "concat":
+                summed = _view(b, values, (x.spec.shape[0], 24*256))
+                gates = _linear(b, self.path + ".gate", summed, 5*H)
+                gates = _view(b, gates, (x.spec.shape[0], H), strides=(5*H, 1))
+            else:
+                summed = segment(b, values, "ngram", x.spec.shape[0], rows, nonempty)
+                gates = _linear(b, self.path + ".gate", summed, H)
+            return {"y": add(b, x, gates)}
 
 
 class FlashBlock(Module):
@@ -277,15 +239,16 @@ class FlashBlock(Module):
                 x = self.engram.build(b, {"layer": self.layer, "x": x})["y"]
             refs = dict(inputs, layer=self.layer, x=x)
             x = add(b, x, self.attention.build(b, refs)["y"])
-            y = self.moe.build(b, dict(refs, x=x, route=inputs["update"].routes[self.layer]))["y"]
+            routed = dict(x=x, mask=inputs["mask"], layer=self.layer, route=Extent(f"route.{self.layer}"))
+            y = b.compose("moe", self.moe, routed)["y"]
             delta = _view(b, y, (y.spec.shape[0], 4, H), strides=(H, 0, 1))
             return {"state": add(b, mix["next"], delta)}
 
 
 class Vision(Module):
     def build(self, b, inputs):
-        image, frozen = inputs["image"], inputs["frozen"]
-        m = prod(image.grid)
+        frozen = inputs["frozen"]
+        m = Extent("patches")
         with b.module(self.path):
             patches = input_tensor(b, "patches", (m, 14*14*3), b.metadata["dtype"])
             x = _linear(b, "vision.patch", patches, 1024, frozen)
@@ -296,42 +259,39 @@ class Vision(Module):
                     attn = b.apply("SparseAttention", {
                         "q": q, "kv": kv, "mask": input_tensor(b, "visual_mask", (m,), "bool"),
                         "index": input_tensor(b, "visual_indices", (m, m)),
-                    }, {"d": 64, "heads": 16, "pairs": 16*m*m, "kv_rows": m})["y"]
+                    }, {"d": 64, "heads": 16, "pairs": 16*Extent("vision_pairs"), "kv_rows": m})["y"]
                     x = _linear(b, f"vision.{i}.o", attn, 1024, frozen)
                     hidden = _linear(b, f"vision.{i}.up", x, 2816, frozen)
                     x = _linear(b, f"vision.{i}.down", hidden, 1024, frozen)
-            merged = merge_patches(b, x, image)
-            return {"y": _linear(b, "vision.project", merged, H)}
+            merged = segment(b, x, "patch_merge", Extent("merged"), m)
+            return {"y": _linear(b, "vision.project", merged, H, frozen)}
 
 
 class FlashModel(Module):
-    def __init__(self, model, workload):
+    def __init__(self, model):
         super().__init__("flash")
         self.model = model
-        self.load = workload
-        self.blocks = tuple(FlashBlock(i) for i in range(40))
+        self.blocks = tuple(FlashBlock(i) for i in range(STRUCTURE["num_hidden_layers"]))
 
     def build(self, b, inputs):
         update = inputs["update"]
         sources = _structure(b, self.model)
         if b.gaps:
             return {}
-        _access(b, self.load, update, sources)
-        images = [image for pack in update.packs for image in pack.images]
-        vision = self.model.get("vision")
-        if images and (not vision or "frozen" not in vision or vision.get("attention") != "full"):
-            b.pending("missing_operations", "vision")
-        if b.gaps:
-            return {}
+        b.metadata["engram_projection"] = self.model.get("engram_projection", "sum")
+        b.metadata["index_projection"] = self.model.get("index_projection", "hidden")
+        b.metadata["attention"] = {i: {field: Extent(f"attention.{i}.{field}")
+                                       for field in ("groups", "window", "selected", "comparisons", "scan")}
+                                    for i in (0, *STRUCTURE["index_sources"])}
         m = update.tokens
         with b.module("embedding"):
             ids = input_tensor(b, "tokens", (m,))
-            table = _read(b, "input", (V, H))
+            table = b.store.read(b.store.parameters["input"])
             x = b.apply("Embedding", {"table": table, "ids": ids})["y"]
-            for i, image in enumerate(images):
-                features = Vision(f"vision.image{i}").build(
-                    b, {"image": image, "frozen": vision["frozen"]})["y"]
-                x = scatter_patches(b, x, features, image.positions)
+            if self.model.get("vision_enabled"):
+                features = Vision("vision").build(b, {"frozen": self.model.get("vision_frozen", True)})["y"]
+                rows = Extent("merged")
+                x = add(b, x, segment(b, features, "patch_positions", m, rows, rows))
             mask = input_tensor(b, "valid", (m,), "bool")
             state = _view(b, x, (m, 4, H), strides=(H, 0, 1))
         shared = {}
@@ -341,4 +301,40 @@ class FlashModel(Module):
             hidden = b.apply("Reduce", {"x": state}, {"axis": 1})["y"]
             u = b.metadata["supervised"]
             supervised = segment(b, hidden, "supervised", u, u)
-            return {"y": _linear(b, "output", supervised, V)}
+            output = b.store.read(b.store.parameters["output"])
+            return {"y": b.apply("Linear", {"x": supervised, "w": output}, role="output")["y"]}
+
+    @staticmethod
+    def regions(builder):
+        """Attach source roles to calls before sealing the template, independent of placement."""
+        roles = builder.metadata.get("precision_roles", {})
+        aliases = {"moe.scores": "router", "mix.projection": "mhc.projection", "attention.index_q": "index.q",
+                   "attention.index_weights": "index.weights", "attention.index_k": "index.k",
+                   "attention.RMSNorm": "attention.norm", "attention.Index": "index.scan",
+                   "attention.SparseAttention": "attention.sparse", "moe.SwiGLU": "expert.swiglu",
+                   "shared.SwiGLU": "shared.swiglu", "moe.Dispatch": "expert.permute", "moe.Combine": "expert.combine",
+                   "loss.Loss": "loss.cross_entropy", "engram.Embedding": "engram.lookup"}
+        depth = STRUCTURE["num_hidden_layers"]
+        result = {}
+        for node in builder.calls:
+            path = node.module.split(".")
+            layer = int(path[1]) if path[0] == "layer" else -1 if path[0] in ("embedding", "vision") else depth
+            name = roles.get(node.id, node.module + "." + node.op)
+            role = ".".join(name.split(".")[-2:])
+            if path[0] == "vision":
+                role = name.replace("SparseAttention", "attention")
+            role = aliases.get(role, role.replace("moe.", "expert."))
+            if role == "attention.sparse" and node.phase == "forward":
+                role += ("", ".hybrid", ".csa2")[builder.metadata["sources"][layer][0]]
+            grad = {"loss.cross_entropy": "loss.grad", "expert.swiglu": "expert.swiglu.grad",
+                    "shared.swiglu": "shared.swiglu.grad"}.get(role, role)
+            caps = dict(layer=layer, role=role, grad=grad, attention="attention" in path,
+                        ratio=builder.metadata["sources"][layer][0] if 0 <= layer < depth else 0,
+                        visual=path[0] == "vision", routed=role.startswith("expert."),
+                        index=role.startswith("index."), sparse=role.startswith("attention.sparse"),
+                        dispatch=role == "expert.permute", combine=role == "expert.combine",
+                        scan=role == "index.scan", score=role == "router", head=role == "head.output",
+                        ce=role == "loss.cross_entropy", lookup=node.op == "Embedding",
+                        view=node.op == "View", pair=role in ("expert.gate", "expert.up"))
+            result[node.id] = caps
+        builder.metadata["regions"] = result

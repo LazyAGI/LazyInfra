@@ -5,9 +5,10 @@ from dataclasses import dataclass, field, replace
 from graphlib import CycleError, TopologicalSorter
 from heapq import heappop, heappush
 from math import prod
+from operator import attrgetter
 
 from ..common.contracts import Failure, Incompatible, MessageKey, Record, freeze, require, sort_key
-from ..common.encoding import align, encoded
+from ..common.encoding import align, byte_size, encoded
 from .mesh import Index, bounds
 
 
@@ -48,17 +49,19 @@ def pieces(sources, need, local, reduce=False):
     return freeze(result)
 
 
-def ordered(deps):
+def ordered(deps, preference=sort_key, location="dependencies"):
+    """Stable topological order shared by exchange, base IR, schedule and binding."""
     graph = TopologicalSorter(deps)
     try:
         graph.prepare()
     except CycleError as e:
-        raise Incompatible("cycle", "dependencies", tuple(e.args[1])) from e
+        raise Incompatible("cycle", location, tuple(e.args[1])) from e
     result, heap = [], []
     while graph.is_active():
         for item in graph.get_ready():
-            heappush(heap,(sort_key(item),item))
-        _, current = heappop(heap)
+            key = sort_key(item)
+            heappush(heap, (key if preference is sort_key else preference(item), key, item))
+        current = heappop(heap)[2]
         result.append(current)
         graph.done(current)
     return tuple(result)
@@ -80,9 +83,7 @@ class Request(Record):
     outputs: tuple = ()
     attributes: Mapping = field(default_factory=dict)
 
-    @property
-    def group(self):
-        return self.purpose, self.members, self.generation
+    group = property(attrgetter("purpose", "members", "generation"))
 
 
 @dataclass(frozen=True)
@@ -114,10 +115,74 @@ class ExchangePlan(Record):
     skipped: bool = False
     control: tuple = ()
 
-    def volume(self, rank, control=False):
-        msgs = self.control if control else self.messages
-        return (sum(m.wire for m in msgs if m.key.source == rank),
-                sum(m.wire for m in msgs if m.key.destination == rank))
+    def regions(self, material):
+        """Prove exact row-major coverage before exposing any packet to a reader."""
+        req = self.request
+        target = material.shard
+        boxes = req.attributes.get("pieces", {}).get(target.rank)
+        if (not boxes or not target.indices or self.rule.get("publish") is not True
+                or req.kind not in ("P2P", "AllGather") or self.rule.get("format")
+                or "wire_format" in req.attributes or self.control or any(i.pad for i in target.indices)):
+            return ()
+        rows, *tail = target.indices
+        stride = byte_size(tuple(i.valid for i in tail), target.version.dtype)
+        intervals = []
+        for rank, box in boxes.items():
+            if (not stride or not box[0].valid or tuple(tail) != box[1:] or len(box[0].runs) != 1
+                    or len(rows.runs) != 1 or box[0].runs[0][2] != rows.runs[0][2]):
+                return ()
+            offset = rows.inverse(next(iter(box[0]))) * stride
+            size = box[0].valid * stride
+            if rank == target.rank:
+                source = next(m for m in req.inputs if m.shard.rank == rank)
+                if source.shard.indices != box:
+                    return ()
+                intervals.append((offset, offset+size, source))
+                continue
+            for packet in self.messages:
+                key = packet.key
+                owner = req.members[packet.shard] if req.parts else key.source
+                if key.destination == target.rank and owner == rank and key.kind == "data":
+                    lo = offset + packet.offset
+                    if packet.reduce or packet.offset + packet.payload > size:
+                        return ()
+                    intervals.append((lo, lo+packet.payload, key))
+        end = 0
+        for lo, hi, _ in sorted(intervals, key=lambda i:i[0]):
+            if lo != end:
+                return ()
+            end = hi
+        return intervals if end == rows.valid * stride else ()
+
+    def launches(self):
+        """Materialize protocol barriers as independently metered physical calls."""
+        phases = self.rule.get("phases")
+        if not phases:
+            return (self,)
+        if self.skipped:
+            return (replace(self, rule=phases[0]),)
+        req, calls = self.request, []
+        after = req.after
+        packets = defaultdict(list)
+        for msg in self.messages:
+            packets[msg.key.call].append(msg)
+        for i, rule in enumerate(phases):
+            last = i == len(phases)-1
+            serial = self.serial+i
+            position = req.position if last else (*req.position, "phase", i)
+            attrs = dict(req.attributes, logical_position=req.position, phase_index=i)
+            if last and req.inputs:
+                attrs["reduction_inputs"] = req.inputs
+            if "precision_endpoints" in attrs:
+                side = "send" if not i else "receive" if last else None
+                attrs["precision_endpoints"] = {k:v for k,v in attrs["precision_endpoints"].items() if k[1]==side}
+            physical = replace(req, position=position, after=after, attributes=attrs,
+                               inputs=() if i else req.inputs, outputs=req.outputs if last else ())
+            require(packets[serial], "empty_phase", position)
+            calls.append(ExchangePlan(physical, serial, rule, packets[serial], self.union,
+                                      control=() if i else self.control))
+            after = (position,)
+        return calls
 
 
 @dataclass(frozen=True)
@@ -131,44 +196,33 @@ class ExchangePlans(Record):
     def messages(self):
         return tuple(m for c in self.calls for m in c.control + c.messages)
 
-    def check(self, receives):
-        expected = {m.key: m.wire for m in self.messages}
-        require(len(expected) == len(self.messages), "duplicate_message", "exchange")
-        for key, size in expected.items():
-            require(key in receives, "missing_receive", (key.group, key.call, key.round, key.block), key)
-            require(receives[key] == size, "receive_size", key, receives[key], size)
-        require(len(receives) == len(expected), "unexpected_receive", "exchange")
-        return True
-
-
-class CallCursor:
-    """Submission state is per rank. A reverse-ready call never occupies the channel."""
-    def __init__(self):
-        self.next = Counter()
-        self.waiting = defaultdict(dict)
-
-    def offer(self, rank, call):
-        key = rank, call.request.group
-        require(rank in key[1][1] and call.serial >= self.next[key]
-                and call.serial not in self.waiting[key], "cursor", key, call.serial)
-        self.waiting[key][call.serial] = call
-        ready = []
-        while self.next[key] in self.waiting[key]:
-            ready.append(self.waiting[key].pop(self.next[key]))
-            self.next[key] += 1
-        return tuple(ready)
-
 
 class ExchangeRule:
     def __init__(self, declaration):
         self.rule = freeze(declaration)
 
-    def plan(self, demand, group=None, path=None, serial=0):
+    def plan(self, demand, group=None, path=None, serial=0, *, resolve=None):
         members = getattr(group, "members", group) or demand.members
         require(tuple(members) == demand.members and len(set(members)) == len(members) > 0,
                 "collective_mismatch", demand.position)
         rule = self.rule
-        builder = _Packets(demand, serial, rule, path)
+        if "phases" in rule:
+            common = dict(rule)
+            phases = common.pop("phases")
+            algorithm = common.get("algorithm", "ring")
+            count = {"ring":2, "auto":2, "tree":2, "hierarchical":3}.get(algorithm)
+            require(demand.kind in ("AllReduce", "GradientSum") and isinstance(phases, tuple)
+                    and len(phases) == count, "phases", demand.position)
+            fields = {"block_bytes", "row_bytes", "alignment", "header", "metadata", "protocol", "path",
+                      "channels", "credits", "depth", "service", "buffers", "publish", "links", "barrier"}
+            require(all(isinstance(p, Mapping) and p.keys() <= fields for p in phases), "phase", demand.position)
+            stages = [dict(common, **p) for p in phases]
+            for phase in stages:
+                require(all(type(phase.get(k, 1)) is int and phase.get(k, 1) > 0
+                            for k in ("row_bytes", "block_bytes", "channels", "alignment", "credits", "depth")),
+                        "phase", demand.position)
+            rule = dict(common, phases=stages)
+        builder = _Packets(demand, serial, rule, path, resolve)
         active = demand.attributes.get("bitmap", {})
         union = ()
         control = ()
@@ -178,23 +232,39 @@ class ExchangeRule:
             union = tuple(any(column) for column in zip(*(active[r] for r in members)))
             builder.tree(members, (len(union)+7)//8, 0, "bitmap")
             control = tuple(builder.messages)
-            builder = _Packets(demand, serial, rule, path)
-        skip = bool(active and not any(union) and rule.get("allow_skip"))
+            builder = _Packets(demand, serial, rule, path, resolve)
+        skip = bool(active and not any(union) and rule.get("allow_skip")
+                    or rule.get("phases") and (not demand.size or len(members) == 1))
         if not skip and len(members) > 1:
             builder.emit()
         return ExchangePlan(demand, serial, rule, builder.messages, union, skip, control)
 
 
 class _Packets:
-    def __init__(self, request, serial, rule, path):
-        self.request, self.serial, self.rule, self.path = request, serial, rule, path
+    def __init__(self, request, serial, rule, path, resolve):
+        self.request, self.serial = request, serial
+        self.resolve = resolve or (lambda spec: spec.get("links", path))
+        self.phases = iter(rule.get("phases", ()))
         self.messages = []
-        self.history = defaultdict(list)
         self.rounds = defaultdict(list)
         self.blocks = Counter()
+        self.configure(next(self.phases, rule))
+
+    def configure(self, rule):
+        self.rule, self.path = rule, self.resolve(rule)
+        self.history = defaultdict(list)
         self.width = rule.get("channels", 1)
-        self.depth = min(rule.get("credits", 1), rule.get("depth", rule.get("credits", 1)))
-        require(min(self.width, self.depth) > 0, "channel", request.position)
+        credits = rule.get("credits", 1)
+        depth = rule.get("depth", credits)
+        self.depth = min(credits, depth)
+        require(min(self.width, self.depth) > 0, "channel", self.request.position)
+
+    def advance(self, sizes):
+        rule = next(self.phases, None)
+        if rule is not None:
+            rule["handoff"] = dict(sizes)
+            self.serial += 1
+            self.configure(rule)
 
     def send(self, src, dst, size, step, shard=0, reduce=False, kind="data", deps=()):
         if src == dst or not size and not self.rule.get("empty"):
@@ -202,7 +272,9 @@ class _Packets:
         control = kind != "data"
         spec = self.rule.get("control", {}) if control else self.rule
         block = spec.get("block_bytes", size or 1)
-        require(block > 0 and size >= 0, "block", self.request.position)
+        row = spec.get("row_bytes", 1)
+        require(block > 0 and size >= 0 and row > 0 and block % row == 0 and size % row == 0,
+                "block", self.request.position)
         for offset in range(0, size or 1, block):
             n = min(size - offset, block)
             tag = step, src, dst, kind
@@ -248,7 +320,7 @@ class _Packets:
                           mode == "ReduceScatter", deps=tuple(prior))
         return step + p - 1
 
-    def tree(self, members, size, step, kind="data"):
+    def tree(self, members, size, step, kind="data", split=False):
         edges = self.rule.get("edges") or tuple((members[(i-1)//2], members[i])
                                                for i in range(1, len(members)))
         parents = {child: parent for parent, child in edges}
@@ -267,6 +339,8 @@ class _Packets:
                 self.send(src, dst, size, current, reduce=True, kind=kind, deps=tuple(done[src]))
                 done[dst].extend(self.rounds[current, dst, 0])
                 next_step[dst] = current + 1
+        if split:
+            self.advance({leaves_first[-1]: size})
         for src in reversed(leaves_first):
             for dst in children[src]:
                 current = next_step[src]
@@ -280,18 +354,21 @@ class _Packets:
         width = len(domains[0])
         require(sorted(r for row in domains for r in row) == sorted(members)
                 and all(len(g) == width for g in domains), "domains", members)
-        parts = divide(self.request.size, width)
+        parts = self.divide(self.request.size, width)
         for team in domains:
             self.ring(team, parts, 0, "ReduceScatter")
+        owners = {r:n for team in domains for r,n in zip(team, parts)}
+        self.advance(owners)
         local_end = len(self.messages)
         end = width-1
         for i, rail in enumerate(zip(*domains)):
             if self.rule.get("outer") == "tree":
                 end = max(end, self.tree(rail, parts[i], width-1))
             else:
-                pieces = divide(parts[i], len(rail))
+                pieces = self.divide(parts[i], len(rail))
                 step = self.ring(rail, pieces, width-1, "ReduceScatter")
                 end = self.ring(rail, pieces, step, "AllGather")
+        self.advance(owners)
         outer_end = len(self.messages)
         for team in domains:
             self.ring(team, parts, end, "AllGather")
@@ -334,19 +411,22 @@ class _Packets:
             return
         require(mode in ("AllReduce", "AllGather", "ReduceScatter"), "primitive", mode)
         if algo == "tree" and mode == "AllReduce":
-            self.tree(team, r.size, 0)
+            self.tree(team, r.size, 0, split=True)
         elif algo == "hierarchical" and mode == "AllReduce":
             self.hierarchical(team)
         else:
             require(algo in ("ring", "auto"), "algorithm", r.position, algo)
-            parts = r.parts or divide(r.size, p)
+            parts = r.parts or self.divide(r.size, p)
             require(len(parts) == p and sum(parts) == r.size, "collective_mismatch", r.position)
             step = 0
             if mode != "AllGather":
                 step = self.ring(team, parts, 0, "ReduceScatter")
+            if mode == "AllReduce":
+                self.advance(zip(team, parts))
             if mode != "ReduceScatter":
                 self.ring(team, parts, step, "AllGather")
 
-
-def divide(size, p):
-    return tuple(hi-lo for lo, hi in (bounds(size, p, i) for i in range(p)))
+    def divide(self, size, p):
+        unit = self.rule.get("row_bytes", 1)
+        require(unit > 0 and size % unit == 0, "block", self.request.position)
+        return tuple((hi-lo)*unit for lo, hi in (bounds(size//unit, p, i) for i in range(p)))

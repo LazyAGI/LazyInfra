@@ -9,7 +9,6 @@ from uuid import uuid4
 from ..common.contracts import Failure, InputError, Record, count, digest, freeze
 from ..evaluation.evaluation import Evaluation
 from ..evaluation.replay import CandidateRunner
-from ..planning.executable import ExecutablePlan
 from .invalidation import rescreen, seed_revision
 from .search import SearchState
 from .search_journal import Journal, StoredFrontier
@@ -47,11 +46,6 @@ class Ticket(Record):
     state: str = "RUNNING"
     summary: object = None
     failure: object = None
-
-
-def _worker(prepared, job):
-    # One process owns the complete plan, including every rank and replay sequence.
-    return CandidateRunner(prepared, job.plan).evaluate(job.plan)
 
 
 class ResultStore:
@@ -116,19 +110,17 @@ class ResultStore:
             self._write("initialize")
             self.journal.checkpoint()
 
+    # The journal restores frozen collections. Detach mutable controller state on load.
+    _persisted = dict(tickets=dict, settled=list, conflicts=dict, invalidations=list,
+                      reused=dict, batch=None, wall_start=None, paused_at=None,
+                      qualification_withdrawn=None)
+
     def _load(self, state):
         if state["identity"] != self.identity:
             raise InputError("version", "journal", state["identity"], self.identity)
         self.run_id = state["run"]
-        self.tickets = dict(state["tickets"])
-        self.settled = list(state["settled"])
-        self.batch = state["batch"]
-        self.wall_start = state["wall_start"]
-        self.paused_at = state["paused_at"]
-        self.conflicts = dict(state["conflicts"])
-        self.invalidations = list(state["invalidations"])
-        self.reused = dict(state["reused"])
-        self.qualification_withdrawn = state["qualification_withdrawn"]
+        for name, detach in self._persisted.items():
+            setattr(self, name, detach(state[name]) if detach else state[name])
         snapshot = SearchState(**{f.name: state[f.name] for f in fields(SearchState)})
         self.session.restore(snapshot)
         self.session.queue = StoredFrontier(self.journal, snapshot.seed, self.memory, self.spill)
@@ -173,17 +165,10 @@ class ResultStore:
         # The queue already lives in this SQL transaction. Its stamp and ordering
         # mode are part of the log patch, so restore never enqueues an item twice.
         # Avoid materializing all spill rows for each internal transaction.
-        session = self.session
-        snapshot = SearchState(session.version, (), session.queue.seed, session.active,
-                               session.plans, session.bases, session.outcomes, session.evaluations,
-                               session.pruned, session.history, tuple(session.space.table.columns),
-                               session.splits, sorted(session.revoked))
-        state = {field.name: getattr(snapshot, field.name) for field in fields(snapshot)}
-        state.update(frontier=(), identity=self.identity, run=self.run_id, tickets=self.tickets,
-                     settled=self.settled, batch=self.batch, wall_start=self.wall_start,
-                     paused_at=self.paused_at, conflicts=self.conflicts, stopped=self.session.stopped,
-                     ranking=self._ranking(), invalidations=self.invalidations,
-                     qualification_withdrawn=self.qualification_withdrawn, reused=self.reused)
+        state = vars(self.session.snapshot(frontier=False)).copy()
+        state.update({name: getattr(self, name) for name in self._persisted})
+        state.update(identity=self.identity, run=self.run_id, stopped=self.session.stopped,
+                     ranking=self._ranking())
         self.journal.append(kind, (detail, self.coverage), state)
 
     @contextmanager
@@ -205,8 +190,11 @@ class ResultStore:
         if self.fault:
             self.fault(kind, "after")
 
+    def _running(self):
+        return tuple(ticket.lease for ticket in self.tickets.values() if ticket.state == "RUNNING")
+
     def _recover(self):
-        live = [ticket.lease for ticket in self.tickets.values() if ticket.state == "RUNNING"]
+        live = self._running()
         if live or self.paused_at is not None or self.session.stopped == "storage":
             with self._atomic("recover") as note:
                 if self.paused_at is not None:
@@ -214,9 +202,7 @@ class ResultStore:
                     self.paused_at = None
                 if self.session.stopped in ("storage", "cancelled"):
                     self.session.stopped = None
-                for lease in live:
-                    self._lost(lease, "interrupted")
-                    note.append(lease)
+                note.extend(self._lost(live, "interrupted"))
         self._drain()
 
     def _issue(self, key, order):
@@ -231,11 +217,8 @@ class ResultStore:
         return lease
 
     def _limit(self):
-        budget = self.session.budget
-        for field, used in (("wall_ns", self.elapsed_ns), ("candidates", len(self.tickets)),
-                            ("expansions", len(self.session.history))):
-            if budget.get(field) is not None and used >= budget[field]:
-                return field
+        return self.session.limit(wall_ns=self.elapsed_ns, candidates=len(self.tickets),
+                                  expansions=len(self.session.history))
 
     def claim_batch(self, *, max_steps=None):
         """Issue a batch or its outstanding retries, never mixing two batches.
@@ -277,32 +260,31 @@ class ResultStore:
                     issued.append(self._issue(job.key, len(issued)))
         return tuple(issued)
 
-    def _lost(self, lease, reason):
-        self.buffer.pop(lease.key, None)
-        state = "RETRY" if lease.attempt < self.policy.attempts else "EXHAUSTED"
-        self.tickets[lease.key] = Ticket(lease, state, failure=reason)
+    def _lost(self, leases, reason):
+        for lease in leases:
+            self.buffer.pop(lease.key, None)
+            state = "RETRY" if lease.attempt < self.policy.attempts else "EXHAUSTED"
+            self.tickets[lease.key] = Ticket(lease, state, failure=reason)
+        return leases
 
     def fail(self, lease, reason="worker_exit"):
         if self.tickets.get(lease.key) != Ticket(lease) or lease.key in self.buffer:
             return "STALE"
         with self._atomic("failure") as note:
-            self._lost(lease, reason)
+            self._lost((lease,), reason)
             note.append((lease, reason))
         self._drain()
         return self.tickets[lease.key].state
 
     def expire(self):
         now = self.clock()
-        expired = [t.lease for t in self.tickets.values()
-                   if t.state == "RUNNING" and t.lease.key not in self.buffer
-                   and now >= t.lease.expires_ns]
+        expired = tuple(lease for lease in self._running()
+                        if lease.key not in self.buffer and now >= lease.expires_ns)
         if expired:
             with self._atomic("expired") as note:
-                for lease in expired:
-                    self._lost(lease, "expired")
-                    note.append(lease)
+                note.extend(self._lost(expired, "expired"))
             self._drain()
-        return tuple(expired)
+        return expired
 
     def cancel(self):
         if self.paused_at is not None:
@@ -310,15 +292,10 @@ class ResultStore:
         with self._atomic("cancel") as note:
             self.session.cancel()
             self.paused_at = self.clock()
-            for ticket in tuple(self.tickets.values()):
-                if ticket.state == "RUNNING":
-                    self._lost(ticket.lease, "cancelled")
-                    note.append(ticket.lease)
+            note.extend(self._lost(self._running(), "cancelled"))
 
     def _check_evaluation(self, lease, evaluation):
         job = self.session.active[lease.key]
-        if not isinstance(job.plan, ExecutablePlan):
-            return
         if not isinstance(evaluation, Evaluation) or evaluation.plan != job.plan.fingerprint:
             raise ValueError("foreign evaluation")
         runner = CandidateRunner(self.session.prepared, job.plan)
@@ -457,7 +434,7 @@ class ResultStore:
 
     def _parallel(self, leases, workers):
         with ProcessPoolExecutor(min(len(leases), workers), mp_context=get_context("spawn")) as pool:
-            work = {pool.submit(_worker, self.session.prepared, self.session.active[lease.key]): lease
+            work = {pool.submit(self.session.active[lease.key].evaluate, self.session.prepared): lease
                     for lease in leases}
             for future in as_completed(work):
                 lease = work[future]

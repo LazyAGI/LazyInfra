@@ -61,12 +61,8 @@ class Journal:
     @contextmanager
     def transaction(self):
         self.db.execute("BEGIN IMMEDIATE")
-        try:
+        with self.db:
             yield
-            self.db.commit()
-        except BaseException:
-            self.db.rollback()
-            raise
 
     def put(self, value):
         raw = dumps(value).encode()
@@ -185,10 +181,9 @@ class StoredFrontier(Frontier):
             "SELECT key FROM frontier ORDER BY priority,id"))
 
     def exchange(self, old, new, reserve=None):
-        if not self.db.in_transaction or old is not self.peek():
+        if not self.db.in_transaction:
             raise ValueError("lost frontier ownership")
-        if reserve and not reserve(old, new):
-            return False
+        return super().exchange(old, new, reserve)
+
+    def _pop(self):
         self.db.execute("DELETE FROM frontier WHERE id=?", (self.hot[0][0],))
-        self.extend(new)
-        return True

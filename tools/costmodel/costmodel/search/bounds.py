@@ -2,6 +2,7 @@
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from fractions import Fraction
+from itertools import islice
 from math import ceil
 
 from ..common.contracts import Failure, Record, freeze
@@ -28,27 +29,24 @@ def cp_bytes(fixed, row_bytes, b, slots, c, *, aligned=False, simultaneous=True,
     return fixed + row_bytes*rows
 
 
-def expert_bytes(e, u, j, elements, bits, temporary=0, *, experts=384,
+def expert_bytes(e, u, j, elements, bits, temporary=0, *, experts,
                  balanced=True, simultaneous=False, guaranteed_local=0):
     local = experts//e if balanced and experts%e == 0 else guaranteed_local
     state = ceil(Fraction(local*elements*bits,8*u*j))
     return state+temporary if simultaneous else max(state,temporary)
 
 
+def _owner_sizes(items):
+    owners = {}
+    for key, size in items:
+        owners[key] = max(size, owners.get(key, 0))
+    return owners
+
+
 def segment_bytes(layer_states, workspaces, start, stop, *, simultaneous=False, skip=0):
-    """Prefix-sum independent states. Count shared owners only once per segment."""
-    owners = Counter(k for values in layer_states for k in values)
-    sums = [0]
-    shared = {}
-    for layer, values in enumerate(layer_states):
-        singles = 0
-        for key,size in values.items():
-            if owners[key] == 1:
-                singles += size
-            elif start <= layer < stop:
-                shared[key] = max(size,shared.get(key,0))
-        sums.append(sums[-1]+singles)
-    resident = sums[stop]-sums[start]+sum(shared.values())
+    """Each shared physical owner contributes its largest extent in this cut."""
+    layers = islice(layer_states, start, stop)
+    resident = sum(_owner_sizes(item for layer in layers for item in layer.items()).values())
     temp = max(workspaces[start:stop], default=0)
     if simultaneous:
         return resident+temp+skip
@@ -59,10 +57,7 @@ def coexist(cuts):
     """cuts[(device, point)] contains (physical owner, guaranteed size, obligatory)."""
     sizes, peak = {}, Counter()
     for (device, point), objects in cuts.items():
-        owners = {}
-        for key, amount, required in objects:
-            if required:
-                owners[key] = max(owners.get(key,0), amount)
+        owners = _owner_sizes((key, amount) for key, amount, required in objects if required)
         total = sum(owners.values())
         sizes[device,point] = (owners,total)
         peak[device] = max(peak[device],total)
@@ -255,13 +250,14 @@ class BoundEstimator:
             for j in range(updates):
                 graph = p.graph.at(i,j)
                 work += sum(t.work.flops for t in graph.calls
-                            if t.op in ("Linear","LinearDX","LinearDW")
+                            if {"m","k","n"} <= t.domain.dims.keys()
                             and t.phase in ("forward","backward"))
             essential = [Demand("compute",("linear",tuple(range(len(devices)))),work,rates)]
             if base is not None and not p.snapshot.conditions.get("bindings"):
                 essential.extend(_fixed_requirements(base,p.machine,updates))
             periods.append(Period(i,updates,seq.weight,cycles,tokens,essential))
-        cuts = _cuts(base) if base is not None else {}
+        # A fixed candidate needs its complete trace, including counterfactual overflow.
+        cuts = _cuts(base) if base is not None and not base.fixed else {}
         return Facts(periods,cuts,limits,inherited)
 
     def scheduled(self, plan, inherited):

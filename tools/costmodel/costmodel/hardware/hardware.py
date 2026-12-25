@@ -4,9 +4,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from fractions import Fraction
 from math import gcd
-from functools import reduce
 
-from ..common.contracts import Failure, InputError, Record, count, digest, freeze, normalize, sort_key
+from ..common.contracts import Failure, InputError, Record, count, digest, freeze, normalize, readiness, sort_key
+from ..common.encoding import align
 from ..common.units import ratio
 
 
@@ -35,8 +35,8 @@ def _positive(x, path):
     return ratio(x)
 
 
-def _aligned(n, unit):
-    return (n + unit - 1) // unit * unit
+def service_status(result):
+    return result.failure.status if result.failure else "READY"
 
 
 @dataclass(frozen=True)
@@ -48,9 +48,7 @@ class Residency(Record):
     tail: int
     failure: object = None
 
-    @property
-    def status(self):
-        return self.failure.status if self.failure else "READY"
+    status = property(service_status)
 
     def waves(self, timing, peak=None):
         """Compressed (blocks concurrently resident, repetitions) for one launch."""
@@ -79,12 +77,12 @@ def residency(device, kernel, grid):
     warps = (threads + width - 1) // width
     regs = count(kernel.get("registers", 0), "registers")
     if device["register_scope"] == "warp":
-        registers = warps * _aligned(regs * width, device["register_unit"])
+        registers = warps * align(regs * width, device["register_unit"])
     else:
-        registers = _aligned(regs * threads, device["register_unit"])
+        registers = align(regs * threads, device["register_unit"])
     shared = sum(count(kernel.get(k, 0), k) for k in ("static", "dynamic", "reserved"))
     usage = dict(threads=threads, warps=warps, registers=registers,
-                 shared=_aligned(shared, device["shared_unit"]), blocks=1)
+                 shared=align(shared, device["shared_unit"]), blocks=1)
     per_sm = min(device["sm_limits"][k] // v for k, v in usage.items() if v)
     for limits in (device["block_limits"], kernel.get("limits", {})):
         if any(usage[k] > v for k, v in limits.items()):
@@ -129,7 +127,7 @@ def stripe(size, quantum, ratios):
     count(size, "size")
     if not ratios or not count(quantum, "quantum") or not all(count(x) for x in ratios):
         raise InputError("striping", "routes", ratios)
-    unit = reduce(gcd, ratios)
+    unit = gcd(*ratios)
     weights = [w // unit for w in ratios]
     cycles, tail = divmod(size, quantum * sum(weights))
     parts = [cycles * w * quantum for w in weights]
@@ -158,13 +156,8 @@ class MachineSpec(Record):
     gaps: tuple
     schema: str = "D03.v1"
 
-    @property
-    def status(self):
-        return "PENDING" if self.gaps else "READY"
-
-    @property
-    def version(self):
-        return digest(self)
+    status = property(readiness)
+    version = property(digest)
 
     def occupancy(self, device, kernel, grid):
         return residency(self.devices[device], kernel, grid)
@@ -185,10 +178,8 @@ class MachineSpec(Record):
             groups = (edges,) if mode == "cut" else tuple((edge,) for edge in edges)
             hops = []
             for i, group in enumerate(groups):
-                usage = Counter()
-                for link in group:
-                    for resource in link["resources"]:
-                        usage[resource] += size
+                counts = Counter(r for link in group for r in link["resources"])
+                usage = {r: n*size for r, n in counts.items()}
                 latency = sum(e["latency"] for e in group)
                 hops.append(Hop(tuple(e["id"] for e in group), usage, latency,
                                 size if i + 1 < len(groups) else 0, i - 1 if i else None))
@@ -254,6 +245,13 @@ class HardwareModel:
                 raise InputError("selection", "hardware", selected, tuple(snapshots))
             snapshots = {selected: snapshots[selected]}
         meta, capacities, gaps = {}, {}, []
+
+        def add(key, rate, prefix=""):
+            rate = _positive(rate, key)
+            if key in capacities and capacities[key] != rate:
+                gaps.append(Failure("PENDING", "conflict", prefix+key, actual=capacities[key], required=rate))
+            capacities[key] = rate
+
         tables = {k: {} for k in _REQUIRED}
         complete = False
         for label, snapshot in snapshots.items():
@@ -266,11 +264,7 @@ class HardwareModel:
             complete |= bool(snapshot.get("complete", False))
             for rid, rate in snapshot.get("resources", {}).items():
                 provenance[f"resources.{rid}"] = ("rate",)
-                rate = _positive(rate, rid)
-                if rid in capacities and capacities[rid] != rate:
-                    gaps.append(Failure("PENDING", "conflict", "resources." + rid,
-                                        actual=capacities[rid], required=rate))
-                capacities[rid] = rate
+                add(rid, rate, "resources.")
             for name, table in tables.items():
                 for record in snapshot.get(name, ()):
                     uid = (f"{record['port']}>{record['peer']}" if name == "links" else record["id"])
@@ -307,12 +301,6 @@ class HardwareModel:
                 buses[bus] = uid
         if gaps:
             return MachineSpec(devices, hosts, nics, links, routes, capacities, meta, complete, gaps)
-
-        def add(key, rate):
-            rate = _positive(rate, key)
-            if key in capacities and capacities[key] != rate:
-                gaps.append(Failure("PENDING", "conflict", key, actual=capacities[key], required=rate))
-            capacities[key] = rate
 
         for uid, device in devices.items():
             for level in ("hbm", "cache"):

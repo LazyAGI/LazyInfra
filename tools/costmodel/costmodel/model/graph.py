@@ -1,11 +1,38 @@
 """Logical graph. References identify immutable values, never physical allocations."""
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
-from math import isfinite, prod
+from dataclasses import dataclass, field, replace
+from functools import cached_property
+from math import prod
+from operator import attrgetter
+import re
 from typing import Optional
 
-from ..common.contracts import InputError, NodeId, Record, ValueId, count, freeze
+from ..common.contracts import InputError, NodeId, Record, ValueId, count, digest, freeze, readiness
+
+
+@dataclass(frozen=True)
+class Extent(Record):
+    """Global row count or expression with no workload value until binding."""
+    name: str
+    args: tuple = ()
+
+    def __mul__(self, other):
+        return self if other == 1 else Extent("mul", (self, other))
+
+    __rmul__ = __mul__
+
+    def __add__(self, other):
+        return self if other == 0 else Extent("add", (self, other))
+
+    __radd__ = __add__
+
+    def __sub__(self, other):
+        return Extent("sub", (self, other))
+
+
+def predecessors(size):
+    return Extent("predecessors", (size,)) if isinstance(size, Extent) else max(0, size - 1)
 
 
 @dataclass(frozen=True)
@@ -75,7 +102,7 @@ class TensorSpec(Record):
     def __post_init__(self):
         super().__post_init__()
         for dim in self.shape:
-            if not isinstance(dim, DimExpr) and (type(dim) is not int or dim < 0):
+            if not isinstance(dim, (DimExpr, Extent)) and (type(dim) is not int or dim < 0):
                 raise InputError("dimension", "shape", dim)
         if self.axes and len(self.axes) != len(self.shape):
             raise InputError("axes", "shape", self.axes, self.shape)
@@ -123,10 +150,7 @@ class InputPack(Record):
         return iter(self.entries)
 
     def get(self, key, default=None):
-        try:
-            return self[key]
-        except KeyError:
-            return default
+        return dict(self.entries).get(PortKey(key) if isinstance(key, str) else key, default)
 
 
 @dataclass(frozen=True)
@@ -152,7 +176,7 @@ class WorkDomain(Record):
 
 @dataclass(frozen=True)
 class MathWork(Record):
-    flops: int = 0
+    flops: object = 0
     counts: Optional[Mapping] = None
     expression: str = "0"
 
@@ -160,8 +184,9 @@ class MathWork(Record):
         super().__post_init__()
         if self.counts is None:
             object.__setattr__(self, "counts", freeze({}))
-        for v in self.counts.values():
-            count(v)
+        for v in (self.flops, *self.counts.values()):
+            if not isinstance(v, Extent):
+                count(v)
 
 
 @dataclass(frozen=True)
@@ -190,19 +215,6 @@ class Zero(Record):
 
 
 @dataclass(frozen=True)
-class Attr(Record):
-    value: object
-
-    def __post_init__(self):
-        if isinstance(self.value, tuple):
-            for item in self.value:
-                Attr(item)
-        elif type(self.value) not in (str, int, bool) and not (
-                type(self.value) is float and isfinite(self.value)):
-            raise InputError("attribute", "attr", type(self.value).__name__)
-
-
-@dataclass(frozen=True)
 class OpNode(Record):
     id: NodeId
     op: str
@@ -218,10 +230,23 @@ class OpNode(Record):
     forward: Optional[NodeId] = None
     requested: tuple = ()
     constraints: tuple = ()
+    traits: Mapping = field(default_factory=dict)
+
+    key = property(attrgetter("op", "version"))
 
     @property
-    def key(self):
-        return self.op, self.version
+    def layer(self):
+        if "layer" in self.attrs:
+            return self.attrs["layer"]
+        match = re.search(r"(?:^|\.)(?:layer|projection)\.(\d+)", self.module)
+        if match:
+            return int(match.group(1))
+        routed = any(self.traits.get(key) for key in ("router", "route_port", "grouped"))
+        return 0 if routed else None
+
+    @property
+    def has_effects(self):
+        return bool(self.traits.get("writes")) or self.replay != ReplayRule()
 
 
 @dataclass(frozen=True)
@@ -231,9 +256,7 @@ class Use(Record):
 
 
 @dataclass(frozen=True)
-class Contribution(Record):
-    node: NodeId
-    port: PortKey
+class Contribution(Use):
     gradient: object
 
 
@@ -259,6 +282,21 @@ class TrainingGraph(Record):
     attempts: Mapping
     schema: str = "D02.v1"
 
+    fingerprint = cached_property(digest)
+    status = property(readiness)
+
+    @cached_property
+    def routers(self):
+        """The logical workload supplies one routing table per routed layer."""
+        result = {}
+        for node in self.calls:
+            if node.traits.get("router"):
+                layer = node.layer
+                shape = node.domain["e"], node.domain["k"]
+                if result.setdefault(layer, shape) != shape:
+                    raise InputError("routing_conflict", node.module, shape, result[layer])
+        return freeze(result)
+
     def producer(self, value_id):
         return self.calls[self.values[value_id].value_id.node.index]
 
@@ -268,23 +306,15 @@ class TrainingGraph(Record):
     def contributions(self, value_id):
         return self.contributions_by_value.get(value_id, ())
 
-    def nodes(self, module_path=""):
-        if not module_path:
-            return self.calls
-        return tuple(n for n in self.calls if n.module == module_path or
-                     n.module.startswith(module_path + "."))
-
     def at(self, sequence=0, attempt=0):
         if (sequence, attempt) == (0, 0):
             return self
         return self.attempts[sequence, attempt]
 
     @property
-    def status(self):
-        return "PENDING" if self.gaps else "READY"
-
-    @property
     def effective_flops(self):
+        if "effective_flops" in self.metadata:
+            return self.metadata["effective_flops"]
         return sum(n.work.flops for n in self.calls if n.phase in ("forward", "backward"))
 
     @property

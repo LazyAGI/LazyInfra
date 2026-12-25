@@ -3,8 +3,8 @@ from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 
-from ..common.contracts import (Failure, Incompatible, MaterializationId, Record, digest, freeze,
-                                require, sort_key)
+from ..common.contracts import MaterializationId, Record, digest, freeze, require, sort_key
+from .exchange import ordered
 from .layout import Demand, choose, selection
 
 
@@ -64,16 +64,11 @@ class KernelPlanner:
     def __init__(self,models=None):
         self.models = models or {}
 
-    def requirements(self,sharded,implementations=None):
-        try:
-            return self._requirements(sharded,freeze(implementations or {}))
-        except Incompatible as exc:
-            return replace(exc.failure,work=sharded.graph.work)
-        except (KeyError,ValueError,TypeError,IndexError) as exc:
-            return Failure("REJECTED","schema","kernels",work=sharded.graph.work,actual=str(exc))
-
-    def _requirements(self,s,impls):
-        entries,leaders,optional,hidden = {},{},{},{}
+    def requirements(self, sharded, implementations=None):
+        s = sharded
+        impls = freeze(implementations or {})
+        entries, leaders = {}, {}
+        needed = {ref for demand in s.terminal for ref in demand.sources}
         for key,local in reversed(tuple(s.calls.items())):
             if key in leaders:
                 continue
@@ -83,47 +78,55 @@ class KernelPlanner:
             model = self.models.get((impl["id"],impl["version"]),KernelModel())
             spec = model.requirements(local,impl)
             covered = tuple((i,*key[1:]) for i in impl.get("covers",(key[0],)))
-            require(covered and covered[-1]==key and len(set(covered))==len(covered),
+            require(covered and covered[-1]==key and tuple(sorted(set(covered)))==covered,
                     "fusion_scope",key,covered)
-            reads = []
-            outputs = []
-            if len(covered)>1:
-                require(impl.get("equivalence"),"equivalence",key)
-            for member in covered:
-                require(member in s.calls and member not in leaders,"fusion_scope",key,member)
-                call = s.calls[member]
-                require(call.stage==local.stage and call.phase==local.phase,"fusion_scope",key,member)
-                leaders[member] = key
-                for port in call.inputs:
-                    if member==key and (member,port) not in spec.external:
-                        continue
-                    deps = call.sources[port]
-                    if any(origin in covered for origin,_ in deps):
-                        require(len(deps)==1 and port not in call.demands,"fusion_scope",key,port)
-                        continue
-                    require(all(origin[0]<covered[0][0] or origin[0]<member[0] and
-                                not any(src in covered for refs in s.calls[origin].sources.values()
-                                        for src,_ in refs) for origin,_ in deps),
-                            "fusion_scope",key,port)
-                    reads.append((member,port))
-                outputs.extend((member,i) for i in call.outputs)
-            hidden[key] = {_port(key,i) for i in impl.get("hide",())}
-            optional[key] = {_port(key,i) for i in impl.get("optional",())}
-            require((hidden[key]|optional[key]|set(spec.forced)).issubset(outputs),
-                    "hidden_output",key)
-            entries[key] = replace(spec,covered=covered,external=reads,visible=outputs)
-        needed = set()
-        for entry in entries.values():
-            needed.update(entry.forced)
-            for member,port in entry.external:
+            require(all(m in s.calls and m not in leaders for m in covered), "fusion_scope", key)
+            leaders.update(dict.fromkeys(covered, key))
+            entries[key] = self._fuse(s, local, spec, covered) if len(covered) > 1 else spec
+            needed.update(spec.forced)
+            for member,port in entries[key].external:
                 needed.update(s.calls[member].sources[port])
         for key,entry in entries.items():
-            missing = hidden[key] & needed
+            hidden = {_port(key, i) for i in entry.implementation.get("hide", ())}
+            optional = {_port(key, i) for i in entry.implementation.get("optional", ())}
+            exports = optional | set(entry.forced)
+            require((hidden | exports).issubset(entry.visible), "hidden_output", key)
+            # Non-leader results must be exported explicitly by the fused kernel.
+            hidden.update(p for p in entry.visible if p[0] != key and p not in exports)
+            missing = hidden & needed
             require(not missing,"hidden_output",key,tuple(sorted(missing,key=sort_key)))
-            visible = [p for p in entry.visible if p not in hidden[key] and
-                       (p not in optional[key] or p in needed)]
+            visible = [p for p in entry.visible if p not in hidden and (p not in optional or p in needed)]
             entries[key] = replace(entry,visible=visible)
         return ReadSets(entries,leaders,s.source,digest(s))
+
+    @staticmethod
+    def _fuse(s, local, spec, covered):
+        key, meta, impl = local.key, s.graph.metadata, spec.implementation
+        require(impl.get("equivalence") and impl.get("key", {}).get("fusion", True),
+                "equivalence", key)
+        reads, outputs = [], []
+        for member in covered:
+            call = s.calls[member]
+            node = call.node
+            require((call.stage, call.phase) == (local.stage, local.phase), "fusion_scope", key, member)
+            require(not node.has_effects and not node.traits.get("alias") and not node.traits.get("control")
+                    and not any(b.value in s.graph.values.aliases for b in call.outputs.values()),
+                    "equivalence", key, member)
+            require(not meta.get("precision_policy") and
+                    (node.forward or node.id) not in meta.get("precision_instances", {}),
+                    "fusion_precision", key, member)
+            for port, deps in call.sources.items():
+                if member == key and (member, port) not in spec.external:
+                    continue
+                if any(origin in covered for origin, _ in deps):
+                    require(len(deps) == 1 and port not in call.demands, "fusion_scope", key, port)
+                    origin, label = deps[0]
+                    require(s.calls[origin].outputs[label].shard.version == call.inputs[port].shard.version,
+                            "version", key, port)
+                else:
+                    reads.append((member, port))
+            outputs.extend((member, port) for port in call.outputs)
+        return replace(spec, covered=covered, external=reads, visible=outputs)
 
 
 @dataclass(frozen=True)
@@ -159,14 +162,6 @@ class RecoveryPlan(Record):
     readers: Mapping
     source: str
     schema: str = "D04.v1"
-
-    @property
-    def demands(self):
-        return tuple(t.demand for t in self.transfers)
-
-    @property
-    def replay(self):
-        return tuple(c for c in self.calls if c.purpose=="replay")
 
 
 def _groups(mesh,policy):
@@ -204,15 +199,9 @@ def _groups(mesh,policy):
     return tuple(groups),{i:assigned[i][1] for i in assigned}
 
 
-class RematPlanner:
-    def rewrite(self,sharded,readSets,policy=None):
-        try:
-            require(readSets.fingerprint==digest(sharded),"version","read_sets")
-            return _Rewrite(sharded,readSets,freeze(policy or {})).build()
-        except Incompatible as exc:
-            return replace(exc.failure,work=sharded.graph.work)
-        except (KeyError,ValueError,TypeError,IndexError) as exc:
-            return Failure("REJECTED","schema","remat",work=sharded.graph.work,actual=str(exc))
+def recover(sharded, read_sets, policy):
+    require(read_sets.fingerprint == digest(sharded), "version", "read_sets")
+    return _Rewrite(sharded, read_sets, freeze(policy or {})).build()
 
 
 class _Rewrite:
@@ -244,13 +233,11 @@ class _Rewrite:
 
     def _strategies(self):
         for spec in self.policy.get("copies",()):
-            matches = set()
-            for entry in self.rs.entries.values():
-                for key,port in entry.external:
-                    if key[0]==spec["reader"] and port==spec["input"]:
-                        require((key,port) not in self.copies,"strategy_conflict",(key,port))
-                        matches.add((key,port))
+            matches = [(key, port) for entry in self.rs.entries.values() for key, port in entry.external
+                       if key[0] == spec["reader"] and port == spec["input"]]
             require(matches,"strategy_target","copies",spec)
+            for match in matches:
+                require(match not in self.copies, "strategy_conflict", match)
             self.copies.update(matches)
         for spec in self.policy.get("values",()):
             mode = spec["mode"]
@@ -282,7 +269,7 @@ class _Rewrite:
                 group = self.per_layer[reader.layer]
                 for ref in reader.sources[p]:
                     producer = self.s.calls[ref[0]]
-                    if producer.op=="Parameter" or reader.node.module=="loss":
+                    if producer.node.traits.get("parameter") or reader.node.traits.get("supervised"):
                         continue
                     external = (producer.layer not in group_range(group) or producer.phase=="source")
                     if self.modes[reader.layer]=="operator":
@@ -299,11 +286,9 @@ class _Rewrite:
         explicit = self.overrides.get(self._base(ref))
         if explicit:
             return explicit[1]
-        if ref in self.checkpoints or producer.layer not in self.per_layer:
+        if ref in self.checkpoints or producer.layer not in group_range(group):
             return "keep"
-        if self.modes[producer.layer]=="operator" and not self.selected(producer):
-            return "keep"
-        if producer.layer not in group_range(group):
+        if self.modes[producer.layer] == "operator" and not self.selected(producer):
             return "keep"
         return "replay"
 
@@ -352,7 +337,7 @@ class _Rewrite:
         materials = []
         for ref in local.sources[port]:
             producer = self.s.calls[ref[0]]
-            if reverse and (producer.phase=="forward" or producer.op=="Input"):
+            if reverse and (producer.phase=="forward" or producer.node.traits.get("per_wave")):
                 materials.append(self.retrieve(ref,group))
             else:
                 materials.append(self.originals[ref])
@@ -413,7 +398,13 @@ class _Rewrite:
         self.calls.append(RecoveryCall(leader,group,purpose,reads,writes,random,route,restore,suppress,after))
 
     def build(self):
-        for key,entry in self.rs.entries.items():
+        order = self.rs.entries
+        if len(order) != len(self.rs.leaders):
+            # Contracting a region can move an earlier reader after the fused launch.
+            order = ordered({key: {self.rs.leaders[src] for member, port in entry.external
+                                   for src, _ in self.s.calls[member].sources[port]}
+                             for key, entry in order.items()})
+        for key in order:
             call = self.s.calls[key]
             group = self.per_layer.get(call.layer,()) if call.phase=="backward" else ()
             self.emit(key,group,False)

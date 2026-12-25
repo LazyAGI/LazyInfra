@@ -1,28 +1,26 @@
 """Synthetic, post-sharding precision checks through the native offline API and CLI."""
 from copy import deepcopy
-import json
-from pathlib import Path
-import subprocess
-import sys
-from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-import unittest
+from unittest.mock import patch
 
 from costmodel.common.contracts import Failure, dumps, loads
 from costmodel.model.architectures.flash import Attention, H, source_map
 from costmodel.model.builder import GradBuilder, GraphBuilder
-from costmodel.model.graph import TensorSpec
-from costmodel.offline import CostModel, analyze
+from costmodel.model.graph import Module, ParameterRef, TensorSpec
+from costmodel.model.operators import OpRegistry, default_registry
+from costmodel.model.operators.linear import LinearOp
+from costmodel.prediction import CostModel, predict
 from costmodel.planning.symbol_precision import LocalPolicy
+from tests.test_offline import SyntheticCase
+from tests.test_traffic import f5, two_devices
 
 
-ROOT = Path(__file__).resolve().parents[1]
 FP4 = {"format": "fp4", "group": 2, "scale_bytes": 1, "alignment": 8}
 
 
-def example(**directions):
-    raw = json.loads((ROOT / "examples/f5.json").read_text(encoding="utf-8"))
-    policy = {"operators": {"projection.0.Linear": directions}}
+def example(selector="projection.0.Linear", **directions):
+    raw = f5()
+    policy = {"operators": {selector: directions}}
     raw["task"]["model"] = {"kind": "F5", "precision_policy": policy}
     return raw
 
@@ -40,7 +38,7 @@ def find(plan, operation):
     return [plan.instructions[k] for k in plan.order if k.operation == operation]
 
 
-class NativePrecisionTests(unittest.TestCase):
+class NativePrecisionTests(SyntheticCase):
     def test_standalone_qdq_reuses_symbolic_operand_ledger(self):
         rule = dict(inputs=dict(x=dict(FP4, materialize_qdq=True, transpose_copy=True)))
         plan = compile_plan(example(forward=rule))
@@ -86,20 +84,16 @@ class NativePrecisionTests(unittest.TestCase):
 
     def test_invalid_input_names_are_checked_by_direction(self):
         for rule in (dict(forward=dict(inputs={"typo": "fp8"})), dict(dx=dict(inputs={"x": "fp8"}))):
-            result = analyze(example(**rule))
+            result = predict(example(**rule), allow_static=True)
             self.assertEqual((result.status, result.reason), ("INVALID_INPUT", "unknown_precision_port"))
-        raw = example()
-        raw["task"]["model"]["precision_policy"]["operators"] = {"*": dict(forward=dict(inputs={"w": "fp8"}))}
-        compile_plan(raw)
+        compile_plan(example("*", forward=dict(inputs={"w": "fp8"})))
 
     def test_split_fp32_matrix_service(self):
         plan = compile_plan(example(forward=dict(compute="bf16x9", output="fp32"),
                                     dx=dict(compute="tf32"), dw=dict(compute="bf16x3")))
         linear, = find(plan, "Linear")
         product = linear.stages[-1]
-        self.assertEqual(product["key"]["precision"], "BF16")
-        self.assertEqual(product["key"]["accumulate"], "FP32")
-        self.assertEqual(product["key"]["products"], 9)
+        self.assertFields(product["key"], precision="BF16", accumulate="FP32", products=9)
         self.assertEqual(product["essential"][0], {"BF16": 540, "HBM": 166})
         self.assertEqual([s["key"]["kernel"] for s in linear.stages[:-1]],
                          ["Cast", "SplitBF16", "Cast", "SplitBF16"])
@@ -116,8 +110,7 @@ class NativePrecisionTests(unittest.TestCase):
         self.assertEqual([s["key"]["kernel"] for s in linear.stages],
                          ["Quantize", "Pack", "Unpack", "Dequantize", "Linear"])
         # Six BF16 elements, four scales, four payload bytes after packing.
-        self.assertEqual(audit["conversion_bytes"], 22 + 18 + 18 + 22)
-        self.assertEqual(audit["conversion_instructions"], 24 + 6 + 6 + 12)
+        self.assertFields(audit, conversion_bytes=22 + 18 + 18 + 22, conversion_instructions=24 + 6 + 6 + 12)
         self.assertEqual(audit["conversions"][1]["scale_bytes"], 4)
         self.assertEqual(linear.cost.requested, 80 + 12 + 30 + 20)
         self.assertEqual(linear.cost.executedWork.counts["extract"], 6)
@@ -129,8 +122,7 @@ class NativePrecisionTests(unittest.TestCase):
         fused = compile_plan(example(forward=dict(inputs={"x": FP4}, fuse=True)))
         op, = find(fused, "Linear")
         self.assertEqual(len(op.stages), 1)
-        self.assertEqual(op.attrs["precision"]["conversion_instructions"], 48)
-        self.assertEqual(op.attrs["precision"]["conversion_bytes"], 0)
+        self.assertFields(op.attrs["precision"], conversion_instructions=48, conversion_bytes=0)
         self.assertEqual(op.cost.requested, 62)
         self.assertTrue(op.stages[0]["key"]["fusion"])
         self.assertFalse(any(obj.category == "precision_workspace" for obj in fused.storage.objects.values()))
@@ -148,8 +140,7 @@ class NativePrecisionTests(unittest.TestCase):
         self.assertEqual(loss.stages[0]["key"]["kernel"], "Dequantize")
         self.assertEqual(loss.stages[0]["key"]["src_encoding"]["group"], 2)
         self.assertEqual(dx.attrs["precision"]["phase"], "dx")
-        self.assertEqual(dx.stages[-1]["key"]["precision"], "TF32")
-        self.assertEqual(dx.stages[-1]["key"]["inputs"], ("FP32", "FP32"))
+        self.assertFields(dx.stages[-1]["key"], precision="TF32", inputs=("FP32", "FP32"))
         self.assertEqual(dw.attrs["precision"]["phase"], "dw")
         self.assertEqual(dw.stages[0]["key"]["accumulate"], "FP16")
         self.assertEqual(dw.stages[0]["essential"][0]["BF16+FP16"], 60)
@@ -198,20 +189,79 @@ class NativePrecisionTests(unittest.TestCase):
         self.assertEqual(reader.attrs["precision"]["inputs"]["x"]["source"], "fp16")
         self.assertEqual(reader.stages[0]["key"]["kernel"], "Cast")
 
+    def test_operator_capabilities_are_frozen_and_versioned(self):
+        model = CostModel()
+        raw = f5()
+        bundle = model.extract(raw["task"].pop("model"), loss="sum")
+        prepared = model.prepare(dict(raw["task"], model=bundle), raw["hardware"], raw["catalogs"])
+        with self.assertRaises(TypeError):
+            LinearOp.traits["partition"]["axis"] = "k"
+        with patch.object(LinearOp, "traits", {}):
+            self.assertEqual(model.predict(bundle, {}, raw, dict(allow_static=True)).reason, "version")
+            self.assertEqual(model.compile(prepared, {}).reason, "version")
+
+    def test_projection_alias_preserves_local_costs_and_dependencies(self):
+        class Alternate(Module):
+            def build(self, builder, inputs):
+                dtype = builder.metadata["dtype"]
+                x = builder.source("X", TensorSpec((inputs["update"].tokens, 3), dtype, True))
+                with builder.module("projection.0"):
+                    ref = builder.store.declare(ParameterRef("W", (5, 3), dtype))
+                    w = builder.store.read(ref, builder.metadata["version"])
+                    return builder.apply(self.path, {"x": x, "w": w}, {"transpose_w": True})
+
+        registry = default_registry()
+        model = CostModel(OpRegistry({**registry.definitions, "Alternate": registry.resolve("Linear"),
+                                      "Fresh": LinearOp()}))
+        raw = f5()
+        raw["task"].pop("model")
+        fresh = model.extract(Alternate("Fresh"), loss="sum")
+        self.assertEqual(model.predict(fresh, {}, raw, {"allow_static": True}).evaluation.step_ns, 7)
+        layouts = raw["catalogs"]["layouts"]
+        original = next(rule for rule in layouts if rule["op"] == "Linear")
+        layouts.append(dict(original, op="Fresh", id="specific"))
+        self.assertEqual(model.predict(fresh, {}, raw, {"allow_static": True}).evaluation.step_ns, 7)
+        wrong = dict(layouts={"Fresh": (original["id"], 1)})
+        self.assertEqual(model.predict(fresh, wrong, raw, {"allow_static": True}).reason, "incompatible")
+        ambiguous = model.extract(Alternate("Alternate"), loss="sum")
+        self.assertEqual(model.predict(ambiguous, {}, raw, {"allow_static": True}).reason, "conflict")
+        layouts.pop()
+        two_devices(raw)
+        for kernel in raw["catalogs"]["kernels"]:
+            if kernel["op"] == "LinearDW":
+                kernel["row_block"] = 1
+        for entry in list(layouts):
+            if entry["op"].startswith("Linear"):
+                for kind in ("column", "row"):
+                    layouts.append(dict(entry, kind=kind, tail="uneven", id=entry["id"] + kind))
+
+        def compile_as(name, rule):
+            policy = dict(forward=dict(compute="bf16x9"), dx=dict(compute="tf32"), dw=dict(compute="bf16x3"))
+            bundle = model.extract(Alternate(name), loss="sum")
+            task = dict(raw["task"], model=bundle, precision_policy={"operators": {"projection.0." + name: policy}})
+            prepared = model.prepare(task, raw["hardware"], raw["catalogs"])
+            plan = model.compile(prepared, dict(T=2, domains=[[0, 1]], layouts={name: (rule["id"], 1)}))
+            self.assertNotIsInstance(plan, Failure)
+            self.assertEqual(len(find(plan, name)), 2)
+            self.assertEqual(sum(t.cost.executedWork.flops for t in find(plan, "LinearDW")),
+                             360 if rule.get("kind", "replicated") == "replicated" else 180)
+            return dumps(plan.ranks).replace(name, "Linear")
+
+        for rule in layouts:
+            if rule["op"] == "Linear":
+                with self.subTest(layout=rule["id"]):
+                    canonical = compile_as("Linear", rule)
+                    for alias in ("Fresh", "Alternate"):
+                        self.assertEqual(canonical, compile_as(alias, rule))
+
     def test_column_shards_and_endpoint_services(self):
         codec = dict(format="fp8", group=2, scale_bytes=1)
         raw = example(forward=dict(inputs={"w": "fp8"}, compute="bf16", communication=codec),
                       dx={"communication": "fp16"})
-        devices = raw["hardware"]["devices"]
-        devices.append(dict(devices[0], id="g1", bus=2))
-        raw["hardware"]["links"] = [dict(src="g0", dst="g1", kind="link", width=1, bandwidth=32,
-                                         latency=3, duplex="full", port="a", peer="b")]
+        two_devices(raw)
         for entry in raw["catalogs"]["layouts"]:
             if entry["op"].startswith("Linear"):
                 entry.update(kind="column", tail="uneven")
-        for kernel in raw["catalogs"]["kernels"]:
-            del kernel["match"]
-        raw["catalogs"]["exchanges"] = [dict(id="ring", version=1)]
         plan = compile_plan(raw, T=2, domains=[[0, 1]])
         self.assertEqual([op.attrs["precision"]["inputs"]["w"]["shape"] for op in find(plan, "Linear")],
                          [(3, 3), (2, 3)])
@@ -230,16 +280,7 @@ class NativePrecisionTests(unittest.TestCase):
 
     def test_cli_missing_and_independent_synthetic_services(self):
         raw = example(forward=dict(inputs={"x": FP4}, compute="bf16"))
-        with TemporaryDirectory(dir=ROOT) as folder:
-            path = Path(folder) / "input.json"
-            path.write_text(json.dumps(raw), encoding="utf-8")
-            command = [sys.executable, "-B", "-m", "costmodel.offline", "--input", str(path)]
-            response = subprocess.run(command, cwd=ROOT, text=True, capture_output=True, check=True)
-            result = json.loads(response.stdout)
-        row, = result["evaluations"].values()
-        self.assertEqual(row["status"], "PENDING")
-        self.assertIsNone(row["step_ns"])
-        self.assertIn("uncovered", [reason["reason"] for reason in row["reasons"]])
+        row = self.assertUncovered(self.cli("--input", self.input_file(raw)))
         self.assertEqual(row["precision_audit"][0]["conversion_bytes"], 80)
         # Each of five independent launch services has a synthetic 20 ns cost.
         linear, = find(compile_plan(raw), "Linear")
@@ -249,14 +290,15 @@ class NativePrecisionTests(unittest.TestCase):
             point = dict(points[0], key=service["key"], id=f"isolated-{i}", groups=[[20]*30]*3,
                          totals={dtype: service["essential"][0][dtype]})
             points.append(point)
-        analysis = analyze(raw)
-        evaluation, = analysis.search.evaluations.values()
+        analysis = predict(raw, allow_static=True)
+        evaluation = analysis.evaluation
         self.assertEqual(evaluation.step_ns, 5*20 + 6)
         self.assertEqual(len(evaluation.records[0].select("service")), 11*6)
-        self.assertEqual(set(analysis.replays.values()), {evaluation.summary})
+        replay = CostModel().replay(analysis.prepared, analysis.plan.base, analysis.plan.schedule)
+        self.assertEqual(replay.summary, evaluation.summary)
 
     def test_unknown_selector(self):
         raw = example(forward=dict(compute="fp8"))
         raw["task"]["model"]["precision_policy"]["operators"]["projection.typo"] = {}
-        result = analyze(raw)
+        result = predict(raw, allow_static=True)
         self.assertEqual((result.status, result.reason), ("INVALID_INPUT", "unknown_selector"))

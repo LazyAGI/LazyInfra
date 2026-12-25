@@ -1,27 +1,25 @@
 """Immutable stream binding and static validation. All clocks belong to the simulator."""
 from collections import defaultdict
 from collections.abc import Mapping
+from functools import cached_property
+from operator import attrgetter
 from dataclasses import dataclass, replace
 
 from ..common.contracts import Failure, Incompatible, Record, SignalId, digest, require, sort_key
-from .compiler import PlanCompiler as BaseCompiler
-from .ir import PlanVerifier as BaseVerifier
-from .pipeline import select_segment
+from .compiler import PlanCompiler as BaseCompiler, task_key
+from .ir import PlanVerifier as BaseVerifier, service_keys
 from .schedule import Device, Domain, topology
 
 
 @dataclass(frozen=True)
 class Sync(Record):
+    """Signal generation always follows the producer, including remote waits."""
     signal: SignalId
     command: object
     stream: int
     host_ns: int
     device_ns: int
     kind: str
-
-    def at(self, producer_execution):
-        """Signal generation always follows the producer, including remote waits."""
-        return replace(self, signal=replace(self.signal, execution=producer_execution))
 
 
 @dataclass(frozen=True)
@@ -81,12 +79,12 @@ class RankProgram(Record):
     conditions: Mapping
     services: Mapping
 
-    def next_segment(self, submitted, published, cursors):
-        return select_segment(self.segments, submitted, published, cursors)
-
-    def dispatch(self, submitted, published, cursors, next_position, tails):
+    def dispatch(self, submitted, published, cursors, next_position, tails, fixed=None, priority=None):
         """Emit a delta against a runtime snapshot. Previously issued positions are fixed."""
-        chosen = self.next_segment(submitted, published, cursors)
+        choices = [s for s in self.segments if s.instructions[0] not in submitted
+                   and (fixed is None or s.instructions[0] == fixed) and s.ready(submitted, published, cursors)]
+        chosen = (priority(choices) if choices and priority
+                  else min(choices, key=attrgetter("key"), default=None))
         if chosen is None:
             return None
         previous = {}
@@ -113,13 +111,14 @@ class ExecutablePlan(Record):
     source: str = "synthetic"
     schema: str = "D06.v1"
 
-    @property
+    @cached_property
     def fingerprint(self):
-        return digest(self)
+        if not self.base.fixed:
+            return digest(self)
+        ranks = {r: replace(p, services=dict(service_keys(p.services))) for r,p in self.ranks.items()}
+        return digest(replace(self, base=self.base.fingerprint, ranks=ranks))
 
-    @property
-    def messages(self):
-        return self.base.messages
+    messages = property(attrgetter("base.messages"))
 
 
 def _fail(exc, base):
@@ -140,12 +139,6 @@ def _coverage(expected, actual, where):
             (len(actual), tuple(sorted(expected ^ seen, key=sort_key))), len(expected))
 
 
-def _ordered(edges, queues, where):
-    indices = {k: i for seq in queues.values() for i, k in enumerate(seq)}
-    for a, b, reason in edges:
-        require(indices[a] < indices[b], reason, where, (b, a), (a, b))
-
-
 def _schedule(domain, schedule):
     """Reject incomplete or externally supplied invalid combinations before binding."""
     ts = domain.instructions
@@ -157,8 +150,9 @@ def _schedule(domain, schedule):
     host = {k: (thread, i) for thread, seq in queues.items() for i, k in enumerate(seq)}
     for k in ts:
         require(host[k][0] == domain.threads[k.rank], "thread", k, host[k][0])
-    _ordered(domain.calls, queues, "communication")
-    for r, dev in schedule.devices.items():
+    for a, b, reason in domain.calls:
+        require(host[a][1] < host[b][1], reason, "communication", (b, a), (a, b))
+    for r in schedule.devices:
         occupied = {lane for rank, lane in streams if rank == r}
         require(len(occupied) == domain.counts.get(r, len(occupied)), "lock", r, len(occupied))
         require(domain.pinned[r] <= occupied, "lock", r, tuple(sorted(occupied)))
@@ -177,19 +171,14 @@ def _schedule(domain, schedule):
     if domain.fixed_submit:
         canonical = domain._host_order(streams, schedule.priorities)
         require(queues == {k: tuple(v) for k, v in canonical.items()}, "lock", "submit", tuple(queues))
-    return lanes
+    return lanes, host
 
 
 def _channels(base, ts):
-    sources, destinations = {}, {}
-    for k, t in ts.items():
-        if k.purpose == "send":
-            sources[t.attrs["message"]] = k
-        if k.purpose == "receive":
-            destinations[t.attrs["message"]] = k
+    sources, destinations = base.endpoints["send"], base.endpoints["receive"]
     channels = {}
     for key, msg in base.messages.items():
-        require(key == msg.key and key in sources and key in destinations, "message", key, key)
+        require(key == msg.key, "message", key, key)
         src, dst = sources[key], destinations[key]
         require(src in ts[dst].predecessors, "message", key, (src, dst))
         if msg.credit is not None:
@@ -276,15 +265,11 @@ def _storage(base, programs, spec):
         item = objects[sid]
         uses = tuple(dict.fromkeys((*item.release, *readers)))
         objects[sid] = replace(item, release=uses)
-    acquire, release = defaultdict(list), defaultdict(list)
-    for sid, item in objects.items():
-        acquire[item.acquire].append(sid)
-        for k in item.release:
-            release[k].append(sid)
-    return replace(base.storage, objects=objects, acquire=acquire, release=release)
+    plan = base.storage
+    return plan.indexed(objects, plan.bindings, plan.accesses, plan.aliases, plan.states)
 
 
-def _dependencies(domain, programs, schedule):
+def _dependencies(domain, programs, schedule, host):
     """Separate host and device nodes. A device wait alone permits early submission."""
     ts = domain.instructions
     nodes = {(i, k): set() for k in ts for i in (0, 1)}
@@ -296,9 +281,11 @@ def _dependencies(domain, programs, schedule):
             p = signal.instruction
             require(p in ts and signal in ts[p].provides, "host_wait", k, (signal, k))
             nodes[0, k].add((1, p))
-    for thread, seq in schedule.queues.items():
-        for a, b in zip(seq, seq[1:]):
-            nodes[0, b].add((0, a))
+    # A selectable host queue expresses preference, not completion order.
+    if domain.fixed_submit:
+        for seq in schedule.queues.values():
+            for a, b in zip(seq, seq[1:]):
+                nodes[0, b].add((0, a))
     for program in programs.values():
         dynamic = {k: i for i, segment in enumerate(program.segments) for k in segment.instructions}
         for seq in program.streams.values():
@@ -306,17 +293,37 @@ def _dependencies(domain, programs, schedule):
                 # Interleaved cross-unit edges are appended when the unit is selected.
                 if dynamic.get(a) == dynamic.get(b):
                     device[b].add(a)
-        for a, b in domain.locks.get("order", ()):
-            if a.rank == program.rank:
-                require(schedule.placement[a] == schedule.placement[b], "lock", "order", (a, b))
-                device[b].add(a)
+    # Domain merges both endpoints of a locked order into one verified scheduling unit.
+    for a, b in domain.locks.get("order", ()):
+        device[b].add(a)
     for k, parents in device.items():
         nodes[1, k].update((1, p) for p in parents)
-    topology(nodes, location="host/device")
+    # Joint device starts are a single vertex. Their host submissions stay distinct.
+    joint = {(1, k): token for k, token in domain.joint.items()}
+    hard = defaultdict(set)
+    for child, parents in nodes.items():
+        target = joint.get(child, child)
+        for p in parents:
+            source = joint.get(p, p)
+            require(target != source, "joint_dependency", "device", (child, p))
+            hard[target].add(source)
+    try:
+        topology(hard, location="host/device/joint")
+    except Incompatible as exc:
+        cycle = exc.failure.actual
+        kinds = []
+        for a, b in zip(cycle, cycle[1:]):
+            if not b[0]:
+                kinds.append("device_wait" if a[0] else "host_order")
+            elif not a[0]:
+                kinds.append("submission")
+            elif "joint" in (a[0], b[0]):
+                kinds.append("joint")
+            else:
+                kinds.append("signal" if a[1] in ts[b[1]].predecessors else "stream")
+        raise Incompatible("cycle", "host/device/joint", cycle, kinds) from exc
     for lane, seq in schedule.streams.items():
-        seq_set = set(seq)
-        host_seq = schedule.queues[domain.threads[lane[0]]]
-        require(tuple(k for k in host_seq if k in seq_set) == seq, "stream_order", lane, seq)
+        require(all(host[a][1] < host[b][1] for a, b in zip(seq, seq[1:])), "stream_order", lane, seq)
     return {k: tuple(sorted(parents, key=sort_key)) for k, parents in device.items()}
 
 
@@ -325,7 +332,7 @@ def _build(base, schedule):
             (schedule.schema, base.schema))
     domain = Domain(base, schedule.devices, schedule.policy)
     require(schedule.base == domain.key, "base", "schedule", (schedule.base, domain.key))
-    lanes = _schedule(domain, schedule)
+    lanes, host = _schedule(domain, schedule)
     ts, pipe = domain.instructions, domain.pipeline
     records, waits = _sync(ts, lanes, schedule.devices)
     channels = _channels(base, ts)
@@ -356,11 +363,12 @@ def _build(base, schedule):
         ordered_fetches = tuple(fetches[k] for k in queue if k in fetches)
         programs[rank] = RankProgram(rank, thread, queue, streams, priorities, launches,
                                      records[rank], waits[rank], receive, pipe.warm.get(rank, 0),
-                                     pipe.orders.get(rank, ()), pipe.segments(queue, ts),
+                                     pipe.orders.get(rank, ()), pipe.segments(queue, ts, domain.paths, launches),
                                      ordered_fetches, conditions, services)
-    predecessors = _dependencies(domain, programs, schedule)
+    predecessors = _dependencies(domain, programs, schedule, host)
     storage = _storage(base, programs, domain.spec)
-    publications = tuple(s for k, t in ts.items() if k.operation == "Publish" for s in t.provides)
+    publications = tuple(s for t in ts.values() if t.attrs.get("traits", {}).get("publish")
+                         for s in t.provides)
     terminals = base.training.get("terminals", publications)
     for s in terminals:
         require(s.instruction in ts and s in ts[s.instruction].provides, "terminal", "end", s)
@@ -369,9 +377,38 @@ def _build(base, schedule):
                           storage, terminals, base.source)
 
 
+def _check_binding(prepared, base, schedule, graph, selected=None):
+    expected = task_key(prepared.keys.prediction, graph, selected)
+    require(base.task == expected, "base", "prepared", (base.task, expected))
+    for rank, device in schedule.devices.items():
+        actual = Device.from_machine(prepared.machine, rank)
+        require(device == actual, "capabilities", rank, device, actual)
+
+
+def validate_binding(prepared, base, schedule, graph, selected):
+    """Replay reports version failures against the selected update."""
+    try:
+        _check_binding(prepared, base, schedule, graph, selected)
+    except Incompatible as exc:
+        issue = exc.failure
+        if issue.reason == "base":
+            actual, required = issue.actual
+            return Failure("REJECTED", "task_version", "base", actual=actual, required=required)
+        return Failure("REJECTED", "machine_version", issue.location)
+
+
 class StreamBinder:
+    prepared = None
+
     def bind(self, base, schedule):
+        if isinstance(base, Failure):
+            return base
+        if isinstance(schedule, Failure):
+            return schedule
         try:
+            if self.prepared:
+                graph = self.prepared.graph.at(base.training.get("sequence", 0), base.training.get("attempt", 0))
+                _check_binding(self.prepared, base, schedule, graph)
             checked = BaseVerifier().checkBase(base)
             if isinstance(checked, Failure):
                 return replace(checked, causes=(checked.location, checked.actual))
@@ -417,25 +454,5 @@ class PlanVerifier(BaseVerifier):
             return _schema(exc, actual)
 
 
-class PlanCompiler(BaseCompiler):
-    def bind(self, base, schedule):
-        if isinstance(base, Failure):
-            return base
-        if isinstance(schedule, Failure):
-            return schedule
-        try:
-            if self.prepared:
-                sequence = base.training.get("sequence", 0)
-                attempt = base.training.get("attempt", 0)
-                graph = self.prepared.graph.at(sequence, attempt)
-                task = digest((self.prepared.keys.prediction, graph.metadata.get("sequence", 0),
-                               graph.metadata.get("attempt", 0), digest(graph)))
-                require(base.task == task, "base", "prepared", (base.task, task))
-                for rank, caps in schedule.devices.items():
-                    actual = Device.from_machine(self.prepared.machine, rank)
-                    require(caps == actual, "capabilities", rank, caps, actual)
-            return StreamBinder().bind(base, schedule)
-        except Incompatible as exc:
-            return _fail(exc, base)
-        except (ValueError, TypeError, KeyError, AttributeError, IndexError) as exc:
-            return _schema(exc, base)
+class PlanCompiler(BaseCompiler, StreamBinder):
+    """Preview, lower and bind with the compiler's prepared snapshot."""

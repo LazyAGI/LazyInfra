@@ -88,7 +88,10 @@ class Window(Record):
 
 class WindowTracker:
     def __init__(self, period=1, stable_cycles=3, timed_cycles=3, cycle_cap=30,
-                 spread=Fraction(1, 100)):
+                 spread=Fraction(1, 100), mode="steady"):
+        if mode not in ("steady", "drain"):
+            raise ValueError("window mode must be steady or drain")
+        self.mode = mode
         if any(type(v) is not int or v < 1 for v in (period, stable_cycles, timed_cycles, cycle_cap)):
             raise ValueError("cycle counts must be positive integers")
         self.period, self.stable, self.timed = period, stable_cycles, timed_cycles
@@ -136,6 +139,12 @@ class WindowTracker:
         return self.result
 
     def select(self, record):
+        if self.mode == "drain":
+            if len(record.boundaries) != self.period:
+                return Failure("PENDING", "partial_cycle", str(record.sequence))
+            duration = record.time_ns
+            return Window(0, duration, 0, 1, self.period, record.boundaries[0].time_ns,
+                          (Fraction(duration, self.period),), (), 0)
         for boundary in record.boundaries:
             if self.observe(boundary):
                 return self.result

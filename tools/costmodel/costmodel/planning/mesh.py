@@ -189,13 +189,15 @@ def _permutation(values, size, reason, location):
             and sorted(values) == list(range(size)), reason, location, values, size)
 
 
-def _axes(dimensions, ids):
+def _axes(dimensions, ids, names):
     groups = {}
-    for axis, width in enumerate(dimensions):
+    for axis, (name, width) in enumerate(zip(names, dimensions)):
+        if name is None:
+            continue
         stride = prod(dimensions[axis+1:])
         for j, rank in enumerate(ids):
             base = j - (j//stride % width)*stride
-            groups[rank, axis] = ids[base:base+width*stride:stride]
+            groups[rank, name] = ids[base:base+width*stride:stride]
     return groups
 
 
@@ -220,7 +222,13 @@ class Mesh(Record):
     tables: Mapping
 
     @classmethod
-    def build(cls, config):
+    def build(cls, config, routers=None, packs=()):
+        if routers:
+            counts = {layer: e for layer, (e, _) in routers.items()}
+            supplied = config.get("experts", counts)
+            require(supplied == counts or type(supplied) is int and set(counts.values()) == {supplied},
+                    "expert_count", "experts", supplied, counts)
+            config = dict(config, experts=counts)
         cfg = freeze(config)
         d = {k:cfg.get(k, 1) for k in ("P","D","C","T","F","U","E","J","b","M")}
         size = d["D"]*d["C"]
@@ -237,39 +245,31 @@ class Mesh(Record):
         require(prod(shape) == per, "expert_mesh", "KJEU", prod(shape), per)
         ids = cfg.get("mapping", tuple(range(d["N"])))
         _permutation(ids, d["N"], "mapping", "physical")
-        raw = _axes(tuple(d[k] for k in "PDCT"), ids)
-        groups = {}
+        axes = ("PP", "DP", "CP", "TP")
+        groups = _axes(tuple(d[k] for k in "PDCT"), ids, axes)
         coord = {}
         for rank in ids:
-            for j, name in enumerate(("PP","DP","CP","TP")):
-                groups[rank, name] = raw[rank,j]
             groups[rank,"SP"] = groups[rank,"TP"]
-            coord[rank] = tuple(raw[rank,j].index(rank) for j in range(4))
+            coord[rank] = tuple(groups[rank, name].index(rank) for name in axes)
         tables = {}
-        expert_map = {}
+        expert_map = cfg.get("expert_map", {})
         for p in range(d["P"]):
             stage = ids[p*per:(p+1)*per]
             ordered = cfg.get("shard_order",{}).get(p,stage)
             require(sorted(ordered)==sorted(stage),"shard_owner",p,ordered)
             for j,member in enumerate(ordered):
                 require(coord[member][-1]==j%d["T"],"shard_owner",p,member)
-            ordinary = _axes((d["R"], d["F"], d["T"]), ordered)
+            groups.update(_axes((d["R"], d["F"], d["T"]), ordered, ("R", "F", None)))
             experts = cfg.get("expert_order", {}).get(p, stage)
             require(sorted(experts)==sorted(stage), "expert_owner", ("expert_order",p), experts)
-            ex = _axes(shape, experts)
-            domain = _axes((d["K"]*d["J"], d["U"]*d["E"]), experts)
-            for rank in stage:
-                groups[rank,"F"] = ordinary[rank,1]
-                groups[rank,"R"] = ordinary[rank,0]
-                groups[rank,"dispatch"] = domain[rank,1]
-                for j, name in enumerate("KJEU"):
-                    groups[rank,name] = ex[rank,j]
+            groups.update(_axes(shape, experts, "KJEU"))
+            groups.update(_axes((d["K"]*d["J"], d["U"]*d["E"]), experts, (None, "dispatch")))
             for name, t in cfg.get("tables",{}).items():
                 if t.get("stage",0) != p:
                     continue
                 l, r = t["L"], t["Rt"]
                 require(l > 0 and r > 0 and l*r == per, "table_mesh", name, l*r, per)
-                tg = _axes((r,l),stage)
+                groups.update(_axes((r, l), stage, ("Rt."+name, "L."+name)))
                 rows = t["rows"]
                 require(rows >= 0, "rows", name, rows)
                 mapping = t.get("row_map")
@@ -280,18 +280,22 @@ class Mesh(Record):
                         _permutation(tuple(chain.from_iterable(replica)), rows, "table_owner", name)
                 for i, rank in enumerate(stage):
                     replica, shard = divmod(i, l)
-                    groups[rank,"L."+name] = tg[rank,1]
-                    groups[rank,"Rt."+name] = tg[rank,0]
                     tables[name,rank] = (Index.gather(mapping[replica][shard]) if mapping is not None
                                          else split_axis(rows,l,shard,"uneven"))
         for name, t in cfg.get("tables",{}).items():
             require(0 <= t.get("stage",0) < d["P"], "stage", name)
-        for layer, placement in cfg.get("expert_map",{}).items():
-            require(len(placement)==d["E"], "expert_owner", layer)
-            _permutation(tuple(chain.from_iterable(placement)),cfg.get("experts",384),"expert_owner",layer)
-            expert_map[layer] = placement
-        if not expert_map:
-            require(cfg.get("experts",384) % d["E"] == 0, "uneven", "experts")
+        counts = cfg.get("experts", {})
+        if not isinstance(counts, Mapping):
+            counts = dict.fromkeys(expert_map or (0,), counts)
+        require(expert_map.keys() <= counts.keys(), "expert_owner", "expert_map")
+        for layer, count in counts.items():
+            require(type(count) is int and count > 0, "expert_count", layer)
+            if layer in expert_map:
+                placement = expert_map[layer]
+                require(len(placement) == d["E"], "expert_owner", layer)
+                _permutation(tuple(chain.from_iterable(placement)), count, "expert_owner", layer)
+            else:
+                require(count % d["E"] == 0, "uneven", layer)
         for (rank, kind), members in groups.items():
             if kind in ("TP","U") and members[0]==rank and len(members)>1:
                 domains = cfg.get(kind+"_domains",cfg.get("domains",()))
@@ -305,6 +309,15 @@ class Mesh(Record):
         require(len(cuts)==ns+1 and all(a<b for a,b in zip(cuts,cuts[1:])), "stage","cuts",cuts)
         stages = [(s % d["P"],s // d["P"]) for s,(a,b) in enumerate(zip(cuts,cuts[1:]))
                   for _ in range(a,b)]
+        if packs and cfg.get("waves"):
+            if "visible" not in cfg and "work_terms" in cfg:
+                choices = [0] * d["P"]
+                for layer, (_, k) in (routers or {}).items():
+                    choices[stages[layer][0]] += k
+                cfg = freeze(dict(cfg, visible=[visible_load(p, cfg["work_terms"], choices) for p in packs]))
+            visible = cfg.get("visible", ())
+            require(len(visible) == len(packs) and all(item["length"] == p.capacity for item, p in zip(visible, packs)),
+                    "length", "visible")
         slots, migrations = _waves(d,cfg)
         if cfg.get("waves"):
             d["M"] = len(cfg["waves"])
@@ -342,11 +355,15 @@ class Mesh(Record):
                 if key in cfg and not (key=="kv_heads" and single):
                     split_axis(cfg[key],degree,0,cfg.get("tails",{}).get(key,"equal"),location=key)
 
+    def expert_count(self, layer):
+        counts = self.config.get("experts", {})
+        return counts[layer] if isinstance(counts, Mapping) else counts
+
     def expert_ids(self, rank, layer):
         ordinal = self.group(rank,"E").ordinal
         if layer in self.expert_map:
             return self.expert_map[layer][ordinal]
-        count = self.config.get("experts",384)
+        count = self.expert_count(layer)
         return tuple(split_axis(count,self.dims["E"],ordinal,location=("layer",layer)))
 
     def expert_destinations(self, rank, layer, expert):
@@ -397,13 +414,6 @@ class Mesh(Record):
         first = next(m for m in group if m in chosen)
         return first, tuple(m for m in chosen if m!=first)
 
-    def route_slots(self, rank, layer, holdings, hidden, experts):
-        """Keep token slot order, including multiple routes into one destination."""
-        owner,parts = self.dispatcher(rank,holdings,hidden)
-        slots = tuple((slot,expert,self.expert_destinations(owner,layer,expert))
-                      for slot,expert in enumerate(experts))
-        return owner,parts,slots
-
     def kv_path(self, rank, source_layer, consumer_layer):
         source = self.stages[source_layer][0]
         destination = self.stages[consumer_layer][0]
@@ -413,22 +423,9 @@ class Mesh(Record):
         member = d*self.dims["C"]+c
         return self.rank(source,member,origin),self.rank(destination,member,origin)
 
-    def kv_gradients(self, source_layer, contributions):
-        by_source = defaultdict(list)
-        seen = set()
-        for rank, consumer_layer, query_key in contributions:
-            require((consumer_layer,query_key) not in seen,"duplicate_gradient",rank,query_key)
-            seen.add((consumer_layer,query_key))
-            owner,_ = self.kv_path(rank,source_layer,consumer_layer)
-            by_source[owner].append(query_key)
-        return freeze(by_source)
 
-def visible_load(pack, stages, window=128):
-    """Decision-time work per stage. Coefficients include all required forward and VJP terms.
-
-    No route table is passed here. Unknown experts use six uniformly distributed
-    routes per valid position. Attention uses a document-local visibility bound.
-    """
+def visible_load(pack, stages, choices, window=128):
+    """Count structural routes per stage without consulting future assignments."""
     valid = len(pack.valid)
     require(window>0,"length","window",window)
     # Sliding windows must not count keys in the previous document.
@@ -441,13 +438,15 @@ def visible_load(pack, stages, window=128):
         while pack.valid[left] < max(pack.documents[doc][0],pos-window+1):
             left += 1
         pairs += right-left+1
-    units = {"positions":valid, "routes":6*valid, "window_pairs":pairs,
+    units = {"positions":valid, "window_pairs":pairs,
              "supervised":sum(w>0 for _,_,w in pack.labels),
              "patches":sum(prod(image.grid) for image in pack.images),
              "image_pairs":sum(prod(image.grid)**2 for image in pack.images),
              "merged":sum(len(image.merge) for image in pack.images)}
     work = []
-    for stage in stages:
+    require(len(stages) == len(choices), "visibility", "work_terms")
+    for stage, k in zip(stages, choices):
+        units["routes"] = valid * k
         costs = {}
         for resource, terms in stage.items():
             total = 0

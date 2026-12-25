@@ -3,12 +3,12 @@ from math import prod
 
 from ..graph import GradMap, MathWork, OpSchema, Port
 from .common import derived, require, result
-from .registry import OpDef
+from .registry import BuiltinOp
 
 
-class AddOp(OpDef):
-    def schema(self):
-        return OpSchema((Port("left"), Port("right")), (Port("y"),), {})
+class AddOp(BuiltinOp):
+    traits = dict(sp=True)
+    signature = OpSchema((Port("left"), Port("right")), (Port("y"),), {})
 
     def infer(self, specs, attrs):
         left, right = specs["left"], specs["right"]
@@ -24,9 +24,8 @@ class AddOp(OpDef):
                         ctx.grad(key, "IdentityGrad", {"dy": dy}, MathWork()) for key in requested})
 
 
-class MixOp(OpDef):
-    def schema(self):
-        return OpSchema((Port("state"), Port("coeff")), (Port("y"), Port("next")), {"iterations": "count"})
+class MixOp(BuiltinOp):
+    signature = OpSchema((Port("state"), Port("coeff")), (Port("y"), Port("next")), {"iterations": "count"})
 
     def infer(self, specs, attrs):
         x, c = specs["state"], specs["coeff"]

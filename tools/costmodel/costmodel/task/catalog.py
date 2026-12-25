@@ -18,10 +18,8 @@ def _op(value):
 
 
 def _matches(rule, fields, subject):
-    for key, expected in rule.get("match", {}).items():
-        if freeze(fields.get(key, _field(subject, key))) != expected:
-            return False
-    return True
+    return all(freeze(fields.get(key, _field(subject, key))) == expected
+               for key, expected in rule.get("match", {}).items())
 
 
 @dataclass(frozen=True)
@@ -64,9 +62,7 @@ class RuleCatalog(Record):
                    tuple(sorted(exchanges, key=sort_key)), descriptions.get("scheduling", {}),
                    descriptions.get("source", "synthetic"))
 
-    @property
-    def fingerprint(self):
-        return digest(self)
+    fingerprint = property(digest)
 
     def layouts(self, op_key):
         return tuple(self.rules[k] for k in self.layout_index.get(_op(op_key), ()))
@@ -86,11 +82,9 @@ class RuleCatalog(Record):
         if violation is not None:
             return Failure("REJECTED", violation, location, work=work, lower=lower, actual=ref)
         ref = tuple(ref)
-        if ref not in self.rules:
-            reason = "missing_implementation"
-            if any(k[0] == ref[0] for k in self.rules):
-                return Failure("REJECTED", "version", location, work=work, lower=lower, actual=ref)
-            return Failure("PENDING", reason, location, work=work, lower=lower, actual=ref)
-        if self.rules[ref] not in options:
-            return Failure("REJECTED", "incompatible", location, work=work, lower=lower, actual=ref)
-        return self.rules[ref]
+        if ref in self.rules and self.rules[ref] in options:
+            return self.rules[ref]
+        if not any(k[0] == ref[0] for k in self.rules):
+            return Failure("PENDING", "missing_implementation", location, work=work, lower=lower, actual=ref)
+        reason = "incompatible" if ref in self.rules else "version"
+        return Failure("REJECTED", reason, location, work=work, lower=lower, actual=ref)

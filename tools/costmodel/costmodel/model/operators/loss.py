@@ -1,15 +1,15 @@
 """Weighted losses and their input gradients."""
 from math import prod
 
-from ..graph import GradMap, MathWork, OpSchema, Port
+from ..graph import GradMap, MathWork, OpSchema, Port, predecessors
 from .common import derived, discrete, require, result
-from .registry import OpDef
+from .registry import BuiltinOp
 
 
-class LossOp(OpDef):
-    def schema(self):
-        return OpSchema((Port("x"), discrete("labels"), discrete("weights")), (Port("loss"),),
-                        {"kind": "str"})
+class LossOp(BuiltinOp):
+    traits = dict(supervised=True, input_dims=("m", "n"))
+    signature = OpSchema((Port("x"), discrete("labels"), discrete("weights")), (Port("loss"),),
+                         {"kind": "str"})
 
     def infer(self, specs, attrs):
         x = specs["x"]
@@ -19,7 +19,7 @@ class LossOp(OpDef):
 
     def work(self, domain, attrs):
         m, n = domain["m"], domain["n"]
-        counts = {"add": max(m - 1, 0), "weight": m}
+        counts = {"add": predecessors(m), "weight": m}
         if attrs.get("kind") == "cross_entropy":
             counts.update({"max_compare": m * (n - 1), "exp": m * n, "target": m,
                            "sum": m * (n - 1), "log": m})
@@ -32,4 +32,4 @@ class LossOp(OpDef):
             reads["x"] = ctx.primal("x")
         return GradMap({k: ctx.grad(k, "LossGrad", reads,
                                    MathWork(counts={"weighted_grad": prod(ctx.spec(k).shape)}),
-                                   ctx.attrs) for k in requested})
+                                   ctx.attrs, supervised=True, wait_forward=True) for k in requested})

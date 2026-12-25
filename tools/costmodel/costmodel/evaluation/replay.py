@@ -1,43 +1,43 @@
 """Shared replay entry point and one isolated multi-sequence evaluation."""
 from dataclasses import replace
 
-from ..common.contracts import Failure, InputError, digest
+from ..common.contracts import Failure, InputError
 from ..planning.compiler import CostModel as Compiler
-from ..planning.executable import PlanCompiler
-from ..planning.schedule import Device
+from ..planning.executable import PlanCompiler, validate_binding
 from ..simulation.memory import PoolPolicy
-from ..simulation.run_record import Boundary, Limits, ReplaySequence
-from ..simulation.simulator import SimulationRun, Simulator
+from ..simulation.run_record import Limits, ReplaySequence
+from ..simulation.simulator import Simulator
 from .evaluation import Evaluator, Reference
 from .steady import WindowTracker
 
 
-class _TimedRun(SimulationRun):
-    """Apply the stop condition at the settled simulator checkpoint before expanding more work."""
-    def __init__(self, simulator, plan, sequence, simulation):
-        super().__init__(simulator, plan, sequence)
-        self.tracker = WindowTracker(len(sequence.updates), **simulation)
+def precision_gap(prepared, base):
+    """Numerical equivalence is scoped to a measured family and evidence version."""
+    qualification = prepared.snapshot.conditions.get("acceptance")
+    version = prepared.keys.prediction
+    authorized = prepared.task.get("allowed_conversions", ())
+    for rule in _rules(base, prepared.catalog):
+        conversion = rule.get("conversion")
+        if conversion is None:
+            continue
+        family = rule.get("numerical_family")
+        if conversion not in authorized:
+            return Failure("REJECTED","forbidden_precision",str(rule["id"]),actual=conversion,
+                           required=authorized)
+        evidence = (qualification or {}).get("families",{}).get(family,{})
+        if (not family or evidence.get("source") != "measured" or
+                evidence.get("version") != version or evidence.get("status") != "PASS" or
+                evidence.get("conversion") != conversion):
+            return Failure("PENDING","precision_evidence",str(rule["id"]),required=family)
 
-    def snapshot(self, frame):
-        state = super().snapshot(frame)
-        point = Boundary(self.now, frame.cycle, frame.attempt, {}, state)
-        if self.tracker.observe(point):
-            self.total = self.nframes
-        return state
 
-    def boundary(self):
-        expanded = super().boundary()
-        if self.tracker.result:
-            # The detached boundary already holds all live state. No drain on speed-only runs.
-            self.frames.clear()
-        return expanded
-
-
-class _WindowSimulator(Simulator):
-    def run(self, plan, sequence, simulation):
-        if sequence.pressure:
-            return super().run(plan, sequence)
-        return _TimedRun(self, plan, sequence, simulation).run()
+def _rules(base, catalog):
+    for t in base.instructions.values():
+        key = t.attrs.get("implementation")
+        if key in catalog.rules:
+            yield catalog.rules[key]
+    for exchange in base.exchanges.calls:
+        yield exchange.rule
 
 
 def _memory(prepared, overrides):
@@ -103,7 +103,13 @@ def _sequences(prepared, fetches):
 def _prepared(prepared, plan):
     settings = prepared.snapshot.conditions
     training = plan.base.training if plan is not None else {}
+    count = prepared.device_count(training if plan is not None else None)
     pools, domains, limits, nodes = _memory(prepared, training.get("pools"))
+    # A theoretical run retains the full counterfactual trace on overflow.
+    # Evaluator enforces the physical budget independently on the measured high-water mark.
+    if prepared.snapshot.source == "synthetic" and "placement" in prepared.graph.metadata:
+        for rank in nodes:
+            pools.setdefault((rank, "device"), dict(capacity=2**63 - 1, pools={"default": PoolPolicy(ideal=True)}))
     runtime = dict(settings.get("runtime", {}))
     fetches = {}
     limit = training.get("inflight")
@@ -114,17 +120,19 @@ def _prepared(prepared, plan):
         slots = dict(runtime.get("slots") or {})
         for rank, program in plan.ranks.items():
             slots["fetch", rank] = limit
-            for fetch in program.fetches:
-                fetches[fetch.command] = rank
+            fetches.update((fetch.command, rank) for fetch in program.fetches)
         runtime["slots"] = slots
-    sim = _WindowSimulator(prepared.machine, prepared.performance, pools=pools, domains=domains,
-                           catalog=prepared.catalog, **runtime)
-    version = prepared.keys.prediction
+    sim = Simulator(prepared.machine, prepared.performance, pools=pools, domains=domains,
+                    reserve_bytes=prepared.snapshot.constraints["reserve_bytes"],
+                    catalog=prepared.catalog, **runtime)
     coverage = settings.get("coverage") or {}
-    ref = Reference(tuple(_sequences(prepared, fetches)), len(prepared.machine.devices),
-                    tuple(prepared.reference_peaks.values()), limits,
+    devices = len(prepared.machine.devices)
+    if plan is not None and len(plan.ranks) != devices:
+        raise InputError("placement", "ranks", len(plan.ranks), devices)
+    ref = Reference(tuple(_sequences(prepared, fetches)), count,
+                    tuple(prepared.reference_peaks.values()) * (count // devices), limits,
                     prepared.snapshot.constraints["reserve_bytes"], coverage.get("corrections", {}),
-                    version, coverage.get("version"), simulation=settings["simulation"],
+                    prepared.keys.prediction, coverage.get("version"), simulation=settings["simulation"],
                     issues=prepared.gaps, source=prepared.snapshot.source, task=prepared.keys.comparison,
                     qualification=settings.get("acceptance") if prepared.snapshot.formal_inputs_ready else None,
                     nodes=nodes, requested_ranks=settings.get("ranks", ()))
@@ -132,41 +140,35 @@ def _prepared(prepared, plan):
 
 
 class CandidateRunner:
-    """Use prepared defaults or inject a fully declared simulator and reference."""
-    def __init__(self, prepared=None, plan=None, *, simulator=None, reference=None):
+    """Bind simulation and qualification inputs from the same frozen request."""
+    def __init__(self, prepared, plan=None):
         self.prepared = prepared
         self.evaluator = Evaluator()
-        if simulator is not None:
-            simulator = _WindowSimulator(**vars(simulator))
-        if prepared is not None:
-            default, frozen = _prepared(prepared, plan)
-            simulator = simulator or default
-            reference = reference or frozen
-        if simulator is None or reference is None:
-            raise ValueError("need a prepared task or simulator and reference")
-        self.simulator = simulator
-        self.reference = reference
+        self.simulator, self.reference = _prepared(prepared, plan)
 
     def timed_reference(self, plan):
         ref = self.reference
-        cap = ref.simulation.get("cycle_cap", 30)
+        gap = precision_gap(self.prepared, plan.base)
+        cap = 1 if ref.simulation.get("mode") == "drain" else ref.simulation.get("cycle_cap", 30)
         sequences = tuple(s if s.pressure else replace(s, cycles=cap) for s in ref.sequences)
-        return replace(ref, sequences=sequences,
-                       expert_rows=ref.expert_rows or plan.base.training.get("expert_rows", {}))
+        return replace(ref, sequences=sequences, issues=(*ref.issues, gap) if gap else ref.issues,
+                       expert_rows=plan.base.training.get("expert_rows", {}))
 
     def evaluate(self, plan):
         ref = self.reference
-        if isinstance(plan, Failure):
-            return self.evaluator.evaluate(plan, (), ref)
-        invalid = ref.check()
-        if invalid:
-            return self.evaluator.evaluate(invalid, (), ref)
-        if self.prepared:
-            mismatch = self.validate(plan.base, plan.schedule)
-            if mismatch:
-                return self.evaluator.evaluate(mismatch, (), ref)
+        error = plan if isinstance(plan, Failure) else ref.check() or self.validate(plan.base, plan.schedule)
+        if error:
+            return self.evaluator.evaluate(error, (), ref)
         ref = self.timed_reference(plan)
-        records = [self.simulator.run(plan, s, ref.simulation) for s in ref.sequences]
+        for issue in ref.issues:
+            if issue.status == "REJECTED":
+                return self.evaluator.evaluate(issue, (), ref)
+        records = []
+        for sequence in ref.sequences:
+            stop = None
+            if not sequence.pressure and ref.simulation.get("mode") != "drain":
+                stop = WindowTracker(len(sequence.updates), **ref.simulation).observe
+            records.append(self.simulator.run(plan, sequence, stop_at=stop))
         return self.evaluator.evaluate(plan, records, ref)
 
     def validate(self, base, schedule):
@@ -174,20 +176,18 @@ class CandidateRunner:
         selected = base.training.get("sequence", 0), base.training.get("attempt", 0)
         try:
             graph = prepared.graph.at(*selected)
-            expected = digest((prepared.keys.prediction, *selected, digest(graph)))
-            if base.task != expected:
-                return Failure("REJECTED", "task_version", "base", actual=base.task, required=expected)
-            for rank, device in schedule.devices.items():
-                if rank >= len(prepared.machine.devices) or device != Device.from_machine(prepared.machine, rank):
-                    return Failure("REJECTED", "machine_version", str(rank))
+            mismatch = validate_binding(prepared, base, schedule, graph, selected)
+            if mismatch:
+                return mismatch
             # The simulator accepts one topology. Incompatible steps must first be recompiled.
             def signature(g):
                 return tuple((n.op, n.phase, n.work, n.domain) for n in g.calls)
             topology = signature(graph)
-            for i, sequence in enumerate(prepared.workload.sequences):
-                for j in range(len(sequence.updates)):
-                    if (i,j) != selected and signature(prepared.graph.at(i,j)) != topology:
-                        return Failure("PENDING", "topology_change", str((i,j)), work=base.work)
+            for sequence in self.reference.sequences:
+                for index in range(len(sequence.updates)):
+                    key = sequence.index, index
+                    if key != selected and signature(prepared.graph.at(*key)) != topology:
+                        return Failure("PENDING", "topology_change", str(key), work=base.work)
         except (KeyError, IndexError, TypeError, ValueError) as exc:
             return Failure("REJECTED", "candidate", "base", actual=str(exc))
 

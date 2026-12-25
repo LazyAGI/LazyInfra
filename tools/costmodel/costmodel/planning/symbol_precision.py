@@ -6,7 +6,6 @@ from math import prod
 from ..common.contracts import Incompatible
 from ..common.encoding import byte_size
 from ..model.model import precision_target
-from ..model.operators.linear import MATRIX_DIRECTIONS
 from ..model.precision import BF16_PRODUCTS, BITS, PrecisionCompiler, layout
 
 
@@ -189,7 +188,7 @@ def _compile_kernel(compiler, policy, sharded, template, local, work):
         part = compiler.compile(name, phase, inputs if audit is None else {}, shape,
                                 work.flops if audit is None else 0, defaults=dict(rule, output=spec),
                                 extra_bytes=extra if audit is None else 0, op_name=local.op,
-                                matrix=local.op in MATRIX_DIRECTIONS)
+                                matrix=local.node.traits.get("matrix", False))
         main = next(op for op in part["ops"] if "conversion" not in op)
         split = part["ops"].index(main)
         before.extend(part["ops"][:split])

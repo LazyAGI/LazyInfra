@@ -4,14 +4,13 @@ from math import prod
 from ...common.contracts import InputError
 from ..graph import GradMap, MathWork, OpSchema, Port
 from .common import derived, discrete, input_tensor, require, result
-from .registry import OpDef
+from .registry import BuiltinOp
 from .tensor import segment
 
 
-class EmbeddingOp(OpDef):
-    def schema(self):
-        return OpSchema((Port("table"), discrete("ids")), (Port("y"),),
-                        {"indices": "tuple", "repeats": "count"})
+class EmbeddingOp(BuiltinOp):
+    signature = OpSchema((Port("table"), discrete("ids")), (Port("y"),),
+                         {"indices": "tuple", "repeats": "count"})
 
     def infer(self, specs, attrs):
         table, ids = specs["table"], specs["ids"]
@@ -31,7 +30,7 @@ class EmbeddingOp(OpDef):
         domain = ctx.call.domain
         work = MathWork(counts={"scatter": domain["refs"]*domain["width"], "references": domain["refs"]})
         return GradMap({k: ctx.grad(k, "EmbeddingGrad", {"dy": output_grads["y"], "ids": ctx.primal("ids")},
-                                   work, {"sparse": True}) for k in requested})
+                                   work, {"sparse": True}, static_output=True) for k in requested})
 
 
 def engram_rows(builder, entries, positions, layer, length, gram, heads):

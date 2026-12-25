@@ -1,46 +1,22 @@
 """Deterministic two-level search over training plans and schedules."""
 from collections import Counter
 from dataclasses import dataclass, replace
+from operator import attrgetter
 from time import monotonic
 
 from ..common.contracts import Failure, Incompatible, InputError, Record, count, digest, freeze
 from ..common.units import NS_PER_SECOND
 from ..evaluation.evaluation import Evaluation
-from ..evaluation.replay import CandidateRunner, CostModel as ReplayModel
+from ..evaluation.replay import CandidateRunner, precision_gap
+from ..prediction import CostModel
 from ..planning.executable import PlanCompiler
+from ..planning.pipeline import delayable
 from ..planning.schedule import Schedule, SchedulePlanner
 from .bounds import BoundEstimator
 from .candidates import CandidateSpace, split_identity
 from .decisions import STREAM_ORDER, plan_identity
 from .frontier import Branch, Frontier, Remaining, successors
 from .selection import Outcome, Region, assess, cutoff, finalists
-
-
-def conversion_gap(task, rules, qualification, version):
-    """Numerical equivalence is scoped to a measured family and evidence version."""
-    authorized = task.get("allowed_conversions", ())
-    for rule in rules:
-        conversion = rule.get("conversion")
-        if conversion is None:
-            continue
-        family = rule.get("numerical_family")
-        if conversion not in authorized:
-            return Failure("REJECTED","forbidden_precision",str(rule["id"]),actual=conversion,
-                           required=authorized)
-        evidence = (qualification or {}).get("families",{}).get(family,{})
-        if (not family or evidence.get("source") != "measured" or
-                evidence.get("version") != version or evidence.get("status") != "PASS" or
-                evidence.get("conversion") != conversion):
-            return Failure("PENDING","precision_evidence",str(rule["id"]),required=family)
-
-
-def _rules(base, catalog):
-    for t in base.instructions.values():
-        key = t.attrs.get("implementation")
-        if key in catalog.rules:
-            yield catalog.rules[key]
-    for exchange in base.exchanges.calls:
-        yield exchange.rule
 
 
 def _selected(schedule, item):
@@ -55,57 +31,20 @@ def _selected(schedule, item):
     return sequence[group][position]
 
 
-class ScheduleSpace:
-    """The planner supplies legal next values. Search maintains the ordering and cursor."""
-    def __init__(self, planner, table):
-        self.planner = planner
-        self.table = table
-
-    def _column(self, step):
-        item = step.decision
-        key = (STREAM_ORDER.index(item.family),item.key)
-        return self.table.column("stream",key,item.options)
-
-    def seeds(self, base, parent):
-        start = self.planner.expand(base)
-        if isinstance(start,Failure):
-            return ()
-        seeds = []
-        for i, schedule in enumerate(start.initial):
-            # Recover the actual branch choices for tie-breaking, even on the fast path.
-            step = start
-            choices = []
-            while not isinstance(step,Failure) and step.decision:
-                column = self._column(step)
-                value = _selected(schedule,step.decision)
-                if value not in column.options:
-                    break
-                choices.append(column.choose(value))
-                child = step.children[step.decision.options.index(value)]
-                step = self.planner.expand(base,child)
-            if not isinstance(step,Failure) and step.schedule == schedule:
-                seeds.append(replace(parent,schedule=schedule,initial=i,
-                                     choices=(*parent.choices,*choices)))
-        return tuple(seeds)
-
-    def expand(self, base, node):
-        if node.schedule is not None:
-            return node.schedule
-        step = self.planner.expand(base)
-        for choice in node.choices:
-            if choice.family != "stream":
-                continue
-            if isinstance(step,Failure):
-                return step
-            if not step.decision or self._column(step).choose(choice.value) != choice:
-                raise ValueError("schedule prefix no longer agrees with domain")
-            child = step.children[step.decision.options.index(choice.value)]
-            step = self.planner.expand(base,child)
-        if isinstance(step,Failure):
-            return step
-        if step.schedule:
-            return step.schedule
-        return successors(node,self._column(step))
+def _expand(node, choices, columns):
+    """Check every saved choice and return the next children or the completed domain value."""
+    choices = iter(choices)
+    try:
+        column = next(columns)
+        for choice in choices:
+            if column.choose(choice.value) != choice:
+                raise ValueError("decision prefix no longer agrees with domain")
+            column = columns.send(choice.value)
+        return successors(node, column)
+    except StopIteration as end:
+        if not isinstance(end.value, Failure) and next(choices, None) is not None:
+            raise ValueError("decision prefix longer than domain")
+        return end.value
 
 
 @dataclass(frozen=True)
@@ -114,6 +53,9 @@ class Job(Record):
     branch: Branch
     plan: object
     gap: object = None
+
+    def evaluate(self, prepared):
+        return CandidateRunner(prepared, self.plan).evaluate(self.plan)
 
 
 @dataclass(frozen=True)
@@ -132,6 +74,11 @@ class SearchState(Record):
     splits: object
     revoked: tuple
     schema: str = "D10.v1"
+
+
+def _comparable(evaluation):
+    return (evaluation.step_ns and (evaluation.status == "FEASIBLE" or evaluation.estimated)
+            and not any(r.failure for r in evaluation.records))
 
 
 @dataclass(frozen=True)
@@ -153,17 +100,9 @@ class SearchResult(Record):
     stopped: object = None
     schema: str = "D10.v1"
 
-    @property
-    def status(self):
-        return self.assessment.status
-
-    @property
-    def ranking(self):
-        return self.assessment.ranking
-
-    @property
-    def fastest(self):
-        return self.assessment.fastest
+    status = property(attrgetter("assessment.status"))
+    ranking = property(attrgetter("assessment.ranking"))
+    fastest = property(attrgetter("assessment.fastest"))
 
     @property
     def formal(self):
@@ -172,12 +111,31 @@ class SearchResult(Record):
     def timeline(self, key):
         return self.evaluations[key].timeline(self.plans[key])
 
+    @property
+    def best_schedule(self):
+        """Include estimates in movement comparisons without certifying them."""
+        def score(key):
+            ev = self.evaluations[key]
+            peak = max((c.peak or 0 for c in ev.capacity.values() if c.key[1:] == ("device",)), default=0)
+            return ev.step_ns, peak, key
+        winner = min((k for k,v in self.evaluations.items() if _comparable(v)), key=score, default=None)
+        return self.plans[winner].schedule if winner else None
+
 
 class SearchSession:
     """One owner per request. next_work and commit are also transaction boundaries."""
     def __init__(self, prepared, constraints=None, budget=None, *, registry=None):
         self.prepared = prepared
-        self.constraints = freeze(constraints or {})
+        from ..task.prepare import reject_timings
+        reject_timings(constraints)
+        reject_timings(budget, "budget")
+        options = dict(constraints or {})
+        if "placement" in prepared.graph.metadata:
+            options.setdefault("training", prepared.task["placement"])
+        self.devices = prepared.device_count(options.get("training"))
+        if options.get("fixed"):
+            prepared.device_count({**options.get("training", {}), **options["fixed"]})
+        self.constraints = freeze(options)
         self.budget = freeze(budget or {})
         self.k = self.constraints.get("k",1)
         if self.constraints.get("full",False):
@@ -189,28 +147,27 @@ class SearchSession:
                 count(self.budget[field],field)
         self.compiler = PlanCompiler(prepared,registry=registry)
         self.space = CandidateSpace(prepared,self.constraints,self.compiler)
-        planner = SchedulePlanner(prepared.machine,policy=self.constraints.get("streams",{}))
-        self.inner = ScheduleSpace(planner,self.space.table)
+        self.planner = SchedulePlanner(prepared.machine, policy=self.constraints.get("streams", {}))
         self.estimator = BoundEstimator(prepared)
         self.root = self.estimator.bounds(self.estimator.root)
-        self.devices = len(prepared.machine.devices)
         self.version = digest((prepared.fingerprint,self.constraints))
         self.queue = Frontier([Branch(bound=self.root)])
-        self.bases = {}
-        self.splits = {}
-        self.plans = {}
-        self.bindings = {}
-        self.active = {}
-        self.outcomes = {}
-        self.evaluations = {}
-        self.pruned = []
-        self.history = []
-        self.revoked = set()
+        self._reset()
+
+    def _reset(self, state=None):
+        """Create fresh mutable collections both at startup and on journal recovery."""
+        for name in ("active", "plans", "bases", "outcomes", "evaluations", "splits"):
+            setattr(self, name, dict(getattr(state, name, ())))
+        self.bindings = {plan.schedule.fingerprint: key for key, plan in self.plans.items()}
+        self.pruned = list(state.pruned) if state else []
+        self.history = list(state.history) if state else []
+        self.revoked = set(state.revoked) if state else set()
         self.stopped = None
         self.started = monotonic()
 
-    def snapshot(self):
-        return SearchState(self.version,self.queue.snapshot(),self.queue.seed,self.active,
+    def snapshot(self, *, frontier=True):
+        queued = self.queue.snapshot() if frontier else ()
+        return SearchState(self.version,queued,self.queue.seed,self.active,
                            self.plans,self.bases,self.outcomes,self.evaluations,self.pruned,
                            self.history,tuple(self.space.table.columns),self.splits,sorted(self.revoked))
 
@@ -218,28 +175,35 @@ class SearchSession:
         if state.schema != "D10.v1" or self.version != state.version:
             raise InputError("version","search",state.version,self.version)
         self.queue = Frontier(state.frontier,seed=state.seed)
-        for name in ("active","plans","bases","outcomes","evaluations","splits"):
-            setattr(self,name,dict(getattr(state,name)))
-        self.bindings = {plan.schedule.fingerprint:key for key,plan in self.plans.items()}
-        self.pruned = list(state.pruned)
-        self.history = list(state.history)
+        self._reset(state)
         self.space.table.columns = dict.fromkeys(state.columns)
-        self.revoked = set(state.revoked)
-        self.started = monotonic()
-        self.stopped = None
+
+    def _streams(self, base, step, seed=None, choices=None):
+        while not isinstance(step, Failure) and step.decision:
+            item = step.decision
+            key = STREAM_ORDER.index(item.family), item.key
+            column = self.space.table.column("stream", key, item.options)
+            if seed is None:
+                value = yield column
+            else:
+                # Recover the actual branch choices for tie-breaking, even on the fast path.
+                value = _selected(seed, item)
+                if value not in column.options:
+                    return None
+                choices.append(column.choose(value))
+            step = self.planner.expand(base, step.children[item.options.index(value)])
+        return step if isinstance(step, Failure) else step.schedule
+
+    def _seeds(self, base, parent):
+        start = self.planner.expand(base)
+        for i, seed in enumerate(getattr(start, "initial", ())):
+            choices = list(parent.choices)
+            if _expand(parent, (), self._streams(base, start, seed, choices)) == seed:
+                yield replace(parent, schedule=seed, initial=i, choices=choices)
 
     def _outer(self, node):
-        gen = self.space.generate()
-        try:
-            column = next(gen)
-            for choice in node.choices:
-                if column.choose(choice.value) != choice:
-                    raise ValueError("training prefix no longer agrees with domain")
-                column = gen.send(choice.value)
-            return successors(node,column)
-        except StopIteration as end:
-            training = end.value
-        if isinstance(training,Failure):
+        training = _expand(node, node.choices, self.space.generate())
+        if isinstance(training, (tuple, Failure)):
             return training
         graph = self.prepared.graph.at(training.get("sequence",0),training.get("attempt",0))
         key = digest(training)
@@ -251,9 +215,7 @@ class SearchSession:
         split = split_identity(base)
         if split in self.splits:
             return ()
-        gap = conversion_gap(self.prepared.task,_rules(base,self.prepared.catalog),
-                             self.prepared.snapshot.conditions.get("acceptance"),
-                             self.prepared.keys.prediction)
+        gap = precision_gap(self.prepared, base)
         if gap and gap.status == "REJECTED":
             return replace(gap,work=base.work)
         bound = self.estimator.bounds(self.estimator.facts(base,node.bound.lower))
@@ -263,17 +225,35 @@ class SearchSession:
             if not isinstance(schedule,Schedule):
                 raise InputError("schedule","schedule",required="complete Schedule")
             children = (replace(inner,schedule=schedule),)
+        elif self.planner.policy.get("movement") == "auto":
+            moves = [(0, 0)]
+            policy = self.planner.policy
+            if any(map(delayable, base.instructions.values())):
+                moves.extend((0, n) for n in (1, 2) if n <= count(policy.get("max_delay", 2)))
+            if any(t.attrs.get("protocol") in ("Expand", "H2D") or
+                   "fetch_for" in t.attrs.get("schedule", {}) for t in base.instructions.values()):
+                moves.extend((n, 0) for n in (1, 2) if n <= count(policy.get("distance", 2)))
+            children = tuple(replace(inner, schedule=move, initial=i) for i, move in enumerate(moves))
+        elif base.fixed:
+            schedule = self.planner.initial(base)
+            if isinstance(schedule, Failure):
+                return schedule
+            children = (replace(inner, schedule=schedule),)
         elif bound.failures:
             children = (inner,)
         else:
-            seeds = self.inner.seeds(base,inner)
-            children = (*seeds,inner)
+            children = (*self._seeds(base, inner), inner)
         self.splits[split] = key
         return children
 
     def _job(self, node):
         base = self.bases[node.training]
-        schedule = self.inner.expand(base,node)
+        schedule = node.schedule
+        if schedule is None:
+            prefix = (c for c in node.choices if c.family == "stream")
+            schedule = _expand(node, prefix, self._streams(base, self.planner.expand(base)))
+        elif isinstance(schedule, tuple) and self.planner.policy.get("movement") == "auto":
+            schedule = self.planner.movement(base, *schedule)
         if not isinstance(schedule,Schedule):
             return schedule
         key = schedule.fingerprint
@@ -285,9 +265,7 @@ class SearchSession:
         actual = plan_identity(compiled,node.split)
         if actual in self.outcomes or actual in self.active:
             return ()
-        gap = conversion_gap(self.prepared.task,_rules(base,self.prepared.catalog),
-                             self.prepared.snapshot.conditions.get("acceptance"),
-                             self.prepared.keys.prediction)
+        gap = precision_gap(self.prepared, base)
         bound = self.estimator.scheduled(compiled,node.bound)
         return Job(actual,replace(node,bound=bound),compiled,gap)
 
@@ -298,10 +276,8 @@ class SearchSession:
         self.outcomes[key] = Outcome(key,node.split,parent.key,failure.status,node.bound,
                                      evidence=failure,necessary=hard)
 
-    def _limit(self):
-        for field,value in (("candidates",len(self.evaluations)+len(self.active)),
-                            ("expansions",len(self.history)),
-                            ("wall_ns",int((monotonic()-self.started)*NS_PER_SECOND))):
+    def limit(self, **usage):
+        for field, value in usage.items():
             maximum = self.budget.get(field)
             if maximum is not None and value >= maximum:
                 return field
@@ -311,12 +287,16 @@ class SearchSession:
         node = self.queue.peek()
         ordered = finalists(self.outcomes.values())
         threshold = cutoff(ordered,self.k)
+
+        def pruned(bound):
+            basis = tuple(row.key for row, _ in ordered[:self.k])
+            return Region("PRUNED", bound, node.split, node, threshold, basis)
+
         try:
             if node.bound.failures:
                 result = node.bound.failures[0]
             elif node.bound.prune(threshold):
-                result = Region("PRUNED",node.bound,node.split,node,threshold,
-                                tuple(row.key for row,_ in ordered[:self.k]))
+                result = pruned(node.bound)
             elif isinstance(node,Remaining):
                 result = node.advance()
             elif node.training is None:
@@ -324,8 +304,7 @@ class SearchSession:
             else:
                 result = self._job(node)
                 if isinstance(result,Job) and result.branch.bound.prune(threshold):
-                    result = Region("PRUNED",result.branch.bound,node.split,node,threshold,
-                                    tuple(row.key for row,_ in ordered[:self.k]))
+                    result = pruned(result.branch.bound)
         except Incompatible as exc:
             result = exc.failure
         children = result if isinstance(result,tuple) else ()
@@ -354,7 +333,9 @@ class SearchSession:
 
     def next_work(self, reserve=None):
         while self.queue and not self.stopped:
-            self.stopped = self._limit()
+            self.stopped = self.limit(candidates=len(self.evaluations) + len(self.active),
+                                      expansions=len(self.history),
+                                      wall_ns=int((monotonic() - self.started) * NS_PER_SECOND))
             if self.stopped:
                 return None
             job = self.advance(reserve)
@@ -362,7 +343,7 @@ class SearchSession:
                 return job
 
     def evaluate(self, job):
-        return CandidateRunner(self.prepared, job.plan).evaluate(job.plan)
+        return job.evaluate(self.prepared)
 
     def _assessment(self):
         frontier = tuple(Region("FRONTIER",item.bound,item.split,item)
@@ -409,6 +390,17 @@ class SearchSession:
         self.evaluations[job.key] = evaluation
         self.outcomes[job.key] = result
         del self.active[job.key]
+        if self.planner.policy.get("movement") == "auto" and _comparable(evaluation):
+            policy = job.plan.schedule.policy
+            d, w = policy["distance"], policy["max_delay"]
+            if bool(d) != bool(w):
+                for key, other in self.evaluations.items():
+                    if self.outcomes[key].split != branch.split or not _comparable(other):
+                        continue
+                    peer = self.plans[key].schedule.policy
+                    if bool(d) == bool(peer["max_delay"]) and bool(w) == bool(peer["distance"]):
+                        distance, delay = d or peer["distance"], w or peer["max_delay"]
+                        self.queue.extend((replace(branch, schedule=(distance, delay), initial=5),))
         if status != "REJECTED":
             self.queue.finish_seed()
         if result.contradiction:
@@ -432,20 +424,3 @@ class SearchSession:
             if job is None:
                 return self.result()
             self.commit(job,self.evaluate(job))
-
-
-class CostModel(ReplayModel):
-    def optimize(self, prepared, constraints=None, budget=None):
-        if isinstance(prepared,Failure):
-            return prepared
-        registry = prepared.require_registry(self.registry)
-        if isinstance(registry,Failure):
-            return registry
-        try:
-            session = SearchSession(prepared,constraints,budget,registry=registry)
-            issue = CandidateRunner(prepared).reference.check()
-            return issue or session.run()
-        except InputError as exc:
-            return replace(exc.failure,work=prepared.work)
-        except (KeyError,IndexError,ValueError,TypeError,AttributeError) as exc:
-            return Failure("INVALID_INPUT","configuration","search",actual=str(exc),work=prepared.work)

@@ -1,17 +1,17 @@
 """Layout demands to group-wide exchange records, independent of readiness times."""
 from collections import defaultdict
+from collections.abc import Mapping
 from dataclasses import replace
-from itertools import product
+from functools import lru_cache
+from itertools import groupby, product
+from operator import itemgetter
 
 from ..common.contracts import Failure, Incompatible, MaterializationId, freeze, require
 from ..common.encoding import byte_size
 from .exchange import ExchangePlans, ExchangeRule, Request, ordered, pieces
 from .mesh import Index
+from .pipeline import pipeline_order
 from .symbol_precision import enabled, encode_requests
-
-
-def _blocks(material):
-    return tuple(a.valid for a in material.shard.indices)
 
 
 def variants(catalog, req):
@@ -28,7 +28,7 @@ def variants(catalog, req):
 
 
 def select(req, catalog, choices):
-    if len(req.members) == 1 or req.kind=="Finalize":
+    if req.kind == "Finalize" or len(req.members) == 1 and req.kind not in ("H2D", "D2H"):
         return freeze({"id":"local", "version":1})
     options = variants(catalog, req)
     key = next((k for k in (req.position,req.purpose,req.kind,"*") if k in choices), None)
@@ -147,28 +147,18 @@ def bucketize(requests, groups):
     return current
 
 
-def _unit(mesh, local, purpose):
-    """First-use order within the chosen pipeline. Replays belong to the backward unit."""
-    wave = local.wave
-    backward = local.phase == "backward" or purpose == "replay"
-    method = mesh.config.get("pipeline","free")
-    waves = mesh.dims["M"]
-    if wave is None:
-        return 2*waves
-    if method == "gpipe":
-        return 2*waves-1-wave if backward else wave
-    if method == "1f1b":
-        warm = min(waves, mesh.dims["P"]-local.stage[0]-1)
-        if backward:
-            return min(warm+2*wave+1, waves+wave)
-        return max(wave,2*wave-warm)
-    # A stable tie-break for free/conditional units, with no device wait attached.
-    return 2*wave+int(backward)
-
-
 def _first_use(recovery, requests):
     """Return per-member reader ordinals and submission-only group predecessors."""
     sharded = recovery.sharded
+    mesh = sharded.mesh
+    method = mesh.config.get("pipeline", "free")
+    waves = mesh.dims["M"]
+
+    @lru_cache(None)
+    def positions(stage):
+        _, order = pipeline_order(mesh.dims["P"], waves, stage, method)
+        return {key: i for i, key in enumerate(order)}
+
     uses = defaultdict(dict)
     groups = defaultdict(list)
     before = defaultdict(dict)
@@ -188,7 +178,13 @@ def _first_use(recovery, requests):
                 continue
             call = recovery.calls[index]
             local = sharded.calls[call.local]
-            readers.append((_unit(sharded.mesh,local,call.purpose),index))
+            backward = local.phase == "backward" or call.purpose == "replay"
+            unit = 2*waves
+            if local.wave is not None:
+                unit = 2*local.wave + int(backward)
+                if method in ("gpipe", "1f1b"):
+                    unit = positions(local.stage[0])["B" if backward else "F", local.wave]
+            readers.append((unit,index))
         return min(readers,default=None)
 
     for request in requests:
@@ -202,15 +198,12 @@ def _first_use(recovery, requests):
             groups[request.group,rank].append((first,request.position))
             uses[request.position][rank] = first[1]
     for queue in groups.values():
-        previous = []
-        current = []
-        last = None
-        for first,position in sorted(queue,key=lambda item:item[0]):
-            if first!=last:
-                previous,current = current,[]
-                last = first
-            before[position].update(dict.fromkeys(previous))
-            current.append(position)
+        previous = ()
+        for _, batch in groupby(sorted(queue, key=itemgetter(0)), key=itemgetter(0)):
+            current = [position for _, position in batch]
+            for position in current:
+                before[position].update(dict.fromkeys(previous))
+            previous = current
     return uses,before
 
 
@@ -247,7 +240,7 @@ class CommunicationPlanner:
         for ((node,wave),port,team,purpose,scope),materials in libraries.items():
             items = tuple(materials[r] for r in team)
             dtype = items[0].shard.version.dtype
-            sizes = tuple(byte_size(_blocks(m),dtype) for m in items)
+            sizes = tuple(byte_size(tuple(a.valid for a in m.shard.indices), dtype) for m in items)
             index = Index(tuple(run for m in items for run in m.shard.indices[0].runs))
             values = tuple(MaterializationId(replace(m.shard,indices=(index,*m.shard.indices[1:])),
                                              "device","collect-"+purpose,m.ordinal) for m in items)
@@ -256,21 +249,22 @@ class CommunicationPlanner:
                                 purpose="library",inverse="ReduceScatter",
                                 attributes={"target":(node,wave,team[0])}))
         for key, local in s.calls.items():
-            if local.rank != 0 or local.op not in ("GramSum","NormOverflow","Publish"):
+            traits = local.node.traits
+            if local.rank != 0 or not ("reduce_bytes" in traits or "tp_reduce_bytes" in traits):
                 continue
-            if local.op == "GramSum":
+            if "tp_reduce_bytes" in traits:
                 width = local.node.attrs["columns"]
                 group = s.mesh.groups[0,"TP"]
                 require(len(group)==width,"gram_group",key)
-                n = local.node.work.counts["elements"]*4
+                n = traits["tp_reduce_bytes"]
             else:
                 group = s.mesh.physical
-                n = 5 if local.op == "NormOverflow" else 1
+                n = traits["reduce_bytes"]
             if len(group) > 1:
                 position = (s.graph.metadata.get("attempt",0),None,local.stage,"update",
                             local.layer,key[0],local.op,group)
                 reqs.append(Request("AllReduce",position,group,n,purpose=local.op,
-                                    attributes={"effect":key[0]}))
+                                    attributes={"effect":key[0], "publish":traits.get("publish", False)}))
         for pattern in cfg.get("patterns",()):
             reqs.extend(pattern.requests)
         reqs.extend(cfg.get("requests",()))
@@ -292,7 +286,7 @@ class CommunicationPlanner:
                     call = called[m]
                     deps = (*call.reads.values(),*call.after)
                     local = recovery.sharded.calls[call.local]
-                    if local.op=="LossGrad" and local.node.forward is not None:
+                    if local.node.traits.get("wait_forward") and local.node.forward is not None:
                         key = (local.node.forward.index,local.wave,local.rank)
                         deps += tuple(m for t in recovery.calls if t.local==key
                                       and t.purpose=="original" for m in t.writes.values())
@@ -361,18 +355,16 @@ class CommunicationPlanner:
 
         def resolve(src, dst, wire, channel):
             fixed = rule.get("path")
+            if isinstance(fixed, Mapping):
+                endpoint = f"{src}>{dst}"
+                require(endpoint in fixed, "unreachable", endpoint)
+                fixed = fixed[endpoint]
             if isinstance(fixed, tuple):
+                require(fixed, "path", (src, dst))
                 fixed = fixed[channel % len(fixed)]
             options = self.machine.paths(devices[src],devices[dst],wire,fixed)
             return options if isinstance(options,Failure) else options[0]
         return resolve
-
-    def expand(self, recovery, algorithms=None):
-        try:
-            return self.number(self.requests(recovery),recovery.sharded.catalog,algorithms or {},
-                               recovery.sharded.mesh.migrations,recovery.source)
-        except Incompatible as exc:
-            return replace(exc.failure, work=recovery.sharded.graph.work)
 
     def number(self, requests, catalog, algorithms=None, migration=(), source="synthetic"):
         positions = {}
@@ -388,11 +380,12 @@ class CommunicationPlanner:
             require(key in positions,"call",key)
             req = positions[key]
             serial = counts[req.group]
-            counts[req.group] += 1
             spec = select(req,catalog,algorithms or {})
-            plan = ExchangeRule(spec).plan(req, path=self._path(spec),serial=serial)
+            plan = ExchangeRule(spec).plan(req, resolve=self._path, serial=serial)
+            calls = plan.launches()
+            counts[req.group] += len(calls)
+            plans.extend(calls)
             for output in req.outputs:
                 require(output not in links,"duplicate_source",key)
-                links[output] = len(plans)
-            plans.append(plan)
+                links[output] = len(plans)-1
         return ExchangePlans(plans,links,migration,source)

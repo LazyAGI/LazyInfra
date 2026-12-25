@@ -79,15 +79,19 @@ def shared_kv(mesh, source, consumers, queries, size, prefix=(0, 0)):
     paths = {}
     remote = {}
     fanout = {}
+    gradients = defaultdict(list)
+    seen = set()
     for rank, layer, query in queries:
         require(layer in consumers, "consumer", layer)
         src, dst = mesh.kv_path(rank, source, layer)
+        require((layer, query) not in seen, "duplicate_gradient", rank, query)
+        seen.add((layer, query))
+        gradients[src].append(query)
         paths[layer, rank] = src, dst
         if src != dst:
             remote[src, dst] = size
         if rank != dst:
             fanout[dst, rank] = size
-    gradients = mesh.kv_gradients(source, queries)
     members = sorted({v for pair in (*remote, *fanout) for v in pair} | set(gradients))
     seq = _Sequence(members, prefix)
     for name, matrix in (("library", remote), ("fanout", fanout),

@@ -47,19 +47,10 @@ class Column(Record):
     def options(self):
         return self.values if self.allowed is None else self.allowed
 
-    def resolve(self, supplied):
-        if self.condition is False:
-            return "NA", None
-        if self.condition is None:
-            return "OPEN", None
-        if self.key in supplied:
-            value = supplied[self.key]
-            if value not in self.options:
-                raise InputError("conflict", str(self.key), value, self.options)
-            return "FIXED", value
-        if self.default is not None and self.default in self.options:
-            return "DEFAULT", self.default
-        return "OPEN", None
+    def default_value(self):
+        if self.condition is None or self.default is None or self.default not in self.options:
+            raise ValueError(self.key)
+        return self.default
 
     def choose(self, value):
         if value not in self.options:
@@ -85,32 +76,21 @@ def preferred(key, options, hints):
     """Keep the canonical seed. Rank remaining trials by explicitly known pressure."""
     if len(options)<3 or not hints:
         return options
-    reverse = False
-    if key in ("T","U"):
-        reverse = hints.get("fast_domain") and not any(hints.get(k) for k in
-                  ("small_matrix","reduction_tail","kv_replication"))
-    elif key == "D":
-        reverse = hints.get("batch_spare") and not any(hints.get(k) for k in
-                  ("few_microbatches","bubbles","gradient_tail"))
-    elif key in ("F","J"):
-        if hints.get("state_pressure") and not hints.get("gather_tail"):
-            width = hints.get("domain_size",1)
-            return (options[0],*sorted(options[1:],key=lambda n:(n>width, -n if n<=width else n)))
-    elif key == "C":
-        if hints.get("activation_pressure") and not hints.get("kv_replication"):
-            need = hints.get("resident_cp",1)
-            return (options[0],*sorted(options[1:],key=lambda n:(n<need,n)))
-    elif key == "E":
-        if hints.get("expert_skew"):
-            width = hints.get("domain_size",1)
-            if not hints.get("hotspot_pressure"):
-                return (options[0],*sorted(options[1:],key=lambda n:(n>width,-n)))
-            reverse = True
-    elif key == "P":
-        reverse = hints.get("balanced_stages") and not any(hints.get(k) for k in
-                  ("shared_crossings","few_microbatches","stage_imbalance"))
-    if reverse:
-        return (options[0],*reversed(options[1:]))
+    width = hints.get("domain_size", 1)
+    if key in ("F", "J") and hints.get("state_pressure") and not hints.get("gather_tail"):
+        return (options[0], *sorted(options[1:], key=lambda n: (n > width, -n if n <= width else n)))
+    if key == "C" and hints.get("activation_pressure") and not hints.get("kv_replication"):
+        need = hints.get("resident_cp", 1)
+        return (options[0], *sorted(options[1:], key=lambda n: (n < need, n)))
+    if key == "E" and hints.get("expert_skew") and not hints.get("hotspot_pressure"):
+        return (options[0], *sorted(options[1:], key=lambda n: (n > width, -n)))
+    for fields, hint, blockers in (
+            (("T", "U"), "fast_domain", ("small_matrix", "reduction_tail", "kv_replication")),
+            (("D",), "batch_spare", ("few_microbatches", "bubbles", "gradient_tail")),
+            (("P",), "balanced_stages", ("shared_crossings", "few_microbatches", "stage_imbalance")),
+            (("E",), "expert_skew", ())):
+        if key in fields and hints.get(hint) and not any(hints.get(k) for k in blockers):
+            return (options[0], *reversed(options[1:]))
     return options
 
 
@@ -136,10 +116,12 @@ class DecisionTable:
                              for k,v in limits.get("hints",{}).items()})
         self.columns = {}
 
+    def permits(self, key, value):
+        return self.locks.get(key, value) == value and (key not in self.domains or value in self.domains[key])
+
     def column(self, family, key, values, *, condition=True, default=None, scores=()):
         values = finite(values)
-        allowed = tuple(x for x in values if x in self.domains.get(key, values)
-                        and (key not in self.locks or x == self.locks[key]))
+        allowed = tuple(x for x in values if self.permits(key, x))
         if not allowed and condition is True:
             raise Incompatible("empty_domain", key, self.locks.get(key), values)
         allowed = preferred(key,allowed,self.hints)
@@ -159,25 +141,20 @@ def restore_choices(common, rows):
             for col in source:
                 if col.condition is False:
                     continue
-                if col.condition is None:
+                if col.key not in indices:
+                    actual[col.key] = col.default_value()
+                    continue
+                n = indices[col.key]
+                if col.condition is None or type(n) is not int or not 0 <= n < len(col.options):
                     raise ValueError(col.key)
-                if col.key in indices:
-                    n = indices[col.key]
-                    if type(n) is not int or not 0 <= n < len(col.options):
-                        raise ValueError(col.key)
-                    actual[col.key] = col.options[n]
-                else:
-                    state, value = col.resolve({})
-                    if state != "DEFAULT":
-                        raise ValueError(col.key)
-                    actual[col.key] = value
+                actual[col.key] = col.options[n]
             restored = []
             for col in common:
-                state, value = col.resolve(actual)
-                if state == "NA":
+                if col.condition is False:
                     continue
-                if state == "OPEN":
+                if col.condition is None:
                     raise ValueError(col.key)
+                value = actual[col.key] if col.key in actual else col.default_value()
                 restored.append(col.choose(value))
             if set(actual) - {item.key for item in restored}:
                 raise ValueError("extra column")
@@ -212,20 +189,16 @@ def member_order(size, groups):
 
 class Placement:
     """Directional scores are hints. Only a proved disconnection is fatal."""
-    def __init__(self, size, groups, machine=None, *, paths=None, capacities=None):
+    def __init__(self, size, groups, machine):
         self.size = size
         self.order = member_order(size, groups)
         self.edges = Counter()
         for values in groups.values():
             self.edges.update(values)
         self.machine = machine
-        self.paths = paths or {}
-        self.capacities = capacities if machine is None else machine.capacities
         self.cache = {}
 
     def path(self, a, b, amount):
-        if self.machine is None:
-            return self.paths.get((a, b))
         key = a, b, amount
         if key not in self.cache:
             devices = tuple(self.machine.devices)
@@ -251,9 +224,10 @@ class Placement:
                 continue
             for resource in resources:
                 loads[resource] += amount
-        if unknown or any(not (self.capacities or {}).get(k) for k in loads):
+        capacities = self.machine.capacities
+        if unknown or any(not capacities.get(k) for k in loads):
             return None
-        return max((Fraction(n)/ratio(self.capacities[k]) for k,n in loads.items()),
+        return max((Fraction(n)/ratio(capacities[k]) for k,n in loads.items()),
                    default=Fraction(0))
 
     def candidates(self, assigned, domains=()):
@@ -275,8 +249,9 @@ class Placement:
         return tuple(sorted(scores, key=lambda d: (scores[d] is None, scores[d], d))), scores
 
 
-def schedule_identity(schedule, split, *, sync=(), buffers=()):
+def plan_identity(plan, split):
     """Rename only physically identical streams by first use in instruction order."""
+    schedule = plan.schedule
     stream_map = {}
     streams = []
     for lane, seq in sorted(schedule.streams.items(),
@@ -287,16 +262,11 @@ def schedule_identity(schedule, split, *, sync=(), buffers=()):
         stream_map[lane] = len(streams)
         streams.append((rank, spec, schedule.priorities[lane], seq))
     # Sync records may refer to actual lane labels. Retain full signal identities.
-    signals = tuple((rank, stream_map[rank, item.stream], item.kind, item.signal,
-                     item.command, item.host_ns, item.device_ns) for rank, item in sync)
+    signals = ((rank, stream_map[rank, item.stream], item.kind, item.signal,
+                item.command, item.host_ns, item.device_ns) for rank, program in plan.ranks.items()
+               for item in (*program.records, *program.waits))
     policy = {k:v for k,v in schedule.policy.items() if k not in ("locks", "fixed_submit")}
     capacities = {r:(d.depth,d.record_ns,d.wait_ns,d.host_record_ns,d.host_wait_ns)
                   for r,d in schedule.devices.items()}
     return digest((split, streams, capacities, policy, schedule.queues,
-                   tuple(sorted(signals, key=sort_key)), buffers))
-
-
-def plan_identity(plan, split):
-    sync = ((rank, item) for rank, program in plan.ranks.items()
-            for item in (*program.records, *program.waits))
-    return schedule_identity(plan.schedule, split, sync=sync, buffers=plan.storage)
+                   tuple(sorted(signals, key=sort_key)), plan.storage))

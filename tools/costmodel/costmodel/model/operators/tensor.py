@@ -1,14 +1,14 @@
 """Tensor layout, copying, reduction and row grouping."""
 from math import prod
 
-from ..graph import GradMap, MathWork, OpSchema, Port, ReplayRule
+from ..graph import Extent, GradMap, MathWork, OpSchema, Port, ReplayRule
 from .common import derived, discrete, input_tensor, require, result
-from .registry import OpDef
+from .registry import BuiltinOp
 
 
-class ReduceOp(OpDef):
-    def schema(self):
-        return OpSchema((Port("x"),), (Port("y"),), {"axis": "int", "identity": "number"})
+class ReduceOp(BuiltinOp):
+    traits = dict(reduce_axis=True)
+    signature = OpSchema((Port("x"),), (Port("y"),), {"axis": "int", "identity": "number"})
 
     def infer(self, specs, attrs):
         x = specs["x"]
@@ -29,10 +29,10 @@ class ReduceOp(OpDef):
                                    MathWork(), ctx.attrs) for k in requested})
 
 
-class ViewOp(OpDef):
-    def schema(self):
-        return OpSchema((Port("x"),), (Port("y"),),
-                        {"shape": "tuple", "offset": "count", "strides": "tuple"})
+class ViewOp(BuiltinOp):
+    traits = dict(alias=True)
+    signature = OpSchema((Port("x"),), (Port("y"),),
+                         {"shape": "tuple", "offset": "count", "strides": "tuple"})
 
     def infer(self, specs, attrs):
         x = specs["x"]
@@ -46,7 +46,8 @@ class ViewOp(OpDef):
             extent = 1 + sum((size - 1) * step for step, size in zip(strides, shape)) if prod(shape) else 0
         else:
             extent = prod(shape)
-        require(offset + extent <= prod(x.shape), "View.x", offset + extent, prod(x.shape), "bounds")
+        if not isinstance(extent, Extent):
+            require(offset + extent <= prod(x.shape), "View.x", offset + extent, prod(x.shape), "bounds")
         return result({"y": spec}, aliases={"y": "x"}, size=prod(shape))
 
     def work(self, domain, attrs):
@@ -63,9 +64,8 @@ class ViewOp(OpDef):
                         for k in requested})
 
 
-class CopyOp(OpDef):
-    def schema(self):
-        return OpSchema((Port("x"),), (Port("y"),), {"dtype": "str"})
+class CopyOp(BuiltinOp):
+    signature = OpSchema((Port("x"),), (Port("y"),), {"dtype": "str"})
 
     def infer(self, specs, attrs):
         x = specs["x"]
@@ -83,17 +83,17 @@ class CopyOp(OpDef):
                         for k in requested})
 
 
-class SegmentOp(OpDef):
+class SegmentOp(BuiltinOp):
     """Row grouping, compression, map back to token positions, or visual merge."""
-    def schema(self):
-        return OpSchema((Port("x"), discrete("map")), (Port("y"),),
-                        {"rows": "count", "references": "count", "nonempty": "count", "kind": "str"})
+    signature = OpSchema((Port("x"), discrete("map")), (Port("y"),),
+                         {"rows": "count", "references": "count", "nonempty": "count", "kind": "str"})
 
     def infer(self, specs, attrs):
         x = specs["x"]
         rows, refs = attrs["rows"], attrs["references"]
         nonempty = attrs.get("nonempty", rows)
-        require(nonempty <= min(refs, rows) and prod(specs["map"].shape) >= refs, "Segment.map")
+        if not isinstance(refs, Extent):
+            require(nonempty <= min(refs, rows) and prod(specs["map"].shape) >= refs, "Segment.map")
         return result({"y": derived((rows, x.shape[1]), x)}, rows=rows, refs=refs,
                       width=x.shape[1], nonempty=nonempty)
 

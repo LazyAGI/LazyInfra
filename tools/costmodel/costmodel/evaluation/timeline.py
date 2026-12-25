@@ -13,22 +13,16 @@ def semantic(template):
     k = template.id
     if k.purpose == "replay":
         return "recompute"
-    if k.operation in ("Publish", "Skip"):
+    traits = template.attrs.get("traits", {})
+    if traits.get("publish") or traits.get("skip"):
         return "publish"
-    if k.operation in ("Aggregate", "Synchronize") or k.purpose == "gradient":
+    if traits.get("aggregate") or traits.get("synchronize") or k.purpose == "gradient":
         return "gradient_sync"
-    if k.operation.endswith("DW"):
+    if traits.get("direction") == "dw":
         return "backward_weight"
-    if k.operation.endswith("DX"):
+    if traits.get("direction") == "dx":
         return "backward_input"
     return {"source":"input", "update":"optimizer"}.get(template.phase, template.phase)
-
-
-def _winner(table):
-    if table:
-        maximum = max(table.values())
-        return {k for k,v in table.items() if v == maximum}
-    return set()
 
 
 def default_ranks(stages, slow, memory, experts, exits, requested=()):
@@ -37,7 +31,9 @@ def default_ranks(stages, slow, memory, experts, exits, requested=()):
         first, last = min(stages.values()), max(stages.values())
         result.update(k for k,stage in stages.items() if stage in (first,last))
     for table in (slow, memory, experts, exits):
-        result.update(_winner(table))
+        if table:
+            maximum = max(table.values())
+            result.update(k for k, value in table.items() if value == maximum)
     return tuple(sorted(result))
 
 
@@ -138,7 +134,6 @@ def _event_cost(t, history, nodes):
         actual = sum(a.actual for a in t.cost.accesses)
     bandwidth = Counter()
     traffic = Counter()
-    exclusive = 0
     active = []
     rates = []
     durations = Counter()
@@ -152,7 +147,6 @@ def _event_cost(t, history, nodes):
         elif c.kind == "phase":
             duration = c.detail["duration"]
             durations[c.detail["name"]] += duration
-            exclusive += duration
             for resource, rate in c.detail["demands"].items():
                 if rate:
                     demand[resource] += duration
@@ -167,7 +161,8 @@ def _event_cost(t, history, nodes):
     if bandwidth:
         actual = sum(bandwidth.values())
     ratios = intensities(executed.flops, actual, logical, traffic["intra"], traffic["inter"])
-    return dict(phase=semantic(t), activity=active, active_ns=union_ns(active), exclusive_ns=exclusive,
+    return dict(phase=semantic(t), activity=active, active_ns=union_ns(active),
+                exclusive_ns=sum(durations.values()),
                 demand_ns=demand, durations=durations, rates=rates, executed=executed.flops, counts=executed.counts,
                 hbm=actual, logical=logical, sends=traffic, ratios=ratios)
 

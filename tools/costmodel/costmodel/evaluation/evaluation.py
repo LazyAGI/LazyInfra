@@ -82,12 +82,15 @@ class Evaluation(Record):
         return self.metrics.step_ns if self.metrics else None
 
     @property
+    def estimated(self):
+        return self.status == "PENDING" and bool(self.step_ns) and all(
+            issue.reason in ("synthetic", "qualification", "missing_correction") for issue in self.reasons)
+
+    @property
     def formal(self):
         return self.status == "FEASIBLE" and self.source != "synthetic"
 
-    @property
-    def fingerprint(self):
-        return digest(self)
+    fingerprint = property(digest)
 
     @property
     def summary(self):
@@ -120,11 +123,6 @@ def ordering(rows):
     return tuple(result)
 
 
-def ranking(evaluations):
-    return ordering((e.step_ns, e.reference.choices, e.reference.interval, e)
-                    for e in evaluations if e.formal and e.step_ns is not None)
-
-
 def work_snapshot(plan):
     """Static totals and individual service bounds, without any branch proof."""
     sent = Counter()
@@ -149,8 +147,7 @@ def _sum_work(sequence, key, cycles):
         return sum(values)*cycles
 
 
-def _match(reference, records, key):
-    expected = {seq.index: seq for seq in reference.sequences}
+def _match(expected, records, key):
     seen = set()
     for r in records:
         if r.sequence not in expected or r.sequence in seen:
@@ -164,8 +161,7 @@ def _match(reference, records, key):
 
 
 def _terminals(plan, record, seq):
-    expected = set(plan.terminals)
-    required = {(s.instruction,s.result,s.block,s.phase) for s in expected}
+    required = {(s.instruction,s.result,s.block,s.phase) for s in plan.terminals}
     if (record.stats.get("updates") != len(record.boundaries) or not record.boundaries or
             len(record.boundaries) % len(seq.updates)):
         return Failure("PENDING","partial_cycle",str(seq.index))
@@ -204,13 +200,13 @@ class Evaluator:
         source = "synthetic" if synthetic else reference.source
         failed = isinstance(plan, Failure)
         key = None if failed else plan.fingerprint
-        invalid = reference.check() or _match(reference, records, key)
+        sequences = {s.index: s for s in reference.sequences}
+        invalid = reference.check() or _match(sequences, records, key)
         if failed or invalid:
             reason = invalid or plan
             return Evaluation(reason.status, (reason,), key, source, records, reference,
                               reason.work, {}, {}, {}, None, {}, None)
         issues = list(reference.issues)
-        sequences = {s.index:s for s in reference.sequences}
         partial = {r.sequence: _terminals(plan,r,sequences[r.sequence]) for r in records if not r.failure}
         capacity = assess_capacity(records, reference, complete=not any(partial.values()))
         for k, cap in capacity.items():
@@ -222,11 +218,7 @@ class Evaluator:
         runs = {r.sequence:r for r in records}
         windows, attempts, rows = {}, {}, []
         rank_exposures = defaultdict(list)
-        speed_count = 0
-        for seq in reference.sequences:
-            i = seq.index
-            if not seq.pressure:
-                speed_count += 1
+        for i, seq in sequences.items():
             r = runs.get(i)
             if r is None:
                 issues.append(Failure("PENDING", "missing_record", str(i)))
@@ -262,11 +254,13 @@ class Evaluator:
                 rank_exposures[rank].append((seq.weight, result))
         speed = None
         exposures = {}
-        if rows and speed_count == len(rows):
+        if rows and len(rows) == sum(not seq.pressure for seq in sequences.values()):
             speed = metrics(rows, reference.devices, reference.peaks)
             exposures = {rank:weighted_overlap(group) for rank,group in rank_exposures.items()}
         if not speed or not speed.step_ns:
             issues.append(Failure("PENDING", "missing_speed", "windows"))
+        if any(c.reason == "raw_excess" for c in capacity.values()):
+            speed = None
         gap = _qualification(plan, reference, source)
         if gap:
             issues.append(gap)

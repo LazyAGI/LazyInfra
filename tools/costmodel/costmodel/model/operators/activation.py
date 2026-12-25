@@ -3,12 +3,11 @@ from math import prod
 
 from ..graph import GradMap, MathWork, OpSchema, Port
 from .common import derived, require, result
-from .registry import OpDef
+from .registry import BuiltinOp
 
 
-class SwiGLUOp(OpDef):
-    def schema(self):
-        return OpSchema((Port("gate"), Port("up")), (Port("y"),), {})
+class SwiGLUOp(BuiltinOp):
+    signature = OpSchema((Port("gate"), Port("up")), (Port("y"),), {})
 
     def infer(self, specs, attrs):
         gate, up = specs["gate"], specs["up"]

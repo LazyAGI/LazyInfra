@@ -2,6 +2,7 @@
 from collections.abc import Mapping
 from dataclasses import dataclass, fields, is_dataclass
 from fractions import Fraction
+from functools import lru_cache
 from hashlib import sha256
 import json
 import math
@@ -32,7 +33,7 @@ def sort_key(value):
     if isinstance(value, str):
         return (2, value)
     if is_dataclass(value):
-        return (3, type(value).__qualname__, tuple(sort_key(getattr(value, f.name)) for f in fields(value)))
+        return (3, type(value).__qualname__, tuple(sort_key(getattr(value, f.name)) for f in _fields(type(value))))
     return (4, tuple(map(sort_key, value)))
 
 
@@ -92,8 +93,12 @@ def snapshot_module(cls):
     return module
 
 
+@lru_cache(None)
 def _record_key(cls):
     return snapshot_module(cls) + "." + cls.__qualname__
+
+
+_fields = lru_cache(None)(fields)
 
 
 class Record:
@@ -106,7 +111,7 @@ class Record:
         _RECORDS[key] = cls
 
     def __post_init__(self):
-        for f in fields(self):
+        for f in _fields(type(self)):
             value = getattr(self, f.name)
             if f.type == int or (f.type == Optional[int] and value is not None):
                 count(value, f.name)
@@ -114,14 +119,23 @@ class Record:
                 object.__setattr__(self, f.name, freeze(value))
 
 
-def _encode(value):
+def _encode(value, references=None):
+    if type(value) in (int, str, bool, float) or value is None:
+        return value
+    if references and type(value) in references:
+        cache = references[type(value)]
+        if id(value) not in cache:
+            cache[id(value)] = ["ref", digest(value)]
+        return cache[id(value)]
+    if isinstance(value, FrozenMap):
+        return ["map", [[_encode(k, references), _encode(v, references)] for k, v in value._data.items()]]
     if is_dataclass(value):
         key = _record_key(type(value))
-        return ["record", key, [[f.name, _encode(getattr(value, f.name))] for f in fields(value)]]
+        return ["record", key, [[f.name, _encode(getattr(value, f.name), references)] for f in _fields(type(value))]]
     if isinstance(value, Mapping):
-        return ["map", [[_encode(k), _encode(value[k])] for k in sorted(value, key=sort_key)]]
+        return ["map", [[_encode(k, references), _encode(value[k], references)] for k in sorted(value, key=sort_key)]]
     if isinstance(value, (tuple, list)):
-        return ["list", [_encode(v) for v in value]]
+        return ["list", [_encode(v, references) for v in value]]
     if isinstance(value, Fraction):
         return ["rational", value.numerator, value.denominator]
     return value
@@ -143,7 +157,21 @@ def _decode(value):
 
 
 def dumps(value):
-    return json.dumps([SCHEMA, _encode(value)], ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    return _json(_encode(value))
+
+
+def _json(encoded):
+    return json.dumps([SCHEMA, encoded], ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+def journal_digest(changes, shared):
+    """Bound peak memory and encode frequent immutable records by content."""
+    references = {kind: {} for kind in shared}
+    pages = []
+    for i in range(0, len(changes), 256):
+        page = _encode(changes[i:i+256], references)
+        pages.append(sha256(_json(page).encode()).hexdigest())
+    return tuple(pages)
 
 
 def loads(text):
@@ -155,6 +183,10 @@ def loads(text):
 
 def digest(value):
     return sha256(dumps(value).encode()).hexdigest()
+
+
+def readiness(record):
+    return "PENDING" if record.gaps else "READY"
 
 
 @dataclass(frozen=True)
@@ -404,7 +436,7 @@ class Snapshot(Record):
         reserve = self.constraints["reserve_bytes"]
         if type(reserve) is not int or reserve < 0:
             raise InputError("range", "constraints.reserve_bytes", reserve, "nonnegative integer")
-        for f in fields(self):
+        for f in _fields(type(self)):
             object.__setattr__(self, f.name, freeze(normalize(getattr(self, f.name))))
 
     @property

@@ -4,7 +4,6 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from itertools import product
 from math import prod
-from types import SimpleNamespace
 
 from ..common.contracts import Record, StorageId, require
 from ..common.encoding import BITS, byte_size
@@ -50,9 +49,14 @@ class StoragePlan(Record):
     acquire: Mapping
     release: Mapping
 
-    def coexist(self, materials):
-        unique = {self.bindings[m] for m in materials}
-        return sum(self.objects[k].size for k in unique)
+    @classmethod
+    def indexed(cls, objects, bindings, accesses, aliases, states):
+        acquire, release = defaultdict(list), defaultdict(list)
+        for sid, item in objects.items():
+            acquire[item.acquire].append(sid)
+            for key in item.release:
+                release[key].append(sid)
+        return cls(objects, bindings, accesses, aliases, states, acquire, release)
 
 
 @dataclass(frozen=True)
@@ -162,11 +166,17 @@ class StoragePlanner:
         for key,t in accesses.items():
             self._writes(key,t)
         self.precision_buffers = {}
+        self.receives = {}
         for key,t in accesses.items():
             for category, n, until in scratch.get(key,()):
                 if n:
                     sid = self._new(key.rank,"device",category,n,key)
                     self.uses[sid].extend((key,*until))
+                    if category == "handoff":
+                        for owner, mode in ((key, "write"), (until[0], "read")):
+                            self.accesses[owner].append(Access(None, sid, category, mode, (0,n), n, n))
+                    if category == "receive":
+                        self.receives.update((k, sid) for k in until if k.purpose == "receive")
                     if category.startswith("precision_") and "precision" in t.attrs:
                         self.precision_buffers[t.attrs["precision"]["precision_id"], category] = sid
             self._access(key,t)
@@ -179,17 +189,12 @@ class StoragePlanner:
                 for material in t.reads.values():
                     if material in self.bindings:
                         self.uses[self.bindings[material]].append(end)
-        acquire,release = defaultdict(list),defaultdict(list)
         for sid,item in self.objects.items():
             uses = tuple(dict.fromkeys(self.uses[sid]))
             if not item.persistent:
                 require(uses, "unreferenced", sid)
             self.objects[sid] = replace(item,release=uses)
-            acquire[item.acquire].append(sid)
-            for key in uses:
-                release[key].append(sid)
-        return StoragePlan(self.objects,self.bindings,self.accesses,alias_edges(self.accesses),
-                           self.states,acquire,release)
+        return StoragePlan.indexed(self.objects, self.bindings, self.accesses, alias_edges(self.accesses), self.states)
 
     def _new(self,rank,domain,category,n,first,persistent=False,name=None,dtype=None,expression=None):
         sid = StorageId(rank,domain,len(self.objects))
@@ -220,17 +225,17 @@ class StoragePlanner:
                 end = offset+1+sum((n-1)*step for n,step in zip(shape,stride)) if prod(shape) else offset
                 require(byte_size((end,),v.dtype) <= self.objects[sid].size,"alias",key)
                 self.views[m] = (offset,stride)
-            elif origin.op=="Parameter" and m.purpose=="original":
+            elif origin.traits.get("parameter") and m.purpose=="original":
                 sid = self.states[key.rank,name,"weight"]
                 shape = (self.s.parameters[name,key.rank].resident.extent,)
-            elif origin.op=="Aggregate" and m.purpose=="original" and (key.rank,name,"gradient") in self.states:
+            elif origin.traits.get("aggregate") and m.purpose=="original" and (key.rank,name,"gradient") in self.states:
                 sid = self.states[key.rank,name,"gradient"]
                 shape = (self.s.parameters[name,key.rank].resident.extent,)
             else:
                 category = {"expand":"expanded","offload":"offload","fetch":"fetch",
                             "copy":"copy","receive":"receive","gradient":"gradient",
                             "replay":"replay"}.get(m.purpose,"retained" if m in self.retained else "activation")
-                if origin.op=="Parameter":
+                if origin.traits.get("parameter"):
                     fmt = self.formats.get(name,{}).get("compute")
                 if t.attrs.get("normalized_shard") and t.attrs.get("name"):
                     shape = (self.s.parameters[t.attrs["name"],key.rank].resident.extent,)
@@ -243,7 +248,7 @@ class StoragePlanner:
                     n, dtype = physical["bytes"], physical["dtype"].upper()
                 else:
                     n = byte_size(shape,v.dtype,fmt)
-                sid = self._new(key.rank,m.domain,category,n,key,False,name,dtype,t.attrs.get("expr"))
+                sid = self._new(key.rank,m.domain,category,n,t.attrs.get("reserve",key),False,name,dtype,t.attrs.get("expr"))
                 if spec:
                     self.access_bytes[sid] = physical["access_bytes"]
             self.bindings[m] = sid
@@ -251,7 +256,13 @@ class StoragePlanner:
 
     def _access(self,key,t):
         audit = t.attrs.get("precision", {})
-        for mode,ports in (("read",t.reads),("write",t.writes)):
+        for port, mode, m, signal, lo, hi in t.attrs.get("regions", ()):
+            sid = self.receives.get(signal, self.bindings[m])
+            require(0 <= lo <= hi <= self.objects[sid].size, "region", key, (lo, hi))
+            self.accesses[key].append(Access(m, sid, port, mode, (lo, hi), hi-lo, hi-lo))
+            self.uses[sid].append(key)
+        writes = {} if "reserve" in t.attrs else t.writes
+        for mode,ports in (("read",t.reads),("write",writes)):
             for port,m in ports.items():
                 v = m.shard.version
                 if v.dtype == "effect":
@@ -287,7 +298,7 @@ class StoragePlanner:
                     interval = start*width,stop*width
                     lines = transactions(shape,strides,start,width,self.s.mesh.config.get("line",128))
                 spec = t.attrs.get("access",{}).get(port[-1] if isinstance(port,tuple) else port,{})
-                control = key.operation in ("View","Element","Parameter","Input")
+                control = t.attrs.get("traits", {}).get("alias")
                 logical = 0 if control else byte_size(shape,v.dtype)
                 count = spec.get("count",1)
                 default = logical if m in self.views or sliced else self.access_bytes.get(sid, item.size)
@@ -306,16 +317,17 @@ class StoragePlanner:
                 for mode in ("write", "read"):
                     self.accesses[key].append(Access(None, sid, category, mode, (0,size), size, size))
         owner = t.attrs.get("state")
-        if key.operation in ("Elementwise","MatrixUpdate","Refresh","Initialize","PreviousState"):
+        access = t.attrs.get("traits", {}).get("state_access")
+        if access:
             for (rank,name,role),sid in self.states.items():
                 if (rank,name) != (key.rank,owner):
                     continue
-                if key.operation == "Refresh" and role not in ("master","weight"):
+                if access == "refresh" and role not in ("master","weight"):
                     continue
                 modes = []
-                if key.operation == "Refresh":
+                if access == "refresh":
                     modes = ["write" if role=="weight" else "read"]
-                elif key.operation in ("Initialize","PreviousState"):
+                elif access == "initialize":
                     modes = ["write"]
                 else:
                     if role not in ("gradient","weight"):
@@ -328,74 +340,50 @@ class StoragePlanner:
                     self.uses[sid].append(key)
 
 
-class CostBuilder:
-    def __init__(self,sharded=None,template=None):
-        self.sharded = sharded
-        self.template = template
-
-    def measure(self, local, kernelPlan, exchanges, storage):
-        s,template = self.sharded,self.template
-        if template is None:
-            # Inspect a standalone original local invocation by its exact logical ports.
-            match = next((k for k,rows in storage.accesses.items() if k.purpose=="original"
-                          and any(isinstance(a.port,tuple) and a.port[0]==local.key for a in rows)),None)
-            require(match is not None,"no_producer",local.key)
-            def ports(mode):
-                return {a.port:a.material for a in storage.accesses[match]
-                        if a.material is not None and a.mode==mode}
-            template = SimpleNamespace(id=match,reads=ports("read"),writes=ports("write"),attrs={})
-        key = template.id
-        params = {}
-        fields = []
-        for mode, ports in (("read",template.reads),("write",template.writes)):
-            details = {}
-            for port,material in ports.items():
-                v = material.shard.version
-                if v.dtype=="effect":
-                    continue
-                axes = material.shard.indices
-                valid = tuple(i.valid for i in axes)
-                physical = tuple(i.extent for i in axes)
-                if kernelPlan and isinstance(port,tuple) and (s is not None or port[0]==local.key):
-                    c = s.calls[port[0]] if s is not None else local
-                    block = (c.inputs if mode=="read" else c.outputs)[port[1]]
-                    valid,physical = block.shape,block.physical
-                sid = storage.bindings[material]
-                obj = storage.objects[sid]
-                if s is not None:
-                    ref = s.graph.values[v.value]
-                else:
-                    pack = local.node.inputs if mode=="read" else local.node.outputs
-                    ref = next((r for label,r in pack.items() if str(label)==port[-1]),None)
-                param = getattr(getattr(ref,"spec",None),"parameter",None)
-                if param and s is None:
-                    weight = storage.states[key.rank,param.name,"weight"]
-                    item = storage.objects[weight]
-                    resident = item.size*8//BITS[item.dtype]
-                    params[param.name] = ParameterCost(param.name,prod(param.shape),prod(valid),
-                                                       resident,param.dtype,weight,{})
-                elif param and (param.name,key.rank) in s.parameters:
-                    pl = s.parameters[param.name,key.rank]
-                    fmt = s.mesh.config.get("formats",{}).get(param.name,{})
-                    params[param.name] = ParameterCost(param.name,prod(param.shape),prod(pl.shape),
-                                                       pl.resident.valid,param.dtype,
-                                                       storage.states[key.rank,param.name,"weight"],fmt)
-                dtype = obj.dtype if "storage_formats" in template.attrs or "precision" in template.attrs else v.dtype
-                details[port] = PortCost(mode,valid,physical,dtype,prod(valid),prod(physical),
-                                         byte_size(valid,v.dtype),obj.size,material)
-            fields.append(details)
-        indexes = {exchanges.bindings[m] for m in (*template.reads.values(),*template.writes.values())
-                   if m in exchanges.bindings}
-        if "index" in template.attrs:
-            indexes.add(template.attrs["index"])
-        if "message" in template.attrs:
-            links = (template.attrs["message"],)
-        else:
-            links = tuple(m.key for i in sorted(indexes)
-                          for m in (*exchanges.calls[i].control,*exchanges.calls[i].messages)
-                          if key.rank in (m.key.source,m.key.destination))
-        effective = kernelPlan.effective if kernelPlan else MathWork()
-        executed = kernelPlan.executed if kernelPlan else template.cost.executedWork
-        return OpCost(*fields,params,effective,executed,storage.accesses.get(key,()),
-                      storage.acquire.get(key,()),links,kernelPlan.covered if kernelPlan else (),
-                      kernelPlan.expression if kernelPlan else None)
+def measure(s, template, kernel, exchanges, storage):
+    """Measure one lowered instruction against the exact bound graph and storage."""
+    key = template.id
+    params = {}
+    fields = []
+    for mode, ports in (("read",template.reads),("write",template.writes)):
+        details = {}
+        for port,material in ports.items():
+            v = material.shard.version
+            if v.dtype=="effect":
+                continue
+            axes = material.shard.indices
+            valid = tuple(i.valid for i in axes)
+            physical = tuple(i.extent for i in axes)
+            if kernel and isinstance(port,tuple):
+                c = s.calls[port[0]]
+                block = (c.inputs if mode=="read" else c.outputs)[port[1]]
+                valid,physical = block.shape,block.physical
+            sid = storage.bindings[material]
+            obj = storage.objects[sid]
+            ref = s.graph.values[v.value]
+            param = getattr(getattr(ref,"spec",None),"parameter",None)
+            if param and (param.name,key.rank) in s.parameters:
+                pl = s.parameters[param.name,key.rank]
+                fmt = s.mesh.config.get("formats",{}).get(param.name,{})
+                params[param.name] = ParameterCost(param.name,prod(param.shape),prod(pl.shape),
+                                                   pl.resident.valid,param.dtype,
+                                                   storage.states[key.rank,param.name,"weight"],fmt)
+            dtype = obj.dtype if "storage_formats" in template.attrs or "precision" in template.attrs else v.dtype
+            details[port] = PortCost(mode,valid,physical,dtype,prod(valid),prod(physical),
+                                     byte_size(valid,v.dtype),obj.size,material)
+        fields.append(details)
+    indexes = {exchanges.bindings[m] for m in (*template.reads.values(),*template.writes.values())
+               if m in exchanges.bindings}
+    if "index" in template.attrs:
+        indexes.add(template.attrs["index"])
+    if "message" in template.attrs:
+        links = (template.attrs["message"],)
+    else:
+        links = tuple(m.key for i in sorted(indexes)
+                      for m in (*exchanges.calls[i].control,*exchanges.calls[i].messages)
+                      if key.rank in (m.key.source,m.key.destination))
+    effective = kernel.effective if kernel else MathWork()
+    executed = kernel.executed if kernel else template.cost.executedWork
+    return OpCost(*fields,params,effective,executed,storage.accesses.get(key,()),
+                  storage.acquire.get(key,()),links,kernel.covered if kernel else (),
+                  kernel.expression if kernel else None)

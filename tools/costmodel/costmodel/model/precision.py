@@ -65,9 +65,8 @@ def _port(value, *, operand=False):
     for key in ("group", "group_rows", "alignment"):
         if key in port and not count(port[key], key):
             raise ValueError(f"{key} must be positive")
-    if "scale_bytes" in port:
-        if count(port["scale_bytes"], "scale_bytes") not in SCALES.values():
-            raise ValueError("unsupported scale width")
+    if "scale_bytes" in port and count(port["scale_bytes"], "scale_bytes") not in SCALES.values():
+        raise ValueError("unsupported scale width")
     if "scale_dtype" in port:
         scale = str(port["scale_dtype"]).lower()
         if scale not in SCALES or port.get("scale_bytes", SCALES[scale]) != SCALES[scale]:
@@ -85,18 +84,16 @@ def _rule(data):
     for key in FLAGS & result.keys():
         if type(result[key]) is not bool:
             raise ValueError(f"{key} must be boolean")
-    if "output" in result:
-        output = _port(result["output"])
-        if "format" not in output:
-            raise ValueError("output requires format")
-        result["output"] = output
+    for key in ("output", "communication"):
+        if key in result:
+            result[key] = _port(result[key])
+    if "output" in result and "format" not in result["output"]:
+        raise ValueError("output requires format")
     for key in ("compute", "accumulate"):
         if key in result:
             result[key] = _dtype(result[key], compute=key == "compute")
     if "accumulate" in result and result["accumulate"] not in ACCUMULATORS:
         raise ValueError(f"accumulate must be one of {ACCUMULATORS}")
-    if "communication" in result:
-        result["communication"] = _port(result["communication"])
     inputs = result.get("inputs", {})
     if not isinstance(inputs, Mapping) or not all(isinstance(k, str) and k for k in inputs):
         raise ValueError("expected named inputs")
@@ -151,9 +148,7 @@ def _merge(base, rule):
             target.pop("scale_bytes", None)
             target.pop("scale_dtype", None)
         target.update(spec)
-    for key, value in rule.items():
-        if key != "inputs":
-            base[key] = value
+    base.update((key, value) for key, value in rule.items() if key != "inputs")
 
 
 def _shape(shape):
@@ -182,10 +177,10 @@ def _encoding(dtype, spec):
 
 def layout(shape, dtype, spec=None):
     """Return payload and scale bytes, keeping separate groups in each matrix."""
-    shape = _shape(shape)
+    shape = tuple(shape)
+    n = elements(shape)
     spec = _encoding(str(dtype).lower(), spec or {})
     dtype = _dtype(dtype)
-    n = prod(shape)
     width = shape[-1] if shape else 1
     rows = shape[-2] if len(shape) > 1 else 1
     batch = prod(shape[:-2])
@@ -193,8 +188,7 @@ def layout(shape, dtype, spec=None):
     height = spec.get("group_rows", 1)
     low = dtype in ("fp4", "fp8")
     groups = batch * ((rows + height - 1) // height) * ((width + group - 1) // group) if low else 0
-    size = spec.get("scale_bytes", SCALES[spec.get("scale_dtype", "fp32")]) if low else 0
-    scales = size * groups
+    scales = spec.get("scale_bytes", 0) * groups
     padded = groups * group * height if low and spec.get("pad", False) else n
     columns = align(width, group) if low and spec.get("pad", False) else width
     payload = encoded(padded, BITS[dtype], columns=columns or 1)
@@ -231,15 +225,10 @@ class PrecisionCompiler:
     def resolve(self, name, phase, defaults=None, override=None, *, role=None):
         if phase not in PHASES:
             raise ValueError(f"unknown precision phase {phase}")
-        rules = [self.default]
-        for selector, directions in self.operators.items():
-            if selector != role and (_matches(selector, name) or role and _matches(selector, role)):
-                rules.append(directions)
-        if role in self.operators:
-            rules.append(self.operators[role])
-        result = {}
-        _merge(result, _rule(defaults or {}))
-        for directions in rules:
+        matches = (directions for selector, directions in self.operators.items()
+                   if selector != role and (_matches(selector, name) or role and _matches(selector, role)))
+        result = _rule(defaults or {})
+        for directions in (self.default, *matches, self.operators.get(role, {})):
             if phase == "recompute":
                 _merge(result, directions.get("forward", {}))
             _merge(result, directions.get(phase, {}))
@@ -249,9 +238,9 @@ class PrecisionCompiler:
         return result
 
     def _operand(self, name, port, tensor, spec, rule, target, *, transfer=False, buffers=None):
-        shape = _shape(tensor["shape"])
-        source = _dtype(tensor["dtype"])
-        source_spec = _encoding(str(tensor["dtype"]).lower(), tensor.get("encoding", {}))
+        shape = tuple(tensor["shape"])
+        start = layout(shape, tensor["dtype"], tensor.get("encoding"))
+        source = start["dtype"]
         storage = spec.get("storage", source)
         codec = _dtype(spec.get("format", storage))
         fused = spec.get("fuse", rule.get("fuse", False))
@@ -268,9 +257,8 @@ class PrecisionCompiler:
         reusable = identity is not None and not transfer and not fused and rule.get(
             "cache_weights" if weight else "reuse_inputs", False)
         key = (weight, identity, tensor.get("version"), shape, source,
-               tuple(sorted(source_spec.items())), storage,
+               tuple(sorted(start["encoding"].items())), storage,
                tuple(sorted(_encoding(codec, spec).items())), target, transpose)
-        start = layout(shape, source, source_spec)
         trace = dict(source=source, storage=storage, format=spec.get("format", codec),
                      target=target, shape=list(shape), weight=weight, fused=fused,
                      reused=False, source_bytes=start["access_bytes"], policy=spec)
@@ -310,10 +298,8 @@ class PrecisionCompiler:
                 op["once_per_step"] = weight
         if buffers is not None:
             buffers.extend(("workspace", size) for size in chain.writes[:-1])
-            kind = "workspace"
-            if reusable:
-                kind = "weight_cache" if weight else "cache"
-            buffers.append((kind, result["access_bytes"]))
+            cache_kind = "weight_cache" if weight else "cache"
+            buffers.append((cache_kind if reusable else "workspace", result["access_bytes"]))
         peak = chain.before_last if reusable else chain.peak
         return chain.ops, result["access_bytes"], peak, result["bytes"] if reusable else 0, trace
 
@@ -337,16 +323,13 @@ class PrecisionCompiler:
         output = _dtype(output_spec["format"])
         total = count(extra_bytes, "extra_bytes")
         ops, traces, buffers = [], {}, []
-        live = peak = cache = weights = 0
+        live = peak = 0
+        residency = Counter()
         for port, tensor in inputs.items():
             spec = rule["inputs"].get(port, {})
-            target = compute
-            if compute in BF16_PRODUCTS:
-                if port == "bias":
-                    target = spec.get("storage", _dtype(tensor["dtype"]))
-            elif compute == "tf32":
-                target = "fp32"
-            elif rule.get("native_inputs") and "format" not in spec:
+            target = "fp32" if compute == "tf32" else compute
+            native = compute in BITS and rule.get("native_inputs") and "format" not in spec
+            if native or (compute in BF16_PRODUCTS and port == "bias"):
                 target = spec.get("storage", _dtype(tensor["dtype"]))
             conversions, size, scratch, saved, trace = self._operand(
                 name, port, tensor, spec, rule, target, buffers=buffers)
@@ -355,10 +338,7 @@ class PrecisionCompiler:
             traces[port] = trace
             peak = max(peak, live + scratch)
             if saved:
-                if trace["weight"]:
-                    weights += saved
-                else:
-                    cache += saved
+                residency["weights" if trace["weight"] else "cache"] += saved
             elif conversions and not trace["fused"]:
                 live += trace["result"]["bytes"]
         # Dense GEMMs store their epilogue dtype directly. A compressed output
@@ -371,8 +351,6 @@ class PrecisionCompiler:
                     bytes=total + written["access_bytes"],
                     dtype="bf16" if compute in BF16_PRODUCTS else compute,
                     accumulate=rule["accumulate"], output=emitted, precision_id=self.serial)
-        if compute in BF16_PRODUCTS:
-            main.update(components=components, products=products)
         ops.append(main)
         if output != emitted:
             conversion = _Conversion(name, "output", shape, written, self.serial)
@@ -390,16 +368,15 @@ class PrecisionCompiler:
                 buffers.extend(("workspace", size) for size in conversion.writes[:-1])
             ops.extend(conversion.ops)
         self.invalidate(output_id)
-        result = dict(shape=shape, dtype=output, id=output_id,
-                      encoding=_encoding(output, output_spec))
-        audit = dict(precision_id=self.serial, name=name, phase=phase, inputs=traces,
-                     compute=compute, accumulate=rule["accumulate"], output=output,
-                     output_shape=list(shape), output_encoding=result["encoding"],
-                     flops=main["flops"], bytes=main["bytes"])
+        audit = dict(compute=compute, accumulate=rule["accumulate"], flops=main["flops"], bytes=main["bytes"])
         if compute in BF16_PRODUCTS:
-            audit.update(components=components, products=products)
-        return dict(ops=ops, output=result, intermediates=buffers,
-                    **_report(audit, ops, peak, cache, weights))
+            for record in (main, audit):
+                record.update(components=components, products=products)
+        result = self._report(name, phase, traces, ops, peak, shape, output_spec, output_id,
+                              **residency, **audit)
+        main.update(inputs=tuple((key, trace["target"]) for key, trace in traces.items()),
+                    output_encoding=result["output"]["encoding"] if main["output"] == output else written["encoding"])
+        return dict(result, ops=ops, intermediates=buffers)
 
     def convert(self, name, phase, tensor, output_dtype, *, output_id=None):
         """Materialize a storage boundary such as a gradient accumulation buffer."""
@@ -410,13 +387,9 @@ class PrecisionCompiler:
         if "format" not in spec:
             raise ValueError("conversion requires format")
         output = _dtype(spec["format"])
-        encoding = _encoding(output, spec)
         ops, _, peak, _, trace = self._operand(name, "value", tensor, spec, {}, output)
-        target = dict(shape=_shape(tensor["shape"]), dtype=output,
-                      id=output_id, encoding=encoding)
-        audit = dict(precision_id=self.serial, name=name, phase=phase, inputs={"value": trace},
-                     output=output, output_encoding=encoding, output_shape=list(target["shape"]))
-        return dict(ops=ops, output=target, **_report(audit, ops, peak, 0, 0))
+        result = self._report(name, phase, {"value": trace}, ops, peak, tuple(tensor["shape"]), spec, output_id)
+        return dict(result, ops=ops)
 
     def transfer(self, name, phase, tensor, *, defaults=None, send_shape=None, receive_shape=None):
         rule = self.resolve(name, phase, defaults)
@@ -433,9 +406,8 @@ class PrecisionCompiler:
         before, after, peak = [], [], 0
         traces = {}
         if send:
-            before, _, scratch, _, traces["send"] = self._operand(
+            before, _, peak, _, traces["send"] = self._operand(
                 name, "send", dict(tensor, shape=send), spec, rule, wire, transfer=True)
-            peak = max(peak, scratch)
         if receive:
             self.invalidate(tensor.get("id"))
             source = dict(dtype=wire, shape=receive, encoding=packet["encoding"])
@@ -443,21 +415,20 @@ class PrecisionCompiler:
             after, _, scratch, _, traces["receive"] = self._operand(
                 name, "receive", source, receive_spec, rule, output, transfer=True)
             peak = max(peak, scratch)
-        encoding = _encoding(output, output_spec)
-        audit = dict(precision_id=self.serial, name=name, phase=phase, inputs=traces,
-                     output_encoding=encoding, communication=spec, wire=packet, output=output, output_shape=list(receive))
-        return dict(before=before, after=after, wire_bytes=packet["bytes"],
-                    output=dict(shape=receive, dtype=output, id=tensor.get("id"), encoding=encoding),
-                    **_report(audit, before + after, peak, 0, 0))
+        result = self._report(name, phase, traces, before + after, peak, receive, output_spec,
+                              tensor.get("id"), communication=spec, wire=packet)
+        return dict(result, before=before, after=after, wire_bytes=packet["bytes"])
 
-
-def _report(audit, ops, peak, cache, weights):
-    details = dict(workspace_bytes=peak, cache_bytes=cache, weight_cache_bytes=weights)
-    conversions = [op for op in ops if "conversion" in op]
-    audit.update(details, conversions=conversions,
-                 conversion_bytes=sum(op["bytes"] for op in conversions),
-                 conversion_instructions=sum(op["flops"] for op in conversions))
-    return dict(audit=audit, **details)
+    def _report(self, name, phase, inputs, ops, peak, shape, spec, identity, *, cache=0, weights=0, **audit):
+        dtype = _dtype(spec["format"])
+        output = dict(shape=shape, dtype=dtype, id=identity, encoding=_encoding(dtype, spec))
+        details = dict(workspace_bytes=peak, cache_bytes=cache, weight_cache_bytes=weights)
+        conversions = [op for op in ops if "conversion" in op]
+        audit.update(details, precision_id=self.serial, name=name, phase=phase, inputs=inputs,
+                     output=dtype, output_shape=list(shape), output_encoding=output["encoding"],
+                     conversions=conversions, conversion_bytes=sum(op["bytes"] for op in conversions),
+                     conversion_instructions=sum(op["flops"] for op in conversions))
+        return dict(output=output, audit=audit, **details)
 
 
 class _Conversion:
@@ -481,6 +452,7 @@ class _Conversion:
                              flops=sum(instructions.values()), instructions=instructions,
                              bytes=self.current["access_bytes"] + result["access_bytes"],
                              temporary_bytes=outgoing,
+                             inputs=(self.current["dtype"],), output_encoding=result["encoding"],
                              scale_bytes=result["scale_bytes"], padding_bytes=result["padding_bytes"],
                              src_dtype=self.current["dtype"], dst_dtype=result["dtype"],
                              src_encoding=self.current["encoding"], dst_encoding=result["encoding"]))
@@ -521,7 +493,7 @@ class _Conversion:
             if dtype not in ("fp8", "fp4"):
                 self.emit("Pack", result, dict(copy=prod(self.shape)))
                 return
-        n = prod(self.shape)
+        n = result["elements"]
         if old in ("fp8", "fp4"):
             if old == "fp4" or self.current["padding_bytes"]:
                 size = n + self.current["scale_bytes"]

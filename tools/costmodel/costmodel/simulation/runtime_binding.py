@@ -14,10 +14,7 @@ class ShapeEnv:
         self.tracker = tracker
         self.values = {}
 
-    def bind(self, instance, scalarRef, value, signal=None):
-        if signal is None:
-            signal = next((s for s in self.tracker.published if getattr(s, "execution", None) == instance),
-                          instance)
+    def bind(self, instance, scalarRef, value, signal):
         if signal not in self.tracker.published or getattr(signal, "execution", instance) != instance:
             raise StopRun(Failure("PENDING", "unpublished", str(instance), actual=scalarRef,
                                   required=signal))
@@ -103,6 +100,7 @@ def _dynamic_key(key, bound):
 class RuntimeBinder:
     def __init__(self, performance=None, *, catalog=None):
         self.performance = performance
+        self.primitives = {}
         self.catalog = catalog
 
     def grouping(self, training, visible=None):
@@ -163,7 +161,7 @@ class RuntimeBinder:
                 key = dict(key, size=options.get("wire", payload))
             elif cost:
                 key = _dynamic_key(key, cost)
-            actual.append(dict(stage, key=key))
+            actual.append(stage if key is stage["key"] else dict(stage, key=key))
         members = samples = ()
         if mesh and template.wave is not None:
             slot = mesh.slot(template.id.rank, template.wave)
@@ -177,10 +175,15 @@ class RuntimeBinder:
         if not self.performance:
             raise StopRun(Failure("PENDING", "no_performance", str(instance),
                                   required=stage["key"], causes=(instance,)))
-        profile = self.performance.lookup(stage, state)
+        if "totals" in stage:
+            if id(stage) not in self.primitives:
+                self.primitives[id(stage)] = self.performance.lookup(stage, state)
+            profile = self.primitives[id(stage)]
+        else:
+            profile = self.performance.lookup(stage, state)
         if profile.failure:
             reason = profile.failure.reason
-            if "timing_only" in profile.disabled.values():
+            if "timing_only" in (profile.disabled or {}).values():
                 reason = "timing_only"
             raise StopRun(replace(profile.failure, reason=reason, location=str(instance),
                                   required=profile.key, causes=(instance, *profile.failure.causes)))

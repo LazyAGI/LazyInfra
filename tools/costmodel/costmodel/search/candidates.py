@@ -1,11 +1,11 @@
 """Outer training search. A generator yields one active decision at a time."""
 from collections import Counter, defaultdict
+from collections.abc import Mapping
 from dataclasses import replace
 
 from ..common.contracts import Failure, Incompatible, InputError, digest, freeze, sort_key
 from ..planning.communication import CommunicationPlanner
 from ..planning.compiler import PlanCompiler
-from ..planning.layout import _layer
 from ..planning.mesh import Mesh
 from ..planning.patterns import table as row_pattern
 from ..planning.schedule import Device
@@ -18,16 +18,15 @@ def _choose(column):
     return (yield column)
 
 
-def cuts(table, layers, stages, allowed):
+def cuts(table, stages, allowed):
     """Do not materialize combinations of layer boundaries."""
     result = []
     for i in range(stages-1):
-        low = result[-1] if result else 0
-        remaining = stages-i-2
-        options = tuple(k for k in allowed if k > low)
-        if remaining:
-            options = options[:-remaining]
-        result.append((yield from _choose(table.column("device", ("cut", i), options))))
+        remaining = stages - i - 2
+        options = allowed[:-remaining] if remaining else allowed
+        border = yield from _choose(table.column("device", ("cut", i), options))
+        result.append(border)
+        allowed = allowed[allowed.index(border)+1:]
     return tuple(result)
 
 
@@ -58,22 +57,21 @@ def expert_ownership(table, layer, n, e, unequal=False):
     return tuple(map(tuple, placement))
 
 
-def parameters(table, config, layers, max_u, unequal=False):
+def parameters(table, config, counts, max_u, unequal=False):
     size = config["D"] * config["C"]
     width = size * config["T"]
     pick = lambda k, v: _choose(table.column("expert", k, v))
     f = yield from pick("F", factors(size))
     r = yield from pick("R", (size//f,))
     result = dict(F=f, R=r)
-    if not layers:
+    if not counts:
         return result
-    n = config.get("experts", 384)
     u = yield from pick("U", (i for i in factors(width) if i <= max_u))
-    e = yield from pick("E", (i for i in factors(width//u) if unequal or n % i == 0))
+    e = yield from pick("E", (i for i in factors(width//u) if unequal or all(n % i == 0 for n in counts.values())))
     j = yield from pick("J", factors(width//(u*e)))
     k = yield from pick("K", (width//(u*e*j),))
     owners = {}
-    for layer in sorted(layers):
+    for layer, n in sorted(counts.items()):
         owners[layer] = yield from expert_ownership(table, layer, n, e, unequal)
     return dict(result, U=u, E=e, J=j, K=k, expert_map=owners)
 
@@ -209,7 +207,7 @@ def decision_order(decision, graph):
         layer = key[4] if len(key) > 4 else None
     elif decision.family in ("layouts","implementations"):
         key = decision.key
-        layer = _layer(graph.calls[key[0] if isinstance(key, tuple) else key])
+        layer = graph.calls[key[0] if isinstance(key, tuple) else key].layer
     else:
         layer = key = None
     return sort_key((layer,key))
@@ -346,6 +344,8 @@ def checkpoint(table, recovery, catalog):
 
 
 def split_identity(base):
+    if base.fixed:
+        return base.fingerprint
     # Actual expanded/storage graph, placement, group layout and runtime options.
     # Policy syntax (including layer vs group of size one) does not distinguish plans.
     ignore = {"policy","policies","locked","layouts","algorithms","implementations"}
@@ -361,7 +361,7 @@ class CandidateSpace:
         self.limits = freeze(limits)
         self.n = len(prepared.machine.devices)
         self.batch = prepared.task["global_batch"]
-        self.layers = max((_layer(node) or 0 for node in self.graph.calls), default=0)+1
+        self.layers = max((node.layer or 0 for node in self.graph.calls), default=0)+1
         self.catalog = prepared.catalog.scheduling
         self.table = DecisionTable(prepared.snapshot.constraints, limits)
         self._placement = {}
@@ -408,7 +408,7 @@ class CandidateSpace:
             fixed.setdefault("G",self.batch)
             fixed.setdefault("layers",self.layers)
             try:
-                mesh = Mesh.build(fixed)
+                mesh = Mesh.build(fixed, self.graph.routers)
                 fixed.update(mesh.dims)
             except Incompatible:
                 # Preserve the compiler's located rejection for an intrinsically bad split.
@@ -416,7 +416,7 @@ class CandidateSpace:
             fixed.setdefault("SP",False)
             fixed.setdefault("virtual",1)
             for key in sorted(set(table.locks)|set(table.domains),key=sort_key):
-                if key in fixed and not self._permits(key,fixed[key]):
+                if key in fixed and not self.table.permits(key,fixed[key]):
                     raise InputError("conflict",str(key),fixed[key],
                                      table.locks.get(key,table.domains.get(key)))
         for key,value in (("G",self.batch),("N",self.n)):
@@ -441,30 +441,28 @@ class CandidateSpace:
             if type(n) is not int or n < 0 or n > high:
                 raise InputError("conflict","streams.counts",n,(0,high))
 
-    def _permits(self, key, value):
-        return (self.table.locks.get(key,value)==value and
-                value in self.table.domains.get(key,(value,)))
-
     def _any_mesh(self):
+        permits = self.table.permits
+        width = max(map(len, self.domains), default=1)
+
+        def pairs(size, first, second):
+            for factor in factors(size):
+                if permits(first, factor) and permits(second, size // factor):
+                    yield factor
+
         for p in factors(self.n):
-            if not self._permits("P",p) or not any(self._permits("virtual",v)
-                                                for v in range(1,self.layers//p+1)):
+            if not permits("P", p) or not any(permits("virtual", v) for v in range(1, self.layers//p+1)):
                 continue
             for t in factors(self.n//p):
-                if t > max(map(len,self.domains),default=1) or not self._permits("T",t):
+                if t > width or not permits("T", t):
                     continue
-                if not self._permits("SP",False) and not (t>1 and self._permits("SP",True)):
+                if not permits("SP", False) and not (t > 1 and permits("SP", True)):
                     continue
-                size = self.n//(p*t)
-                if not any(self._permits("F",f) and self._permits("R",size//f)
-                           for f in factors(size)):
-                    continue
-                for d in factors(size):
-                    if self.batch%d or not self._permits("D",d) or not self._permits("C",size//d):
-                        continue
-                    if any(self._permits("b",b) and self._permits("M",self.batch//(d*b))
-                           for b in factors(self.batch//d)):
-                        return True
+                size = self.n // (p*t)
+                if any(pairs(size, "F", "R")):
+                    for d in pairs(size, "D", "C"):
+                        if not self.batch % d and any(pairs(self.batch // d, "b", "M")):
+                            return True
         return False
 
     def _mesh(self):
@@ -473,12 +471,12 @@ class CandidateSpace:
         p = yield from _choose(table.column("device","P",(i for i in factors(n) if i<=layers)))
         v = yield from _choose(table.column("device","virtual",range(1,layers//p+1)))
         legal = tuple(i for i in range(1,layers) if i not in self.limits.get("forbidden_cuts",()))
-        borders = yield from cuts(table, layers, p*v, legal)
+        borders = yield from cuts(table, p*v, legal)
         cfg = dict(self.defaults, N=n, G=batch, layers=layers, P=p, virtual=v, cuts=borders,
                    domains=self.domains)
         width = max(map(len,self.domains), default=1)
         cfg.update((yield from ordinary(table,n,batch,p,width,self.waves)))
-        routed = set(self.limits.get("expert_layers", ()))
+        routed = {layer: e for layer, (e, _) in self.graph.routers.items()}
         specs = dict(self.limits.get("tables", {}))
         for node in self.graph.calls:
             if node.op != "Parameter":
@@ -487,13 +485,20 @@ class CandidateSpace:
             if param.category not in ("routed","engram"):
                 continue
             uses = self.graph.uses(node.outputs["value"].value_id)
-            layer = next((_layer(self.graph.calls[u.node.index]) for u in uses),0) or 0
+            layer = next((self.graph.calls[u.node.index].layer for u in uses),0) or 0
             if param.category == "routed":
-                routed.add(layer)
-                cfg.setdefault("experts",param.shape[0])
+                routed.setdefault(layer, param.shape[0])
             else:
                 stage = sum(i<=layer for i in borders)%p
                 specs.setdefault(param.name, dict(rows=param.shape[0],stage=stage))
+        for layer in set(self.limits.get("expert_layers", ())) - routed.keys():
+            counts = cfg.get("experts", {})
+            count = counts.get(layer) if isinstance(counts, Mapping) else counts
+            if type(count) is not int or count <= 0:
+                raise InputError("expert_count", "expert_layers", layer)
+            routed[layer] = count
+        if routed:
+            cfg.setdefault("experts", routed)
         unequal = self.limits.get("unequal_experts", False)
         cfg.update((yield from parameters(table,cfg,routed,width,unequal)))
         if specs:

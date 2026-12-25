@@ -2,19 +2,15 @@
 from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from itertools import accumulate
 from math import prod
+from operator import attrgetter
 from typing import Optional
-import re
 
 from ..common.contracts import (Failure, Incompatible, Record, ShardId, ValueVersion, digest, freeze,
                                 require)
 from ..model.graph import DimExpr, WorkDomain
-from .mesh import Index, Mesh, split_axis, split_positions, visible_load
-
-
-CONTROL = frozenset(("Aggregate","Clip","Refresh","Synchronize","Invalidate","Publish",
-                     "Skip","OverflowSkip","LossScale","PreviousState","Initialize","Input","Parameter"))
-LINEAR = ("Linear","LinearDX","LinearDW","BiasGrad")
+from .mesh import Index, Mesh, split_axis, split_positions
 
 
 @dataclass(frozen=True)
@@ -33,13 +29,8 @@ class Block(Record):
     physical: tuple
     parameter: object = None
 
-    @property
-    def value(self):
-        return self.shard.version.value
-
-    @property
-    def indices(self):
-        return self.shard.indices
+    value = property(attrgetter("shard.version.value"))
+    indices = property(attrgetter("shard.indices"))
 
 
 @dataclass(frozen=True)
@@ -82,21 +73,10 @@ class LocalCall(Record):
     sources: Mapping
     demands: Mapping
 
-    @property
-    def key(self):
-        return self.node.id.index, self.wave, self.rank
-
-    @property
-    def op(self):
-        return self.node.op
-
-    @property
-    def version(self):
-        return self.node.version
-
-    @property
-    def phase(self):
-        return self.node.phase
+    key = property(attrgetter("node.id.index", "wave", "rank"))
+    op = property(attrgetter("node.op"))
+    version = property(attrgetter("node.version"))
+    phase = property(attrgetter("node.phase"))
 
 
 @dataclass(frozen=True)
@@ -144,11 +124,6 @@ class ShardedGraph(Record):
                 yield row, slot, owner, missing, expert, destinations
 
 
-def _layer(node):
-    match = re.search(r"(?:^|\.)(?:layer|projection)\.(\d+)",node.module)
-    return int(match.group(1)) if match else node.attrs.get("layer")
-
-
 def selection(mapping, node, rank=None):
     for k in ((node.id.index,rank),node.id.index,node.module+"."+node.op,node.op,"*"):
         if k in mapping:
@@ -157,7 +132,7 @@ def selection(mapping, node, rank=None):
 
 def choose(catalog, rules, ref, node, family):
     location = f"{family}[{node.id.index}].{node.op}"
-    if ref is None and not rules and node.op in CONTROL:
+    if ref is None and not rules and node.traits.get("control"):
         return freeze(dict(id="control-"+node.op,version=1,kind="replicated",control=True))
     if ref is None:
         if len(rules)!=1:
@@ -187,137 +162,25 @@ def _version(ref, ctx, axes, state):
     return Block(shard,shape,physical,param.name if param else None)
 
 
-def _logical_port(op, name, output):
-    if output:
-        return {"Linear":"y","LinearDX":"x","LinearDW":"w","BiasGrad":"bias"}.get(op,name)
-    return "y" if name=="dy" else name
+# A layout declares the default logical cuts and output reduction.
+_LAYOUTS = {
+    "replicated": ({}, "complete"),
+    "column": ({"w": 1, "y": 1, "bias": 0}, "complete"),
+    "row": ({"x": 1, "w": 0}, "sum"),
+}
 
 
-class LayoutRule:
-    kind = "replicated"
-    axes = {}
-    reduction = "complete"
-
-    def __init__(self, declaration, context=None):
-        self.declaration = declaration
-        self.context = context
-
-    def options(self, call, mesh):
-        rule = self.declaration
-        require(all(getattr(call,k,None)==value for k,value in rule.get("match",{}).items()),
-                "incompatible",call.op)
-        require(self.kind=="replicated" or call.op in LINEAR, "incompatible",call.op,self.kind)
-        axes = rule.get("axes") or self.axes
-        require(isinstance(axes,Mapping),"axes",call.op,axes)
-        return LayoutOptions((rule["id"],rule["version"]),self.kind,axes,self.reduction,rule)
-
-    def partition(self, call, choice, rank):
-        ctx = self.context
-        require(ctx is not None and ctx.rank==rank,"context",call.op)
-        def ports(pack, output):
-            blocks = {}
-            for key,ref in pack.items():
-                if ref is None:
-                    continue
-                name = str(key)
-                spec = getattr(ref,"spec",None)
-                shape = getattr(spec,"shape",())
-                axes = [i if isinstance(i,DimExpr) else Index.full(i) for i in shape]
-                state = "replicated"
-                param = getattr(spec,"parameter",None)
-                if param and param.name in ctx.weights:
-                    axes = ctx.weights[param.name].axes
-                    if shape != ctx.weights[param.name].shape:
-                        state = "shard"
-                elif shape:
-                    axes, state = self._partition_axes(call,choice,name,output,axes,shape)
-                blocks[name] = _version(ref,ctx,axes,state)
-            return blocks
-        inputs,outputs = ports(call.inputs,False),ports(call.outputs,True)
-        domain = dict(call.domain.dims)
-        if call.op in LINEAR:
-            x = inputs.get("x") or outputs.get("grad")
-            y = inputs.get("dy") or outputs.get("y")
-            if call.op != "BiasGrad":
-                m, n = y.shape
-                k = x.shape[0 if call.attrs.get("transpose_x") else 1]
-                dims = {"Linear":(m,k,n),"LinearDX":(m,n,k),"LinearDW":(k,m,n)}
-                domain.update(zip("mkn",dims[call.op]))
-        elif "m" in domain and domain["m"]==ctx.tokens:
-            domain["m"] = ctx.rows.valid
-        if "rows" in domain and isinstance(domain["rows"],tuple) and choice.declaration.get("expert"):
-            ids = ctx.mesh.expert_ids(rank,ctx.layer)
-            domain["rows"] = tuple(domain["rows"][i] for i in ids)
-            for dim in ("k","n"):
-                if dim == choice.declaration.get("expert_axis"):
-                    domain[dim] = ctx.cut(domain[dim],"U",choice.declaration).valid
-        return LocalCall(call,rank,ctx.wave,ctx.layer,ctx.stage,ctx.device,choice,inputs,outputs,
-                         WorkDomain(domain),{},{})
-
-    def _partition_axes(self, call, choice, name, output, axes, shape):
-        ctx, decl = self.context, choice.declaration
-        logical = _logical_port(call.op,name,output) if call.op in LINEAR else name
-        transposed = logical in ("x","w") and call.attrs.get("transpose_"+logical)
-        row_axis = 1 if transposed and logical=="x" else 0
-        state = "replicated"
-        weight_grad = output and call.op in ("RMSNormDGamma","GroupedDW","EmbeddingGrad","GradSum")
-        is_row = (logical not in ("w","bias","gamma","offsets","counts","table") and
-                  not weight_grad and call.phase!="update" and name not in decl.get("static",()))
-        if is_row:
-            selected = ctx.row_indices(call,shape[row_axis])
-            if selected is not None:
-                sp = decl.get("sp",ctx.mesh.config.get("SP",False) and
-                              call.op in ("Input","RMSNorm","RMSNormDX","RMSNormDGamma","Add"))
-                if sp and ctx.mesh.dims["T"]>1:
-                    team = ctx.mesh.group(ctx.rank,"TP")
-                    take = split_axis(selected.valid,len(team.members),team.ordinal,"uneven")
-                    indices = tuple(selected)
-                    selected = Index.gather(indices[i] for i in take)
-                    state = "shard"
-                axes[row_axis] = selected
-        specification = choice.axes.get(logical)
-        if specification is not None:
-            axis, group = (specification,"TP") if isinstance(specification,int) else specification
-            if transposed:
-                axis = 1-axis
-            axes[axis] = ctx.cut(shape[axis],group,decl)
-            state = "shard"
-        if decl.get("expert") and "rows" in call.domain.dims:
-            rows = call.domain["rows"]
-            if isinstance(rows,tuple) and len(rows)==ctx.mesh.config.get("experts",384):
-                ids = ctx.mesh.expert_ids(ctx.rank,ctx.layer)
-                if shape[0]==sum(rows):
-                    starts = [0]
-                    for count in rows:
-                        starts.append(starts[-1]+count)
-                    axes[0] = Index(tuple((starts[i],starts[i+1],1) for i in ids))
-                    state = "shard"
-                elif len(shape)==3 and shape[0]==len(rows):
-                    axes[0] = Index.gather(ids)
-                    state = "shard"
-        if output and ctx.mesh.dims["T"]>1 and (
-                (self.kind=="row" and call.op=="Linear") or
-                (self.kind=="column" and call.op=="LinearDX") or name in decl.get("partial",())):
-            state = "sum"
-        return axes,state
-
-
-class ReplicatedRule(LayoutRule):
-    pass
-
-
-class ColumnParallelRule(LayoutRule):
-    kind = "column"
-    axes = {"w":1,"y":1}
-
-
-class RowParallelRule(LayoutRule):
-    kind = "row"
-    axes = {"x":1,"w":0}
-    reduction = "sum"
-
-
-RULES = {r.kind:r for r in (ReplicatedRule,ColumnParallelRule,RowParallelRule)}
+def _options(call, rule):
+    kind = rule.get("kind", "replicated")
+    if kind not in _LAYOUTS:
+        raise Incompatible("missing_implementation", call.op, kind, pending=True)
+    require(all(getattr(call, k, None) == v for k, v in rule.get("match", {}).items()),
+            "incompatible", call.op)
+    require(kind == "replicated" or "projection" in call.traits, "incompatible", call.op, kind)
+    defaults, reduction = _LAYOUTS[kind]
+    axes = rule.get("axes") or defaults
+    require(isinstance(axes, Mapping), "axes", call.op, axes)
+    return LayoutOptions((rule["id"], rule["version"]), kind, axes, reduction, rule)
 
 
 class _Context:
@@ -378,7 +241,7 @@ class _Context:
         if self.wave is None:
             return None
         if self.update and size==self.labels and (
-                call.op in ("Loss","LossGrad") or call.attrs.get("name") in ("labels","weights","supervised")
+                call.traits.get("supervised") or call.attrs.get("name") in ("labels","weights","supervised")
                 or size!=self.tokens):
             return self.label_rows
         return self.rows if size==self.tokens else None
@@ -387,6 +250,97 @@ class _Context:
         members = self.mesh.group(self.rank,group)
         return split_axis(size,len(members.members),members.ordinal,decl.get("tail","equal"),
                           decl.get("block",1),decl.get("block_tail",False),(group,self.rank))
+
+    def partition(self, call, choice):
+        rank = self.rank
+
+        def ports(pack, output):
+            blocks = {}
+            for key,ref in pack.items():
+                if ref is None:
+                    continue
+                name = str(key)
+                spec = getattr(ref,"spec",None)
+                shape = getattr(spec,"shape",())
+                axes = [i if isinstance(i,DimExpr) else Index.full(i) for i in shape]
+                state = "replicated"
+                param = getattr(spec,"parameter",None)
+                if param and param.name in self.weights:
+                    axes = self.weights[param.name].axes
+                    if shape != self.weights[param.name].shape:
+                        state = "shard"
+                elif shape:
+                    axes, state = self._partition_axes(call,choice,name,output,axes,shape)
+                blocks[name] = _version(ref,self,axes,state)
+            return blocks
+        inputs,outputs = ports(call.inputs,False),ports(call.outputs,True)
+        domain = dict(call.domain.dims)
+        if "projection" in call.traits:
+            x = inputs.get("x") or outputs.get("grad")
+            y = inputs.get("dy") or outputs.get("y")
+            if call.traits.get("matrix"):
+                m, n = y.shape
+                k = x.shape[0 if call.attrs.get("transpose_x") else 1]
+                dims = {"y": (m,k,n), "x": (m,n,k), "w": (k,m,n)}
+                domain.update(zip("mkn", dims[call.traits["projection"]]))
+        elif "m" in domain and domain["m"]==self.tokens:
+            domain["m"] = self.rows.valid
+        if "rows" in domain and isinstance(domain["rows"],tuple) and choice.declaration.get("expert"):
+            ids = self.mesh.expert_ids(rank,self.layer)
+            domain["rows"] = tuple(domain["rows"][i] for i in ids)
+            for dim in ("k","n"):
+                if dim == choice.declaration.get("expert_axis"):
+                    domain[dim] = self.cut(domain[dim],"U",choice.declaration).valid
+        return LocalCall(call,rank,self.wave,self.layer,self.stage,self.device,choice,inputs,outputs,
+                         WorkDomain(domain),{},{})
+
+    def _partition_axes(self, call, choice, name, output, axes, shape):
+        decl = choice.declaration
+        logical = name
+        if "projection" in call.traits:
+            logical = call.traits["projection"] if output else {"dy": "y"}.get(name, name)
+        transposed = logical in ("x","w") and call.attrs.get("transpose_"+logical)
+        row_axis = 1 if transposed and logical=="x" else 0
+        state = "replicated"
+        weight_grad = output and call.traits.get("static_output")
+        is_row = (logical not in ("w","bias","gamma","offsets","counts","table") and
+                  not weight_grad and call.phase!="update" and name not in decl.get("static",()))
+        if is_row:
+            selected = self.row_indices(call,shape[row_axis])
+            if selected is not None:
+                sp = decl.get("sp",self.mesh.config.get("SP",False) and
+                              call.traits.get("sp"))
+                if sp and self.mesh.dims["T"]>1:
+                    team = self.mesh.group(self.rank,"TP")
+                    take = split_axis(selected.valid,len(team.members),team.ordinal,"uneven")
+                    indices = tuple(selected)
+                    selected = Index.gather(indices[i] for i in take)
+                    state = "shard"
+                axes[row_axis] = selected
+        specification = choice.axes.get(logical)
+        if specification is not None:
+            axis, group = (specification,"TP") if isinstance(specification,int) else specification
+            if transposed:
+                axis = 1-axis
+            axes[axis] = self.cut(shape[axis],group,decl)
+            state = "shard"
+        if decl.get("expert") and "rows" in call.domain.dims:
+            rows = call.domain["rows"]
+            if isinstance(rows, tuple):
+                require(len(rows) == self.mesh.expert_count(self.layer), "expert_rows", self.layer, len(rows))
+                ids = self.mesh.expert_ids(self.rank,self.layer)
+                if len(shape)==3 and shape[0]==len(rows):
+                    axes[0] = Index.gather(ids)
+                    state = "shard"
+                elif shape and shape[0]==sum(rows):
+                    starts = tuple(accumulate(rows, initial=0))
+                    axes[0] = Index(tuple((starts[i],starts[i+1],1) for i in ids))
+                    state = "shard"
+        if output and self.mesh.dims["T"]>1 and (
+                choice.kind == call.traits.get("partial") or name in decl.get("partial",())):
+            state = "sum"
+        return axes,state
+
 
 def _parameter(ctx,param,base,decl):
     mesh, rank = ctx.mesh, ctx.rank
@@ -411,7 +365,7 @@ def _parameter(ctx,param,base,decl):
             axis = -1 if (target=="n") != bool(base.attrs.get("transpose_w")) else -2
             axes[axis] = ctx.cut(param.shape[axis],"U",decl)
             split = True
-    elif base.op=="Linear":
+    elif base.traits.get("projection") == "y":
         kind = decl.get("kind","replicated")
         bias = len(axes)==1
         if kind=="column" or kind=="row" and not bias:
@@ -424,7 +378,7 @@ def _parameter(ctx,param,base,decl):
     storage = split_axis(prod(shape),len(shard.members),shard.ordinal,residents.get("tail","equal"),
                          residents.get("block",1),residents.get("block_tail",False),name)
     accountable = copies.ordinal==0 and (split or tp.ordinal==0)
-    all_tp = decl.get("sp",mesh.config.get("SP",False) and base.op=="RMSNorm")
+    all_tp = decl.get("sp",mesh.config.get("SP",False) and base.traits.get("sp"))
     contributors = []
     for replica in copies.members:
         for member in mesh.groups[replica,expansion]:
@@ -450,7 +404,7 @@ def _connect(ctx,local,calls,producers,parameters):
     for name,target in local.inputs.items():
         value = target.value
         origin = ctx.graph.producer(value)
-        wave = local.wave if origin.phase in ("forward","backward") or origin.op=="Input" else None
+        wave = local.wave if origin.phase in ("forward","backward") or origin.traits.get("per_wave") else None
         output = value.port if value.index is None else f"{value.port}[{value.index}]"
         waves = range(mesh.dims["M"]) if wave is None and origin.phase=="backward" else (wave,)
         options = [calls[k] for w in waves for k in producers[origin.id.index,w]]
@@ -465,7 +419,7 @@ def _connect(ctx,local,calls,producers,parameters):
         kind = None
         inverse = "identity"
         members = group
-        if local.op=="Aggregate" and name=="gradient":
+        if local.node.traits.get("aggregate") and name=="gradient":
             param = parameters[local.node.attrs["name"],rank]
             members = param.contributors
             chosen = [c for c in options if c.rank in members]
@@ -489,7 +443,7 @@ def _connect(ctx,local,calls,producers,parameters):
         elif not _covers(source,target):
             chosen = [ranks[r] for r in group]
             kind,inverse = "AllGather","ReduceScatter"
-        if local.op in ("SparseAttention","SparseGrad") and name in ("kv","compressed","index"):
+        if name in local.node.traits.get("context", ()):
             cp = mesh.group(src,"CP",wave)
             if len(cp.members)>1 or mesh.config.get("kv_mode")=="replicate":
                 origins = [mesh.kv_path(r,chosen[0].layer,local.layer)[0] for r in cp.members]
@@ -512,7 +466,7 @@ def _connect(ctx,local,calls,producers,parameters):
 def _terminal_gradients(graph,mesh,calls):
     demands = []
     for local in calls.values():
-        if local.op!="LinearDX" or local.outputs["grad"].shard.reduction!="sum":
+        if local.node.traits.get("projection") != "x" or local.outputs["grad"].shard.reduction!="sum":
             continue
         block = local.outputs["grad"]
         if graph.uses(block.value):
@@ -537,19 +491,8 @@ class LayoutPlanner:
     def __init__(self,catalog,workload=None,devices=()):
         self.catalog,self.workload,self.devices = catalog,workload,tuple(devices)
 
-    @classmethod
-    def from_prepared(cls,prepared):
-        return cls(prepared.catalog,prepared.workload,prepared.machine.devices)
-
-    def partition(self,graph,training):
-        try:
-            return self._partition(graph,freeze(training))
-        except Incompatible as exc:
-            return replace(exc.failure,work=graph.work)
-        except (KeyError,ValueError,TypeError,IndexError) as exc:
-            return Failure("REJECTED","schema","layout",work=graph.work,actual=str(exc))
-
-    def _partition(self,graph,training):
+    def partition(self, graph, training):
+        training = freeze(training)
         if graph.gaps:
             return replace(graph.gaps[0],work=graph.work)
         meta = graph.metadata
@@ -557,7 +500,7 @@ class LayoutPlanner:
         if self.workload:
             update = self.workload.sequences[meta["sequence"]].updates[meta["attempt"]]
             require(meta["input_key"]==digest((update.positions,update.packs)),"version","workload")
-        layers = [_layer(node) for node in graph.calls]
+        layers = [node.layer for node in graph.calls]
         config = dict(training)
         count = 1+max((i for i in layers if i is not None),default=0)
         config.setdefault("layers",count)
@@ -566,19 +509,11 @@ class LayoutPlanner:
             config.setdefault("attempt",meta["attempt"])
             config.setdefault("route_key",digest((update.routes,self.workload.sparse)))
             config.setdefault("random_key",digest((self.workload.seed,self.workload.draws)))
-            if config.get("waves"):
-                if "visible" not in config and "work_terms" in config:
-                    config["visible"] = tuple(visible_load(pack,config["work_terms"])
-                                              for pack in update.packs)
-                visible = config.get("visible",())
-                require(len(visible)==len(update.packs) and
-                        all(item["length"]==pack.capacity for item,pack in zip(visible,update.packs)),
-                        "length","visible")
         for node in graph.calls:
-            if node.op=="SparseAttention":
+            if node.traits.get("context") and node.forward is None:
                 config.setdefault("kv_heads",node.inputs["kv"].spec.shape[1]//node.attrs["d"])
                 config.setdefault("heads",node.attrs["heads"])
-        mesh = Mesh.build(config)
+        mesh = Mesh.build(config, graph.routers, update.packs if update else ())
         require(len(mesh.stages)>=count,"stage","layers")
         devices = self.devices or tuple(range(mesh.dims["N"]))
         require(len(devices)==mesh.dims["N"],"mesh_size","devices",len(devices),mesh.dims["N"])
@@ -588,23 +523,20 @@ class LayoutPlanner:
         for node in graph.calls:
             ref = selection(mapping,node)
             options = self.catalog.layouts(node.key)
-            if ref is None and node.forward is not None and node.op in LINEAR:
+            if ref is None and node.forward is not None and "projection" in node.traits:
                 kind = choices[node.forward.index].kind
                 options = [o for o in options if o.get("kind","replicated")==kind]
             decl = choose(self.catalog,options,ref,node,"layout")
-            kind = decl.get("kind","replicated")
-            if kind not in RULES:
-                raise Incompatible("missing_implementation",node.op,kind,pending=True)
-            choice = RULES[kind](decl).options(node,mesh)
-            if node.forward is not None and node.op in LINEAR:
-                require(choices[node.forward.index].kind==kind,"inverse",node.id.index,kind)
+            choice = _options(node, decl)
+            if node.forward is not None and "projection" in node.traits:
+                require(choices[node.forward.index].kind == choice.kind, "inverse", node.id.index, choice.kind)
             choices[node.id.index] = choice
 
         # Resolve layerless sources, parameter state and updates from their actual users.
         param_layers = {}
         users = {}
         for node in graph.calls:
-            if node.op=="Parameter":
+            if node.traits.get("parameter"):
                 ref = node.outputs["value"]
                 if not ref.spec.parameter.frozen and graph.metadata.get("states"):
                     require(ref.value_id in graph.gradients,"gradient_coverage",node.id.index)
@@ -615,11 +547,11 @@ class LayoutPlanner:
         for i,node in enumerate(graph.calls):
             if node.forward is not None:
                 layers[i] = layers[node.forward.index]
-            elif node.op=="Input":
+            elif node.traits.get("per_wave"):
                 uses = graph.uses(node.outputs["value"].value_id)
                 if uses:
                     layers[i] = layers[uses[0].node.index]
-            elif node.op=="Parameter" or node.phase in ("initialize","update","source"):
+            elif node.traits.get("parameter") or node.phase in ("initialize","update","source"):
                 state = next((getattr(v,"state",None) for _,v in node.outputs.items()),None)
                 layers[i] = param_layers.get(node.attrs.get("name",state),layers[i])
             if layers[i] is None and node.module in ("loss","head"):
@@ -645,7 +577,7 @@ class LayoutPlanner:
             i = node.id.index
             layer = layers[i]
             stage = mesh.stages[layer or 0]
-            repeat = node.phase in ("forward","backward") or node.op=="Input"
+            repeat = node.phase in ("forward","backward") or node.traits.get("per_wave")
             waves = range(mesh.dims["M"]) if repeat else (None,)
             for wave in waves:
                 for rank in mesh.physical:
@@ -654,9 +586,7 @@ class LayoutPlanner:
                         continue
                     ctx.bind(rank,wave,layer,(p,stage[1]))
                     ctx.weights = per_rank[rank]
-                    option = choices[i]
-                    rule = RULES[option.kind](option.declaration,ctx)
-                    local = rule.partition(node,option,rank)
+                    local = ctx.partition(node, choices[i])
                     local = _connect(ctx,local,calls,producers,parameters)
                     calls[local.key] = local
                     producers[i,wave].append(local.key)

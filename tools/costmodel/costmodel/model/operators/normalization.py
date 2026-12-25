@@ -1,13 +1,13 @@
 """Root-mean-square normalization."""
-from ..graph import GradMap, MathWork, OpSchema, Port, TensorSpec
+from ..graph import GradMap, MathWork, OpSchema, Port, TensorSpec, predecessors
 from .common import derived, discrete, require, result
-from .registry import OpDef
+from .registry import BuiltinOp
 
 
-class RMSNormOp(OpDef):
-    def schema(self):
-        return OpSchema((Port("x"), Port("gamma")), (Port("y"), discrete("r")),
-                        {"axis": "int", "epsilon": "number"})
+class RMSNormOp(BuiltinOp):
+    traits = dict(sp=True, input_dims=("m", "h"))
+    signature = OpSchema((Port("x"), Port("gamma")), (Port("y"), discrete("r")),
+                         {"axis": "int", "epsilon": "number"})
 
     def infer(self, specs, attrs):
         x, gamma = specs["x"], specs["gamma"]
@@ -32,7 +32,9 @@ class RMSNormOp(OpDef):
                 work = MathWork(counts={"row_sum": m*(h-1), "mul": 5*m*h, "subtract": m*h})
                 op = "RMSNormDX"
             else:
-                work = MathWork(counts={"column_sum": h*max(0, m-1), "mul": 2*m*h})
+                work = MathWork(counts={"column_sum": h*predecessors(m), "mul": 2*m*h})
                 op = "RMSNormDGamma"
-            grads[key] = ctx.grad(key, op, inputs, work, ctx.attrs)
+            grads[key] = ctx.grad(key, op, inputs, work, ctx.attrs, sp=True,
+                                  static_output=key.name == "gamma",
+                                  direction="dx" if key.name == "x" else "dw")
         return GradMap(grads)

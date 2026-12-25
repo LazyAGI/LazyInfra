@@ -1,20 +1,27 @@
 """Run-local event journal, finite replay inputs and detached snapshots."""
-from dataclasses import dataclass, field
+from functools import cached_property
+from graphlib import CycleError, TopologicalSorter
+from dataclasses import dataclass, field, replace
+from typing import Optional
 
-from ..common.contracts import Failure, Record, count, digest
+from ..common.contracts import Failure, Record, SignalId, digest
+
+
+def signal_owner(signal, default=None):
+    """Recover the producing execution of either a typed output or a completion token."""
+    if isinstance(signal, SignalId):
+        return signal.execution
+    if isinstance(signal, tuple) and signal and signal[0] == "finished":
+        return signal[1]
+    return default
 
 
 @dataclass(frozen=True)
 class Limits(Record):
-    events: object = None
-    resident: object = None
-    host_bytes: object = None
-    time: object = None
-
-    def __post_init__(self):
-        for name, limit in vars(self).items():
-            if limit is not None:
-                count(limit, name)
+    events: Optional[int] = None
+    resident: Optional[int] = None
+    host_bytes: Optional[int] = None
+    time: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -27,15 +34,13 @@ class ReplaySequence(Record):
     pressure: bool = False
     prefix: int = 0
     limits: Limits = field(default_factory=Limits)
-    cancel_ns: object = None
+    cancel_ns: Optional[int] = None
     drain: bool = True
 
     def __post_init__(self):
         super().__post_init__()
         if not self.updates or not self.cycles or not self.weight:
             raise ValueError("empty sequence")
-        if self.cancel_ns is not None:
-            count(self.cancel_ns, "cancel_ns")
 
 
 @dataclass(frozen=True)
@@ -71,9 +76,14 @@ class RunRecord(Record):
     failure: object = None
     schema: str = "D08.v1"
 
-    @property
+    @cached_property
     def fingerprint(self):
-        return digest(self)
+        from ..common.contracts import AllocationId, ExecutionId, journal_digest
+        from ..hardware.performance import ServiceProfile
+        from .memory import Block, Segment
+
+        pages = journal_digest(self.changes, (AllocationId, ExecutionId, ServiceProfile, Block, Segment))
+        return digest(replace(self, changes=pages))
 
     @property
     def status(self):
@@ -127,32 +137,18 @@ class WaitAnalyzer:
     @staticmethod
     def analyze(edges):
         graph = {k: tuple(dict.fromkeys(v)) for k, v in edges.items()}
-        # Traverse iteratively so a long blocked stream cannot overflow Python's stack.
-        closed = set()
-        cycle = ()
-        for start in graph:
-            if start in closed:
-                continue
-            path = []
-            stack = [(start, False)]
-            current = {}
-            while stack:
-                key, leave = stack.pop()
-                if leave:
-                    closed.add(key)
-                    current.pop(key)
-                    path.pop()
-                elif key in current:
-                    cycle = cycle or (*path[current[key]:], key)
-                elif key not in closed:
-                    if not graph.get(key):
-                        return Failure("PENDING", "unresolved", str(key), actual=graph,
-                                       causes=(*path, key))
-                    current[key] = len(path)
-                    path.append(key)
-                    stack.append((key, True))
-                    stack.extend((p, False) for p in reversed(graph[key]))
-        if cycle:
+        # An actual missing producer has precedence over any disconnected cycle.
+        for task, parents in graph.items():
+            if not parents:
+                return Failure("PENDING", "unresolved", str(task), actual=graph, causes=(task,))
+            for parent in parents:
+                if not graph.get(parent):
+                    return Failure("PENDING", "unresolved", str(parent), actual=graph, causes=(task, parent))
+        try:
+            TopologicalSorter(graph).prepare()
+        except CycleError as exc:
+            # graphlib reports producer-to-consumer edges; waits point backwards.
+            cycle = tuple(reversed(exc.args[1]))
             return Failure("REJECTED", "deadlock", str(cycle[0]), actual=graph, causes=cycle)
         return Failure("PENDING", "unresolved", "run", actual=graph)
 

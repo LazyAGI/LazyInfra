@@ -21,24 +21,17 @@ def footprint(timeline, sequence, rank=None):
               (rank is None or eid.instruction.rank == rank)]
     executed = sum(row["executed"] for row in events)
     sent = sum(sum(row["sends"].values()) for row in events)
+    backward = {k for k,t in timeline.templates.items() if semantic(t).startswith(("backward", "recompute"))}
     classes = {}
     for c in record.select("allocate"):
-        if rank is not None and c.instance.instruction.rank != rank:
-            continue
-        template = timeline.templates[c.instance.instruction]
+        key = c.instance.instruction
         storage = timeline.plan.storage.objects[c.detail["storage"]]
-        if storage.persistent:
+        if storage.persistent or rank is not None and key.rank != rank:
             continue
-        def backward(t):
-            stage = semantic(t)
-            return stage.startswith("backward") or stage == "recompute"
-        if backward(template):
-            category = "temporary"
-        elif any(backward(timeline.templates[k]) for k in storage.release):
-            category = "retained"
-        else:
-            continue
-        classes[c.detail["allocation"]] = category
+        if key in backward:
+            classes[c.detail["allocation"]] = "temporary"
+        elif not backward.isdisjoint(storage.release):
+            classes[c.detail["allocation"]] = "retained"
     peaks = {"temporary":0, "retained":0}
     live = {}
     for change in record.select("memory"):

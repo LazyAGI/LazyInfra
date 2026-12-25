@@ -1,6 +1,7 @@
 """Atomic discrete admission and continuous allocation."""
 from collections import Counter, defaultdict
-from dataclasses import dataclass, field
+from copy import copy
+from dataclasses import dataclass, field, replace
 from fractions import Fraction
 
 from ..common.contracts import Failure, Record, count, sort_key
@@ -26,6 +27,7 @@ class Launch(Record):
     calibrated: tuple = ()
     grid_peak: object = None
     cooperative: bool = False
+    sm_count: object = None
 
     def candidates(self):
         if self.residency.failure:
@@ -57,6 +59,12 @@ class Request(Record):
     ordinal: int = 0
     priorities: bool = True
 
+    @property
+    def launches(self):
+        if isinstance(self.launch, Launch):
+            return (self.launch,)
+        return self.launch or ()
+
     def order(self):
         members = self.members or (Member(self.key),)
         priority = min(m.priority for m in members) if self.priorities else 0
@@ -76,6 +84,7 @@ class Admission(Record):
     first: int = 0
     issued: int = 0
     detail: object = None
+    placements: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -86,17 +95,12 @@ class Rates(Record):
     combinations: object
     failure: object = None
 
-    @property
-    def first_step(self):
-        # Until the first freeze all ratios share the same speed / weight.
-        delta = min((speed / self.weights[k] for k, speed in self.speeds.items()), default=0)
-        return {k: w * delta for k, w in self.weights.items()}
-
 
 class ResourceArbiter:
     def __init__(self, slots=None, capacity=None, machine=None, memory=None,
                  performance=None, loads=None):
         self.free = {k: count(v) for k, v in (slots or {}).items()}
+        self.limits = self.free.copy()
         self.capacity = {k: ratio(v) for k, v in (capacity or {}).items()}
         if any(v < 0 for v in self.capacity.values()):
             raise ValueError("negative capacity")
@@ -107,7 +111,24 @@ class ResourceArbiter:
         self.held = {}
         self.sm = {}
 
-    def _place(self, launch):
+    def shadow(self, reserve):
+        """Admission sandbox. _place and reserve_group copy touched rows and pools."""
+        trial = copy(self)
+        trial.free, trial.held = self.free.copy(), self.held.copy()
+        trial.sm = {dev:[row.copy() for row in rows] for dev, rows in self.sm.items()}
+        trial.memory = copy(self.memory)
+        trial.memory.domains = {}
+        for loc, pool in self.memory.domains.items():
+            clone = trial.memory.domains[loc] = copy(pool)
+            clone.on_change = None
+            clone.state = pool.state.copy()
+            if loc[1] == "device" and self.machine:
+                physical = tuple(self.machine.devices.values())[loc[0]].get("memory")
+                if physical is not None:
+                    clone.capacity = min(pool.capacity, physical - reserve)
+        return trial
+
+    def _place(self, launch, staged):
         choices = launch.candidates()
         if isinstance(choices, Failure):
             return choices
@@ -115,26 +136,27 @@ class ResourceArbiter:
         if self.machine is None or dev not in self.machine.devices:
             return Failure("PENDING", "device", str(dev))
         device = self.machine.devices[dev]
-        if dev not in self.sm:
-            self.sm[dev] = [Counter() for _ in range(device["sm_count"])]
+        if dev not in staged:
+            staged[dev] = ([row.copy() for row in self.sm[dev]] if dev in self.sm
+                           else [Counter() for _ in range(device["sm_count"])])
         usage = launch.residency.usage
-        available = []
-        for used in self.sm[dev]:
-            available.append(min((device["sm_limits"][r] - used[r]) // amount
-                                 for r, amount in usage.items() if amount))
-        size = next((n for n in choices if n <= sum(available)), 0)
+        available = [min((device["sm_limits"][r] - used[r]) // amount for r, amount in usage.items() if amount)
+                     for used in staged[dev][:launch.sm_count]]
+        capacity = sum(available)
+        size = next((n for n in choices if n <= capacity), 0)
         placement = []
         while len(placement) < size:
             for sm, n in enumerate(available):
                 if n > 0:
                     available[sm] -= 1
                     placement.append(sm)
+                    staged[dev][sm].update(usage)
                     if len(placement) == size:
                         break
         return tuple(placement)
 
     def _blocked(self, req, resource, owners):
-        return Admission(req.key, "FALLBACK" if req.prefetch else "WAIT", resource,
+        return Admission(req.key, "WAIT", resource,
                          tuple(sorted(owners, key=sort_key)))
 
     def _admit(self, req, now):
@@ -145,46 +167,51 @@ class ResourceArbiter:
             if not amount:
                 continue
             if resource not in self.free:
-                return Admission(req.key, "FALLBACK" if req.prefetch else "PENDING", resource)
+                return Admission(req.key, "PENDING", resource)
+            if amount > self.limits[resource]:
+                return Admission(req.key, "REJECTED",
+                                 "unplaceable", detail=(resource, amount, self.limits[resource]))
             if amount > self.free[resource]:
                 owners = [k for k, (other, _) in self.held.items() if other.slots.get(resource)]
                 return self._blocked(req, resource, owners)
-        placement = ()
-        first = issued = 0
-        if req.launch:
-            placement = self._place(req.launch)
-            if isinstance(placement, Failure):
-                status = "FALLBACK" if req.prefetch else placement.status
-                return Admission(req.key, status, placement.reason, detail=placement)
-            if not placement:
+        staged, placements = {}, []
+        for grid in req.launches:
+            positions = self._place(grid, staged)
+            if isinstance(positions, Failure):
+                return Admission(req.key, positions.status, positions.reason, detail=positions)
+            if not positions:
                 owners = [k for k, (o, _) in self.held.items()
-                          if o.launch and o.launch.device == req.launch.device]
+                          if any(item.device == grid.device for item in o.launches)]
+                if not owners:
+                    return Admission(req.key, "REJECTED",
+                                     "unplaceable", detail=grid.device)
                 return self._blocked(req, "residency", owners)
-            first = req.launch.first
-            issued = req.launch.remaining if req.launch.grid_peak is not None else len(placement)
+            issued = grid.remaining if grid.grid_peak is not None else len(positions)
+            placements.append((grid.device, grid.first, positions, issued))
+        placements = tuple(placements)
         trial = None
         allocations = ()
         if req.memory:
             if self.memory is None:
-                return Admission(req.key, "FALLBACK" if req.prefetch else "PENDING", "memory")
+                return Admission(req.key, "PENDING", "memory")
             trial = self.memory.reserve_group(req.memory, prefetch=req.prefetch, time_ns=now,
                                               active=tuple(self.held) + (req.key,),
-                                              commit_slots=lambda: self._hold(req, placement))
+                                              commit_slots=lambda: self._hold(req, placements, staged))
             if trial.status != "START":
                 return Admission(req.key, trial.status, trial.reason, trial.holders, detail=trial)
             allocations = trial.allocations
         else:
-            self._hold(req, placement)
+            self._hold(req, placements, staged)
+        _, first, placement, issued = placements[0] if placements else (None, 0, (), 0)
         return Admission(req.key, "START", allocations=allocations, placement=placement,
-                         first=first, issued=issued, detail=trial)
+                         first=first, issued=issued, detail=trial, placements=placements)
 
-    def _hold(self, req, placement):
+    def _hold(self, req, placements, staged):
         for resource, amount in req.slots.items():
             if amount:
                 self.free[resource] -= amount
-        for sm in placement:
-            self.sm[req.launch.device][sm].update(req.launch.residency.usage)
-        self.held[req.key] = (req, placement)
+        self.sm.update(staged)
+        self.held[req.key] = (req, placements)
 
     def admit(self, requests, time_ns=0):
         ordered = sorted(requests, key=Request.order)
@@ -193,6 +220,8 @@ class ResourceArbiter:
         decisions = []
         for req in ordered:
             result = self._admit(req, time_ns)
+            if req.prefetch and result.status not in ("START", "FALLBACK"):
+                result = replace(result, status="FALLBACK")
             decisions.append(result)
             if result.status in ("FAILED", "REJECTED", "PENDING"):
                 break
@@ -204,8 +233,9 @@ class ResourceArbiter:
         for resource, amount in req.slots.items():
             if amount:
                 self.free[resource] += amount
-        for sm in placement:
-            self.sm[req.launch.device][sm].subtract(req.launch.residency.usage)
+        for launch, (dev, _, positions, _) in zip(req.launches, placement):
+            for sm in positions:
+                self.sm[dev][sm].subtract(launch.residency.usage)
 
     def rebalance(self, active):
         """Recompute from launch records. Never compound previous co-run corrections."""
@@ -225,7 +255,11 @@ class ResourceArbiter:
         # Synthetic request tables can instead declare weights and caps directly.
         for resource in sorted(consumers, key=sort_key):
             members = consumers[resource]
-            if len(members) < 2 or not any(active[k].profile is not None for k in members):
+            profiles = [active[k].profile for k in members if active[k].profile is not None]
+            if len(members) < 2 or not profiles:
+                continue
+            if self.performance and self.performance.mode != "strict" and all(
+                    p.source in ("theory", "isolated") for p in profiles):
                 continue
             domains = {active[k].domain for k in members}
             if None in domains or len(domains) != 1:
@@ -254,6 +288,16 @@ class ResourceArbiter:
         if missing:
             failure = Failure("PENDING", "capacity", str(sorted(missing, key=sort_key)), work=demands)
             return Rates({}, {}, {}, {}, failure)
+        # Stage speed is a fraction of solo rate. Normalize by the largest
+        # solo resource fraction to share a common link in bytes, not fractions.
+        shares = Counter(stage.owner for stage in active.values() if stage.owner is not None)
+        for k in keys:
+            if active[k].owner is not None:
+                weights[k] /= shares[active[k].owner]
+            saturation = max((v / self.capacity[r] for r, v in demands[k].items()
+                              if self.capacity[r]), default=0)
+            if saturation and k not in combinations:
+                weights[k] /= saturation
         speeds = weighted_rates([demands[k] for k in keys], self.capacity,
                                 [Fraction(weights[k]) for k in keys], [Fraction(caps[k]) for k in keys])
         return Rates(dict(zip(keys, speeds)), demands, weights, combinations)

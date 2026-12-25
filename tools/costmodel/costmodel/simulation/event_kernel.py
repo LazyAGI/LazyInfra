@@ -1,9 +1,10 @@
 """Run-local ns clock, exact stage progress and one-shot signal fan-out."""
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from fractions import Fraction
 from heapq import heappop, heappush
 from math import ceil
+from operator import attrgetter
 
 from ..common.contracts import Due, Record, count, freeze, sort_key
 from ..common.units import ratio
@@ -61,7 +62,6 @@ class EventQueue:
 class Wakeups(Record):
     published: tuple
     ports: tuple
-    ready: tuple
 
 
 class DependencyTracker:
@@ -95,7 +95,6 @@ class DependencyTracker:
         for signal in fresh:
             for callback in self._callbacks.pop(signal, ()):
                 callback(signal)
-        ready = []
         ports = []
         for signal in fresh:
             for key, port in sorted(self._subscribers.pop(signal, ()), key=sort_key):
@@ -103,8 +102,7 @@ class DependencyTracker:
                 ports.append((key, port, signal))
                 if not self.waiting[key]:
                     del self.waiting[key]
-                    ready.append(key)
-        return Wakeups(fresh, ports, sorted(ready, key=sort_key))
+        return Wakeups(fresh, ports)
 
 
 @dataclass
@@ -122,10 +120,11 @@ class Stage:
     boundaries: tuple = ()
     grid: bool = False
     signals: tuple = ()
+    owner: object = None
+    continuing: bool = False
     remaining: Fraction = field(init=False)
     speed: Fraction = field(default=Fraction(0), init=False)
     rates: dict = field(default_factory=dict, init=False)
-    active_ns: int = field(default=0, init=False)
 
     def __post_init__(self):
         if self.profile is not None:
@@ -173,6 +172,26 @@ class Completions(Record):
 class ProgressEngine:
     def __init__(self):
         self.time_ns = 0
+        self.flush = None
+        self.isolated = set()
+        self.deferred = {}
+
+    def _interval(self, key, stage, t, start, before):
+        start, before = self.deferred.pop(key, (start, before))
+        progress = before - stage.remaining
+        work = {r: progress * rate for r, rate in stage.rates.items()}
+        actual = {r: stage.speed * rate for r, rate in stage.rates.items()}
+        return IntervalProgress(key, start, t, stage.speed, actual, work, stage.remaining, stage.remaining_work)
+
+    def _isolation(self, active, rates):
+        # End a coalesced interval before any peer joins, including a peer that
+        # does not slow this stage. The clock still advances at every boundary.
+        counts = Counter(r for row in rates.demands.values() for r, v in row.items() if v)
+        self.isolated = {k for k, row in rates.demands.items() if all(counts[r] == 1 for r in row)}
+        for k in tuple(self.deferred):
+            stage = active[k]
+            if k not in self.isolated or stage.speed != rates.speeds[k] or stage.rates != rates.demands[k]:
+                self.flush(self._interval(k, stage, self.time_ns, *self.deferred[k]))
 
     def advance(self, t, active):
         if count(t, "time_ns") < self.time_ns:
@@ -182,23 +201,24 @@ class ProgressEngine:
         intervals = []
         for key in sorted(active, key=sort_key):
             stage = active[key]
-            progress = min(stage.remaining, elapsed * stage.speed)
+            before = stage.remaining
+            progress = min(before, elapsed * stage.speed)
             stage.remaining -= progress
-            if stage.speed:
-                stage.active_ns += elapsed
             if not stage.remaining:
                 finished.append(key)
             if elapsed:
-                work = {r: progress * rate for r, rate in stage.rates.items()}
-                actual = {r: stage.speed * rate for r, rate in stage.rates.items()}
-                intervals.append(IntervalProgress(key, self.time_ns, t, stage.speed, actual,
-                                                  work, stage.remaining, stage.remaining_work))
+                if stage.remaining and key in self.isolated:
+                    self.deferred.setdefault(key, (self.time_ns, before))
+                else:
+                    intervals.append(self._interval(key, stage, t, self.time_ns, before))
         self.time_ns = t
         return Completions(finished, intervals)
 
     def estimate(self, active, rates, queue):
         """Called once after same-time settling. Preserve unaffected due revisions."""
         changed = []
+        if self.flush:
+            self._isolation(active, rates)
         for key in sorted(active, key=sort_key):
             stage = active[key]
             speed, demands = rates.speeds[key], rates.demands[key]
@@ -225,9 +245,7 @@ class EventKernel:
         self.paused = {}
         self.switching = {}
 
-    @property
-    def now(self):
-        return self.progress.time_ns
+    now = property(attrgetter("progress.time_ns"))
 
     def start(self, key, stage):
         if key not in self.arbiter.held or key in self.active or key in self.paused:
@@ -237,8 +255,8 @@ class EventKernel:
     def pause(self, key, save_ns, restore_ns, saved=()):
         """At a declared boundary, charge the switch before yielding the execution lease."""
         stage = self.active[key]
-        launch = self.arbiter.held[key][0].launch
-        if not stage.can_pause or key in self.switching or launch and launch.grid_peak is not None:
+        grids = self.arbiter.held[key][0].launches
+        if not stage.can_pause or key in self.switching or any(g.grid_peak is not None for g in grids):
             return False
         count(save_ns)
         count(restore_ns)
@@ -255,14 +273,14 @@ class EventKernel:
         self.switching[key] = "restore"
         self.active[key] = Stage(self.paused[key][1])
 
-    def _complete(self, finished, timers):
+    def complete(self, finished, timers=()):
         signals = list(timers)
         for key in finished:
             stage = self.active.pop(key)
             signals.extend(stage.signals)
             if self.switching.pop(key, None) == "restore":
                 self.active[key] = self.paused.pop(key)[0]
-            else:
+            elif not stage.continuing:
                 self.arbiter.release(key)
         return self.tracker.publish(signals)
 
@@ -273,13 +291,8 @@ class EventKernel:
             return None
         completed = self.progress.advance(batch.time_ns, self.active)
         timers = [d.execution for d in batch.notices if d.execution not in self.active or d.stage]
-        wakeups = self._complete(completed.finished, timers)
+        wakeups = self.complete(completed.finished, timers)
         return batch, completed, wakeups
-
-    def instant(self):
-        """Flush all zero stages before accepting another batch of ready requests."""
-        finished = sorted((k for k, s in self.active.items() if not s.remaining), key=sort_key)
-        return self._complete(finished, ()) if finished else None
 
     def reestimate(self):
         if any(not s.remaining for s in self.active.values()):
