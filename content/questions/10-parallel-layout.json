@@ -11,7 +11,7 @@
     {"text": "GTP 和 FSDP 都在计算前拼权重，怎样从拼回的范围和后续矩阵乘法区分它们？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/39#discussion_r4943585913"]},
     {"text": "R0 和 R2 互换分片时，怎样分别统计单卡发送量、接收量和链路双向总量？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/39#discussion_r4943585904"]},
     {"text": "序列从 4096 翻到 8192，哪些通信量会翻倍？只知道「八张卡」为什么还算不出来？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/72#discussion_r4973878319", "https://github.com/LazyAGI/LazyInfra/pull/72#discussion_r4973878330"]},
-    {"text": "R0 提前拼好了下一层的权重。通信流已经写完这块缓冲区，计算流还在读它，下一次预取最早什么时候能覆盖它？"}
+    {"text": "R0 前向算完就释放拼好的 224 MiB 权重，反向前要再收 112 MiB。若把这块权重一直留到反向，能否据此断定峰值显存会多出 112 MiB？还要看哪些张量同时占着显存？"}
   ],
   "10.4": [
     {"text": "设备数翻倍，单步耗时只降了三成，怎样区分全局批量变化、通信等待和计算变慢的影响？"},
@@ -21,6 +21,6 @@
     {"text": "从两份数据副本缩到一份，怎样先核对梯度归约，再验证同一样本的 dropout 掩码？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/23#discussion_r4868209997", "https://github.com/LazyAGI/LazyInfra/pull/39#issuecomment-7835749035"]},
     {"text": "在两个微批之间保存检查点，除了权重和优化器状态，还要保存哪些量才能接着做同一次更新？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/23#discussion_r4868210008"]},
     {"text": "训练中某个模态分支连续几步没有输入，再次激活时怎样确认权重和优化器状态都正确？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/23#discussion_r4868421853"]},
-    {"text": "数据加载器已经预取到第 16 条，训练却只算完第 12 条就保存了检查点。重启时如果沿用加载器的游标，会漏掉哪些样本？"}
+    {"text": "样本 13、14 的累计梯度和计分位置数都恢复了，但数据游标退回到第 13 条。若把 13、14 又算一遍，再算 15、16 才更新，平均梯度会从 0.5 变成多少？日志里哪个计数能最先暴露重复计算？"}
   ]
 }

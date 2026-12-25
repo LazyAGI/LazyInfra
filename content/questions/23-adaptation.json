@@ -4,14 +4,14 @@
     {"text": "从发布目录里的配置和权重名开始，怎样定位它与已支持模型的第一处计算图差异？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/56#discussion_r4941404252", "https://github.com/LazyAGI/LazyInfra/pull/56#discussion_r4941404266", "https://github.com/LazyAGI/LazyInfra/pull/21#discussion_r4854504118"]},
     {"text": "同一句问答按两种标签约定交给模型，怎样逐格核对实际计分的位置相同？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/56#discussion_r4941404263", "https://github.com/LazyAGI/LazyInfra/pull/21#discussion_r4854504138"]},
     {"text": "模型状态装不下，序列又很长，怎样用显存预算判断先上 ZeRO-2、张量并行还是上下文并行？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/56#discussion_r4941404276", "https://github.com/LazyAGI/LazyInfra/pull/56#discussion_r4941404286", "https://github.com/LazyAGI/LazyInfra/pull/21#discussion_r4868110166"]},
-    {"text": "词嵌入和输出层原本共享权重。转换后两份权重的数值相同，却各占一块显存。怎样在第一次更新前就发现共享关系丢了？"}
+    {"text": "两卡 ZeRO-2 的常驻预算是每卡 5.6 GB。假如转换时把共享的词嵌入和输出层拆成两份独立训练的参数，按本节的精度和分片方式，每卡的余量最多能容纳约多少个新增参数？为什么只算新增的 BF16 权重会高估余量？"}
   ],
   "23.2": [
     {"text": "QKV 分片错了也能原样拼回，为什么？应该抽查两张卡的哪些行和本地投影结果？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/21#pullrequestreview-6274580493", "https://github.com/LazyAGI/LazyInfra/pull/56#discussion_r4941404291", "https://github.com/LazyAGI/LazyInfra/pull/98#issuecomment-7837851305"]},
     {"text": "漏掉 SGD 动量后，为什么恢复后第一批的损失还能对上，更新出的参数却不同？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/56#issuecomment-7835751904"]},
     {"text": "转换权重时，怎样用一组固定输入和人为指定的上游梯度，分别验证前向和反向？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/56#discussion_r4941404297", "https://github.com/LazyAGI/LazyInfra/pull/56#discussion_r4941404310"]},
     {"text": "单卡能对上参考实现，多卡第一步却偏了，按什么顺序查样本、分片、算子和归约？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/56#discussion_r4941404302", "https://github.com/LazyAGI/LazyInfra/pull/56#discussion_r4941404314", "https://github.com/LazyAGI/LazyInfra/pull/56#discussion_r4941404318"]},
-    {"text": "用首分量为 1、其余为 0 的向量做投影，两张卡的第 384 项都对了。如果错的是权重矩阵的第二列，这次能查出来吗？下一次该换什么输入？"}
+    {"text": "假设转换时把 V4 首行的前两列互换了，两个值不同。用全 1 向量做投影，为什么两张卡的第 384 项都能通过验收？怎样换一个输入，让错误只在 rank 1 上暴露？"}
   ],
   "23.3": [
     {"text": "只做小模型 LoRA 和改造带新算子的多卡模型，该怎么选训练栈？各要改哪层代码？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/56#discussion_r4941404324", "https://github.com/LazyAGI/LazyInfra/pull/56#discussion_r4941404329"]},

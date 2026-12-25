@@ -3,14 +3,14 @@
     {"text": "一张卡上只有通信在跑的区间合计 1.06 秒，为什么不能直接断定优化通信能省 1.06 秒？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/1#issuecomment-7538127553"]},
     {"text": "两次测速处理了相同样本和词元，怎样先排除候选实现漏算梯度、只是假快的可能？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/1#issuecomment-7538127553"]},
     {"text": "从两张卡分到的八条样本开始，怎样顺着梯度就绪和更新时刻，找到具体省下的 20 ms？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/87#discussion_r4973582889", "https://github.com/LazyAGI/LazyInfra/pull/87#discussion_r4973621203"]},
-    {"text": "在时间线上，第二次 backward 的 CPU 标记已经结束，GPU 却还在算梯度。只用两个 CPU 时间戳计算这一步的耗时，会漏掉什么？"}
+    {"text": "双卡时间线里，归约从第 7 ms 开始，传输 120 MB，剩余反向到第 9 ms 结束。有效带宽至少达到多少，更新就不用等归约了？从这个带宽再翻倍，更新能提前多少？"}
   ],
   "21.2": [
     {"text": "整个窗口吞吐提高了 0.93%，拆成两段却一快一慢，怎样判断收益能不能复现？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/1#issuecomment-7538127553"]},
     {"text": "两次训练词元数相同，为什么注意力计算量仍可能不同？稠密和稀疏各该数哪些位置对？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/61#discussion_r4941527206", "https://github.com/LazyAGI/LazyInfra/pull/1#issuecomment-7538127553"]},
     {"text": "看到大量逐元素乘法后，凭什么优先尝试融合 RMSNorm？怎样证明减少了显存读写或启动开销？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/61#discussion_r4941583052"]},
     {"text": "两份设备轨迹的结束时间不同，怎样选择共同的采样窗口，避免把没采到的时间当成空闲？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/87#issuecomment-7835745114"]},
-    {"text": "融合 RMSNorm 后，GPU 的空白占比升高了，为什么两步总用时反而缩短了？把两次测量的忙时和空白时间都换成毫秒，分别差多少？"}
+    {"text": "融合 RMSNorm 后，两步的 GPU 空白时间为 105.76 ms，占比为 39.54%。假设空白时长不变，占比却降回原版的 34.04%，这时两步总用时比原版的 303.34 ms 更短吗？"}
   ],
   "21.3": [
     {"text": "组装输出为什么会拖慢训练？怎样分清是张量视图变了，还是实际发生了大块复制？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/61#discussion_r4941551983"]},
