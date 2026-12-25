@@ -7,14 +7,17 @@
     {"text": "给一行输入的每个数都加上相同常数，LayerNorm 和 RMSNorm 的输出各会怎么变？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/50#discussion_r4942268719"]},
     {"text": "一行 RMSNorm 的特征被切到两张卡上。如果每张卡只用自己的半行计算均方根，再把结果拼回，为什么通常会算错？两张卡需要交换什么？"},
     {"text": "同样是用两张 GPU 计算 RMSNorm，为什么把不同的 token 分给两张卡时可以独立完成前向计算，而把同一个 token 的特征拆到两张卡时就需要跨卡通信？"},
-    {"text": "一个 warp 有 32 个线程，用它对 [3,4] 做 RMSNorm 时，为什么平方和 25 要除以 2，而不是 32？剩下的 30 个线程参与了什么计算？"}
+    {"text": "一个 warp 有 32 个线程，用它对 [3,4] 做 RMSNorm 时，为什么平方和 25 要除以 2，而不是 32？剩下的 30 个线程参与了什么计算？"},
+    {"text": "对于线性层 Y = XW，权重梯度公式 dW = XᵀG 的右侧并没有出现 W。那在梯度累积时，为什么不能每算完一个 microbatch 就更新一次 W，最后再把梯度加起来？"},
+    {"text": "缩小 microbatch 时，线性层权重梯度 dW = XᵀG 的两个输入矩阵都会按同样比例变小，为什么矩阵乘的计算量只是线性下降，而不是按平方级下降？"}
   ],
   "12.2": [
     {"text": "选定一段算子重算后，哪些输入必须跨过保存边界？能按反向用到的顺序列一遍吗？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/50#discussion_r4942529204", "https://github.com/LazyAGI/LazyInfra/pull/25#issuecomment-7581758859"]},
     {"text": "张量已经释放，为什么监控里显存还没降？怎样区分仍被引用、已经缓存和真正泄漏？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/50#discussion_r4942586087"]},
     {"text": "融合两个算子能少读写几次数组？如果缩放和偏置也要逐元素读取，节省比例会变吗？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/50#discussion_r4942192172"]},
     {"text": "RMSNorm 的输出和缩放系数都在手上，能仅靠它们还原反向需要的原始输入吗？如果某个通道的缩放系数为零，或者输出已经舍入为 BF16，会怎样？"},
-    {"text": "当 ε 为 0、γ 均为 1 时，[3,4] 和 [30,40] 经过 RMSNorm 后得到相同的输出。如果两者收到相同的上游梯度 [1,0]，输入梯度也会相同吗？这对反向需要保存哪些数据有什么影响？"}
+    {"text": "当 ε 为 0、γ 均为 1 时，[3,4] 和 [30,40] 经过 RMSNorm 后得到相同的输出。如果两者收到相同的上游梯度 [1,0]，输入梯度也会相同吗？这对反向需要保存哪些数据有什么影响？"},
+    {"text": "前向计算 d = x × w、y = d + c 时，反向传播明明还需要算 d 的梯度，为什么算完加法就可以提前释放 d 的前向数值？如果第二步改成 y = d × c，结论还成立吗？"}
   ],
   "12.3": [
     {"text": "第 1 块数据在时刻 6 已经到齐，为什么到时刻 8 才能开始算？此时哪个缓冲槽可以覆盖？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/93#discussion_r4972522420"]},

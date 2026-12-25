@@ -6,7 +6,9 @@
     {"text": "把路由表里的概率直接当成原始分数交给程序，选中的专家和合并权重还会一样吗？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/83#discussion_r4975106415"]},
     {"text": "固定入选的两位专家，改变落选专家的分数，会改变重新归一化后的门控权重吗？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/58#discussion_r4943720306"]},
     {"text": "两个 MoE 层的活跃参数量一样，为什么实际耗时会不同？怎样把补齐行、跨卡派发和矩阵形状算进去？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/11#discussion_r4867991453", "https://github.com/LazyAGI/LazyInfra/pull/83#issuecomment-7832603000"]},
-    {"text": "如果 E0 和 E1 都输出 1，合并时把 T₀ 的两路结果接反，能看出来吗？把测试值换成 4 和 −2 再算一次呢？"}
+    {"text": "如果 E0 和 E1 都输出 1，合并时把 T₀ 的两路结果接反，能看出来吗？把测试值换成 4 和 −2 再算一次呢？"},
+    {"text": "MoE 为什么把稀疏激活做在前馈网络（FFN）里而不是注意力层？它和第 2 章的多头注意力在结构上有什么本质区别？"},
+    {"text": "执行 MoE 时为什么要先按专家重排输入（Dispatch）、算完再按原位合回（Combine）？这个重排过程会改变数学结果吗？"}
   ],
   "3.2": [
     {"text": "路由偏置改变了专家排序，为什么合并时仍用原来的概率？能用一个偏置不为零的例子算一遍吗？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/58#discussion_r4939996528", "https://github.com/LazyAGI/LazyInfra/pull/58#discussion_r4939996522"]},
@@ -22,6 +24,7 @@
     {"text": "Top-2 里有一路被丢弃，保留原权重和重新归一化会得到怎样不同的输出？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/11#discussion_r4867991493", "https://github.com/LazyAGI/LazyInfra/pull/58#discussion_r4939996532"]},
     {"text": "权重和输入都没变，为什么仅仅换一批同伴，就可能让同一个词元得到不同的输出？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/83#issuecomment-7832603000"]},
     {"text": "固定槽位、补齐和不丢词元的分组矩阵乘法各会多算多少行？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/11#discussion_r4867991499", "https://github.com/LazyAGI/LazyInfra/pull/83#issuecomment-7832603000"]},
-    {"text": "E0 只能接两次调用。T₁ 给它的概率是 0.42，T₃ 只有 0.38，为什么按门控权重截断时反而留下了 T₃？"}
+    {"text": "E0 只能接两次调用。T₁ 给它的概率是 0.42，T₃ 只有 0.38，为什么按门控权重截断时反而留下了 T₃？"},
+    {"text": "专家容量溢出触发的 Drop，丢弃的是一整个词元还是单次专家调用？如果训练时截断而推理时保留全部调用，会带来什么问题？"}
   ]
 }

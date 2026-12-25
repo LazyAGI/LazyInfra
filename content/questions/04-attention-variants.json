@@ -6,7 +6,8 @@
     {"text": "GQA 在训练和推理中分别共享什么？多个查询头共用同一个键时，反向梯度怎样合并？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/8#discussion_r4853797869", "https://github.com/LazyAGI/LazyInfra/pull/81#issuecomment-7835790966"]},
     {"text": "为什么训练时通常不用逐步追加的 KV Cache，却仍要保留或重算 K 和 V？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/8#discussion_r4882221428", "https://github.com/LazyAGI/LazyInfra/pull/81#issuecomment-7835790966"]},
     {"text": "解码时 Q、K、V 都要用，为什么通常只缓存 K 和 V？下一步还会用到上一步的查询吗？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/8#discussion_r4853797788", "https://github.com/LazyAGI/LazyInfra/pull/8#discussion_r4853797852"]},
-    {"text": "全量注意力已缓存 100 个词元，再逐个送入 3 个新词元，每次都算上当前位置，一个查询头一共要算多少个注意力分数？"}
+    {"text": "全量注意力已缓存 100 个词元，再逐个送入 3 个新词元，每次都算上当前位置，一个查询头一共要算多少个注意力分数？"},
+    {"text": "GQA、MQA、MLA 与 KV Cache 复用、MLA 投影吸收，哪些是从训练起就定型的模型架构，哪些只是推理阶段的运行时优化？"}
   ],
   "4.2": [
     {"text": "窗口宽度为 4 且包含当前位置，堆两层后最远能看到前面第几个词元？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/53#discussion_r4939877961"]},
@@ -14,7 +15,8 @@
     {"text": "每步只精算 k 个历史位置，为什么还不能用 S×k 直接估算总耗时？选出这 k 个位置要花什么代价？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/53#discussion_r4939877949", "https://github.com/LazyAGI/LazyInfra/pull/53#discussion_r4943535391"]},
     {"text": "追踪同一个早期词元，在滑窗、索引稀疏、历史压缩和递推状态下，还能单独找回它吗？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/53#discussion_r4939877953", "https://github.com/LazyAGI/LazyInfra/pull/8#discussion_r4853797907"]},
     {"text": "分块注意力结果有偏差，怎样用一个未来位置区分因果掩码错位和浮点误差？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/81#discussion_r4975106757"]},
-    {"text": "索引器要选 3 个位置，但这一行只有 2 个位置可见。把补位的 V 设成零，为什么还可能算错注意力输出？"}
+    {"text": "索引器要选 3 个位置，但这一行只有 2 个位置可见。把补位的 V 设成零，为什么还可能算错注意力输出？"},
+    {"text": "既然 §4.1 已经把单个词元的 KV Cache 压缩得很小，为什么在全量（Dense）注意力下，Prefill 的平方级计算和 Decode 的全历史扫描瓶颈依然存在？"}
   ],
   "4.3": [
     {"text": "一对旋转通道的点积从负变正，为什么还不能断定这个位置的注意力权重很高？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/81#discussion_r4975106767"]},
