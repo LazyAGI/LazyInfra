@@ -94,6 +94,7 @@ python build.py
 | 术语和算子计算量 | [术语表](content/glossary.md) · [算子计算量表](content/operator-reference.md) |
 | 插图、图注与许可 | [figures/](figures/) 存放直接引用的插图，[illustrations/](illustrations/) 存放插图资源和配置 |
 | 实验脚本与数据 | [labs/](labs/) |
+| 训练成本估算 | [Cost Model](tools/costmodel/README.md) 在 CPU 上模拟训练步时与显存峰值，回放跨卡依赖并估算优化收益。 |
 | 课程架构与跨篇连线 | [封面交互图](lazyinfra/cover.py) · [README 架构图](figures/course-map.svg) |
 | 构建、公式渲染与旧书签 | [构建入口](build.py) · [构建模块](lazyinfra/) · [旧链接映射](web/legacy-links.json) |
 | 页面布局、样式与交互 | [页面模板](web/templates/) · [样式与脚本](web/assets/) |
