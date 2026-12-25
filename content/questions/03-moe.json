@@ -6,7 +6,8 @@
     {"text": "把路由表里的概率直接当成原始分数交给程序，选中的专家和合并权重还会一样吗？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/83#discussion_r4975106415"]},
     {"text": "固定入选的两位专家，改变落选专家的分数，会改变重新归一化后的门控权重吗？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/58#discussion_r4943720306"]},
     {"text": "两个 MoE 层的活跃参数量一样，为什么实际耗时会不同？怎样把补齐行、跨卡派发和矩阵形状算进去？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/11#discussion_r4867991453", "https://github.com/LazyAGI/LazyInfra/pull/83#issuecomment-7832603000"]},
-    {"text": "如果 E0 和 E1 都输出 1，合并时把 T₀ 的两路结果接反，能看出来吗？把测试值换成 4 和 −2 再算一次呢？"}
+    {"text": "如果 E0 和 E1 都输出 1，合并时把 T₀ 的两路结果接反，能看出来吗？把测试值换成 4 和 −2 再算一次呢？"},
+    {"text": "MoE 专家各有独立权重，就意味着每位专家的参数量必须等于原稠密 FFN 吗？沿输入 H 维、中间 F 维、输出 H 维的计算路径看，缩小 F 会改变什么，合并专家输出又要求哪些维度对齐？"}
   ],
   "3.2": [
     {"text": "路由偏置改变了专家排序，为什么合并时仍用原来的概率？能用一个偏置不为零的例子算一遍吗？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/58#discussion_r4939996528", "https://github.com/LazyAGI/LazyInfra/pull/58#discussion_r4939996522"]},
