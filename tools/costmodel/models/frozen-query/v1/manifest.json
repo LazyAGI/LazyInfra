@@ -1,0 +1,16 @@
+{
+  "schema": "ModelBundle.v2",
+  "name": "frozen-query",
+  "version": "v1",
+  "defaults": {},
+  "sha256": "10e3be03a0e9d8c988d18637ca56650ccb6cf679d7c9f890446c67e90f926dee",
+  "variants": [
+    {
+      "signature": "[\"D01.v1\",[\"map\",[[\"loss\",\"sum\"],[\"model\",[\"map\",[[\"kind\",\"frozen-query\"]]]],[\"symbols\",[\"map\",[[\"tokens\",[\"list\",[2,2]]]]]]]]]",
+      "source": "1a7438f7505a2ea5fa4940bb975081d309e80feecf8eac28c5c722ade25f8b10",
+      "operations": "[\"D01.v1\",[\"map\",[[[\"list\",[\"Loss\",1]],[\"list\",[\"52a13232428ebc8335c218f165d55e8825051fb4eaae1dd6683e9c7e537868ba\",\"69a384ca436934cd582953c3f106fd03f80ed97fefbb94104198bad8798c2395\"]]],[[\"list\",[\"Segment\",1]],[\"list\",[\"e5a288295eea15c4a0eccd980ba6e4634fcfe4bee6e50f436ff66a452719898b\",\"9a24390ff7974e2c1dbc04a82119c709479851b07c57e49462cc5fa46eb2ee64\"]]],[[\"list\",[\"SparseAttention\",1]],[\"list\",[\"23fd724f4814fb8b198e2d7c3899d63db4807a7f0529e9452c001048dd49e135\",\"4044593cb550d4eebf81e2926e9b452640999e1328a54b905b7b27c942cbf08f\"]]]]]]",
+      "digest": "62a37b544cd864374e1b1a47d93f613520a1cdffc05110d44467ccdf4da4a9d3",
+      "root": 319
+    }
+  ]
+}

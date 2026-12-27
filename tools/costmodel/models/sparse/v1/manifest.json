@@ -1,0 +1,16 @@
+{
+  "schema": "ModelBundle.v2",
+  "name": "sparse",
+  "version": "v1",
+  "defaults": {},
+  "sha256": "30349a98f244291f348549182854aae69d773525cdcd30a4ae43a4f2c19a64ab",
+  "variants": [
+    {
+      "signature": "[\"D01.v1\",[\"map\",[[\"loss\",\"sum\"],[\"model\",[\"map\",[[\"kind\",\"sparse\"]]]],[\"routing\",[\"map\",[[\"inverse\",\"slot\"],[\"layers\",[\"map\",[[0,[\"list\",[4,2]]]]]],[\"merge\",\"weighted\"],[\"order\",\"expert/position/slot\"],[\"overflow\",\"none\"],[\"padding\",0]]]],[\"symbols\",[\"map\",[[\"supervised\",\"0..tokens\"],[\"tokens\",\">=1\"]]]]]]]",
+      "source": "ce9c52f9f509fda0aa866c82f0a6ed952dc7ff9e4351ba2007f2a5dc3e06e9ab",
+      "operations": "[\"D01.v1\",[\"map\",[[[\"list\",[\"Combine\",1]],[\"list\",[\"23261515a57c0ba37d5758b71aa12fecb241f112376dbec6832144d3fc67252e\",\"31d94ca68a8255cedf0cee966b67fa576036d856831079cde5d060ac44db8cb9\"]]],[[\"list\",[\"Dispatch\",1]],[\"list\",[\"d2bf3c1943d14a92e74189c6edcbf2a49b70f7c3808c0ea1701d87b8a8366268\",\"c07335cc4a6a5f46b05fb694c7cd038cec120d7a8b54a4ea18e096e3da119a00\"]]],[[\"list\",[\"Loss\",1]],[\"list\",[\"52a13232428ebc8335c218f165d55e8825051fb4eaae1dd6683e9c7e537868ba\",\"69a384ca436934cd582953c3f106fd03f80ed97fefbb94104198bad8798c2395\"]]],[[\"list\",[\"Router\",1]],[\"list\",[\"8a84c10ba9fa7092910cf5f2505247482507b585c016b0d80b40120430a4c2cb\",\"ebc5c62b62461302e7f8a6d4841bfea3b05d9791f15864ace5f566c1b1643420\"]]],[[\"list\",[\"Segment\",1]],[\"list\",[\"e5a288295eea15c4a0eccd980ba6e4634fcfe4bee6e50f436ff66a452719898b\",\"9a24390ff7974e2c1dbc04a82119c709479851b07c57e49462cc5fa46eb2ee64\"]]]]]]",
+      "digest": "17135dffb204c8f2c287c42d5ad9b6f65498e0640876a5867f3875879dfecdc3",
+      "root": 398
+    }
+  ]
+}

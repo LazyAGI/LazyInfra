@@ -1,0 +1,16 @@
+{
+  "schema": "ModelBundle.v2",
+  "name": "nested",
+  "version": "v1",
+  "defaults": {},
+  "sha256": "7b90d76c8a8dddcdc313b9d536b76e9bb3388359bd3c0abb724887f75b232021",
+  "variants": [
+    {
+      "signature": "[\"D01.v1\",[\"map\",[[\"loss\",\"sum\"],[\"model\",[\"map\",[[\"kind\",\"nested\"]]]],[\"symbols\",[\"map\",[[\"supervised\",\"0..tokens\"],[\"tokens\",\">=1\"]]]]]]]",
+      "source": "3eda862b176f0dabec439019e157e4e9063e91fbfeb4ac9210330442fb75df45",
+      "operations": "[\"D01.v1\",[\"map\",[[[\"list\",[\"Add\",1]],[\"list\",[\"c52a4d31b0c7751b8e8aa99aed4bb415c354ff9744fe0d77e21ec1b55155e9ac\",\"dc58193cee5de3665d1ed3f26acdaff80e9c278b52f6e99f3aa5a46fd91a8dfd\"]]],[[\"list\",[\"Linear\",1]],[\"list\",[\"9bd9fa2c73e78f80efb804c5f3d818b4e9ae75ed66f4f50cee5d5fd0f39219c3\",\"fe62a96e88c04ae1c959f4f8c5f336d47943ba76fe704f4c00a9bb56a8156c12\"]]],[[\"list\",[\"Loss\",1]],[\"list\",[\"52a13232428ebc8335c218f165d55e8825051fb4eaae1dd6683e9c7e537868ba\",\"69a384ca436934cd582953c3f106fd03f80ed97fefbb94104198bad8798c2395\"]]],[[\"list\",[\"Segment\",1]],[\"list\",[\"e5a288295eea15c4a0eccd980ba6e4634fcfe4bee6e50f436ff66a452719898b\",\"9a24390ff7974e2c1dbc04a82119c709479851b07c57e49462cc5fa46eb2ee64\"]]]]]]",
+      "digest": "ca5143cc74d72158b8fc8bf6de8c4fe4f9b258f9875904b81fdf536a71efa5db",
+      "root": 425
+    }
+  ]
+}

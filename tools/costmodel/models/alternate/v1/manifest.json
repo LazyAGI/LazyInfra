@@ -1,0 +1,16 @@
+{
+  "schema": "ModelBundle.v2",
+  "name": "alternate",
+  "version": "v1",
+  "defaults": {},
+  "sha256": "e4069b06817a5e1ce76045139c723172f0b9997d023183d8bbab91d0fc02a6f9",
+  "variants": [
+    {
+      "signature": "[\"D01.v1\",[\"map\",[[\"loss\",\"sum\"],[\"model\",[\"map\",[[\"kind\",\"alternate\"]]]],[\"symbols\",[\"map\",[[\"supervised\",\"0..tokens\"],[\"tokens\",\">=1\"]]]]]]]",
+      "source": "0146ffe123635c6afeb666fb4a48f58b5f7aa4efe1ccd8b5840f481fa62ec27c",
+      "operations": "[\"D01.v1\",[\"map\",[[[\"list\",[\"Alternate\",1]],[\"list\",[\"9bd9fa2c73e78f80efb804c5f3d818b4e9ae75ed66f4f50cee5d5fd0f39219c3\",\"fe62a96e88c04ae1c959f4f8c5f336d47943ba76fe704f4c00a9bb56a8156c12\"]]],[[\"list\",[\"Loss\",1]],[\"list\",[\"52a13232428ebc8335c218f165d55e8825051fb4eaae1dd6683e9c7e537868ba\",\"69a384ca436934cd582953c3f106fd03f80ed97fefbb94104198bad8798c2395\"]]],[[\"list\",[\"Segment\",1]],[\"list\",[\"e5a288295eea15c4a0eccd980ba6e4634fcfe4bee6e50f436ff66a452719898b\",\"9a24390ff7974e2c1dbc04a82119c709479851b07c57e49462cc5fa46eb2ee64\"]]]]]]",
+      "digest": "6c55d3bc976923654cb698b90be077606bbb2f78a0b544cf675fbd9280a6a43e",
+      "root": 279
+    }
+  ]
+}
