@@ -1,9 +1,8 @@
 """Exact arithmetic for independent offline observations."""
 from collections.abc import Mapping
-from dataclasses import dataclass
 from statistics import median
 
-from ..common.contracts import Record, freeze
+from ..common.contracts import FrozenRecord, freeze
 from ..common.units import ratio
 
 
@@ -97,8 +96,7 @@ def estimate(point, version):
     return value, tuple(medians), scope
 
 
-@dataclass(frozen=True)
-class Basis(Record):
+class Basis(FrozenRecord):
     id: str
     method: str
     fixed: tuple
@@ -162,10 +160,11 @@ def derive(spec, key, method, points, bases, disabled):
     axis = spec["axis"]
     members = spec["points"]
     require(len(members) >= 2, "distinct_points")
+    scope = without_axis(key, axis)
     for name in members:
         require(name in points, "dependency")
         require(name in bases, disabled.get(name, "dependency"))
-        require(without_axis(points[name]["key"], axis) == without_axis(key, axis), "axis_mismatch")
+        require(without_axis(points[name]["key"], axis) == scope, "axis_mismatch")
     pairs = sorted((ratio(points[name]["key"][axis]), name) for name in members)
     lo, hi = pairs[0][0], pairs[-1][0]
     target = ratio(key[axis])
@@ -191,10 +190,9 @@ def derive(spec, key, method, points, bases, disabled):
         info.update(alpha=alpha, beta=1/slope)
         # Separate measured host, launch and finish components. The line's residual
         # intercept belongs to protocol launch. The body has no fixed charge.
-        host = {bases[k].fixed[0] for k in members}
-        finish = {bases[k].fixed[2] for k in members}
-        require(len(host) == len(finish) == 1, "fixed")
-        submit, close = next(iter(host)), next(iter(finish))
+        endpoints = {(bases[k].fixed[0], bases[k].fixed[2]) for k in members}
+        require(len(endpoints) == 1, "fixed")
+        submit, close = endpoints.pop()
         require(submit + close <= alpha, "fixed")
 
         def predict(x):
@@ -213,7 +211,7 @@ def derive(spec, key, method, points, bases, disabled):
         require(len(pairs) == 2 and lo < target < hi, "range")
         for name, point in points.items():
             other = point["key"]
-            if name in bases and without_axis(other, axis) == without_axis(key, axis) and axis in other:
+            if name in bases and without_axis(other, axis) == scope and axis in other:
                 require(not lo < ratio(other[axis]) < hi, "adjacency")
         xs = {ratio(c["x"]) for c in checks}
         require({lo, hi} <= xs and any(lo < x < hi for x in xs), "checks")

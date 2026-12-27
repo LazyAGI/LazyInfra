@@ -1,11 +1,11 @@
 """Symbolic hardware from offline descriptions, in B, ns, B/ns and FLOP/ns."""
 from collections import Counter
 from collections.abc import Mapping
-from dataclasses import dataclass
 from fractions import Fraction
+from functools import cached_property
 from math import gcd
 
-from ..common.contracts import Failure, InputError, Record, count, digest, freeze, normalize, readiness, sort_key
+from ..common.contracts import Failure, InputError, FrozenRecord, count, digest, freeze, normalize, readiness, sort_key, validate
 from ..common.encoding import align
 from ..common.units import ratio
 
@@ -20,8 +20,7 @@ def _units(data, path="hardware"):
                 expected = "ns"
             else:
                 expected = "B/ns"
-            if data["unit"] != expected:
-                raise InputError("unit", path, data["unit"], expected)
+            validate(data["unit"] == expected, "unit", path, data["unit"], expected)
             return data["value"]
         return {k: _units(v, f"{path}.{k}") for k, v in data.items()}
     if isinstance(data, tuple):
@@ -30,8 +29,7 @@ def _units(data, path="hardware"):
 
 
 def _positive(x, path):
-    if isinstance(x, bool) or not isinstance(x, (int, Fraction, float)) or x <= 0:
-        raise InputError("range", path, x, ">0")
+    validate(type(x) in (int, Fraction, float) and x > 0, "range", path, x, ">0")
     return ratio(x)
 
 
@@ -39,8 +37,7 @@ def service_status(result):
     return result.failure.status if result.failure else "READY"
 
 
-@dataclass(frozen=True)
-class Residency(Record):
+class Residency(FrozenRecord):
     per_sm: int
     wave_capacity: int
     usage: Mapping
@@ -72,14 +69,11 @@ def residency(device, kernel, grid):
     count(grid, "grid")
     width = device["warp_width"]
     threads = count(kernel["threads"], "threads")
-    if not threads:
-        raise InputError("threads", "kernel", threads, "positive")
+    validate(threads, "threads", "kernel", threads, "positive")
     warps = (threads + width - 1) // width
     regs = count(kernel.get("registers", 0), "registers")
-    if device["register_scope"] == "warp":
-        registers = warps * align(regs * width, device["register_unit"])
-    else:
-        registers = align(regs * threads, device["register_unit"])
+    units, lanes = (warps, width) if device["register_scope"] == "warp" else (1, threads)
+    registers = units * align(regs * lanes, device["register_unit"])
     shared = sum(count(kernel.get(k, 0), k) for k in ("static", "dynamic", "reserved"))
     usage = dict(threads=threads, warps=warps, registers=registers,
                  shared=align(shared, device["shared_unit"]), blocks=1)
@@ -98,8 +92,7 @@ def residency(device, kernel, grid):
     return Residency(per_sm, capacity, usage, full, tail, failure)
 
 
-@dataclass(frozen=True)
-class Hop(Record):
+class Hop(FrozenRecord):
     edges: tuple
     resources: Mapping
     latency: object
@@ -107,8 +100,7 @@ class Hop(Record):
     after: object = None
 
 
-@dataclass(frozen=True)
-class Route(Record):
+class Route(FrozenRecord):
     id: object
     mode: str
     score: object
@@ -122,6 +114,12 @@ class Route(Record):
         return freeze(usage)
 
 
+def round_robin(quotas):
+    """Visit each eligible physical lane once per round in stable index order."""
+    for turn in range(max(quotas, default=0)):
+        yield from (i for i, limit in enumerate(quotas) if turn < limit)
+
+
 def stripe(size, quantum, ratios):
     """Integer rail weights. Complete cycles by ratio, leftovers in rail order."""
     count(size, "size")
@@ -131,20 +129,16 @@ def stripe(size, quantum, ratios):
     weights = [w // unit for w in ratios]
     cycles, tail = divmod(size, quantum * sum(weights))
     parts = [cycles * w * quantum for w in weights]
-    while tail:
-        for i, weight in enumerate(weights):
-            if parts[i] == (cycles + 1) * weight * quantum:
-                continue
-            extra = min(quantum, tail)
-            parts[i] += extra
-            tail -= extra
-            if not tail:
-                break
+    for i in round_robin(weights):
+        if not tail:
+            break
+        amount = min(quantum, tail)
+        parts[i] += amount
+        tail -= amount
     return tuple(parts)
 
 
-@dataclass(frozen=True)
-class MachineSpec(Record):
+class MachineSpec(FrozenRecord):
     devices: Mapping
     hosts: Mapping
     nics: Mapping
@@ -158,6 +152,22 @@ class MachineSpec(Record):
 
     status = property(readiness)
     version = property(digest)
+
+    @cached_property
+    def thread_ids(self):
+        """Map NUMA-local names to distinct, stable scheduler queue IDs."""
+        used = set()
+        names = {}
+        next_id = 1 + max((t for host in self.hosts.values() for t in host["threads"]), default=-1)
+        for uid, host in self.hosts.items():
+            for local in host["threads"]:
+                global_id = local
+                if local in used:
+                    global_id = next_id
+                    next_id += 1
+                used.add(global_id)
+                names[uid, local] = global_id
+        return freeze(names)
 
     def occupancy(self, device, kernel, grid):
         return residency(self.devices[device], kernel, grid)
@@ -200,6 +210,10 @@ _REQUIRED = dict(devices=_DEVICE_FIELDS, hosts="host numa cores threads memory p
                  links="src dst kind width bandwidth latency duplex port peer", routes="edges")
 
 
+def _missing(data, fields, path):
+    return (Failure("PENDING", "missing", f"{path}.{k}") for k in fields.split() if data.get(k) is None)
+
+
 def _device_limits(d, path, gaps):
     mandatory = dict(block_limits="threads warps registers shared",
                      sm_limits="threads warps registers shared blocks",
@@ -207,14 +221,10 @@ def _device_limits(d, path, gaps):
                      capabilities="types kernels protocols streams priorities scope record_ns wait_ns "
                                   "concurrency capture preemption switch_ns queue_depth channels")
     for key, fields in mandatory.items():
-        for field in fields.split():
-            if d[key].get(field) is None:
-                gaps.append(Failure("PENDING", "missing", f"{path}.{key}.{field}"))
-    for field in ("warp_width", "sm_count", "register_unit", "shared_unit", "memory"):
-        if not count(d[field], field):
-            raise InputError("range", f"{path}.{field}", d[field])
-    if d["register_scope"] not in ("warp", "block"):
-        raise InputError("scope", path, d["register_scope"])
+        gaps.extend(_missing(d[key], fields, f"{path}.{key}"))
+    for name in ("warp_width", "sm_count", "register_unit", "shared_unit", "memory"):
+        validate(count(d[name], name), "range", f"{path}.{name}", d[name])
+    validate(d["register_scope"] in ("warp", "block"), "scope", path, d["register_scope"])
     for name in ("sm_limits", "block_limits", "dma"):
         for field, value in d[name].items():
             count(value, f"{path}.{name}.{field}")
@@ -237,27 +247,27 @@ class HardwareModel:
     @staticmethod
     def _build(source):
         selected = source.get("select")
-        snapshots = {k: source[k] for k in ("description", "probe") if k in source}
-        if not snapshots:
-            snapshots = {"description": source}
+        snapshots = {k: source[k] for k in ("description", "probe") if k in source} or {"description": source}
         if selected is not None:
-            if selected not in snapshots:
-                raise InputError("selection", "hardware", selected, tuple(snapshots))
+            validate(selected in snapshots, "selection", "hardware", selected, tuple(snapshots))
             snapshots = {selected: snapshots[selected]}
         meta, capacities, gaps = {}, {}, []
 
+        def merge(table, key, value, path, *, preserve=False):
+            if key in table and table[key] != value:
+                gaps.append(Failure("PENDING", "conflict", path, actual=table[key], required=value))
+                if preserve:
+                    return
+            table[key] = value
+
         def add(key, rate, prefix=""):
-            rate = _positive(rate, key)
-            if key in capacities and capacities[key] != rate:
-                gaps.append(Failure("PENDING", "conflict", prefix+key, actual=capacities[key], required=rate))
-            capacities[key] = rate
+            merge(capacities, key, _positive(rate, key), f"{prefix}{key}")
 
         tables = {k: {} for k in _REQUIRED}
         complete = False
         for label, snapshot in snapshots.items():
-            meta[label] = dict(snapshot.get("meta", {}))
             provenance = {}
-            meta[label]["fields"] = provenance
+            meta[label] = dict(snapshot.get("meta", {}), fields=provenance)
             for k in ("time", "version", "source", "units"):
                 if not meta[label].get(k):
                     gaps.append(Failure("PENDING", "missing", f"{label}.meta.{k}"))
@@ -271,38 +281,49 @@ class HardwareModel:
                     entry = table.setdefault(uid, {})
                     origin = f"{name}.{uid}"
                     provenance[origin] = tuple(sorted(set(provenance.get(origin, ())) | record.keys()))
-                    for k, value in record.items():
-                        if k in entry and entry[k] != value:
-                            gaps.append(Failure("PENDING", "conflict", f"{name}.{uid}.{k}",
-                                                actual=entry[k], required=value))
-                        else:
-                            entry[k] = value
+                    for k,value in record.items():
+                        merge(entry, k, value, f"{origin}.{k}", preserve=True)
         devices, hosts, nics = tables["devices"], tables["hosts"], tables["nics"]
         links, routes = {}, tables["routes"]
         for name, fields in _REQUIRED.items():
             for uid, item in tables[name].items():
-                for field in fields.split():
-                    if item.get(field) is None:
-                        gaps.append(Failure("PENDING", "missing", f"{name}.{uid}.{field}"))
+                gaps.extend(_missing(item, fields, f"{name}.{uid}"))
         if not devices:
             gaps.append(Failure("PENDING", "missing", "devices"))
         if not gaps:
             buses = {}
             if devices.keys() & hosts.keys() or devices.keys() & nics.keys() or nics.keys() & hosts.keys():
                 raise InputError("duplicate_endpoint", "hardware", required="globally unique endpoint ids")
+            for uid, host in hosts.items():
+                threads = host["threads"]
+                validate(isinstance(threads, tuple) and threads and all(type(t) is int and t >= 0 for t in threads)
+                         and len(set(threads)) == len(threads), "host_queues", uid, threads)
             for uid, device in devices.items():
                 _device_limits(device, f"devices.{uid}", gaps)
                 if device["numa"] not in hosts or hosts[device["numa"]]["host"] != device["host"]:
                     gaps.append(Failure("PENDING", "numa", f"devices.{uid}.numa"))
-            for uid, obj in list(devices.items()) + list(nics.items()):
+                else:
+                    caps = device["capabilities"]
+                    host = hosts[device["numa"]]
+                    width = count(caps.get("host_queues", 1), "host_queues")
+                    validate(width, "range", f"devices.{uid}.host_queues", width)
+                    threads = host["threads"]
+                    selected = caps.get("host_threads", threads[:width])
+                    valid = (isinstance(selected, tuple) and len(selected) == width <= count(host["cores"], "cores")
+                             and all(type(t) is int for t in selected) and len(set(selected)) == width
+                             and set(selected) <= set(threads))
+                    validate(valid, "host_queues", uid, selected, threads)
+            for uid, obj in {**devices, **nics}.items():
                 bus = obj["host"], obj["bus"]
-                if bus in buses and buses[bus] != uid:
-                    gaps.append(Failure("PENDING", "conflict", str(bus), actual=buses[bus], required=uid))
-                buses[bus] = uid
+                merge(buses, bus, uid, str(bus))
         if gaps:
             return MachineSpec(devices, hosts, nics, links, routes, capacities, meta, complete, gaps)
 
+        # Explicit switch resources are carried by the link.
+        transmit, receive = {}, {}
         for uid, device in devices.items():
+            shared = (f"{uid}.hbm",) if device["hbm"]["shared"] else ()
+            transmit[uid], receive[uid] = (f"{uid}.hbm.read", *shared), (f"{uid}.hbm.write", *shared)
             for level in ("hbm", "cache"):
                 obj = device[level]
                 for direction in ("read", "write"):
@@ -315,55 +336,37 @@ class HardwareModel:
             count(obj["memory"], "memory")
             count(obj["pinned"], "pinned")
             add(f"{uid}.bandwidth", obj["bandwidth"])
+            transmit[uid] = receive[uid] = (f"{uid}.bandwidth",)
         for uid, obj in nics.items():
             for target in obj["affinity"]:
                 if target not in devices or devices[target]["host"] != obj["host"]:
                     gaps.append(Failure("PENDING", "affinity", f"nics.{uid}", actual=target))
             add(f"{uid}.inject", obj["inject"])
             add(f"{uid}.receive", obj["receive"])
-
-        def endpoint(uid, send):
-            if uid in devices:
-                side = "read" if send else "write"
-                result = [f"{uid}.hbm.{side}"]
-                if devices[uid]["hbm"]["shared"]:
-                    result.append(f"{uid}.hbm")
-                return result
-            if uid in hosts:
-                return [f"{uid}.bandwidth"]
-            if uid in nics:
-                return [f"{uid}.inject" if send else f"{uid}.receive"]
-            return []  # Explicit switch resources are carried by the link.
+            transmit[uid], receive[uid] = (f"{uid}.inject",), (f"{uid}.receive",)
 
         for record in tables["links"].values():
             duplex = record["duplex"]
-            if duplex not in ("full", "half", "simplex"):
-                raise InputError("duplex", "links", duplex)
-            if record["latency"] < 0 or not count(record["width"], "width"):
-                raise InputError("link", "links", record)
-            for reverse in range(1 if duplex == "simplex" else 2):
-                src, dst = record["src"], record["dst"]
-                port, peer = record["port"], record["peer"]
-                if reverse:
-                    src, dst, port, peer = dst, src, peer, port
+            validate(duplex in ("full", "half", "simplex"), "duplex", "links", duplex)
+            validate(record["latency"] >= 0 and count(record["width"], "width"), "link", "links", record)
+            source, target = (record["src"],record["port"]), (record["dst"],record["peer"])
+            directions = [(source,target)] if duplex=="simplex" else [(source,target),(target,source)]
+            for (src,port),(dst,peer) in directions:
                 edge = f"{port}>{peer}"
                 limit = "link." + ("=".join(sorted([str(port), str(peer)])) if duplex == "half" else edge)
                 add(limit, record["bandwidth"])
-                usage = [limit, *endpoint(src, True), *record.get("resources", ()), *endpoint(dst, False)]
+                usage = [limit, *transmit.get(src,()), *record.get("resources", ()), *receive.get(dst,())]
                 for resource in usage:
                     if resource not in capacities:
                         gaps.append(Failure("PENDING", "capacity", edge, actual=resource))
                 entry = dict(id=edge, src=src, dst=dst, kind=record["kind"], width=record["width"],
                              latency=record["latency"], limit=limit, resources=usage)
-                if edge in links and links[edge] != entry:
-                    gaps.append(Failure("PENDING", "conflict", edge, actual=links[edge], required=entry))
-                links[edge] = entry
+                merge(links, edge, entry, edge)
         if not routes:
             routes = {e: {"id": e, "edges": (e,)} for e in links}
         for uid, route in routes.items():
             path = route["edges"]
-            if not path or route.get("mode", "cut") not in ("cut", "store"):
-                raise InputError("route", f"routes.{uid}", route)
+            validate(path and route.get("mode", "cut") in ("cut", "store"), "route", f"routes.{uid}", route)
             if any(e not in links for e in path):
                 gaps.append(Failure("PENDING", "edge", f"routes.{uid}", actual=path))
             elif any(links[a]["dst"] != links[b]["src"] for a, b in zip(path, path[1:])):

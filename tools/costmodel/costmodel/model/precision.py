@@ -21,7 +21,7 @@ from collections import Counter
 from collections.abc import Mapping
 from math import prod
 
-from ..common.contracts import InputError, count, elements
+from ..common.contracts import check, count, elements, validate, validate_fields
 from ..common.encoding import align, encoded
 
 
@@ -38,24 +38,19 @@ FLAGS = {"fuse", "reuse_inputs", "cache_weights", "native_inputs"}
 RULE_FIELDS = FLAGS | {"inputs", "compute", "output", "accumulate", "communication"}
 
 
-def _fields(data, allowed, label):
-    if not isinstance(data, Mapping) or set(data) - set(allowed):
-        raise ValueError(f"invalid {label}: expected fields from {sorted(allowed)}")
-
-
 def _dtype(value, *, compute=False):
     name = str(value).lower()
     if name in BITS or compute and (name in BF16_PRODUCTS or name == "tf32"):
         return name
-    if name in ENCODINGS:
-        return ENCODINGS[name]
-    raise ValueError(f"unsupported precision {value!r}")
+    check(name in ENCODINGS, f"unsupported precision {value!r}")
+    return ENCODINGS[name]
 
 
 def _port(value, *, operand=False):
     if isinstance(value, str):
         value = {"format": value}
-    _fields(value, PORT_FIELDS | INPUT_FLAGS if operand else PORT_FIELDS, "precision input")
+    validate_fields(value, "precision input", optional=PORT_FIELDS | INPUT_FLAGS if operand else PORT_FIELDS,
+                    flags=("pad","fuse",*INPUT_FLAGS))
     port = dict(value)
     if "storage" in port:
         port["storage"] = _dtype(port["storage"])
@@ -63,46 +58,35 @@ def _port(value, *, operand=False):
         _dtype(port["format"])
         port["format"] = port["format"].lower()
     for key in ("group", "group_rows", "alignment"):
-        if key in port and not count(port[key], key):
-            raise ValueError(f"{key} must be positive")
-    if "scale_bytes" in port and count(port["scale_bytes"], "scale_bytes") not in SCALES.values():
-        raise ValueError("unsupported scale width")
+        check(count(port.get(key,1), key), f"{key} must be positive")
+    if "scale_bytes" in port:
+        check(count(port["scale_bytes"], "scale_bytes") in SCALES.values(), "unsupported scale width")
     if "scale_dtype" in port:
         scale = str(port["scale_dtype"]).lower()
-        if scale not in SCALES or port.get("scale_bytes", SCALES[scale]) != SCALES[scale]:
-            raise ValueError("inconsistent scale format")
+        check(scale in SCALES and port.get("scale_bytes",SCALES[scale]) == SCALES[scale], "inconsistent scale format")
         port["scale_dtype"] = scale
-    for key in ("pad", "fuse", *INPUT_FLAGS):
-        if key in port and type(port[key]) is not bool:
-            raise ValueError(f"{key} must be boolean")
     return port
 
 
 def _rule(data):
-    _fields(data, RULE_FIELDS, "precision rule")
+    validate_fields(data, "precision rule", optional=RULE_FIELDS, flags=FLAGS)
     result = dict(data)
-    for key in FLAGS & result.keys():
-        if type(result[key]) is not bool:
-            raise ValueError(f"{key} must be boolean")
     for key in ("output", "communication"):
         if key in result:
             result[key] = _port(result[key])
-    if "output" in result and "format" not in result["output"]:
-        raise ValueError("output requires format")
+    check("output" not in result or "format" in result["output"], "output requires format")
     for key in ("compute", "accumulate"):
         if key in result:
             result[key] = _dtype(result[key], compute=key == "compute")
-    if "accumulate" in result and result["accumulate"] not in ACCUMULATORS:
-        raise ValueError(f"accumulate must be one of {ACCUMULATORS}")
+    check(result.get("accumulate", "fp32") in ACCUMULATORS, f"accumulate must be one of {ACCUMULATORS}")
     inputs = result.get("inputs", {})
-    if not isinstance(inputs, Mapping) or not all(isinstance(k, str) and k for k in inputs):
-        raise ValueError("expected named inputs")
+    check(isinstance(inputs, Mapping) and all(isinstance(k,str) and k for k in inputs), "expected named inputs")
     result["inputs"] = {key: _port(port, operand=True) for key, port in inputs.items()}
     return result
 
 
 def _directions(data):
-    _fields(data, PHASES, "precision phases")
+    validate_fields(data, "precision phases", optional=PHASES)
     return {phase: _rule(rule) for phase, rule in data.items()}
 
 
@@ -122,9 +106,7 @@ def validate_ports(selector, directions, matches):
             continue
         valid = set().union(*active)
         unknown = rule["inputs"].keys() - valid
-        if unknown:
-            raise InputError("unknown_precision_port", f"{selector}.{phase}.inputs",
-                             sorted(unknown), sorted(valid))
+        validate(not unknown, "unknown_precision_port", f"{selector}.{phase}.inputs", sorted(unknown), sorted(valid))
 
 
 def validate_policy(policy, calls):
@@ -134,8 +116,7 @@ def validate_policy(policy, calls):
     validate_ports("default", policy.get("default", {}), available.values())
     for selector, directions in policy.get("operators", {}).items():
         matches = [ports for name, ports in available.items() if _matches(selector, name)]
-        if not matches:
-            raise InputError("unknown_selector", "model.precision_policy.operators", selector)
+        validate(matches, "unknown_selector", "model.precision_policy.operators", selector)
         validate_ports(selector, directions, matches)
 
 
@@ -151,12 +132,6 @@ def _merge(base, rule):
     base.update((key, value) for key, value in rule.items() if key != "inputs")
 
 
-def _shape(shape):
-    shape = tuple(shape)
-    elements(shape)
-    return shape
-
-
 def _encoding(dtype, spec):
     """Canonical storage-only identity, independent of a kernel's fusion policy."""
     codec = spec.get("format", dtype).lower()
@@ -168,8 +143,7 @@ def _encoding(dtype, spec):
         scale = spec.get("scale_dtype")
         if scale is None:
             scale = {0: "none", 1: "ue8m0", 2: "fp16", 4: "fp32"}.get(spec.get("scale_bytes", 4))
-            if scale is None:
-                raise ValueError("unsupported scale width")
+            check(scale is not None, "unsupported scale width")
         result.update(scale_dtype=scale, scale_bytes=SCALES[scale], group=spec.get("group", 128),
                       group_rows=spec.get("group_rows", 1), pad=spec.get("pad", False))
     return result
@@ -203,12 +177,11 @@ def layout(shape, dtype, spec=None):
 class PrecisionCompiler:
     def __init__(self, policy=None):
         policy = {} if policy is None else policy
-        _fields(policy, ("default", "operators"), "precision policy")
+        validate_fields(policy, "precision policy", optional=("default","operators"))
         self.default = _directions(policy.get("default", {}))
         operators = policy.get("operators", {})
-        if not isinstance(operators, Mapping) or any(
-                not isinstance(k, str) or not k or "*" in k[:-1] for k in operators):
-            raise ValueError("precision selectors are names or trailing-star prefixes")
+        check(isinstance(operators,Mapping) and all(isinstance(k,str) and k and "*" not in k[:-1] for k in operators),
+              "precision selectors are names or trailing-star prefixes")
         order = sorted(operators, key=lambda key: (not key.endswith("*"), len(key)))
         self.operators = {key: _directions(operators[key]) for key in order}
         self.cache = {}
@@ -223,8 +196,7 @@ class PrecisionCompiler:
             self.cache = {key: value for key, value in self.cache.items() if key[1] != identity}
 
     def resolve(self, name, phase, defaults=None, override=None, *, role=None):
-        if phase not in PHASES:
-            raise ValueError(f"unknown precision phase {phase}")
+        check(phase in PHASES, f"unknown precision phase {phase}")
         matches = (directions for selector, directions in self.operators.items()
                    if selector != role and (_matches(selector, name) or role and _matches(selector, role)))
         result = _rule(defaults or {})
@@ -237,7 +209,7 @@ class PrecisionCompiler:
         result.setdefault("accumulate", "fp32")
         return result
 
-    def _operand(self, name, port, tensor, spec, rule, target, *, transfer=False, buffers=None):
+    def _operand(self, name, port, tensor, spec, rule, target, *, transfer=False, buffers=None, slots=None):
         shape = tuple(tensor["shape"])
         start = layout(shape, tensor["dtype"], tensor.get("encoding"))
         source = start["dtype"]
@@ -250,19 +222,20 @@ class PrecisionCompiler:
             raise ValueError("materialized operands require an unfused dense compute input")
         if materialize and (codec not in ("fp4", "fp8") or storage not in ACCUMULATORS):
             raise ValueError("materialize_qdq requires dense storage and an FP4 or FP8 format")
-        if transpose and len(shape) < 2:
-            raise ValueError("transpose_copy requires a matrix or matrix bank")
+        check(not transpose or len(shape) >= 2, "transpose_copy requires a matrix or matrix bank")
         weight = tensor.get("weight", False)
         identity = tensor.get("id")
         reusable = identity is not None and not transfer and not fused and rule.get(
             "cache_weights" if weight else "reuse_inputs", False)
         key = (weight, identity, tensor.get("version"), shape, source,
                tuple(sorted(start["encoding"].items())), storage,
-               tuple(sorted(_encoding(codec, spec).items())), target, transpose)
+               tuple(sorted(_encoding(codec, spec).items())), target, transpose, materialize)
         trace = dict(source=source, storage=storage, format=spec.get("format", codec),
                      target=target, shape=list(shape), weight=weight, fused=fused,
                      reused=False, source_bytes=start["access_bytes"], policy=spec)
         if reusable and key in self.cache:
+            if slots is not None:
+                slots[port] = key
             result, owner = self.cache[key]
             trace.update(reused=True, producer=owner, result=result)
             return [], result["access_bytes"], 0, 0, trace
@@ -284,6 +257,8 @@ class PrecisionCompiler:
         trace["result"] = result
         if not chain.ops:
             return [], start["access_bytes"], 0, 0, trace
+        if tensor.get("strides") is not None:
+            chain.ops[0].update(port=port, strides=tensor["strides"])
         if fused:
             # Intermediate encodings live in registers. An isolated transport
             # still needs an encoded boundary buffer at each endpoint.
@@ -293,6 +268,8 @@ class PrecisionCompiler:
                 chain.ops[-1]["bytes"] = start["access_bytes"] + result["access_bytes"]
             return chain.ops, start["access_bytes"], 0, 0, trace
         if reusable:
+            if slots is not None:
+                slots[port] = key
             self.cache[key] = result, self.serial
             for op in chain.ops:
                 op["once_per_step"] = weight
@@ -308,21 +285,20 @@ class PrecisionCompiler:
                 matrix=None):
         rule = self.resolve(name, phase, defaults, override)
         self.serial += 1
-        shape = _shape(output_shape)
+        shape = tuple(output_shape)
         compute = rule.get("compute", "bf16")
         if compute in BF16_PRODUCTS:
             if matrix is None:
                 matrix = not (defaults or {}).get("native_inputs", False) and any(
                     len(tensor["shape"]) >= 2 for tensor in inputs.values())
-            if not matrix:
-                raise ValueError(f"{name}: {compute} requires a matrix product")
-            if compute == "bf16x9" and rule["accumulate"] != "fp32":
-                raise ValueError("bf16x9 requires FP32 accumulation")
+            check(matrix, f"{name}: {compute} requires a matrix product")
+            check(compute != "bf16x9" or rule["accumulate"] == "fp32", "bf16x9 requires FP32 accumulation")
         target_output = "fp32" if compute == "bf16x9" else "bf16"
         output_spec = rule.get("output", {"format": target_output})
         output = _dtype(output_spec["format"])
         total = count(extra_bytes, "extra_bytes")
         ops, traces, buffers = [], {}, []
+        spans, reads, slots = [], {}, {}
         live = peak = 0
         residency = Counter()
         for port, tensor in inputs.items():
@@ -332,8 +308,14 @@ class PrecisionCompiler:
             if native or (compute in BF16_PRODUCTS and port == "bias"):
                 target = spec.get("storage", _dtype(tensor["dtype"]))
             conversions, size, scratch, saved, trace = self._operand(
-                name, port, tensor, spec, rule, target, buffers=buffers)
+                name, port, tensor, spec, rule, target, buffers=buffers, slots=slots)
             total += size
+            reads[port] = len(ops) if conversions and not trace["fused"] else None
+            for index, op in enumerate(conversions, len(ops)):
+                last = index + 1 == len(ops) + len(conversions)
+                if op["temporary_bytes"] and not (last and saved and trace["weight"]):
+                    spans.append(("cache" if last and saved else "workspace", op["temporary_bytes"],
+                                  index, None if last else index + 1))
             ops.extend(conversions)
             traces[port] = trace
             peak = max(peak, live + scratch)
@@ -351,6 +333,9 @@ class PrecisionCompiler:
                     bytes=total + written["access_bytes"],
                     dtype="bf16" if compute in BF16_PRODUCTS else compute,
                     accumulate=rule["accumulate"], output=emitted, precision_id=self.serial)
+        compute_index = len(ops)
+        reads = {port: compute_index if i is None else i for port, i in reads.items()}
+        spans = [(kind, n, i, compute_index if j is None else j) for kind, n, i, j in spans]
         ops.append(main)
         if output != emitted:
             conversion = _Conversion(name, "output", shape, written, self.serial)
@@ -364,6 +349,9 @@ class PrecisionCompiler:
                 # The accumulator coexists with the input casts during the kernel.
                 # The last conversion writes directly into the allocated output.
                 peak = max(peak, written["bytes"] + max(live, conversion.before_last))
+                spans.append(("workspace", written["bytes"], compute_index, compute_index + 1))
+                for index, op in enumerate(conversion.ops[:-1], len(ops)):
+                    spans.append(("workspace", op["temporary_bytes"], index, index + 1))
                 buffers.append(("workspace", written["access_bytes"]))
                 buffers.extend(("workspace", size) for size in conversion.writes[:-1])
             ops.extend(conversion.ops)
@@ -376,16 +364,16 @@ class PrecisionCompiler:
                               **residency, **audit)
         main.update(inputs=tuple((key, trace["target"]) for key, trace in traces.items()),
                     output_encoding=result["output"]["encoding"] if main["output"] == output else written["encoding"])
-        return dict(result, ops=ops, intermediates=buffers)
+        return dict(result, ops=ops, intermediates=buffers, spans=spans, reads=reads,
+                    slots=slots, compute_index=compute_index,
+                    write_index=compute_index if ops[-1].get("fused") else len(ops)-1)
 
     def convert(self, name, phase, tensor, output_dtype, *, output_id=None):
         """Materialize a storage boundary such as a gradient accumulation buffer."""
-        if phase not in PHASES:
-            raise ValueError(f"unknown precision phase {phase}")
+        check(phase in PHASES, f"unknown precision phase {phase}")
         self.serial += 1
         spec = _port(output_dtype)
-        if "format" not in spec:
-            raise ValueError("conversion requires format")
+        check("format" in spec, "conversion requires format")
         output = _dtype(spec["format"])
         ops, _, peak, _, trace = self._operand(name, "value", tensor, spec, {}, output)
         result = self._report(name, phase, {"value": trace}, ops, peak, tuple(tensor["shape"]), spec, output_id)
@@ -399,9 +387,9 @@ class PrecisionCompiler:
         wire = _dtype(spec.get("format", tensor["dtype"]))
         output_spec = rule.get("output", original)
         output = _dtype(output_spec["format"])
-        shape = _shape(tensor["shape"])
-        send = shape if send_shape is None else _shape(send_shape)
-        receive = shape if receive_shape is None else _shape(receive_shape)
+        shape = tuple(tensor["shape"])
+        send = shape if send_shape is None else tuple(send_shape)
+        receive = shape if receive_shape is None else tuple(receive_shape)
         packet = layout(shape, wire, spec)
         before, after, peak = [], [], 0
         traces = {}

@@ -1,18 +1,20 @@
 """Symbolic allocation conditions, alias dependencies and per-instruction accounting."""
 from collections import defaultdict
 from collections.abc import Mapping
-from dataclasses import dataclass, field, replace
+from dataclasses import field, replace
+from functools import cached_property
 from itertools import product
 from math import prod
 
-from ..common.contracts import Record, StorageId, require
+from ..common.contracts import FrozenRecord, StorageId, require
 from ..common.encoding import BITS, byte_size
 from ..model.graph import MathWork
+from ..model.model import _injective
 from ..model.precision import layout
+from .layout import parameter_storage
 
 
-@dataclass(frozen=True)
-class StorageObject(Record):
+class StorageObject(FrozenRecord):
     id: StorageId
     category: str
     size: int
@@ -24,8 +26,7 @@ class StorageObject(Record):
     expression: object = None
 
 
-@dataclass(frozen=True)
-class Access(Record):
+class Access(FrozenRecord):
     material: object
     storage: StorageId
     port: object
@@ -39,8 +40,7 @@ class Access(Record):
     scope: object = None
 
 
-@dataclass(frozen=True)
-class StoragePlan(Record):
+class StoragePlan(FrozenRecord):
     objects: Mapping
     bindings: Mapping
     accesses: Mapping
@@ -48,6 +48,18 @@ class StoragePlan(Record):
     states: Mapping
     acquire: Mapping
     release: Mapping
+
+    @cached_property
+    def initial(self):
+        """Physical owners present at entry, independent of their template anchor."""
+        owners = set(self.states.values())
+        # Replicated regions declare their permanent reservations in bytes.
+        # Weight conversions and published outputs instead start at their writer.
+        for sid, obj in self.objects.items():
+            if obj.category == "W" or (obj.persistent and not obj.release
+                                       and obj.category in ("parameter", "gradient", "optimizer", "host")):
+                owners.add(sid)
+        return tuple(sorted(owners, key=lambda sid: (sid.device, sid.domain, sid.ordinal)))
 
     @classmethod
     def indexed(cls, objects, bindings, accesses, aliases, states):
@@ -59,8 +71,7 @@ class StoragePlan(Record):
         return cls(objects, bindings, accesses, aliases, states, acquire, release)
 
 
-@dataclass(frozen=True)
-class PortCost(Record):
+class PortCost(FrozenRecord):
     role: str
     shape: tuple
     physical: tuple
@@ -72,8 +83,7 @@ class PortCost(Record):
     material: object
 
 
-@dataclass(frozen=True)
-class ParameterCost(Record):
+class ParameterCost(FrozenRecord):
     name: str
     global_elements: int
     compute: int
@@ -83,8 +93,7 @@ class ParameterCost(Record):
     formats: Mapping
 
 
-@dataclass(frozen=True)
-class OpCost(Record):
+class OpCost(FrozenRecord):
     inputs: Mapping = field(default_factory=dict)
     outputs: Mapping = field(default_factory=dict)
     parameters: Mapping = field(default_factory=dict)
@@ -103,6 +112,16 @@ class OpCost(Record):
     @property
     def requested(self):
         return sum(a.requested for a in self.accesses)
+
+
+def _view_interval(shape, strides, offset, width, capacity):
+    """The offset labels a view, but addresses no byte if any dimension is empty."""
+    start = offset * width
+    if 0 in shape:
+        boundary = min(start, capacity)
+        return boundary, boundary
+    span = 1 + sum((n - 1) * step for n, step in zip(shape, strides, strict=True))
+    return start, start + span * width
 
 
 def transactions(shape, strides, offset, width, line):
@@ -127,6 +146,8 @@ def alias_edges(accesses):
     edges = []
     for instruction, records in accesses.items():
         for item in records:
+            if item.interval[0] == item.interval[1]:
+                continue
             if item.mode == "write":
                 for prior, other in history[item.storage]:
                     a,b = other.interval
@@ -138,31 +159,68 @@ def alias_edges(accesses):
 
 
 class StoragePlanner:
+    state_modes = {"refresh":{"weight":("write",),"master":("read",)}, "initialize":{None:("write",)},
+                   "update":{"weight":("write",),"gradient":(),None:("read","write")}}
+
     def plan(self, values, accesses, scratch):
         """values is a recovery plan, accesses maps instruction ids to lowered templates."""
         self.objects = {}
         self.bindings = {}
         self.states = {}
-        self.views = {}
+        self.by_owner = defaultdict(dict)
+        self.view = values.view
         self.s = values.sharded
         self.accesses = defaultdict(list)
         self.uses = defaultdict(list)
-        cfg = self.s.mesh.config
-        self.formats = cfg.get("formats",{})
+        self.formats = self.s.mesh.config.get("formats",{})
         self.retained = set(values.retained)
         self.physical = {}
         self.access_bytes = {}
-        per_rank = defaultdict(list)
-        for key,t in accesses.items():
-            per_rank[key.rank].append(key)
-        for (name,rank),layout in self.s.parameters.items():
+        first = {key.rank:key for key in reversed(tuple(accesses))}
+        self.weight_views = {}
+        self.frozen_initial = {}
+        self.initial_edges = []
+        owners = {}
+        sources = {node.attrs["name"]: node.outputs["value"].value_id for node in self.s.graph.calls
+                   if node.traits.get("parameter")}
+        for (name,rank),local in self.s.parameters.items():
             ref = self.s.graph.parameters[name]
             metadata = self.s.graph.metadata.get("states",{}).get(name,{"weight":(ref.dtype,"logical")})
             for role,(dtype,_) in metadata.items():
                 fmt = self.formats.get(name,{}).get("store" if role=="weight" else role)
-                n = byte_size((layout.resident.extent,),dtype,fmt)
-                sid = self._new(rank,"device",role,n,per_rank[rank][0],True,name,dtype)
-                self.states[rank,name,role] = sid
+                n = byte_size((local.resident.extent,),dtype,fmt)
+                tensor = parameter_storage(self.s.graph, sources[name], local, fmt) if role == "weight" else None
+                if tensor:
+                    require(dtype == ref.dtype, "storage_dtype", name, dtype, ref.dtype, pending=True)
+                    owner = rank, tensor["storage"]
+                    n = tensor["storage_bytes"]
+                    if owner not in owners:
+                        owners[owner] = self._new(rank,"device",role,n,first[rank],True,name,dtype)
+                    sid = owners[owner]
+                    require(self.objects[sid].size == n, "alias", name)
+                    logical = byte_size(ref.shape, dtype)
+                    if ref.frozen and (n != logical or tensor["offset"] or self.s.graph.metadata.get("shared_storage")
+                                       or not _injective(ref.shape, tensor["stride"])):
+                        self.frozen_initial[sid] = None
+                    elif n != logical or tensor["offset"]:
+                        self.weight_views[rank,name] = ref, tensor
+                else:
+                    sid = self._new(rank,"device",role,n,first[rank],True,name,dtype)
+                self.states[rank,name,role] = self.by_owner[rank,name][role] = sid
+        self.slots = self.s.graph.metadata.get("state_slots", {})
+        self.buffers = {}
+        if self.slots:
+            for call in self.s.calls.values():
+                if not call.node.traits.get("state_source"):
+                    continue
+                source = call.node.outputs["value"]
+                slot = self.slots[source.value_id]
+                owner = call.rank, slot["owner"], "buffer"
+                if owner not in self.states:
+                    self.states[owner] = self._new(call.rank, "device", "buffer", slot["size"],
+                                                   first[call.rank], True, slot["owner"], source.spec.dtype)
+                self.states[call.rank, slot["name"], "buffer"] = self.states[owner]
+                self.buffers[slot["name"]] = source.spec, slot
         for key,t in accesses.items():
             self._writes(key,t)
         self.precision_buffers = {}
@@ -170,11 +228,14 @@ class StoragePlanner:
         for key,t in accesses.items():
             for category, n, until in scratch.get(key,()):
                 if n:
-                    sid = self._new(key.rank,"device",category,n,key)
+                    domain = "host" if category == "host" else "device"
+                    sid = self._new(key.rank,domain,category,n,key,until is None)
+                    if until is None:
+                        continue
                     self.uses[sid].extend((key,*until))
                     if category == "handoff":
                         for owner, mode in ((key, "write"), (until[0], "read")):
-                            self.accesses[owner].append(Access(None, sid, category, mode, (0,n), n, n))
+                            self._touch(owner,sid,category,mode,n)
                     if category == "receive":
                         self.receives.update((k, sid) for k in until if k.purpose == "receive")
                     if category.startswith("precision_") and "precision" in t.attrs:
@@ -191,10 +252,10 @@ class StoragePlanner:
                         self.uses[self.bindings[material]].append(end)
         for sid,item in self.objects.items():
             uses = tuple(dict.fromkeys(self.uses[sid]))
-            if not item.persistent:
-                require(uses, "unreferenced", sid)
+            require(item.persistent or uses,"unreferenced",sid)
             self.objects[sid] = replace(item,release=uses)
-        return StoragePlan.indexed(self.objects, self.bindings, self.accesses, alias_edges(self.accesses), self.states)
+        aliases = (*self.initial_edges, *alias_edges(self.accesses))
+        return StoragePlan.indexed(self.objects, self.bindings, self.accesses, aliases, self.states)
 
     def _new(self,rank,domain,category,n,first,persistent=False,name=None,dtype=None,expression=None):
         sid = StorageId(rank,domain,len(self.objects))
@@ -212,24 +273,25 @@ class StoragePlanner:
             name = origin.attrs.get("name")
             shape = tuple(i.extent for i in m.shard.indices)
             fmt = None
-            if tag in graph.values.aliases and m.purpose in ("original","replay"):
+            slot = self.slots.get(tag)
+            if slot and m.purpose == "original":
+                if "write" not in slot:
+                    sid = self.states[key.rank, name, "buffer"]
+                elif t.reads:
+                    previous = next(v for (_, port), v in t.reads.items() if port == "previous")
+                    sid = self.bindings[previous]
+                else:
+                    sid = self._new(key.rank, "device", "snapshot", byte_size(shape, v.dtype),
+                                    key, False, name, v.dtype)
+            elif tag in graph.values.aliases and m.purpose in ("original","replay"):
                 base_id = graph.values.aliases[tag]
                 base = next((src for src in t.reads.values() if src.shard.version.value == base_id),None)
                 require(base in self.bindings,"alias",key,tag)
                 sid = self.bindings[base]
-                offsets = self.views.get(base,(0,()))[0]
-                stride = origin.attrs.get("strides")
-                if not stride:
-                    stride = tuple(prod(shape[i+1:]) for i in range(len(shape)))
-                offset = offsets + origin.attrs.get("offset",origin.attrs.get("index",0))
-                end = offset+1+sum((n-1)*step for n,step in zip(shape,stride)) if prod(shape) else offset
-                require(byte_size((end,),v.dtype) <= self.objects[sid].size,"alias",key)
-                self.views[m] = (offset,stride)
-            elif origin.traits.get("parameter") and m.purpose=="original":
-                sid = self.states[key.rank,name,"weight"]
-                shape = (self.s.parameters[name,key.rank].resident.extent,)
-            elif origin.traits.get("aggregate") and m.purpose=="original" and (key.rank,name,"gradient") in self.states:
-                sid = self.states[key.rank,name,"gradient"]
+            elif m.purpose=="original" and (origin.traits.get("parameter") or
+                    origin.traits.get("aggregate") and (key.rank,name,"gradient") in self.states):
+                role = "weight" if origin.traits.get("parameter") else "gradient"
+                sid = self.states[key.rank,name,role]
                 shape = (self.s.parameters[name,key.rank].resident.extent,)
             else:
                 category = {"expand":"expanded","offload":"offload","fetch":"fetch",
@@ -251,16 +313,25 @@ class StoragePlanner:
                 sid = self._new(key.rank,m.domain,category,n,t.attrs.get("reserve",key),False,name,dtype,t.attrs.get("expr"))
                 if spec:
                     self.access_bytes[sid] = physical["access_bytes"]
+            if view := self.view(m):
+                offset, stride = view
+                capacity = self.objects[sid].size
+                extent = tuple(i.extent for i in m.shard.indices)
+                start, end = _view_interval(extent, stride, offset, BITS[v.dtype] // 8, capacity)
+                require(0 <= start <= end <= capacity, "alias", key)
             self.bindings[m] = sid
             self.physical[m] = shape
+
+    def _touch(self,key,sid,port,mode,size,material=None,start=0):
+        self.accesses[key].append(Access(material,sid,port,mode,(start,start+size),size,size))
+        self.uses[sid].append(key)
 
     def _access(self,key,t):
         audit = t.attrs.get("precision", {})
         for port, mode, m, signal, lo, hi in t.attrs.get("regions", ()):
             sid = self.receives.get(signal, self.bindings[m])
             require(0 <= lo <= hi <= self.objects[sid].size, "region", key, (lo, hi))
-            self.accesses[key].append(Access(m, sid, port, mode, (lo, hi), hi-lo, hi-lo))
-            self.uses[sid].append(key)
+            self._touch(key,sid,port,mode,hi-lo,m,lo)
         writes = {} if "reserve" in t.attrs else t.writes
         for mode,ports in (("read",t.reads),("write",writes)):
             for port,m in ports.items():
@@ -274,36 +345,39 @@ class StoragePlanner:
                     if trace and trace["reused"]:
                         category = "precision_weight_cache" if trace["weight"] else "precision_cache"
                         sid = self.precision_buffers[trace["producer"], category]
-                        n = trace["result"]["access_bytes"]
-                        self.accesses[key].append(Access(m, sid, port, mode, (0,n), n, n))
-                        self.uses[sid].append(key)
+                        self._touch(key,sid,port,mode,trace["result"]["access_bytes"],m)
                         continue
                 sid = self.bindings[m]
                 item = self.objects[sid]
                 shape = tuple(i.valid for i in m.shard.indices)
-                if item.persistent or t.attrs.get("normalized_shard"):
+                view = self.view(m, port)
+                if not view and (item.persistent or t.attrs.get("normalized_shard")):
                     shape = self.physical[m]
                 sliced = False
                 if mode=="read" and "local" in t.attrs and port[0] in self.s.calls:
                     block = self.s.calls[port[0]].inputs[port[1]]
-                    if prod(block.shape)<prod(shape) and not item.persistent:
+                    if prod(block.shape) < prod(shape) and (view or not item.persistent):
                         shape = block.shape
                         sliced = True
                 interval = (0,item.size)
                 lines = ()
-                if m in self.views:
-                    start, strides = self.views[m]
+                if view:
+                    start, strides = view
                     width = BITS[v.dtype]//8
-                    stop = start+1+sum((n-1)*step for n,step in zip(shape,strides)) if prod(shape) else start
-                    interval = start*width,stop*width
-                    lines = transactions(shape,strides,start,width,self.s.mesh.config.get("line",128))
+                    interval = _view_interval(shape, strides, start, width, item.size)
+                    # Vector templates have no physical cache addresses until instantiated.
+                    if not t.attrs.get("vector"):
+                        lines = transactions(shape,strides,start,width,self.s.mesh.config.get("line",128))
                 spec = t.attrs.get("access",{}).get(port[-1] if isinstance(port,tuple) else port,{})
                 control = t.attrs.get("traits", {}).get("alias")
                 logical = 0 if control else byte_size(shape,v.dtype)
                 count = spec.get("count",1)
-                default = logical if m in self.views or sliced else self.access_bytes.get(sid, item.size)
+                default = logical if view or sliced else self.access_bytes.get(sid, item.size)
                 requested = 0 if control else spec.get("bytes",default)*count
                 observed = spec.get("actual") if spec.get("scope") and spec.get("verified") else None
+                if mode == "write" and control and (t.attrs["traits"].get("state_source")
+                                                    or sid in self.frozen_initial):
+                    continue  # An immutable alias exposes the previous slot without writing it.
                 record = Access(m,sid,port,mode,interval,logical,requested,count,
                                 lines,observed,spec.get("scope"))
                 self.accesses[key].append(record)
@@ -315,29 +389,43 @@ class StoragePlanner:
                 category = "precision_" + kind
                 sid = self.precision_buffers[audit["precision_id"], category]
                 for mode in ("write", "read"):
-                    self.accesses[key].append(Access(None, sid, category, mode, (0,size), size, size))
-        owner = t.attrs.get("state")
-        access = t.attrs.get("traits", {}).get("state_access")
-        if access:
-            for (rank,name,role),sid in self.states.items():
-                if (rank,name) != (key.rank,owner):
+                    self._touch(key,sid,category,mode,size)
+        traits = t.attrs.get("traits", {})
+        commit = traits.get("state_commit")
+        if commit or (traits.get("state_source") and traits.get("per_wave") and not t.reads):
+            name = t.attrs["state"] if commit else t.attrs["semantic"]["name"]
+            sid = self.states[key.rank, name, "buffer"]
+            spec, slot = self.buffers[name]
+            self._state_access(key, sid, "buffer", "write" if commit else "read", spec, slot)
+        access = traits.get("state_access")
+        if not access:
+            return
+        modes = self.state_modes.get(access,self.state_modes["update"])
+        owner = key.rank,t.attrs.get("state")
+        for role,sid in self.by_owner[owner].items():
+            if sid in self.frozen_initial:
+                # Only the allocation is initialized, never a broadcast or overlapping alias.
+                require(access == "initialize", "frozen_write", owner)
+                if first := self.frozen_initial[sid]:
+                    self.initial_edges.append((first, key, sid))
                     continue
-                if access == "refresh" and role not in ("master","weight"):
-                    continue
-                modes = []
-                if access == "refresh":
-                    modes = ["write" if role=="weight" else "read"]
-                elif access == "initialize":
-                    modes = ["write"]
+                self.frozen_initial[sid] = key
+            for mode in modes.get(role,modes.get(None,())):
+                if role == "weight" and owner in self.weight_views:
+                    self._state_access(key, sid, role, mode, *self.weight_views[owner])
                 else:
-                    if role not in ("gradient","weight"):
-                        modes.append("read")
-                    if role != "gradient":
-                        modes.append("write")
-                for mode in modes:
-                    n = self.objects[sid].size
-                    self.accesses[key].append(Access(None,sid,role,mode,(0,n),n,n))
-                    self.uses[sid].append(key)
+                    self._touch(key,sid,role,mode,self.objects[sid].size)
+
+    def _state_access(self, key, sid, role, mode, spec, slot):
+        # The allocation covers the backing store, the transaction covers only this view.
+        start, stride = slot["offset"], slot["stride"]
+        width = BITS[spec.dtype] // 8
+        size = byte_size(spec.shape, spec.dtype)
+        interval = _view_interval(spec.shape, stride, start, width, self.objects[sid].size)
+        require(0 <= interval[0] <= interval[1] <= self.objects[sid].size, "alias", key, interval)
+        lines = transactions(spec.shape, stride, start, width, self.s.mesh.config.get("line", 128))
+        self.accesses[key].append(Access(None, sid, role, mode, interval, size, size, transactions=lines))
+        self.uses[sid].append(key)
 
 
 def measure(s, template, kernel, exchanges, storage):

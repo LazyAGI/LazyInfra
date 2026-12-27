@@ -1,12 +1,10 @@
 """Screen committed memory peaks separately from simulated physical allocation."""
-from dataclasses import dataclass
 
-from ..common.contracts import Record
+from ..common.contracts import FrozenRecord
 from ..simulation.memory import Reservation
 
 
-@dataclass(frozen=True)
-class Capacity(Record):
+class Capacity(FrozenRecord):
     key: tuple
     peak: object
     correction: object
@@ -50,7 +48,7 @@ def assess_capacity(records, reference, *, complete=True):
             resources.setdefault(location, None)
         for change in r.select("memory"):
             snap = change.detail["snapshot"]
-            key = snap.device, snap.domain
+            key = snap.location
             resources.setdefault(key, None)
             if snap.pinned:
                 resources.setdefault((*key, "pinned"), None)
@@ -60,18 +58,18 @@ def assess_capacity(records, reference, *, complete=True):
                 observed.setdefault(k, set()).add(r.sequence)
                 if k not in peaks or peaks[k][0] < value:
                     peaks[k] = value, r.sequence, snap
+    corrections = reference.corrections
+    if reference.correction_version != reference.version or reference.version is None:
+        corrections = {}
     results = {}
     for key, limit in resources.items():
         reserve = reference.reserve if key[1:] == ("device",) else 0
         budget = limit - reserve if limit is not None else None
         peak, sequence, snap = peaks.get(key, (None, None, None))
-        uncertainty = reference.unknown_timing
-        correction = reference.corrections.get(key)
-        if reference.correction_version != reference.version or reference.version is None:
-            correction = None
+        correction = corrections.get(key)
         corrected = peak + correction if peak is not None and correction is not None else None
         failure = None
-        if key in uncertainty:
+        if key in reference.unknown_timing:
             status, reason = "PENDING", "unknown_timing"
         elif key in failed:
             sequence, failure = failed[key]

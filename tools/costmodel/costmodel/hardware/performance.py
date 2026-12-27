@@ -1,14 +1,16 @@
 """Immutable, versioned stage services and resource rates. No runtime clocks here."""
 from collections import Counter, defaultdict, deque
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from fractions import Fraction
+from itertools import chain
 from statistics import median
 
-from ..common.contracts import Failure, Incompatible, InputError, Record, count, digest, freeze
+from ..common.contracts import (Failure, Incompatible, InputError, FrozenRecord, count, digest, freeze,
+                                validate, validate_count, check)
 from ..common.units import ratio
 from .hardware import service_status
-from .specification import hardware as specification, traffic, _observations
+from .specification import hardware as specification, traffic, _observations, fields, positive
 from .calibration import Basis, estimate, Disabled, derive, measurement, require, validate_key, verify, without_axis
 
 
@@ -16,13 +18,16 @@ def lower_bound(serial, peaks):
     """Mandatory work only. One mapping per serial part, parallel within a part."""
     total = Fraction(0)
     for part in serial:
-        terms = []
-        for name, quantity in part.items():
-            count(quantity, name)
-            if name in peaks and ratio(peaks[name]) > 0:
-                terms.append(quantity / ratio(peaks[name]))
-        total += max(terms, default=0)
+        work = ((k, count(v, k)) for k, v in part.items())
+        total += max((v / ratio(peaks[k]) for k, v in work
+                      if k in peaks and ratio(peaks[k]) > 0), default=0)
     return total
+
+
+def primitive_duration(totals, rates, *, estimate=False):
+    validate(all(k in rates and ratio(rates[k]) > 0 for k in totals), "invalid_work", "primitive", totals, rates)
+    validate(estimate or all(v >= 0 for v in totals.values()), "invalid_work", "primitive", totals, rates)
+    return max((v / ratio(rates[k]) for k, v in totals.items() if v > 0), default=0)
 
 
 def cache_state(lines, ordered, bins):
@@ -34,6 +39,17 @@ def cache_state(lines, ordered, bins):
     labels = [label for lo, hi, label in bins if ratio(lo) <= share < ratio(hi)
               or share == ratio(hi) == 1 and ratio(lo) <= share]
     return labels[0] if len(labels) == 1 else None
+
+
+def reserve_engines(rank, declarations, slots):
+    """Named engines bind locally, explicit counters include peer resources."""
+    for field in ("engines", "control", "nic", "reduction"):
+        for spec in declarations:
+            resource = spec.get(field)
+            if isinstance(resource, str):
+                slots[rank, resource] = 1
+            elif resource is not None:
+                slots.update(resource)
 
 
 def transfer_resources(key, discrete, totals, wire="wire"):
@@ -55,8 +71,7 @@ def _basis_field(name):
     return property(lambda profile: None if profile.basis is None else getattr(profile.basis, name))
 
 
-@dataclass(frozen=True)
-class ServiceProfile(Record):
+class ServiceProfile(FrozenRecord):
     key: Mapping
     version: str
     source: str
@@ -78,46 +93,54 @@ class ServiceProfile(Record):
 
 
 def weighted_rates(demands, capacity, weights, caps):
-    """Reconstruct the fixed-window progress with exact fractions."""
-    n = len(demands)
-    require(len(weights) == len(caps) == n, "participants")
-    require(all(w > 0 for w in weights) and all(0 <= u <= 1 for u in caps), "limits")
-    # If even the sum of the caps fits, this resource cannot constrain any
-    # progressive-filling step. Independent consumers can then run at their caps.
+    """Exact progressive filling. All unfrozen participants advance at x[i] / weight[i] = height."""
+    require(len(weights) == len(caps) == len(demands), "participants")
+    unit = all(v == 1 for v in (*weights, *caps))
+    require(unit or all(w > 0 for w in weights) and all(0 <= c <= 1 for c in caps), "limits")
     consumers = defaultdict(dict)
     for i, row in enumerate(demands):
         for key, amount in row.items():
             require(key in capacity, "capacity")
             if amount:
                 consumers[key][i] = amount
-    constrained = {}
+    # A resource fitting every cap can never constrain a filling step.
+    result = list(caps)
+    residual, slope, height = {}, {}, {}
     for key, row in consumers.items():
-        limit = ratio(capacity[key])
-        if sum(v * caps[i] for i, v in row.items()) > limit:
-            constrained[key] = row, limit
-    active = {i for row, _ in constrained.values() for i in row}
-    x = [Fraction(0) if i in active else caps[i] for i in range(n)]
-    while active:
-        delta = min((caps[i]-x[i])/weights[i] for i in active)
-        steps = {}
-        for key, (row, limit) in constrained.items():
-            slope = sum(v * weights[i] for i, v in row.items() if i in active)
-            if slope:
-                used = sum(v * x[i] for i, v in row.items())
-                steps[key] = (limit-used)/slope
-                delta = min(delta, steps[key])
-        require(delta >= 0, "capacity")
-        for i in active:
-            x[i] += delta * weights[i]
-        active = {i for i in active if x[i] < caps[i]}
-        for key, step in steps.items():
-            if step == delta:
-                active.difference_update(constrained[key][0])
-    return tuple(x)
+        value = capacity[key]
+        limit = value if isinstance(value, (int, Fraction)) else ratio(value)
+        peak = sum(row.values()) if unit else sum(v * caps[i] for i, v in row.items())
+        if peak > limit:
+            residual[key] = Fraction(limit)
+            slope[key] = peak if unit else sum(v * weights[i] for i, v in row.items())
+            height[key] = residual[key] / slope[key]
+    while height:
+        level = min(height.values())
+        require(level >= 0, "capacity")
+        # Resolve earlier caps before jointly freezing tied bottlenecks.
+        tied = [k for k, h in height.items() if h == level]
+        users = {i for k in tied for i in consumers[k]}
+        capped = () if unit else [i for i in users if caps[i] < level * weights[i]]
+        if not capped:
+            for key in tied:
+                del height[key]
+        for i in capped or users:
+            if not capped:
+                result[i] = level if unit else level * weights[i]
+            for link, amount in demands[i].items():
+                if not amount or link not in height:
+                    continue
+                del consumers[link][i]
+                residual[link] -= amount * result[i]
+                slope[link] -= amount if unit else amount * weights[i]
+                if not slope[link] or unit and residual[link] >= slope[link]:
+                    del height[link]
+                else:
+                    height[link] = residual[link] / slope[link]
+    return tuple(result)
 
 
-@dataclass(frozen=True)
-class Combination(Record):
+class Combination(FrozenRecord):
     profiles: tuple
     fractions: tuple
     id: object = None
@@ -134,17 +157,16 @@ def _calibrate_combo(spec, bases):
     width = ratio(spec["window_ns"])
     require(width > 0 and windows and all(len(row) == n for row in windows), "windows")
     controls = spec.get("controls", {})
-    ratios, totals, caps = [], [], []
+    ratios, totals, caps, demands = [], [], [], []
     for i, base in enumerate(bases):
         require(base.totals is not None, "missing_resource")
-        event = [row[i] for row in windows]
-        require(all(0 < ratio(p) <= 1 and ratio(b) >= 0 for p, b in event), "zero_progress")
-        ratios.append(median([ratio(p)*base.body/width for p, _ in event]))
+        event = [tuple(map(ratio, row[i])) for row in windows]
+        require(all(0 < p <= 1 and b >= 0 for p, b in event), "zero_progress")
+        ratios.append(median(p * base.body / width for p, _ in event))
         volume = dict(base.totals)
         # p is the observed completed fraction. bytes / p is the total at unit
         # work, including the cold-traffic case where the solo counter was zero.
-        hbm = median([ratio(b)/ratio(p) for p, b in event])
-        require(hbm >= 0, "demand")
+        hbm = median(b / p for p, b in event)
         cap = Fraction(1)
         if str(i) in controls:
             control = controls[str(i)]
@@ -155,10 +177,10 @@ def _calibrate_combo(spec, bases):
         if "HBM" in volume or hbm:
             volume["HBM"] = hbm
         totals.append(volume)
+        demands.append({k: v / base.body for k, v in volume.items()})
         caps.append(cap)
     mean = sum(ratios) / n
     weights = [x/mean for x in ratios]
-    demands = [{k: v/b.body for k, v in total.items()} for total, b in zip(totals, bases)]
     capacity = spec["capacity"]
     fractions = weighted_rates(demands, capacity, weights, caps)
     for k, limit in capacity.items():
@@ -172,15 +194,6 @@ def _calibrate_combo(spec, bases):
         progress = min(1, x*ratio(check["window_ns"])/base.body)
         verify(check, sum(base.fixed)+base.body/x, totals[i], progress)
     return freeze(dict(weights=weights, caps=caps, demands=demands, fractions=fractions))
-
-
-def _index(rows):
-    index = {}
-    for row in rows:
-        if row["id"] in index:
-            raise InputError("duplicate", "performance", row["id"])
-        index[row["id"]] = freeze(row)
-    return freeze(index)
 
 
 def _reason(error):
@@ -198,8 +211,7 @@ def _scope(spec, state):
         require(tuple(state.get("covers", ())) == evidence["covers"], "covered_stages")
 
 
-@dataclass(frozen=True)
-class PerformanceModel(Record):
+class PerformanceModel(FrozenRecord):
     version: str
     source: str
     points: Mapping
@@ -217,39 +229,39 @@ class PerformanceModel(Record):
         if isinstance(table, cls):
             return table
         version = table.get("version")
-        if version is None:
-            raise InputError("version", "performance")
-        points, fits, interpolation, combinations = (
-            _index(table.get(name, ())) for name in ("points", "fits", "interpolation", "combinations"))
-        all_specs = (*points.values(), *fits.values(), *interpolation.values(), *combinations.values())
-        _index(all_specs)
+        validate(version is not None, "version", "performance")
+        sections = {name: {} for name in ("points", "fits", "interpolation", "combinations")}
+        points = sections["points"]
         measured, disabled, dependencies = {}, {}, {}
+        for name, index in sections.items():
+            for spec in table.get(name, ()):
+                k = spec["id"]
+                validate(k not in dependencies, "duplicate", "performance", k)
+                index[k] = freeze(spec)
+                dependencies[k] = (*spec.get("points", ()), *(c["id"] for c in spec.get("checks", ())))
         for k, point in points.items():
             try:
                 measured[k] = measurement(point, version)
             except (ValueError, TypeError, KeyError, ArithmeticError) as error:
                 disabled[k] = _reason(error)
-        for spec in all_specs:
-            deps = tuple(spec.get("points", ())) + tuple(c["id"] for c in spec.get("checks", ()))
-            k = spec["id"]
-            dependencies[k] = deps
+        for k, spec in chain.from_iterable(index.items() for index in sections.values()):
+            deps = dependencies[k]
             if spec.get("revoked") or k in table.get("revoked", ()):
                 disabled[k] = "revoked"
             elif spec.get("version") != version:
                 disabled[k] = "version"
             elif any(d in table.get("revoked", ()) for d in deps):
                 disabled[k] = "revoked"
-            elif any(d in disabled for d in deps):
-                disabled[k] = next(disabled[d] for d in deps if d in disabled)
+            elif reason := next((disabled[d] for d in deps if d in disabled), None):
+                disabled[k] = reason
             elif any(d not in points for d in spec.get("points", ())):
                 disabled[k] = "dependency"
         for k in disabled:
             measured.pop(k, None)
         mode = table.get("mode", "strict")
-        if mode not in ("theory", "mixed", "strict"):
-            raise InputError("evidence", "performance", mode)
-        return cls(version, table.get("source", "synthetic"), points, fits, interpolation,
-                   combinations, measured, disabled, dependencies, mode, table.get("isolated"))
+        validate(mode in ("theory", "mixed", "strict"), "evidence", "performance", mode)
+        return cls(version, table.get("source", "synthetic"), **sections, measured=measured, disabled=disabled,
+                   dependencies=dependencies, mode=mode, isolated=table.get("isolated"))
 
     fingerprint = property(digest)
 
@@ -288,9 +300,7 @@ class PerformanceModel(Record):
             return self._primitive(stage)
         state = state or {}
         key = dict(stage["key"])
-        for field in ("cache", "residency", "wave"):
-            if field in state:
-                key[field] = state[field]
+        key.update((field, state[field]) for field in ("cache", "residency", "wave") if field in state)
         if "lines" in state:
             key["cache"] = cache_state(state["lines"], state.get("ordered"), state["bins"])
             if key["cache"] is None and state.get("pattern") is not None:
@@ -304,11 +314,7 @@ class PerformanceModel(Record):
         disabled = dict(self.disabled)
         location = stage.get("location", digest(key))
 
-        def pending(reason):
-            failure = Failure("PENDING", reason, location, work=work, lower=lower, causes=tuple(disabled.items()))
-            return ServiceProfile(key, self.version, self.source, lower, discrete, workspace,
-                                  failure=failure, disabled=disabled)
-
+        reason = "uncovered"
         try:
             validate_key(key)
             for basis in self._candidates(key, disabled):
@@ -320,8 +326,7 @@ class PerformanceModel(Record):
                     rates = None
                     if totals is not None:
                         require(bool(totals) or state.get("isolated"), "missing_resource")
-                        for resource in stage.get("required_resources", ()):
-                            require(resource in totals, "missing_resource")
+                        require(set(stage.get("required_resources", ())) <= totals.keys(), "missing_resource")
                         if key["kind"] == "transfer":
                             transfer_resources(key, discrete, totals, stage.get("wire", "wire"))
                         rates = {r: amount/basis.body for r, amount in totals.items()}
@@ -331,17 +336,14 @@ class PerformanceModel(Record):
                 except Disabled as error:
                     disabled[basis.id] = str(error)
         except (ValueError, TypeError, ArithmeticError, KeyError) as error:
-            return pending(_reason(error))
-        return pending("uncovered")
+            reason = _reason(error)
+        failure = Failure("PENDING", reason, location, work=work, lower=lower, causes=tuple(disabled.items()))
+        return ServiceProfile(key, self.version, self.source, lower, discrete, workspace,
+                              failure=failure, disabled=disabled)
 
     def _primitive(self, stage):
         key, totals, peaks = stage["key"], stage["totals"], stage["peaks"]
-        def duration(rates):
-            if any(v < 0 or k not in rates or ratio(rates[k]) <= 0 for k, v in totals.items()):
-                raise InputError("invalid_work", "primitive", totals, rates)
-            return max((v / ratio(rates[k]) for k, v in totals.items()), default=0)
-
-        lower = duration(peaks)
+        lower = primitive_duration(totals, peaks)
         identifier = digest(key)
         sample = (self.isolated or {}).get(identifier) if self.mode != "theory" else None
         if sample:
@@ -356,10 +358,11 @@ class PerformanceModel(Record):
             return ServiceProfile(key, self.version, "strict", lower, stage["discrete"], 0,
                                   failure=Failure("PENDING", "uncovered", identifier, work=totals))
         else:
-            body = duration(stage.get("effective", {}))
+            body = primitive_duration(totals, stage.get("effective", {}))
         source = "isolated" if sample else "theory"
         latency = 0 if sample else getattr(stage.get("hop"), "latency", 0)
-        basis = Basis(identifier, source, (0, 0, latency), body, totals, 0, (), {})
+        launch = 0 if sample else stage.get("launch_ns", 0)
+        basis = Basis(identifier, source, (0, launch, latency), body, totals, 0, (), {})
         rates = {k: v/body for k, v in totals.items() if v}
         return ServiceProfile(key, self.version, source, lower, stage["discrete"], 0, basis, rates)
 
@@ -413,53 +416,212 @@ def _host_rates(device, training, uid):
     return {f"{uid}.host.{k}": ratio(v)/sharing for k,v in device.get("host_service", {}).items()}
 
 
+DMA = {"H2D": 1, "D2H": 1, "transfer": 2}
+_SYNC_COSTS = ("record_ns", "wait_ns", "host_record_ns", "host_wait_ns")
+
+
+def _catalog(hw, training):
+    """Validate the row-block resource envelope before deriving rates or combining latencies."""
+    fields(hw, "hardware", ("device", "topology"), ("service",))
+    device, net = hw["device"], hw["topology"]
+    limits = ("count", "physical_bytes", "sm", "sm_threads", "sm_registers", "sm_shared_bytes",
+              "sm_ctas", "concurrent_kernels", "copy_tx", "copy_rx", "queue_depth", "host_queues")
+    rates = ("bandwidth_hbm_B_ns", "compute_FP32_FLOP_ns")
+    fields(device, "hardware.device", ("id", *limits, *rates, "efficiency", "streams", "priority",
+                                       "host_issue_ns"), (*_SYNC_COSTS, "reserve_bytes"))
+    validate(isinstance(device["id"], str) and device["id"].strip(), "identifier", "hardware.device.id")
+    for key in limits:
+        validate_count(device[key], "hardware.device."+key, 1)
+    for key in (*_SYNC_COSTS, "host_issue_ns", "reserve_bytes"):
+        validate_count(device.get(key, 0), "hardware.device."+key)
+    for key in rates:
+        positive(device[key], "hardware.device."+key)
+    positive(device["efficiency"], "hardware.device.efficiency", maximum=1)
+    priority = device["priority"]
+    validate(isinstance(priority, (list,tuple)) and priority and all(type(p) is int for p in priority),
+             "priority", "hardware.device.priority")
+    if isinstance(device["streams"], Mapping):
+        for kind, size in device["streams"].items():
+            validate_count(size, f"hardware.device.streams.{kind}", 1)
+    validate(device["streams"], "streams", "hardware.device.streams")
+    ports = ("intra_device_port_B_ns", "inter_node_shared_port_B_ns")
+    latencies = ("latency_intra_ns", "latency_inter_ns")
+    supported = dict(intra_node="full_duplex_crossbar", inter_node="nonblocking",
+                     protocol_header_bytes=0, path_weight=1)
+    fields(net, "hardware.topology", ("devices_per_node", *ports, *latencies), (*supported, "rank"))
+    validate_count(net["devices_per_node"], "hardware.topology.devices_per_node", 1)
+    for key in ports:
+        positive(net[key], "hardware.topology."+key)
+    for key in latencies:
+        validate_count(net[key], "hardware.topology."+key)
+    for key, expected in supported.items():
+        value = net.get(key, expected)
+        validate(type(value) is type(expected) and value == expected, "topology", "hardware.topology."+key,
+                 value, expected)
+    if "rank" in net:
+        rank = f'{training["world_size"]//training["pp"]}*pp + {training["cp"]}*dp + cp'
+        validate(net["rank"] == rank, "topology", "hardware.topology.rank", net["rank"], rank)
+    return device, net
+
+
 def theoretical_environment(raw, training):
-    """A symmetric group has one representative per stage unless fully expanded."""
-    device = specification(raw["hardware"])
-    compute, links = _peaks(device, training)
+    """Expand a homogeneous resource declaration once per represented rank."""
     count_gpu = training["world_size"] if training.get("expand_replicas") else training["pp"]
     hosts, devices, resources = {}, [], {}
-    bandwidth = device["hbm_GBps"]
-    # Synthetic envelopes model exclusive compute plus asynchronous DMA. Detailed
-    # CTA declarations, when available, use the device's actual occupancy table.
+    caps = dict(priorities=[0], scope="launch", record_ns=0, wait_ns=0, switch_ns=0, capture=False,
+                preemption=False, kernels=(), protocols=(), channels=1)
     limits = dict(threads=1024, warps=32, registers=65536, shared=65536)
+    hw = raw["hardware"]
+    if "device" in hw:
+        device, net = _catalog(hw, training)
+        check(count_gpu <= device["count"], "hardware.device.count")
+        node_size = net["devices_per_node"]
+        memory, bandwidth = device["physical_bytes"], device["bandwidth_hbm_B_ns"]
+        peaks = {"FP32": device["compute_FP32_FLOP_ns"]}
+        dma = dict(tx=device["copy_tx"], rx=device["copy_rx"])
+        sms = device["sm"]
+        sm_limits = dict(threads=device["sm_threads"], warps=device["sm_threads"]//32,
+                         registers=device["sm_registers"], shared=device["sm_shared_bytes"], blocks=device["sm_ctas"])
+        links = dict.fromkeys(("send", "recv"), net["intra_device_port_B_ns"])
+        host_rate = net["inter_node_shared_port_B_ns"]
+        kinds = dict(compute=("compute", "control"), dma=("p2p", "control"))
+        check(set(device["streams"]) <= kinds.keys(), "hardware.device.streams")
+        caps.update(streams=device["streams"], stream_kinds=kinds,
+                    concurrency=device["concurrent_kernels"], priorities=device["priority"],
+                    queue_depth=device["queue_depth"], **{k:device.get(k,0) for k in _SYNC_COSTS})
+    else:
+        device = specification(hw)
+        peaks, rates = _peaks(device, training)
+        peaks["BF16"] = peaks["bf16"]
+        links = {f"{link}.{direction}": rate for link, rate in rates.items() for direction in ("tx", "rx")}
+        memory, bandwidth = int(device["memory_gb"] * 10**9), device["hbm_GBps"]
+        node_size, host_rate, sms = device["gpus_per_node"], device["pcie_GBps"], device["sm_count"]
+        dma = device.get("dma", DMA.copy())
+        sm_limits = dict(limits, blocks=32, threads=2048, warps=64)
+        sm_limits.update(device.get("sm_limits", {}))
+        limits.update(device.get("block_limits", {}))
+        caps.update(streams=device.get("streams", {"generic": 2}), concurrency=device["concurrency"],
+                    queue_depth=device["queue_depth"])
+    caps["types"] = tuple(peaks)
     for r in range(count_gpu):
-        uid = f"g{r}"
-        node = r // device["gpus_per_node"]
+        uid, node = f"g{r}", r // node_size
         cpu = f"cpu{node}"
-        hosts[cpu] = dict(id=cpu, host=node, numa=node, cores=1, threads=(0,),
-                          memory=2**63-1, pinned=2**63-1, bandwidth=device["pcie_GBps"])
-        devices.append(dict(id=uid, bus=r, host=node, numa=cpu,
-                            memory=int(device["memory_gb"] * 10**9),
-                            peaks=dict(compute, BF16=compute["bf16"]),
+        width = device.get("host_queues", 1)
+        threads = (0,)
+        info = caps
+        if width > 1:
+            assigned = tuple(range(r, count_gpu * width, count_gpu))
+            threads = hosts.get(cpu, {}).get("threads", ()) + assigned
+            info = dict(caps, host_queues=width, host_threads=assigned)
+        hosts[cpu] = dict(id=cpu, host=node, numa=node, cores=len(threads), threads=threads,
+                          memory=2**63-1, pinned=2**63-1, bandwidth=host_rate)
+        devices.append(dict(id=uid, bus=r, host=node, numa=cpu, memory=memory, peaks=peaks,
                             hbm=dict(read=bandwidth, write=bandwidth, shared=True),
-                            cache=dict(bytes=0, line=1, partitions=(), read=bandwidth,
-                                       write=bandwidth, shared=False),
-                            sm_count=1, warp_width=32, register_scope="warp", register_unit=1,
-                            shared_unit=1, sm_limits=dict(limits, blocks=1), block_limits=limits,
-                            dma={"H2D": 1, "D2H": 1, "transfer": 2},
-                            capabilities=dict(streams={"generic": 2}, priorities=[0], scope="launch",
-                                              record_ns=0, wait_ns=0, switch_ns=0, capture=False,
-                                              preemption=False, concurrency=1, queue_depth=2,
-                                              types=tuple(compute), kernels=(), protocols=(), channels=1)))
-        for link, rate in links.items():
-            for direction in ("tx", "rx"):
-                resources[f"{uid}.{link}.{direction}"] = rate
-        resources.update(_host_rates(device, training, uid))
-    meta = dict(source="synthetic", time="static", version="envelope.v1", units={"rate":"B/ns"})
-    hardware = dict(devices=devices, hosts=tuple(hosts.values()), meta=meta,
-                    resources=resources, complete=True)
+                            cache=dict(bytes=0, line=1, partitions=(), read=bandwidth, write=bandwidth, shared=False),
+                            sm_count=sms, warp_width=32, register_scope="warp", register_unit=1, shared_unit=1,
+                            sm_limits=sm_limits.copy(), block_limits=limits, dma=dma, capabilities=info))
+        resources.update({f"{uid}.{link}": rate for link, rate in links.items()})
+        if "device" in hw:
+            resources.update({f"{node}.{kind}node":host_rate for kind in links})
+        else:
+            resources.update(_host_rates(device, training, uid))
+    meta = dict(source="synthetic", time="static", version="envelope.v2", units={"rate":"B/ns"})
+    hardware = dict(devices=devices, hosts=tuple(hosts.values()), meta=meta, resources=resources, complete=True)
     samples = _observations(raw.get("microbenchmarks"), device)
     mode = raw.get("evidence", "mixed" if samples else "theory")
     performance = dict(version="primitive.v1", isolated=samples, mode=mode)
     return dict(hardware=hardware, catalogs=dict(rules=dict(version="regions.v1"), performance=performance))
 
 
-def stages(device, operations, training, hardware, phase="body"):
+def _implementation(hw, op, engine=None):
+    """Implementation names override family defaults. DMA never occupies an SM."""
+    catalog = hw.get("implementations", {})
+    kind = op.get("collective", "compute")
+    family = "compute" if not engine else "p2p" if kind in ("p2p", "Send") else "collective"
+    rule = op.get("discrete", catalog.get(op["name"], catalog.get(kind, catalog.get(family, {}))))
+    slots = hw["concurrency"] if op.get("slots") else 0
+    mode = rule.get("transport", "dma" if family == "p2p" else "kernel")
+    if mode == "dma" and engine:
+        fields(rule, "DMA", (), ("transport", "engines"))
+        selected = rule.get("engines", engine)
+        if "discrete" not in op and (not isinstance(selected, str) or not hw.get("dma", DMA).get(selected)):
+            raise Incompatible("missing_service", (op["name"], selected), pending=True)
+        return dict(transport=mode, engines=selected, slots=slots)
+    check(mode == "kernel", f"invalid transport {mode}")
+    sms = rule.get("sm", 1 if engine else hw["sm_count"])
+    grid = dict(transport=mode, sm=sms, blocks=sms, threads=128, registers=32, shared=4096,
+                cooperative=True, exclusive_sm=False)
+    fields(rule, "kernel", (), grid, flags=("exclusive_sm", "cooperative"))
+    grid.update(rule)
+    positive(sms, "sm", integer=True, maximum=hw["sm_count"])
+    for name in ("blocks", "threads"):
+        positive(grid[name], name, integer=True)
+    for name in ("registers", "shared"):
+        count(grid[name], name)
+    return dict(grid, slots=slots or 1)
+
+
+def _primitive_op(hw, rank, op):
+    """Resolve catalog entries to the same operator and transfer declarations."""
+    name, peer = op["name"], op["destination"]
+    table, net = hw.get("service", {}), hw["topology"]
+    spec = table.get(name, {})
+
+    def field(key, source=spec, expected=None):
+        value = source.get(key)
+        if type(value) is not int or value < 0 or expected is not None and value != expected:
+            raise Incompatible("missing_service", (name, key), value, expected, pending=True)
+        return value
+
+    if name == "control":
+        fields(spec, name, optional=("sm","ns"))
+        field("sm", expected=0)
+        field("ns", expected=0)
+        return None
+    launch = field("launch_ns", table)
+    if name == "dma":
+        fields(spec, name, optional=("sm","bytes","hbm_reads","hbm_writes"))
+        for key in ("sm", "hbm_reads", "hbm_writes"):
+            field(key, expected=int(key != "sm"))
+        sizes = spec.get("bytes", ())
+        if op["bytes"] not in sizes or any(type(value) is not int or value <= 0 for value in sizes):
+            raise Incompatible("missing_service", (name, "bytes"), op["bytes"], pending=True)
+        width = net["devices_per_node"]
+        delay = net["latency_intra_ns" if rank // width == peer // width else "latency_inter_ns"]
+        return dict(op, launch_ns=launch + delay, collective="p2p", group_size=2, domain="device",
+                    discrete=dict(transport="dma", engines={(rank, "tx"):1, (peer, "rx"):1}))
+    cta = table.get("cta", {})
+    fields(cta, "cta", optional=("threads","registers_per_thread","shared_bytes",
+                                  "exclusive_sm","ctas_per_requested_sm"))
+    fields(spec, name, optional=("sm","flops","hbm_bytes","dtype","precision","accumulate"))
+    for source in (op, spec):
+        for key in ("dtype", "precision", "accumulate"):
+            if source.get(key, "FP32") != "FP32":
+                raise Incompatible("missing_service", (name,key), source[key], "FP32", pending=True)
+    sm, hbm = field("sm"), field("hbm_bytes")
+    if not sm or not hbm or cta.get("exclusive_sm") is not True:
+        raise Incompatible("missing_service", (name, "occupancy"), (sm, hbm, cta), pending=True)
+    grid = dict(sm=sm, threads=field("threads", cta), registers=field("registers_per_thread", cta),
+                shared=field("shared_bytes", cta), exclusive_sm=True, blocks=sm * field("ctas_per_requested_sm", cta, 1))
+    return dict(op, launch_ns=launch, discrete=grid, flops=field("flops"), bytes=hbm, dtype="FP32")
+
+
+def stages(device, operations, training, hardware, phase="body", *, participants=None):
     """Emit primitive work with directed physical resource names. No elapsed times."""
-    hw = specification(hardware)
-    compute, links = _peaks(hw, training)
-    width = training["world_size"] // training["pp"]
+    catalog = "device" in hardware
+    if catalog:
+        dev, net = _catalog(hardware, training)
+        hw = dict(gpu=dev["id"], sm_count=dev["sm"], gpus_per_node=net["devices_per_node"],
+                  hbm_GBps=dev["bandwidth_hbm_B_ns"], compute_efficiency=dev["efficiency"],
+                  memory_efficiency=dev["efficiency"], network_efficiency=dev["efficiency"])
+        compute = {"fp32": ratio(dev["compute_FP32_FLOP_ns"])}
+        links = dict(nvlink=net["intra_device_port_B_ns"], nic=net["inter_node_shared_port_B_ns"])
+        operations = filter(None, (_primitive_op(hardware, device, op) for op in operations))
+        width = 1
+    else:
+        hw = specification(hardware)
+        compute, links = _peaks(hw, training)
+        width = training["world_size"] // training["pp"]
     uid = f"g{device}"
     condition = hw.get("condition_id", "static")
     common = dict(device=uid, hardware=hw["gpu"], software=hw.get("software_id", "static"),
@@ -467,11 +629,19 @@ def stages(device, operations, training, hardware, phase="body"):
                   cache=condition, residency=condition, layout=condition, clock=condition, power=condition,
                   stream="isolated", stage=phase, distribution=training.get("framework", "uniform"))
     result = []
-    for op in operations:
+    for i, op in enumerate(operations):
+        members = participants.get(i, ()) if participants else ()
         totals, peaks, effective = {}, {}, {}
 
         def add(rank, resource, amount, rate, efficiency):
             name = f"g{rank}.{resource}"
+            if catalog and efficiency == "network":
+                port = "send" if resource.endswith("tx") else "recv"
+                node = rank // hw["gpus_per_node"]
+                name = f"g{rank}.{port}"
+                if resource.startswith("nic"):
+                    add(rank, "nvlink." + resource[-2:], amount, links["nvlink"], efficiency)
+                    name = f"{node}.{port}node"
             totals[name] = amount
             peaks[name] = rate
             effective[name] = ratio(rate) * ratio(hw[efficiency + "_efficiency"])
@@ -490,13 +660,17 @@ def stages(device, operations, training, hardware, phase="body"):
         if "collective" in op:
             expanded = training.get("expand_replicas")
             cp = op.get("cp_size", training.get("cp", 1))
-            traffic_by_link = traffic(op, device, 1 if expanded else width, hw["gpus_per_node"], cp)
+            traffic_by_link = traffic(op, device, 1 if expanded else width, hw["gpus_per_node"], cp,
+                                      members=members if expanded else ())
             if not traffic_by_link:
                 continue
             key.update(kind="communication", links=tuple(traffic_by_link),
                        topology=(width, hw["gpus_per_node"], cp))
+            if len(members)>1:
+                key.update(participants=members)
             destination = op.get("destination", device)
-            duplex = op["collective"] not in ("p2p", "Send") or (op["domain"] == "cp" and cp > 2)
+            duplex = op["collective"] not in ("p2p", "Send") or (
+                op["domain"] == "cp" and "destination" not in op and cp > 2)
             engine = op.get("direction", "").upper() if op["domain"] == "host" else "transfer"
             for link, amount in traffic_by_link.items():
                 if engine != "H2D":
@@ -507,17 +681,19 @@ def stages(device, operations, training, hardware, phase="body"):
             if destination != device:
                 add(destination, "hbm", amount, hw["hbm_GBps"], "memory")
             amount *= 2 if duplex else 1
-            discrete = dict(transport="dma", engines=engine)
+            discrete = _implementation(hw, op, engine)
         else:
             dtype, accumulator = op["dtype"].lower(), op.get("accumulate", "fp32").lower()
             pair = f"{dtype}+{accumulator}"
             resource = pair if pair in compute or accumulator != "fp32" else dtype
-            if resource not in compute:
-                raise InputError("dense_tflops", op["name"], pair)
+            validate(resource in compute, "dense_tflops", op["name"], pair)
             key.update(kind="operator", topology="local", accumulate=accumulator)
-            add(device, resource, op["flops"], compute[resource], "compute")
+            discrete = _implementation(hw, op)
+            rate = compute[resource] * discrete["sm"] / hw["sm_count"]
+            add(device, resource.upper() if catalog else resource, op["flops"], rate, "compute")
             amount = op["bytes"]
-            discrete = dict(slots=1)
+        key.update(implementation=discrete, sm_count=hw["sm_count"])
         add(device, "hbm", amount, hw["hbm_GBps"], "memory")
-        result.append(dict(key=key, totals=totals, peaks=peaks, effective=effective, discrete=discrete))
+        result.append(dict(key=key, totals=totals, peaks=peaks, effective=effective, discrete=discrete,
+                           launch_ns=op["launch_ns"] if catalog else 0))
     return tuple(result)

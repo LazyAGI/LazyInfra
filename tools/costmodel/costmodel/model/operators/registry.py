@@ -3,9 +3,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-
 from ...common.contracts import Failure, InputError, digest, freeze
-from ..graph import GradMap, ReplayRule
 
 
 class OpDef(ABC):
@@ -32,31 +30,11 @@ class OpDef(ABC):
 
     @property
     def capabilities(self):
-        return digest((self.version, self.rule_family, self.schema(), self.traits))
-
-    @abstractmethod
-    def schema(self):
-        pass
-
-    @abstractmethod
-    def infer(self, specs, attrs):
-        pass
+        return digest((self.version, self.rule_family, self.traits))
 
     @abstractmethod
     def work(self, domain, attrs):
         pass
-
-    def vjp(self, ctx, output_grads, requested):
-        return GradMap({})
-
-    def replay_rule(self, call):
-        return ReplayRule(not self.schema().writes)
-
-
-class BuiltinOp(OpDef):
-    """Built-in signatures are immutable and shared by all calls."""
-    def schema(self):
-        return self.signature
 
 
 class MissingOperation(InputError):
@@ -70,13 +48,6 @@ class MissingOperation(InputError):
         self.location = location or key[0]
         if location:
             self.failure = Failure("PENDING", "missing_semantics", location, required=key)
-
-
-def resolve_at(registry, key, module):
-    try:
-        return registry.resolve(key)
-    except MissingOperation as error:
-        raise MissingOperation(error.key, f"{module}.{error.key[0]}") from error
 
 
 @dataclass(frozen=True)
@@ -95,11 +66,11 @@ class OpRegistry:
             entries[versioned] = op
         object.__setattr__(self, "definitions", MappingProxyType(entries))
 
-    def resolve(self, op_key):
+    def resolve(self, op_key, module=None):
         key = (op_key, 1) if isinstance(op_key, str) else op_key
         if (not isinstance(key, tuple) or len(key) != 2 or not isinstance(key[0], str) or
                 not key[0] or type(key[1]) is not int or key[1] < 0):
             raise InputError("op_key", "registry", repr(key), "(name, nonnegative version)")
         if key not in self.definitions:
-            raise MissingOperation(key)
+            raise MissingOperation(key, f"{module}.{key[0]}" if module else None)
         return self.definitions[key]

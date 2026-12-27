@@ -1,9 +1,9 @@
 """Signal-scoped dynamic shapes, physical cache visibility and launch services."""
 from collections import OrderedDict, defaultdict
-from dataclasses import dataclass, replace
-from math import prod
+from dataclasses import replace
 
-from ..common.contracts import Failure, Incompatible, InputError, Record, count
+from ..common.contracts import Failure, Incompatible, InputError, FrozenRecord, count
+from ..common.encoding import contiguous_strides
 from ..model.workload import RandomKey
 from ..planning.mesh import Mesh
 from .run_record import StopRun, WaitAnalyzer
@@ -57,8 +57,7 @@ class LineCache:
                 lines.popitem(last=False)
 
 
-@dataclass(frozen=True)
-class BoundInstruction(Record):
+class BoundInstruction(FrozenRecord):
     instance: object
     reads: object
     writes: object
@@ -92,9 +91,20 @@ def _dynamic_key(key, bound):
             for index in key.pop("row_axes", (0, -1)):
                 shapes[index] = (rows, *shapes[index][1:])
             key["shape"] = tuple(shapes)
-            if key.get("layout") == "C":
-                key["strides"] = tuple(tuple(prod(s[i+1:]) for i in range(len(s))) for s in shapes)
+            # Rebinding only the leading extent does not change any C stride.
+            # Explicit strides also carry aliases and non-contiguous operands.
+            if key.get("layout") == "C" and "strides" not in key:
+                key["strides"] = tuple(map(contiguous_strides, shapes))
     return key
+
+
+def lookup_service(model, primitives, stage, state):
+    """Only fixed-work primitives are independent of the launch state."""
+    if "totals" not in stage:
+        return model.lookup(stage, state)
+    if id(stage) not in primitives:
+        primitives[id(stage)] = model.lookup(stage, state)
+    return primitives[id(stage)]
 
 
 class RuntimeBinder:
@@ -104,25 +114,18 @@ class RuntimeBinder:
         self.catalog = catalog
 
     def grouping(self, training, visible=None):
-        if not training.get("waves"):
-            return None
-        config = dict(training)
-        if visible is not None:
-            config["visible"] = visible
-        return Mesh.build(config)
+        if training.get("waves"):
+            return Mesh.build(dict(training) if visible is None else dict(training, visible=visible))
 
     def resolve(self, template, bindings, *, instance, condition=None, options=None, mesh=None):
         options = options or {}
         expr = template.cost.expression or template.attrs.get("expr")
-        branch = None
         retained = ()
-        cost = None
-        if expr:
-            try:
-                cost = expr.evaluate(bindings)
-            except (Incompatible, InputError) as exc:
-                raise StopRun(replace(exc.failure, location=str(instance), causes=(instance,)))
-            branch = cost.branch
+        try:
+            cost = expr.evaluate(bindings) if expr else None
+        except (Incompatible, InputError) as exc:
+            raise StopRun(replace(exc.failure, location=str(instance), causes=(instance,)))
+        branch = cost.branch if expr else None
         if condition and condition.selector == "union":
             branch = "skip" if template.attrs.get("skipped") else "execute"
         if "union" in options:
@@ -139,6 +142,8 @@ class RuntimeBinder:
         if "transitions" in options:
             branch = WaitAnalyzer.transition(options["initial"], options["transitions"], instance)
         random = template.attrs.get("random_key")
+        if template.attrs.get("traits", {}).get("rng_stream"):
+            random = instance.sequence, instance.cycle, instance.attempt, random
         if "draw" in options:
             random = RandomKey(instance.sequence, instance.attempt, **options["draw"])
         stages = template.stages or options.get("services", ())
@@ -162,25 +167,17 @@ class RuntimeBinder:
             elif cost:
                 key = _dynamic_key(key, cost)
             actual.append(stage if key is stage["key"] else dict(stage, key=key))
-        members = samples = ()
-        if mesh and template.wave is not None:
-            slot = mesh.slot(template.id.rank, template.wave)
-            samples, members = slot.samples, slot.members
+        slot = mesh.slot(template.id.rank, template.wave) if mesh and template.wave is not None else None
         return BoundInstruction(instance, template.reads, template.writes, actual, branch,
                                 retained, bindings, cost, payload, buffer, random,
                                 template.attrs.get("route_key"), template.attrs.get("suppress", ()),
-                                samples, members)
+                                slot.samples if slot else (), slot.members if slot else ())
 
     def lookup(self, stage, state, instance):
         if not self.performance:
             raise StopRun(Failure("PENDING", "no_performance", str(instance),
                                   required=stage["key"], causes=(instance,)))
-        if "totals" in stage:
-            if id(stage) not in self.primitives:
-                self.primitives[id(stage)] = self.performance.lookup(stage, state)
-            profile = self.primitives[id(stage)]
-        else:
-            profile = self.performance.lookup(stage, state)
+        profile = lookup_service(self.performance, self.primitives, stage, state)
         if profile.failure:
             reason = profile.failure.reason
             if "timing_only" in (profile.disabled or {}).values():

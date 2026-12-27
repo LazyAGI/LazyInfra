@@ -1,13 +1,13 @@
 """Block protocols. Each ordered call has a separate control plane and data plane."""
 from collections import Counter, defaultdict
 from collections.abc import Mapping
-from dataclasses import dataclass, field, replace
+from dataclasses import field, replace
 from graphlib import CycleError, TopologicalSorter
 from heapq import heappop, heappush
 from math import prod
 from operator import attrgetter
 
-from ..common.contracts import Failure, Incompatible, MessageKey, Record, freeze, require, sort_key
+from ..common.contracts import Failure, Incompatible, MessageKey, FrozenRecord, freeze, require, sort_key
 from ..common.encoding import align, byte_size, encoded
 from .mesh import Index, bounds
 
@@ -49,26 +49,33 @@ def pieces(sources, need, local, reduce=False):
     return freeze(result)
 
 
+def prepare_graph(graph, location):
+    try:
+        graph.prepare()
+    except CycleError as exc:
+        raise Incompatible("cycle",location,tuple(exc.args[1])) from exc
+
+
+def ready(graph, preference):
+    """Yield one admissible node at a time so dynamic priority can observe the previous choice."""
+    heap = []
+    while graph.is_active():
+        for item in graph.get_ready():
+            heappush(heap,(preference(item),item))
+        current = heappop(heap)[1]
+        yield current
+        graph.done(current)
+
+
 def ordered(deps, preference=sort_key, location="dependencies"):
     """Stable topological order shared by exchange, base IR, schedule and binding."""
     graph = TopologicalSorter(deps)
-    try:
-        graph.prepare()
-    except CycleError as e:
-        raise Incompatible("cycle", location, tuple(e.args[1])) from e
-    result, heap = [], []
-    while graph.is_active():
-        for item in graph.get_ready():
-            key = sort_key(item)
-            heappush(heap, (key if preference is sort_key else preference(item), key, item))
-        current = heappop(heap)[2]
-        result.append(current)
-        graph.done(current)
-    return tuple(result)
+    prepare_graph(graph,location)
+    key = sort_key if preference is sort_key else lambda item: (preference(item),sort_key(item))
+    return tuple(ready(graph,key))
 
 
-@dataclass(frozen=True)
-class Request(Record):
+class Request(FrozenRecord):
     kind: str
     position: tuple
     members: tuple
@@ -86,8 +93,7 @@ class Request(Record):
     group = property(attrgetter("purpose", "members", "generation"))
 
 
-@dataclass(frozen=True)
-class Message(Record):
+class Message(FrozenRecord):
     key: MessageKey
     payload: int
     wire: int
@@ -105,8 +111,7 @@ class Message(Record):
         return len(self.path) * self.wire
 
 
-@dataclass(frozen=True)
-class ExchangePlan(Record):
+class ExchangePlan(FrozenRecord):
     request: Request
     serial: int
     rule: Mapping
@@ -185,8 +190,7 @@ class ExchangePlan(Record):
         return calls
 
 
-@dataclass(frozen=True)
-class ExchangePlans(Record):
+class ExchangePlans(FrozenRecord):
     calls: tuple
     bindings: Mapping
     migration: tuple = ()
@@ -248,6 +252,7 @@ class _Packets:
         self.messages = []
         self.rounds = defaultdict(list)
         self.blocks = Counter()
+        self.boundary, self.prior = 0, {}
         self.configure(next(self.phases, rule))
 
     def configure(self, rule):
@@ -259,7 +264,13 @@ class _Packets:
         self.depth = min(credits, depth)
         require(min(self.width, self.depth) > 0, "channel", self.request.position)
 
-    def advance(self, sizes):
+    def advance(self, sizes, *, repartition=False):
+        if repartition:
+            # Shard numbers change between rails, so carry every arrival on the physical owner.
+            self.prior = defaultdict(list)
+            for packet in self.messages[self.boundary:]:
+                self.prior[packet.key.destination].append(packet.key)
+            self.boundary = len(self.messages)
         rule = next(self.phases, None)
         if rule is not None:
             rule["handoff"] = dict(sizes)
@@ -275,6 +286,14 @@ class _Packets:
         row = spec.get("row_bytes", 1)
         require(block > 0 and size >= 0 and row > 0 and block % row == 0 and size % row == 0,
                 "block", self.request.position)
+        codec = self.request.attributes.get("wire_format", spec.get("format")) or {}
+        if spec.get("publish") and block < size and isinstance(codec, Mapping) and codec.get("fuse"):
+            # A fused producer cannot expose a tile until the entire scale group is determined.
+            rows = codec.get("group_rows", 1) if codec.get("scale_bytes", 4) else 1
+            require(rows > 0 and block % (rows * row) == 0, "scale_publication",
+                    self.request.position, block, rows * row)
+        if src in self.prior:
+            deps = tuple(dict.fromkeys((*deps,*self.prior[src])))
         for offset in range(0, size or 1, block):
             n = min(size - offset, block)
             tag = step, src, dst, kind
@@ -358,8 +377,7 @@ class _Packets:
         for team in domains:
             self.ring(team, parts, 0, "ReduceScatter")
         owners = {r:n for team in domains for r,n in zip(team, parts)}
-        self.advance(owners)
-        local_end = len(self.messages)
+        self.advance(owners,repartition=True)
         end = width-1
         for i, rail in enumerate(zip(*domains)):
             if self.rule.get("outer") == "tree":
@@ -368,20 +386,9 @@ class _Packets:
                 pieces = self.divide(parts[i], len(rail))
                 step = self.ring(rail, pieces, width-1, "ReduceScatter")
                 end = self.ring(rail, pieces, step, "AllGather")
-        self.advance(owners)
-        outer_end = len(self.messages)
+        self.advance(owners,repartition=True)
         for team in domains:
             self.ring(team, parts, end, "AllGather")
-        # A new partition changes shard numbering. Explicitly carry the predecessor
-        # set over the two phase boundaries using the same physical rail owner.
-        for begin, stop, offset in ((0,local_end,outer_end),(local_end,outer_end,len(self.messages))):
-            prior = defaultdict(list)
-            for packet in self.messages[begin:stop]:
-                prior[packet.key.destination].append(packet.key)
-            for i in range(stop,offset):
-                packet = self.messages[i]
-                dependencies = (*packet.after,*prior[packet.key.source])
-                self.messages[i] = replace(packet,after=tuple(dict.fromkeys(dependencies)))
 
     def emit(self):
         r, algo = self.request, self.rule.get("algorithm", "ring")
@@ -393,21 +400,17 @@ class _Packets:
                 "GradientSum": "AllReduce"}.get(r.kind, r.kind)
         if mode in ("P2P", "AllToAll", "Direct", "Sparse"):
             count_bytes = self.rule.get("count_bytes", 4 if mode in ("AllToAll", "Direct") else 0)
-            for offset in range(1, p):
-                for j, src in enumerate(team):
-                    dst = team[(j + offset) % p]
-                    if count_bytes:
-                        self.send(src, dst, count_bytes, offset-1, kind="count")
-            for offset in range(1, p):
-                for j, src in enumerate(team):
-                    dst = team[(j + offset) % p]
-                    amount = r.matrix.get((src, dst), 0)
-                    if mode == "P2P" and (src, dst) not in r.matrix:
-                        continue
-                    deps = tuple(k for (step, target, _), keys in self.rounds.items()
-                                 if count_bytes and step < p-1 and target == dst for k in keys)
-                    self.send(src, dst, amount, offset-1 + (p-1 if count_bytes else 0),
-                              reduce=mode == "Direct", deps=deps)
+            prior = defaultdict(list)
+            rounds = p-1 if count_bytes else 0
+            for step in range(rounds+p-1):
+                offset = 1 + step % (p-1)
+                for j,src in enumerate(team):
+                    dst = team[(j+offset) % p]
+                    if step<rounds:
+                        self.send(src,dst,count_bytes,step,kind="count")
+                        prior[dst].extend(self.rounds[step,dst,0])
+                    elif mode!="P2P" or (src,dst) in r.matrix:
+                        self.send(src,dst,r.matrix.get((src,dst),0),step,reduce=mode=="Direct",deps=tuple(prior[dst]))
             return
         require(mode in ("AllReduce", "AllGather", "ReduceScatter"), "primitive", mode)
         if algo == "tree" and mode == "AllReduce":

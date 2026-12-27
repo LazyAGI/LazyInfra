@@ -1,20 +1,52 @@
-"""Finite, prefix-addressed stream decisions for a read-only BasePlan."""
-from collections import defaultdict
+"""Shared physical constraints, deterministic first dispatch and replay locks."""
+from collections import Counter, defaultdict
 from collections.abc import Mapping
-from functools import cached_property
+from functools import cached_property, lru_cache
 from dataclasses import dataclass, replace
+from math import ceil
+from array import array
+from graphlib import CycleError, TopologicalSorter
+from heapq import heappush, heappop
 
-from ..common.contracts import Failure, Incompatible, Record, digest, freeze, require, sort_key
-from .compiler import Decision
-from .exchange import ordered as topology
-from .pipeline import Pipeline
+from ..common.contracts import Incompatible, FrozenRecord, digest, freeze, require
+from .exchange import ordered as topology, prepare_graph, ready
+from .pipeline import fetches
 
 
+STREAM_KEYS = {"threads", "locks", "movement", "distance", "fetch_position", "fetches", "readers",
+               "fixed_submit", "staging_bytes", "pipeline", "delay_dw"}
 KINDS = ("compute", "control", "collective", "p2p", "copy")
 
 
-@dataclass(frozen=True)
-class StreamSpec(Record):
+def _envelope(machine):
+    return machine.meta.get("description", {}).get("version") == "envelope.v2"
+
+
+def _device(machine, rank):
+    # Generated g10 follows g9 even though the canonical string order puts it before g2.
+    if _envelope(machine) and f"g{rank}" in machine.devices:
+        return machine.devices[f"g{rank}"]
+    return tuple(machine.devices.values())[rank]
+
+
+def submitters(machine, rank):
+    """Physical submitters permitted for this rank, in hardware declaration order."""
+    device = _device(machine, rank)
+    caps = device["capabilities"]
+    uid = device["numa"]
+    names = machine.hosts[uid]["threads"]
+    width = caps.get("host_queues", 1)
+    if "host_threads" in caps:
+        names = caps["host_threads"]
+    elif width > 1:
+        names = names[:width]
+    elif _envelope(machine) and "host_queues" not in caps and names == (0,):
+        # The single-queue synthetic envelope uses rank-local logical issuers.
+        return ()
+    return tuple(machine.thread_ids[uid, t] for t in names)
+
+
+class StreamSpec(FrozenRecord):
     kinds: tuple = KINDS
     priorities: tuple = (0,)
     engine: str = "generic"
@@ -22,8 +54,7 @@ class StreamSpec(Record):
     scope: str = "launch"
 
 
-@dataclass(frozen=True)
-class Device(Record):
+class Device(FrozenRecord):
     streams: tuple
     depth: int
     record_ns: int = 0
@@ -33,194 +64,376 @@ class Device(Record):
 
     @classmethod
     def from_machine(cls, machine, rank):
-        if machine is None or rank >= len(machine.devices):
-            raise Incompatible("capabilities", rank, pending=True)
-        info = tuple(machine.devices.values())[rank]["capabilities"]
+        require(machine is not None and rank < len(machine.devices),"capabilities",rank,pending=True)
+        device = _device(machine, rank)
+        info = device["capabilities"]
         keys = ("streams", "priorities", "queue_depth", "record_ns", "wait_ns", "scope")
-        if any(info.get(k) is None for k in keys):
-            raise Incompatible("capabilities", rank, required=keys, pending=True)
+        require(all(info.get(k) is not None for k in keys),"capabilities",rank,required=keys,pending=True)
+        require(_levels(info["priorities"]), "priority", rank)
         specs = []
-        for engine, count in info["streams"].items():
+        streams = info["streams"]
+        for engine, count in streams.items() if isinstance(streams, Mapping) else ((k, 1) for k in streams):
             kinds = KINDS if engine in ("compute", "generic") else (engine,)
             allowed = info.get("stream_kinds", {}).get(engine, kinds)
             priority = info.get("stream_priorities", {}).get(engine, info["priorities"])
+            require(_levels(priority), "priority", (rank, engine))
             spec = StreamSpec(allowed, priority, engine, info.get("domains", {}).get(engine),
                               info["scope"])
             specs.extend([spec] * count)
-        return cls(specs, info["queue_depth"], info["record_ns"], info["wait_ns"],
-                   info.get("host_record_ns", 0), info.get("host_wait_ns", 0))
+        args = (specs, info["queue_depth"], info["record_ns"], info["wait_ns"],
+                info.get("host_record_ns", 0), info.get("host_wait_ns", 0))
+        width = info.get("host_queues", 1)
+        if width == 1:
+            return cls(*args)
+        return HostDevice(*args, threads=submitters(machine, rank))
 
 
 @dataclass(frozen=True)
-class Schedule(Record):
+class HostDevice(Device):
+    """Multiple physical submitters. Leave the one-queue Device wire intact."""
+    threads: tuple = ()
+
+
+class Schedule(FrozenRecord):
     base: str
     devices: Mapping
     policy: Mapping
     streams: Mapping             # (rank, stream) -> InstructionId sequence
     queues: Mapping              # thread -> ordered InstructionId sequence
     priorities: Mapping         # (rank, stream) -> actual hardware level
-    schema: str = "D06.v1"
+    schema: str = "Schedule.v2"
+    order: bytes = b""
+    lanes: bytes = b""
+    gates: tuple = ()
+
+    @property
+    def indices(self):
+        return memoryview(self.order).cast("I")
+
+    @property
+    def fixed_submit(self):
+        """Ordinal certificates and explicitly fixed queues prohibit host bypass."""
+        return bool(self.order or self.policy.get("fixed_submit"))
+
+    @cached_property
+    def multiqueue(self):
+        return any(isinstance(dev, HostDevice) for dev in self.devices.values())
+
+    @cached_property
+    def single_threads(self):
+        """Recover the actual thread of each ordinary, single-issuer rank."""
+        return self._issuers(None)
+
+    def submitter_locks(self, base):
+        return self._issuers(base.columns.rank) if base.packed else self.single_threads
+
+    def _issuers(self, ranks):
+        """A packed queue names instructions by ordinal, even when ranks share a thread."""
+        owners = {}
+        for thread, row in self.queues.items():
+            require(type(thread) is int and thread >= 0 and row, "thread", "queue", thread)
+            if ranks is None:
+                if isinstance(row, bytes):
+                    continue
+                members = {key.rank for key in row}
+            else:
+                require(isinstance(row, bytes) and len(row) % 4 == 0, "coverage", "queues", thread)
+                try:
+                    members = set(map(ranks.__getitem__, memoryview(row).cast("I")))
+                except IndexError as exc:
+                    raise Incompatible("coverage", "queues", thread) from exc
+            for rank in members:
+                require(rank in self.devices, "capabilities", rank)
+                if not isinstance(self.devices[rank], HostDevice):
+                    require(owners.setdefault(rank, thread) == thread, "thread", rank, thread)
+        return freeze(owners)
+
+    @cached_property
+    def gate_parents(self):
+        parents = defaultdict(list)
+        for a,b in self.gates:
+            parents[b].append(a)
+        return freeze(parents)
 
     @property
     def placement(self):
         return freeze({k: lane for lane, seq in self.streams.items() for k in seq})
 
-    fingerprint = cached_property(digest)
+    @cached_property
+    def fingerprint(self):
+        if not self.order:
+            return digest(self)
+        # Interleaving independent host queues changes only the certificate.
+        identity = (self.schema, self.base, self.devices, self.policy, self.priorities,
+                    self.queues, self.lanes, self.gates)
+        # Queues determine FIFO order only when a rank has a single issuer.
+        return digest((*identity, self.streams) if self.multiqueue else identity)
 
 
-@dataclass(frozen=True)
-class Branch(Record):
-    base: str
-    domain: str
-    choices: tuple = ()
+def _threads(value):
+    return value if isinstance(value, (tuple, list)) else (value,)
 
 
-@dataclass(frozen=True)
-class Branches(Record):
-    initial: tuple = ()          # prioritized trials, also present in the exhaustive tree
-    decision: object = None
-    children: tuple = ()
-    schedule: object = None
+def _valid(threads):
+    return (threads and all(type(t) is int and t >= 0 for t in threads)
+            and len(set(threads)) == len(threads))
 
 
-def _paths(instructions, edges, estimates):
-    following = defaultdict(list)
-    for k, parents in edges.items():
-        for p in parents:
-            following[p].append(k)
-    paths = {}
-    for k in reversed(topology(edges)):
-        t = instructions[k]
-        duration = estimates.get(k, t.attrs.get("estimate_ns"))
-        if duration is None or any(paths[child] is None for child in following[k]):
-            paths[k] = None
-        else:
-            require(duration >= 0, "estimate", k, duration)
-            paths[k] = duration + max((paths[child] for child in following[k]), default=0)
-    return paths
+def _stream_tags(table):
+    return isinstance(table, Mapping) and all(
+        type(key) is tuple and len(key) == 2 and all(type(n) is int for n in key)
+        for key in table)
 
 
-def _operations(instructions):
-    """Build fixed local group cursors and communication-channel submission order."""
-    groups, channels = defaultdict(list), defaultdict(list)
-    for k, t in instructions.items():
-        if k.purpose == "submit":
-            groups[k.rank, t.attrs["group"]].append((t.attrs["serial"], k))
-        elif k.purpose == "send":
-            m = t.attrs["message"]
-            lane = m.group, m.source, m.destination, m.channel, m.kind
-            channels[lane].append(((m.call, m.round, m.block), k))
-    result = []
-    for name, table in (("call_order", groups), ("channel_order", channels)):
-        for tag, items in table.items():
-            items.sort(key=lambda entry: entry[0])
-            numbers = [i for i, _ in items]
-            if name == "call_order":
-                require(numbers == list(range(len(items))), name, tag, numbers)
+def _levels(levels):
+    return isinstance(levels, tuple) and levels and all(type(p) is int for p in levels)
+
+
+def canonical_policy(policy):
+    """An issuer set has no preference order. Leave invalid entries for validation."""
+    if not isinstance(policy.get("threads"), Mapping):
+        return policy
+    choices = {}
+    for rank, value in policy["threads"].items():
+        ids = _threads(value)
+        if _valid(ids):
+            value = ids[0] if len(ids) == 1 else tuple(sorted(ids))
+        choices[rank] = value
+    return dict(policy, threads=choices)
+
+
+def constrain(required, extra, name="schedule", *, machine=None):
+    """Extend a policy without replacing any declared decision."""
+    if isinstance(required, Mapping) and isinstance(extra, Mapping):
+        if name == "priority":
+            # Check before merging: equal non-integer keys would lose their type.
+            require(_stream_tags(extra), "priority", "lock")
+        result = dict(required)
+        for key, value in extra.items():
+            if key not in required:
+                result[key] = value
+            elif name == "threads":
+                left, right = _threads(required[key]), _threads(value)
+                require(type(key) is int and _valid(left) and _valid(right), "thread", key, value)
+                if machine is not None:
+                    require(0 <= key < len(machine.devices), "thread", key)
+                    available = submitters(machine, key)
+                    require(not available or set(left).union(right) <= set(available), "thread", key, value, available)
+                shared = sorted(set(left).intersection(right))
+                require(shared, "thread", key, value, required[key])
+                result[key] = shared[0] if len(shared) == 1 else tuple(shared)
             else:
-                require(len(set(numbers)) == len(numbers), name, tag, numbers)
-            for left, right in zip(items, items[1:]):
-                result.append((left[1], right[1], name))
-    return result
+                result[key] = constrain(required[key], value, key, machine=machine)
+        return result
+    if name in ("order", "submit"):
+        return tuple(dict.fromkeys((*required, *extra)))
+    require(type(required) is type(extra) and required == extra, "lock", name, extra, required)
+    return required
 
 
-def _copy(edges):
-    return {k: set(v) for k, v in edges.items()}
-
-
-def _chain(edges, seq):
-    for a, b in zip(seq, seq[1:]):
-        edges[b].add(a)
-
-
-def _subgraph(edges, keys):
-    """Projection retaining paths through other streams without serializing them."""
-    projected = {}
-    for k in keys:
-        todo, seen, required = list(edges[k]), set(), set()
-        while todo:
-            node = todo.pop()
-            if node in seen:
-                continue
-            seen.add(node)
-            if node in keys:
-                required.add(node)
-            else:
-                todo.extend(edges[node])
-        projected[k] = required
-    return projected
-
-
-def _permutation(deps, preference, family, tag, atomic=None):
-    # A topological prefix is one decision per unfixed position.
-    topology(deps, location=tag)
-    remaining = _copy(deps)
-    order = []
-    while remaining:
-        ready = [k for k, ps in remaining.items() if not ps]
-        if atomic and order:
-            sibling = atomic.get(order[-1])
-            if sibling:
-                ready = [k for k in ready if k == sibling]
-        if not ready:
-            raise Incompatible("atomic", tag, order)
-        opts = tuple(sorted(ready, key=preference))
-        k = opts[0] if len(opts) == 1 else (yield Decision(family, (tag, len(order)), opts))
-        order.append(k)
-        del remaining[k]
-        for parents in remaining.values():
-            parents.discard(k)
-    return tuple(order)
+def cross_stream(c,i,lanes,gates):
+    return (p for p in dict.fromkeys((*c.deps(i),*gates.get(i,())))
+            if c.rank[p]!=c.rank[i] or lanes[p]!=lanes[i])
 
 
 class Domain:
     """One expansion's temporary constraint tables, also used by the verifier."""
-    def __init__(self, base, devices, policy, estimates=None):
+    def __init__(self, base, devices, policy, estimates=None, *, machine=None, locked=None):
         self.base = base
         self.key = base.fingerprint
-        self.instructions = ts = base.instructions
         self.devices = freeze(devices)
-        self.policy = freeze(policy)
-        self.digest = digest((self.devices, self.policy, estimates or {}))
-        self.pipeline = Pipeline(base, ts, policy)
-        joined = {(f.group, f.serial) for items in self.pipeline.fetches.values()
-                  for f in items if f.group is not None}
-        calls = {k: (t.attrs["group"], t.attrs["serial"]) for k, t in ts.items() if k.purpose == "submit"}
-        joined.update(token for k, token in calls.items() if ts[k].attrs.get("runtime", {}).get("joint"))
-        self.joint = {k: ("joint", *token) for k, token in calls.items() if token in joined}
-        self.locks = policy.get("locks", {})
-        self.counts = self.locks.get("counts", {})
-        self.placement = self.locks.get("placement", {})
-        self.priority = self.locks.get("priority", {})
-        self.fixed_submit = policy.get("fixed_submit", False)
-        self.threads = {r: policy.get("threads", {}).get(r, r) for r in base.ranks}
-        self.spec = {k: t.attrs.get("schedule", {}) for k, t in ts.items()}
-        self.device = {k: set(t.predecessors) for k, t in ts.items()}
-        self.host = {k: set(self.spec[k].get("host_after", ())) for k in ts}
-        self.calls = _operations(ts)
-        self.atomic = {}
-        self.units = defaultdict(list)
-        self.pinned = defaultdict(set)
-        self.allowed = {}
-        self._constraints()
-        self._streams()
-        if policy.get("delay_dw"):
-            estimates = {k: (estimates or {}).get(k, t.attrs.get("estimate_ns", 1)) for k,t in ts.items()}
-        self.paths = _paths(ts, self.device, estimates or {})
-        self.known = all(v is not None for v in self.paths.values())
-        topology(self.host, location="host")
+        combined = constrain(base.training.get("schedule", {}), freeze(policy), machine=machine)
+        self.policy = policy = freeze(canonical_policy(combined))
+        require(set(policy) <= STREAM_KEYS, "unknown", "streams")
 
-    def _constraints(self):
-        ts = self.instructions
-        require(set(self.devices) == set(self.base.ranks), "capabilities", "rank")
-        require(set(self.counts) <= set(self.devices) and set(self.placement) <= set(ts),
-                "lock", "rank_or_instruction")
-        require(set(self.locks) <= {"counts", "placement", "priority", "order", "submit"},
-                "lock", "unknown", tuple(self.locks))
-        # Local cursors impose same-group order. A cross-group constraint
-        # also governs submission, without creating a device completion wait.
-        positions = {(k.rank, t.attrs["position"]): k for k, t in ts.items()
-                     if k.purpose == "submit" and "position" in t.attrs}
+        self.columns = c = base.columns
+        self.ids = range(len(c.rank))
+        self.index = {} if isinstance(c.keys,range) else c.index
+        self.estimates = estimates or {}
+        threads = policy.get("threads", {})
+        require(isinstance(threads, Mapping) and all(type(r) is int and r in devices for r in threads),
+                "thread", "rank", threads)
+        require(set(devices) == set(base.ranks), "capabilities", "rank")
+        locks = policy.get("locks", {})
+        require(set(locks) <= {"counts", "placement", "priority", "order", "submit", "queues"}, "lock", "unknown")
+        pins = locks.get("queues", {})
+        require(isinstance(pins, Mapping), "thread", "queues", pins)
+        self.issuers = {}
+        chosen = dict(locked or {})
+        for key, thread in pins.items():
+            i = self.ordinal(key)
+            require(type(thread) is int and thread >= 0 and self.issuers.setdefault(i, thread) == thread,
+                    "thread", key, thread)
+            rank = c.rank[i]
+            if not isinstance(devices[rank], HostDevice):
+                require(chosen.setdefault(rank, thread) == thread, "thread", key, thread)
+        self.multiqueue = any(isinstance(dev, HostDevice) for dev in devices.values())
+        self.queues = {}
+        for r, dev in devices.items():
+            if isinstance(dev, HostDevice):
+                physical = dev.threads
+                require(_valid(physical), "capabilities", r, physical)
+            else:
+                physical = submitters(machine, r) if machine is not None else ()
+            options = _threads(threads.get(r, physical or r))
+            require(_valid(options) and (not physical or set(options) <= set(physical)), "thread", r, options, physical)
+            if not isinstance(dev, HostDevice):
+                default = r if r in options else options[r % len(options)]
+                thread = chosen.get(r, default)
+                require(thread in options or not physical and r not in threads, "thread", r, thread, options)
+                options = (thread,)
+            self.queues[r] = options
+        for i, thread in self.issuers.items():
+            require(thread in self.queues[c.rank[i]], "thread", i, thread)
+        self.threads = {r: options[0] for r, options in self.queues.items()}
+        self.performance = None
+        require("delay_dw" not in policy and policy.get("pipeline", base.training.get("pipeline", "free")) == "free",
+                "legacy_schedule", "schedule", required="remove named policy or supply locks.order/submit")
+        self.counts = locks.get("counts", {})
+        self.priority = locks.get("priority", {})
+        require(_stream_tags(self.priority), "priority", "lock")
+        self.pinned = defaultdict(set)
+        self.placement = {}
+        for key, lane in locks.get("placement", {}).items():
+            require(type(lane) is int and self.placement.setdefault(self.ordinal(key), lane) == lane, "lock", key, lane)
+        for rank, dev in devices.items():
+            require(type(rank) is int and dev.depth > 0 and 0 < len(dev.streams) <= 256,
+                    "capabilities", rank)
+            require(all(_levels(s.priorities) for s in dev.streams), "priority", rank)
+        for r, count in self.counts.items():
+            require(type(r) is int and type(count) is int and r in devices and 0 <= count <= len(devices[r].streams),
+                    "lock", r, count)
+        for (r, lane), level in self.priority.items():
+            require(r in devices and 0 <= lane < len(devices[r].streams),
+                    "lock", (r, lane), level)
+            require(type(level) is int and level in devices[r].streams[lane].priorities, "priority", (r, lane), level)
+            self.pinned[r].add(lane)
+
+        self.optional = set(c.optional)
+        self.extra = defaultdict(list)
+        self.submit = defaultdict(list)
+        self.waits = {}
+        self.group = {}
+        self.by_id = {}
+        self.atomic = {}
+        self.calls = []
+        self._legal = lru_cache(None)(self._legal)
+        self.allowed = {}
+        self.spec = {}
+        self.leases = {}
+        self.instructions = base.instructions if self.index else {}
+        families = defaultdict(list)
+        groups = defaultdict(list)
+        for i, group in enumerate(c.group):
+            if group >= 0:
+                groups[group].append(i)
+        if self.instructions:
+            self._metadata(families, groups)
+        for name in ("order", "submit"):
+            for a, b in locks.get(name, ()):
+                i, j = self.ordinal(a), self.ordinal(b)
+                r, t = c.rank[i], c.rank[j]
+                if name == "order":
+                    require(r == t, "lock", name, (a, b))
+                    families[name, i, j].extend((i, j))
+                    self.extra[j].append(i)
+                else:
+                    require(self.multiqueue or self.threads[r] == self.threads[t], "lock", name, (a, b))
+                    self.submit[j].append(i)
+                    # Stream-only locks allow host bypass. Preserve every explicit
+                    # submission edge in the executable as well as the certificate.
+                    if self.index:
+                        self.host[c.keys[j]].add(c.keys[i])
+                self.calls.append((c.keys[i], c.keys[j], "lock"))
+        for members in groups.values():
+            require(self.group.keys().isdisjoint(members), "atomic", members[0])
+            self.group.update(dict.fromkeys(members, tuple(members)))
+        for items in families.values():
+            family = tuple(sorted({j for i in items for j in self.by_id.get(i, (i,))}))
+            self.by_id.update(dict.fromkeys(family, family))
+        self.occupancy = set(self.counts) | {rank for rank, _ in self.priority}
+        self.pending = Counter(c.rank) if self.occupancy else {}
+        units = set(self.by_id.values()) | {(i,) for i in self.placement.keys()-self.by_id.keys()}
+        for unit in sorted(units):
+            self._restrict(unit)
+            if self.occupancy:
+                self.pending[c.rank[unit[0]]] -= len(unit) - 1
+
+        if self.counts:
+            for i in self.ids:
+                if c.rank[i] in self.counts and len(options := self.choices(i)) == 1:
+                    self.pinned[c.rank[i]].update(options)
+
+    def ordinal(self, key):
+        i = self.index.get(key, key)
+        require(type(i) is int and i in self.ids, "lock", "instruction", key)
+        return i
+
+    def _metadata(self, families, groups):
+        ts, base = self.instructions, self.base
+        self.fetches = {r: fetches(ts, [t.id for t in ir.instructions], self.policy) for r, ir in base.ranks.items()}
+        joined = {(f.group, f.serial) for items in self.fetches.values() for f in items if f.group is not None}
+        for items in self.fetches.values():
+            for f in items:
+                self.optional.update((self.index[s.instruction], self.index[f.command]) for s in f.demand)
+        self.host,self.joint,positions = {},{},{}
+        channels = defaultdict(dict)
+        for k,i in self.index.items():
+            a = ts[k].attrs
+            runtime = a.get("runtime", {})
+            if "lease_until" in runtime:
+                resource = runtime["discrete"]
+                token = k.rank, resource.get("engines", resource.get("transport", "compute"))
+                self.leases[i] = token, self.index[runtime["lease_until"]]
+            spec = self.spec[k] = a.get("schedule", {})
+            if "priorities" in spec:
+                require(_levels(spec["priorities"]), "priority", k)
+            self.host[k] = set(spec.get("host_after", ()))
+            require(all(p in ts for p in self.host[k]), "host", k)
+            if signals := spec.get("wait_device"):
+                for signal in signals:
+                    require(signal.instruction in ts and signal in ts[signal.instruction].provides,
+                            "host_wait", k, (signal, k))
+                self.waits[i] = tuple(self.index[s.instruction] for s in signals)
+                self.submit[i].extend(self.waits[i])
+            require("unit" not in spec, "legacy_schedule", k, required="atomic or explicit locks")
+            if "fixed" in spec:
+                self.pinned[k.rank].add(spec["fixed"])
+            if "atomic" in spec:
+                group = groups[k.rank, spec["atomic"]]
+                if group:
+                    previous = self.columns.keys[group[-1]]
+                    self.atomic[previous] = k
+                    self.host[k].add(previous)
+                group.append(i)
+            if any(key in spec for key in ("bind", "atomic", "priorities", "engines")):
+                label = spec.get("atomic", spec.get("bind", k))
+                families[k.rank, label].append(i)
+            if runtime.get("joint") and k.purpose != "submit":
+                self.joint[k] = a["group"], a["serial"]
+                continue
+            if k.purpose == "submit":
+                token = a["group"], a["serial"]
+                channel, cursor = ("call_order", k.rank, token[0]), token[1]
+                if "position" in a:
+                    positions[k.rank, a["position"]] = k
+                if token in joined or runtime.get("joint"):
+                    self.joint[k] = token
+                    if self.columns.group[i] < 0:
+                        groups[token].append(i)
+            elif k.purpose == "send":
+                m = a["message"]
+                channel = "channel_order", m.group, m.source, m.destination, m.channel, m.kind
+                cursor = m.call, m.round, m.block
+            else:
+                continue
+            require(cursor not in channels[channel], channel[0], channel, cursor)
+            channels[channel][cursor] = k
+        for channel, items in channels.items():
+            if channel[0] == "call_order":
+                require(set(items) == set(range(len(items))), channel[0], channel)
+            sequence = [items[pos] for pos in sorted(items)]
+            self.calls.extend((a, b, channel[0]) for a, b in zip(sequence, sequence[1:]))
         for (rank, pos), target in positions.items():
             for earlier in self.base.training.get("submit_after", {}).get(pos, ()):
                 first = positions.get((rank, earlier))
@@ -228,310 +441,528 @@ class Domain:
                     self.calls.append((first, target, "call_order"))
         for a, b, reason in self.calls:
             self.host[b].add(a)
-        for a, b in self.pipeline.edges:
-            self.host[b].add(a)
-        for kind, edges in (("order", self.device), ("submit", self.host)):
-            for a, b in self.locks.get(kind, ()):
-                require(a in ts and b in ts, "lock", kind, (a, b))
-                if kind == "submit":
-                    require(self.threads[a.rank] == self.threads[b.rank], "lock", kind, (a, b))
-                else:
-                    require(a.rank == b.rank, "lock", kind, (a, b))
-                edges[b].add(a)
-        families = defaultdict(list)
-        ids = set(ts)
-        for key in self.base.order:
-            spec = self.spec[key]
-            require(self.host[key] <= ids, "host", key, tuple(self.host[key]))
-            label = spec.get("atomic", spec.get("bind", key))
-            families[key.rank, label].append(key)
-        owners = {}
-        for label, keys in families.items():
-            owners.update({k: label for k in keys})
-            if any("atomic" in self.spec[k] for k in keys):
-                _chain(self.device, keys)
-                _chain(self.host, keys)
-                self.atomic.update(zip(keys, keys[1:]))
-        # A requested intra-stream order also pins the endpoints to one lane.
-        # It does not make the operations indivisible.
-        for a, b in self.locks.get("order", ()):
-            if owners[a] != owners[b]:
-                moved = families.pop(owners[b])
-                families[owners[a]].extend(moved)
-                for key in moved:
-                    owners[key] = owners[a]
-        for (rank, _), keys in families.items():
-            self.units[rank].append(tuple(keys))
-        for r in self.units:
-            self.units[r].sort(key=sort_key)
+        for key,parents in self.host.items():
+            if parents:
+                self.submit[self.index[key]].extend(sorted(map(self.index.__getitem__,parents)))
 
-    def _streams(self):
-        for (r, lane), level in self.priority.items():
-            require(r in self.devices and 0 <= lane < len(self.devices[r].streams), "lock",
-                    (r, lane), level)
-            require(level in self.devices[r].streams[lane].priorities, "priority", (r, lane), level)
-            self.pinned[r].add(lane)
-        for r, dev in self.devices.items():
-            require(dev.depth > 0 and dev.streams, "capabilities", r)
-            for unit in self.units[r]:
-                fixed = {self.spec[k]["fixed"] for k in unit if "fixed" in self.spec[k]}
-                fixed.update(self.placement[k] for k in unit if k in self.placement)
-                require(len(fixed) <= 1, "stream", unit, tuple(sorted(fixed)))
-                self.pinned[r].update(fixed)
-                options = {}
-                for lane, s in enumerate(dev.streams):
-                    if fixed and lane not in fixed:
-                        continue
-                    levels = set(s.priorities)
-                    for k in unit:
-                        spec = self.spec[k]
-                        if self.instructions[k].kind not in s.kinds or s.engine not in spec.get("engines", (s.engine,)):
-                            levels.clear()
-                        levels.intersection_update(spec.get("priorities", s.priorities))
-                    if (r, lane) in self.priority:
-                        levels.intersection_update((self.priority[r, lane],))
-                    if levels:
-                        options[lane] = tuple(sorted(levels))
-                require(options, "stream", unit, tuple(fixed))
-                self.allowed[unit] = options
-            if r in self.counts:
-                low, high = self.range(r)
-                require(low <= self.counts[r] <= high, "lock", r, self.counts[r], (low, high))
-
-    def range(self, rank):
-        size = len(self.units[rank])
-        return max(int(size > 0), len(self.pinned[rank])), min(size, len(self.devices[rank].streams))
-
-    def trial_order(self, k):
-        return (-self.paths[k], sort_key(k)) if self.known else sort_key(k)
-
-    def available(self, r, unit, active):
-        # Only unseen, interchangeable and unpinned labels may be collapsed.
-        seen = set()
-        for lane, priorities in self.allowed[unit].items():
-            if lane in active:
-                if set(priorities).intersection(active[lane]):
-                    yield lane
-            elif lane in self.pinned[r]:
-                yield lane
-            else:
-                spec = self.devices[r].streams[lane]
-                if spec not in seen:
-                    seen.add(spec)
-                    yield lane
-
-    def _host_order(self, streams, priorities):
-        edges = _copy(self.host)
-        if self.policy.get("topological_submit"):
-            for key, parents in self.device.items():
-                edges[key].update(parents)
-        for seq in streams.values():
-            _chain(edges, seq)
-        level = {k: priorities[lane] for lane, seq in streams.items() for k in seq}
-        order = topology(edges, lambda k: (-level[k], sort_key(k)), "host")
-        queues = defaultdict(list)
-        for k in order:
-            queues[self.threads[k.rank]].append(k)
-        return dict(queues)
-
-    def seed(self, split):
-        placement, levels = {}, {}
-        for r, units in self.units.items():
-            active, classes = {}, {}
-            if split:
-                units = sorted(units, key=lambda u: self.trial_order(u[0]))
-            # Mandatory lanes are available from the beginning.
-            for i, unit in enumerate(units):
-                opts = list(self.available(r, unit, active))
-                target = self.counts.get(r)
-                if target is not None:
-                    if len(active) == target:
-                        opts = [v for v in opts if v in active]
-                    elif target - len(active) == len(units) - i:
-                        opts = [v for v in opts if v not in active]
-                kind = self.instructions[unit[0]].kind
-                kind = "compute" if kind == "control" else kind
-                def prefer(lane):
-                    opened = lane in active or lane in self.pinned[r]
-                    if split:
-                        return (0 if classes.get(lane) == kind else 1 if lane not in active else 2,
-                                not opened, lane)
-                    return not opened, lane
-                require(opts, "stream", unit)
-                lane = min(opts, key=prefer)
-                classes.setdefault(lane, kind)
-                active.setdefault(lane, set(self.allowed[unit][lane])).intersection_update(
-                    self.allowed[unit][lane])
-                for k in unit:
-                    placement[k] = r, lane
-            require(self.pinned[r] <= set(active), "lock", r)
-            # Trial ordering may start on a later unit. Normalize the first-use labels
-            # in exactly the same canonical order as the complete branch tree.
-            remap = {lane: lane for lane in self.pinned[r]}
-            for unit in self.units[r]:
-                old = placement[unit[0]][1]
-                if old not in remap:
-                    spec = self.devices[r].streams[old]
-                    remap[old] = next(n for n, other in enumerate(self.devices[r].streams)
-                                      if n not in remap.values() and other == spec)
-                for k in unit:
-                    placement[k] = r, remap[old]
-            levels.update({(r, remap[lane]): min(values) for lane, values in active.items()})
-        # Every participant must reach a joint call before any can leave it.
-        groups = defaultdict(list)
-        joint = defaultdict(set)
-        for k in self.instructions:
-            node = self.joint.get(k, k)
-            groups[node].append(k)
-            joint[node].update(self.joint.get(p, p) for p in self.device[k] | self.host[k])
-        prefer = self.trial_order if split else sort_key
+    @cached_property
+    def split(self):
+        """Use one topological proposal when submission and execution can agree."""
+        if self.waits:
+            return True
+        if not self.submit:
+            return False
+        # Avoid contracting or duplicating the common forward-only DAG.
+        if not self.group and all(p < i for edges in (self.submit, self.extra)
+                                  for i, row in edges.items() for p in row):
+            return False
+        graph = TopologicalSorter()
+        leader = {i: g[0] for i, g in self.group.items()}
+        for i in self.ids:
+            head = leader.get(i, i)
+            for p in (*self.columns.deps(i), *self.host_parents(i)):
+                parent = leader.get(p, p)
+                if head != parent:
+                    graph.add(head, parent)
+                elif i in self.group and self.group[i].index(p) > self.group[i].index(i):
+                    return True
         try:
-            # Drain a lease's packets before queueing another launch on its engine.
-            nodes = topology(joint, lambda n: (groups[n][0] in self.joint, prefer(groups[n][0])))
-            order = (k for n in nodes for k in groups[n])
-        except Incompatible:
-            # Cross-stream early submission may legally precede production.
-            order = topology(self.device, prefer)
-        streams = defaultdict(list)
-        for k in order:
-            streams[placement[k]].append(k)
-        for seq in streams.values():
-            pos = {k: i for i, k in enumerate(seq)}
-            for k in seq:
-                if k in self.atomic:
-                    require(pos[self.atomic[k]] == pos[k]+1, "atomic", k)
-        queues = self._host_order(streams, levels)
-        return Schedule(self.key, self.devices, self.policy, streams, queues, levels)
+            graph.prepare()
+        except CycleError:
+            return True
+        return False
 
-    def choices(self):
-        counts, assignment, levels = {}, defaultdict(set), {}
-        for r in self.devices:
-            low, high = self.range(r)
-            opts = (self.counts.get(r),) if r in self.counts else tuple(range(low, high+1))
-            require(opts, "stream", r)
-            counts[r] = opts[0] if len(opts) == 1 else (yield Decision("count", r, opts))
-        for r in self.devices:
-            active = {}
-            units = self.units[r]
-            for i, unit in enumerate(units):
-                choices = []
-                for lane in self.available(r, unit, active):
-                    used = set(active) | {lane}
-                    need = max(counts[r] - len(used), len(self.pinned[r] - used))
-                    if len(used | self.pinned[r]) <= counts[r] and need < len(units)-i:
-                        choices.append(lane)
-                require(choices, "stream", unit, tuple(active))
-                lane = choices[0] if len(choices) == 1 else (yield Decision("assign", unit, tuple(choices)))
-                levels_here = set(self.allowed[unit][lane])
-                active.setdefault(lane, levels_here).intersection_update(levels_here)
-                assignment[r, lane].update(unit)
-            levels.update({(r, n): tuple(sorted(p)) for n, p in active.items()})
-        streams, queues, priorities = {}, {}, {}
-        device, host = _copy(self.device), _copy(self.host)
-        for lane, keys in sorted(assignment.items()):
-            deps = _subgraph(device, keys)
-            for k, ps in _subgraph(host, keys).items():
-                deps[k].update(ps)
-            order = yield from _permutation(deps, self.trial_order, "order", lane, self.atomic)
-            streams[lane] = order
-            _chain(device, order)
-            _chain(host, order)
-        topology(device)
-        topology(host)
-        if not self.fixed_submit:
-            by_thread = defaultdict(set)
-            for k in self.instructions:
-                by_thread[self.threads[k.rank]].add(k)
-            default = {k: min(levels[lane]) for lane, seq in streams.items() for k in seq}
-            for thread in sorted(by_thread, key=sort_key):
-                deps = _subgraph(host, by_thread[thread])
-                preference = lambda k: (-default[k], sort_key(k))
-                queue = yield from _permutation(deps, preference, "submit", thread)
-                queues[thread] = queue
-                _chain(host, queue)
-            topology(host)
-        for lane, opts in sorted(levels.items()):
-            priorities[lane] = opts[0] if len(opts) == 1 else (yield Decision("priority", lane, opts))
-        if self.fixed_submit:
-            queues = self._host_order(streams, priorities)
-        return Schedule(self.key, self.devices, self.policy, streams, queues, priorities)
+    def parents(self, i):
+        if i in self.submit and not self.split:
+            return (*self.columns.deps(i), *self.host_parents(i))
+        return self.device_parents(i)
+
+    def device_parents(self, i):
+        deps = self.columns.deps(i)
+        return (*deps, *self.extra[i]) if i in self.extra else deps
+
+    def host_parents(self, i):
+        return (*self.submit.get(i, ()), *self.extra.get(i, ()))
+
+    def duration(self, i):
+        c = self.columns
+        return self.estimates.get(c.keys[i], c.duration[i]) if self.estimates else c.duration[i]
+
+    def _legal(self, rank, kind, mask):
+        choices = {n: (self.priority[rank, n],) if (rank, n) in self.priority else stream.priorities
+                   for n, stream in enumerate(self.devices[rank].streams)
+                   if (not mask or mask & (1 << n)) and kind in stream.kinds}
+        require(choices, "stream", (rank, kind, mask))
+        return choices
+
+    def choices(self, i):
+        if i in self.allowed:
+            return self.allowed[i]
+        c = self.columns
+        return self._legal(c.rank[i], c.kind[i], c.allowed[i])
+
+    def _restrict(self, unit):
+        c = self.columns
+        r = c.rank[unit[0]]
+        fixed = {self.placement[i] for i in unit if i in self.placement}
+        require(len(fixed) <= 1, "stream", unit, tuple(fixed))
+        choices = {}
+        for n, stream in enumerate(self.devices[r].streams):
+            if fixed and n not in fixed:
+                continue
+            levels = set(stream.priorities)
+            for i in unit:
+                spec = self.spec.get(c.keys[i], {})
+                if stream.engine not in spec.get("engines", (stream.engine,)):
+                    levels.clear()
+                levels.intersection_update(self.choices(i).get(n, ()), spec.get("priorities", levels))
+            if levels:
+                choices[n] = tuple(sorted(levels))
+        require(choices, "stream", unit, tuple(fixed))
+        self.allowed.update(dict.fromkeys(unit, choices))
+
+    def issue_time(self, i):
+        if not self.index:
+            return self.base.packed.hardware["device"]["host_issue_ns"]
+        key = self.columns.keys[i]
+        issue = self.spec[key].get("submit_ns", 0)
+        if issue or not self.performance:
+            return issue
+        total = 0
+        for stage in self.instructions[key].stages:
+            if "totals" not in stage and not stage.get("packet"):
+                profile = self.performance.lookup(stage)
+                if not profile.failure:
+                    total += ceil(profile.fixed[0])
+        return total
+
+    def _assign(self, order, lanes, gates):
+        """Prefer the earliest issuer, then its ID. Include record/wait overhead."""
+        cost = Counter()
+        if any(d.host_record_ns or d.host_wait_ns for d in self.devices.values()):
+            extra = defaultdict(list)
+            for p, i in gates:
+                extra[i].append(p)
+            recorded = set()
+            for i in order:
+                for p in cross_stream(self.columns, i, lanes, extra):
+                    cost[i] += self.devices[self.columns.rank[i]].host_wait_ns
+                    recorded.add(p)
+            for i in recorded:
+                cost[i] += self.devices[self.columns.rank[i]].host_record_ns
+        available = Counter()
+        assignment = {}
+        for i in order:
+            rank = self.columns.rank[i]
+            options = self.queues[rank]
+            thread = self.issuers.get(i)
+            if thread is None:
+                thread = min(options, key=lambda q: (available[q], q))
+            assignment[i] = thread
+            available[thread] += self.issue_time(i) + cost[i]
+        return assignment
+
+    def owners(self, schedule):
+        """Read the full host certificate independently of its generation heuristic."""
+        owners = {}
+        for thread, row in schedule.queues.items():
+            require(type(thread) is int and row, "thread", "queue", thread)
+            seq = map(self.index.__getitem__, row) if self.index else memoryview(row).cast("I")
+            for i in seq:
+                require(i in self.ids and i not in owners, "coverage", "queues", i)
+                require(thread in self.queues[self.columns.rank[i]] and self.issuers.get(i, thread) == thread,
+                        "thread", i, thread)
+                owners[i] = thread
+        require(len(owners) == len(self.ids), "coverage", "queues")
+        return owners
+
+    def project(self, order, lanes, owners=None, gates=()):
+        """Project one certificate onto both submitters and device FIFOs."""
+        if owners is None and self.multiqueue:
+            owners = self._assign(order, lanes, gates)
+        queues, streams = defaultdict(lambda: array("I")), defaultdict(lambda: array("I"))
+        for i in order:
+            rank = self.columns.rank[i]
+            queues[owners[i] if owners is not None else self.threads[rank]].append(i)
+            streams[rank, lanes[i]].append(i)
+        return queues, streams
+
+    def make(self, order, lanes, gates=(), *, projection=None, owners=None, priorities=None):
+        gates = tuple(sorted(gates))
+        queues, streams = projection or self.project(order, lanes, owners, gates)
+        if priorities is None:
+            # Only a new proposal chooses the minimum. A certificate supplies its own levels.
+            priorities = {}
+            for tag, seq in streams.items():
+                levels = set(self.devices[tag[0]].streams[tag[1]].priorities)
+                for i in seq:
+                    levels.intersection_update(self.choices(i)[tag[1]])
+                priorities[tag] = min(levels, default=None)
+        if self.index:
+            queues = {k:tuple(map(self.columns.keys.__getitem__, row)) for k,row in queues.items()}
+            streams = {k:tuple(map(self.columns.keys.__getitem__, row)) for k,row in streams.items()}
+        else:
+            streams = {k: seq.tobytes() for k, seq in streams.items()} if self.multiqueue else {}
+            queues = {k: seq.tobytes() for k, seq in queues.items()}
+        return Schedule(self.key, self.devices, self.policy, streams, queues, priorities,
+                        order=array("I", order).tobytes(), lanes=bytes(lanes), gates=gates)
+
+    def check_lanes(self, lanes, schedule):
+        priorities = schedule.priorities
+        require(_stream_tags(schedule.streams), "stream", "streams")
+        require(_stream_tags(priorities) and all(type(p) is int for p in priorities.values()),
+                "priority", "streams")
+        occupied = defaultdict(set)
+        for i, lane in enumerate(lanes):
+            rank = self.columns.rank[i]
+            occupied[rank].add(lane)
+            choices = self.choices(i)
+            require(lane in choices, "stream", i, lane)
+            priority = priorities.get((rank, lane))
+            require(priority in choices[lane], "priority", i, priority, choices[lane])
+        require(len(priorities) == sum(map(len, occupied.values())), "priority", "coverage")
+        for rank in self.devices:
+            used = occupied[rank]
+            require(self.counts.get(rank, len(used)) == len(used) and self.pinned[rank] <= used, "lock", rank,
+                    tuple(sorted(used)), self.counts.get(rank))
+        for unit in set(self.by_id.values()):
+            require(len({lanes[i] for i in unit}) == 1, "stream", unit)
+
+    def check(self, schedule):
+        """Check the host certificate. Stream FIFO and waits form a separate DAG."""
+        ids, order, lanes = self.ids, schedule.indices, schedule.lanes
+        require(len(ids) == len(order) == len(lanes), "coverage", "dispatch")
+        permitted = self.optional | set(self.release_gates(order)) if self.leases else self.optional
+        require(set(schedule.gates) <= permitted, "gate", "schedule", schedule.gates)
+        done = bytearray(len(ids))
+        for n, i in enumerate(order):
+            require(i in ids and not done[i], "coverage", i)
+            for p in self.host_parents(i):
+                require(done[p], "cycle", i, p)
+            if i in self.group:
+                group = self.group[i]
+                if self.columns.rank[group[0]] == self.columns.rank[group[-1]]:
+                    require(done[group[0]] or tuple(order[n:n + len(group)]) == group, "joint_order", i)
+            done[i] = 1
+        self.check_lanes(lanes, schedule)
+        owners = self.owners(schedule) if self.multiqueue else None
+        projection = self.project(order, lanes, owners)
+        expected = self.make(order, lanes, schedule.gates, projection=projection, priorities=schedule.priorities)
+        require(expected == schedule, "lock", "dispatch")
+        return (schedule.queues, schedule.streams) if self.index else projection
+
+    def release_gates(self, order):
+        """Avoid queueing another acquisition ahead of the current owner's release."""
+        active = {}
+        for i in order:
+            if i in self.leases:
+                token, end = self.leases[i]
+                if token in active:
+                    yield active[token], i
+                active[token] = end
+
+    def _submissions(self, order, lanes):
+        """Stable projection onto host edges, avoiding inverted FIFO chains."""
+        positions = {i: n for n, i in enumerate(order)}
+        if all(positions[p] < positions[i] for i, row in self.submit.items() for p in row):
+            return order
+        # A peer submitted before its own input can fill the last available
+        # slot while the other ranks wait for that input at a joint launch.
+        if self.instructions and self.joint:
+            rank = self.columns.rank
+            local = {i: [*self.host_parents(i), *(p for p in self.parents(i) if rank[p]==rank[i])]
+                     for i in order}
+            try:
+                return topology(local, positions.get, "submit")
+            except Incompatible:
+                pass  # Explicit reverse submissions may require separate streams.
+        host = topology({i: self.host_parents(i) for i in order}, positions.get, "submit")
+        tails = {}
+        for i in host:
+            rank = self.columns.rank[i]
+            lane = lanes[i]
+            if tails.get((rank, lane), -1) > positions[i] and i not in self.by_id:
+                for other in self.choices(i):
+                    if tails.get((rank, other), -1) < positions[i]:
+                        lanes[i] = lane = other
+                        break
+            tails[rank, lane] = positions[i]
+        # A separate reverse submission must not invert unrelated, required
+        # device edges on the same FIFO. Respect them in the host projection.
+        deps = {i: list(self.host_parents(i)) for i in order}
+        for i in order:
+            for p in self.parents(i):
+                if self.columns.rank[p] == self.columns.rank[i] and lanes[p] == lanes[i]:
+                    deps[i].append(p)
+        try:
+            return topology(deps, positions.get, "submit")
+        except Incompatible:
+            # Retain the rejected proposal for the normal binding/repair path.
+            return host
+
+    def _limits(self):
+        c = self.columns
+        capacity = getattr(self, "capacity", {})
+        total = Counter()
+        if capacity:
+            if hasattr(c, "peer"):
+                for rank, amount in zip(c.peer, c.slots):
+                    total[rank] += amount
+            else:
+                for obj in self.base.storage.objects.values():
+                    if obj.id.domain == "device":
+                        total[obj.id.device] += obj.size
+        return {r: size - self.reserve for r, size in capacity.items() if total[r] > size - self.reserve}
+
+    def _dispatch(self, graph, preference, limits, pressure, *, reuse=None):
+        """Preserve critical order until the live set threatens the next allocation."""
+        if not limits:
+            yield from ready(graph, preference)
+            return
+
+        # A launch can reserve buffers on a different device. Keep allocation
+        # ownership separate from the issuing rank, including at joint launches.
+        c = self.columns
+        rank_for = getattr(c, "peer", c.rank)
+        live, resident = Counter(), Counter()
+        charges, releases = defaultdict(list), defaultdict(list)
+        incoming, footprint, largest = Counter(), Counter(), Counter()
+        remaining = {}
+        initial = set(self.base.storage.initial)
+        for obj in self.base.storage.objects.values():
+            rank = obj.id.device
+            if rank not in limits or obj.id.domain != "device" or not obj.size:
+                continue
+            if obj.id in initial:
+                live[rank] += obj.size
+            else:
+                start = self.ordinal(obj.acquire)
+                charges[start].append(obj)
+                if obj.persistent:
+                    resident[rank] += obj.size
+                else:
+                    incoming[rank, start] += obj.size
+            if not obj.persistent:
+                remaining[obj.id] = len(obj.release) or 1
+                for key in obj.release or (obj.acquire,):
+                    i = self.ordinal(key)
+                    releases[i].append(obj)
+                    footprint[rank, i] += obj.size
+                    largest[rank] = max(largest[rank], footprint[rank, i])
+        charged, retired = live.copy(), defaultdict(list)
+        pending, relief = [], defaultdict(list)
+        done = set()
+        while graph.is_active():
+            for item in graph.get_ready():
+                row = preference(item), item
+                heappush(pending, row)
+                r = rank_for[item]
+                if reuse is None and r in limits:
+                    heappush(relief[r], (incoming[r, item] - footprint[r, item], *row))
+            while pending[0][-1] in done:
+                heappop(pending)
+            current = pending[0][-1]
+            rank = rank_for[current]
+            demand = live[rank] + resident[rank] + incoming[rank, current] + largest[rank]
+            if reuse is None and rank in limits and demand > limits[rank]:
+                queue = relief[rank]
+                while queue[0][-1] in done:
+                    heappop(queue)
+                current = queue[0][-1]
+            yield current
+            members = self.group.get(current, (current,))
+            for i in members:
+                for obj in charges.get(i, ()):
+                    r = obj.id.device
+                    live[r] += obj.size
+                    if obj.persistent:
+                        resident[r] -= obj.size
+                    if live[r] > limits[r]:
+                        pressure.add(r)
+                    if reuse is not None:
+                        charged[r] += obj.size
+                        if charged[r] > limits[r]:
+                            # Prefer a FIFO that reaches this allocation after
+                            # prior readers. This is a hint, never a new edge.
+                            reuse[i].extend(retired.pop(r, ()))
+                            charged[r] = live[r]
+            for i in members:
+                for obj in releases.get(i, ()):
+                    remaining[obj.id] -= 1
+                    if not remaining[obj.id]:
+                        r = obj.id.device
+                        live[r] -= obj.size
+                        if reuse is not None:
+                            retired[r].extend(map(self.ordinal, obj.release))
+            done.add(current)
+            graph.done(current)
+
+    def _graph(self, leader):
+        graph = TopologicalSorter()
+        for i in self.ids:
+            head = leader.get(i, i)
+            graph.add(head, *(leader.get(p, p) for p in self.parents(i) if head != leader.get(p, p)))
+        prepare_graph(graph, "dispatch")
+        return graph
+
+    def _compact(self, order, leader, limits, pressure, reuse):
+        """Close large live ranges first by promoting readers and their ancestors."""
+        position = array("I", [0]) * len(order)
+        for n, i in enumerate(order):
+            position[i] = n
+        priority = {}
+        for obj in self.base.storage.objects.values():
+            if obj.id.domain != "device" or obj.id.device not in pressure or obj.persistent or not obj.size:
+                continue
+            key = -obj.size, position[self.ordinal(obj.acquire)]
+            for reader in obj.release:
+                i = self.ordinal(reader)
+                head = leader.get(i, i)
+                priority[head] = min(key, priority.get(head, key))
+        for i in reversed(order):
+            key = priority.get(leader.get(i, i))
+            if key is not None:
+                for p in self.parents(i):
+                    parent = leader.get(p, p)
+                    priority[parent] = min(key, priority.get(parent, key))
+
+        def prefer(i):
+            return priority.get(i, (0, 0)), position[i]
+
+        # Keep the default order unless every projected device budget fits.
+        exceeded = set()
+        heads = array("I")
+        graph = self._graph(leader)
+        for head in self._dispatch(graph, prefer, limits, exceeded, reuse=reuse):
+            if exceeded:
+                return None
+            heads.append(head)
+        return None if exceeded else heads
+
+    def _place(self, heads, chosen, relax, *, reuse=None):
+        c = self.columns
+        ends = array("Q", [0]) * len(self.ids)
+        available, active, assigned = defaultdict(int), defaultdict(set), {}
+        pending = self.pending.copy()
+        # Host projection can reassign lanes. Reserve outstanding priority
+        # lanes here only when testing a common-order alternative.
+        occupancy = self.counts if reuse is None else self.occupancy
+        order = array("I")
+
+        for head in heads:
+            for i in self.group.get(head, (head,)):
+                rank, parents = c.rank[i], tuple(self.parents(i))
+                earliest = max((ends[p] for p in parents), default=0)
+                release = max((ends[p] for p in reuse.get(i, ())), default=0) if reuse else 0
+                def prefer(lane):
+                    sync = sum(c.rank[p] != rank or chosen[p] != lane for p in parents)
+                    start = max(earliest, available[rank, lane])
+                    return max(0, release - start), start, sync, lane
+                options = self.choices(i)
+                unit = self.by_id.get(i)
+                if unit in assigned:
+                    options = (assigned[unit],)
+                elif rank in occupancy:
+                    used = active[rank]
+                    pending[rank] -= 1
+
+                    def fits(lane):
+                        occupied = used | {lane}
+                        required = len(occupied | self.pinned[rank])
+                        target = self.counts.get(rank, required)
+                        return required <= target <= len(occupied) + pending[rank]
+
+                    options = [lane for lane in options if fits(lane)]
+                if not options:
+                    require(relax, "lock", "initial", i)
+                    options = self.choices(i)
+                _, start, _, lane = min(map(prefer, options))
+                if unit:
+                    assigned[unit] = lane
+                active[rank].add(lane)
+                available[rank, lane] = ends[i] = start + self.duration(i)
+                order.append(i)
+                chosen[i] = lane
+        return order, ends
+
+    def initial(self, gates=(), *, relax=False):
+        c = self.columns
+        leader = {i: g[0] for i, g in self.group.items()}
+        length = array("Q", [0]) * len(self.ids)
+        topo = self.ids
+        if any(p >= i for edges in (self.extra, self.submit) for i, row in edges.items() for p in row):
+            topo = topology({i: self.parents(i) for i in self.ids})
+        for i in reversed(topo):
+            length[i] += self.duration(i)
+            for p in self.parents(i):
+                length[p] = max(length[p], length[i])
+        chosen = bytearray(len(self.ids))
+
+        def prefer_head(i):
+            rank = c.rank[i]
+            sync = min(sum(c.rank[p] != rank or chosen[p] != lane for p in self.parents(i))
+                       for lane in self.choices(i))
+            critical = max(length[j] for j in self.group.get(i, (i,)))
+            return -critical, -c.released[i], sync, rank, getattr(c.keys[i], "call", i)
+
+        limits, pressure = self._limits(), set()
+        heads = self._dispatch(self._graph(leader), prefer_head, limits, pressure)
+        order, ends = self._place(heads, chosen, relax)
+        # The lifetime sweep requires a common device and host order. A
+        # separate host projection can fill the queue before its producer.
+        if pressure and not self.split and (not self.leases or gates):
+            reuse = defaultdict(list)
+            compact = self._compact(order, leader, limits, pressure, reuse)
+            if compact is not None:
+                lanes = chosen.copy()
+                try:
+                    alternative, times = self._place(compact, lanes, False, reuse=reuse)
+                    schedule = self.make(alternative, lanes, gates)
+                    self.check(schedule)
+                except Incompatible:
+                    # A different order may exhaust eligible streams early.
+                    # Keep the complete first placement for binding or repair.
+                    pass
+                else:
+                    self.ends = times
+                    return schedule
+        if self.split:
+            order = self._submissions(order, chosen)
+        if self.leases and not gates and (waits := tuple(self.release_gates(order))):
+            for a, b in waits:
+                self.extra[b].append(a)
+            try:
+                return self.initial(waits, relax=relax)
+            finally:
+                for a, b in reversed(waits):
+                    self.extra[b].pop()
+        self.ends = ends
+        return self.make(order, chosen, gates)
 
 
 class SchedulePlanner:
-    def __init__(self, machine=None, *, devices=None, policy=None, estimates=None):
+    def __init__(self, machine=None, *, devices=None, policy=None, estimates=None, reserve=0, performance=None):
+        self.reserve = reserve
+        self.performance = performance
         self.machine = machine
-        self.devices = freeze(devices)
-        self.policy = freeze(policy or {})
-        self.estimates = freeze(estimates or {})
+        self.devices = devices
+        self.policy = policy or {}
+        self.estimates = estimates
         self._last = None
 
     def domain(self, base):
         if self._last is None or self._last.base is not base:
-            caps = self.devices
-            if caps is None:
-                caps = {r: Device.from_machine(self.machine, r) for r in base.ranks}
-            policy = dict(base.training.get("schedule", {}), **self.policy)
-            if policy.get("movement") == "demand":
-                policy.update(distance=0, delay_dw=False)
-            if base.fixed:
-                policy.setdefault("fixed_submit", "movement" not in policy)
-                policy.setdefault("topological_submit", True)
-            self._last = Domain(base, caps, policy, self.estimates)
+            caps = self.devices or {r: Device.from_machine(self.machine, r) for r in base.ranks}
+            self._last = Domain(base, caps, self.policy, self.estimates, machine=self.machine)
+            self._last.reserve = self.reserve
+            self._last.performance = self.performance
+            if self.machine is not None:
+                self._last.capacity = {r: d["memory"] for r,d in enumerate(self.machine.devices.values())
+                                       if d.get("memory")}
         return self._last
 
-    def movement(self, base, distance=0, delay=0):
-        """A bounded neighbour is a normal schedule, replayable without search."""
-        mode = "fixed" if delay or distance else "demand"
-        policy = dict(self.policy, movement=mode, distance=distance, delay_dw=bool(delay),
-                      max_delay=delay, fetch_position="reader")
-        planner = SchedulePlanner(self.machine, devices=self.devices, policy=policy, estimates=self.estimates)
-        domain = planner.domain(base)
-        return domain.seed(any(domain.pipeline.fetches.values()))
-
     def initial(self, base):
-        if base.fixed:
-            try:
-                return self.domain(base).seed(False)
-            except Incompatible as exc:
-                return replace(exc.failure, work=base.work)
-        # Follow only the first prefix. Search sessions own exhaustive traversal.
-        step = self.expand(base)
-        if not isinstance(step, Failure) and step.initial:
-            return step.initial[0]
-        while isinstance(step, Branches) and step.decision:
-            step = self.expand(base, step.children[0])
-        return step.schedule if isinstance(step, Branches) else step
-
-    def expand(self, base, branch=None):
-        """One decision. Children carry exact, serializable prefixes, no execution state."""
         try:
-            domain = self.domain(base)
-            seeds = []
-            if branch is None or branch == {}:
-                branch = Branch(domain.key, domain.digest)
-                for split in (False, True):
-                    try:
-                        trial = domain.seed(split)
-                    except Incompatible:
-                        continue
-                    if trial not in seeds:
-                        seeds.append(trial)
-            require(branch.base == domain.key, "base", "branch", branch.base, domain.key)
-            require(branch.domain == domain.digest, "domain", "branch", branch.domain, domain.digest)
-            choices = domain.choices()
-            chosen = 0
-            try:
-                step = next(choices)
-                for value in branch.choices:
-                    require(value in step.options, "choice", step.key, value, step.options)
-                    chosen += 1
-                    step = choices.send(value)
-            except StopIteration as end:
-                require(chosen == len(branch.choices), "choice", "suffix")
-                return Branches(seeds, schedule=end.value)
-            children = tuple(replace(branch, choices=(*branch.choices, value)) for value in step.options)
-            return Branches(seeds, step, children)
+            return self.domain(base).initial()
         except Incompatible as exc:
             return replace(exc.failure, work=base.work)
-        except (TypeError, ValueError, IndexError, KeyError, AttributeError) as exc:
-            return Failure("REJECTED", "schema", "schedule", actual=str(exc), work=base.work)

@@ -1,8 +1,7 @@
 """Versioned immutable rule declarations, independent of per-candidate state."""
 from collections.abc import Mapping
-from dataclasses import dataclass
 
-from ..common.contracts import Failure, InputError, Record, digest, freeze, sort_key
+from ..common.contracts import Failure, FrozenRecord, digest, freeze, sort_key, validate
 
 
 def _field(obj, key, default=None):
@@ -22,8 +21,7 @@ def _matches(rule, fields, subject):
                for key, expected in rule.get("match", {}).items())
 
 
-@dataclass(frozen=True)
-class RuleCatalog(Record):
+class RuleCatalog(FrozenRecord):
     version: str
     rules: Mapping
     layout_index: Mapping
@@ -37,29 +35,22 @@ class RuleCatalog(Record):
         if isinstance(descriptions, cls):
             return descriptions
         version = descriptions.get("version")
-        if version is None:
-            raise InputError("version", "catalog")
+        validate(version is not None, "version", "catalog")
         rules = {}
-        indexes = {"layouts": {}, "kernels": {}}
-        exchanges = []
-        for family in ("layouts", "kernels", "exchanges"):
+        indexes = {"layouts": {}, "kernels": {}, "exchanges": {}}
+        for family, index in indexes.items():
             for raw in descriptions.get(family, ()):
                 ref = raw["id"], raw["version"]
-                if None in ref or ref in rules:
-                    raise InputError("duplicate_rule", family, ref, "unique versioned id")
+                validate(None not in ref and ref not in rules, "duplicate_rule", family, ref, "unique versioned id")
                 rules[ref] = freeze(dict(raw, family=family))
-                if family == "exchanges":
-                    exchanges.append(ref)
-                else:
-                    op = _op(raw["op"])
-                    if len(op) != 2 or None in op:
-                        raise InputError("op_key", family, op)
-                    indexes[family].setdefault(op, []).append(ref)
-        for index in indexes.values():
+                op = None if family == "exchanges" else _op(raw["op"])
+                if op is not None:
+                    validate(len(op)==2 and None not in op, "op_key", family, op)
+                index.setdefault(op, []).append(ref)
             for ids in index.values():
                 ids.sort(key=sort_key)
         return cls(version, rules, indexes["layouts"], indexes["kernels"],
-                   tuple(sorted(exchanges, key=sort_key)), descriptions.get("scheduling", {}),
+                   indexes["exchanges"].get(None, ()), descriptions.get("scheduling", {}),
                    descriptions.get("source", "synthetic"))
 
     fingerprint = property(digest)

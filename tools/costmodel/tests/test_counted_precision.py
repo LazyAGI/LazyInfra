@@ -1,7 +1,7 @@
 """Flash edge, format and schedule regression cases."""
 
 from tests.test_counted import audit, move, moves, records, workload
-from tests.test_offline import SyntheticCase
+from tests import FieldChecks
 
 
 def first_layer(operators=None, ep=16, **options):
@@ -9,7 +9,7 @@ def first_layer(operators=None, ep=16, **options):
     return workload(training, precision_policy=dict(operators=operators or {}), **options)
 
 
-class FlashPrecisionTests(SyntheticCase):
+class FlashPrecisionTests(FieldChecks):
     def assertConversion(self, row, port, source, size):
         self.assertEqual(row["inputs"][port]["source"], source)
         self.assertEqual(row["conversion_bytes"], size)
@@ -61,13 +61,11 @@ class FlashPrecisionTests(SyntheticCase):
             self.assertConversion(audit(last, 39, name, "recompute"), "w", "bf16", 0)
 
     def test_swiglu_gradient_views_and_projection_reshapes(self):
-        block = first_layer({
-            "expert.swiglu.grad": dict(backward=dict(output="fp32")),
-            "shared.swiglu.grad": dict(backward=dict(output="fp32")),
-            "attention.o2": dict(dx=dict(output="fp32")),
-            "attention.o1": dict(dx=dict(output="fp32")),
-        })
-        for kind, rows in (("expert", 256*6), ("shared", 256)):
+        groups = {"expert": 256*6, "shared": 256}
+        policy = {f"{kind}.swiglu.grad": dict(backward=dict(output="fp32")) for kind in groups}
+        policy.update({name: dict(dx=dict(output="fp32")) for name in ("attention.o2", "attention.o1")})
+        block = first_layer(policy)
+        for kind, rows in groups.items():
             for part in ("gate", "up"):
                 for phase in ("dx", "dw"):
                     row = audit(block,0, kind + "." + part, phase)
@@ -86,8 +84,8 @@ class FlashPrecisionTests(SyntheticCase):
             self.assertTrue(all(v["target"] == "fp8" for v in op["inputs"].values()))
             self.assertGreater(op["conversion_bytes"], 0)
         self.assertEqual(audit(block,2, "attention.q1", "dx")["flops"], 9*2*256*5120*1280)
-        with self.assertRaisesRegex(ValueError, "matrix product"):
-            first_layer({"index.scan": dict(forward=dict(compute="bf16x9"))})
+        bad = {"index.scan": dict(forward=dict(compute="bf16x9"))}
+        self.assertRaisesRegex(ValueError, "matrix product", first_layer, bad)
 
     def test_old_gradient_read_where_accumulation_occurs(self):
         train = dict(world_size=256, sequence_length=8192, global_batch_size=64, cp=8, ep=16)

@@ -1,7 +1,8 @@
 """Shared replay entry point and one isolated multi-sequence evaluation."""
 from dataclasses import replace
 
-from ..common.contracts import Failure, InputError
+from ..common.contracts import Failure, InputError, validate
+from ..model.graph import EffectRef
 from ..planning.compiler import CostModel as Compiler
 from ..planning.executable import PlanCompiler, validate_binding
 from ..simulation.memory import PoolPolicy
@@ -45,10 +46,10 @@ def _memory(prepared, overrides):
         overrides = prepared.snapshot.conditions.get("pools", {})
     pools, domains, limits, nodes = {}, {}, {}, {}
     hosts = prepared.machine.hosts
-    for index, host in enumerate(hosts.values()):
-        loc = index, "host"
-        capacity = host.get("memory")
-        limits[loc] = capacity
+    locations = {name:(index, "host") for index, name in enumerate(hosts)}
+    for name, host in hosts.items():
+        loc = locations[name]
+        capacity = limits[loc] = host.get("memory")
         pinned = host.get("pinned")
         if pinned is not None:
             limits[(*loc, "pinned")] = pinned
@@ -59,8 +60,8 @@ def _memory(prepared, overrides):
         nodes[rank] = device.get("host")
         limits[rank, "device"] = device.get("memory")
         numa = device.get("numa")
-        if numa in hosts:
-            domains[rank, "host"] = (tuple(hosts).index(numa), "host")
+        if numa in locations:
+            domains[rank, "host"] = locations[numa]
     for loc, settings in overrides.items():
         entry = dict(pools.get(loc, {}), **settings)
         if "capacity" not in entry:
@@ -105,17 +106,11 @@ def _prepared(prepared, plan):
     training = plan.base.training if plan is not None else {}
     count = prepared.device_count(training if plan is not None else None)
     pools, domains, limits, nodes = _memory(prepared, training.get("pools"))
-    # A theoretical run retains the full counterfactual trace on overflow.
-    # Evaluator enforces the physical budget independently on the measured high-water mark.
-    if prepared.snapshot.source == "synthetic" and "placement" in prepared.graph.metadata:
-        for rank in nodes:
-            pools.setdefault((rank, "device"), dict(capacity=2**63 - 1, pools={"default": PoolPolicy(ideal=True)}))
     runtime = dict(settings.get("runtime", {}))
     fetches = {}
     limit = training.get("inflight")
     if limit is not None:
-        if type(limit) is not int or limit < 1:
-            raise InputError("inflight", "training", limit, "positive integer")
+        validate(type(limit) is int and limit > 0, "inflight", "training", limit, "positive integer")
         # Fetches reserve a rank-local slot even when prefetched.
         slots = dict(runtime.get("slots") or {})
         for rank, program in plan.ranks.items():
@@ -127,8 +122,9 @@ def _prepared(prepared, plan):
                     catalog=prepared.catalog, **runtime)
     coverage = settings.get("coverage") or {}
     devices = len(prepared.machine.devices)
-    if plan is not None and len(plan.ranks) != devices:
-        raise InputError("placement", "ranks", len(plan.ranks), devices)
+    if plan is not None:
+        ranks = len(plan.ranks)
+        validate(ranks == devices, "placement", "ranks", ranks, devices)
     ref = Reference(tuple(_sequences(prepared, fetches)), count,
                     tuple(prepared.reference_peaks.values()) * (count // devices), limits,
                     prepared.snapshot.constraints["reserve_bytes"], coverage.get("corrections", {}),
@@ -137,6 +133,53 @@ def _prepared(prepared, plan):
                     qualification=settings.get("acceptance") if prepared.snapshot.formal_inputs_ready else None,
                     nodes=nodes, requested_ranks=settings.get("ranks", ()))
     return sim, ref
+
+
+def _topology(prepared, key):
+    """Compare lowering inputs before reusing an instruction and message template.
+
+    Execution IDs rebind attempt coordinates. Optimizer effects advance relative
+    to the input version. Forward mutation versions stay local to each frame.
+    """
+    sequence, attempt = key
+    update = prepared.workload.sequences[sequence].updates[attempt]
+    graph = prepared.graph.at(*key)
+    meta = dict(graph.metadata)
+    for name in ("attempt", "sequence", "input_key"):
+        meta.pop(name, None)
+    version = meta.pop("version", 0)
+    if "published" in meta:
+        meta["published"] -= version
+
+    def relative(ref):
+        if isinstance(ref, EffectRef):
+            producer = graph.producer(ref.value_id)
+            if producer.phase == "update" or producer.traits.get("state_access") == "initialize":
+                return replace(ref, version=ref.version-version)
+        elif hasattr(ref, "spec") and ref.spec.parameter:
+            return replace(ref, spec=replace(ref.spec, version=ref.spec.version-version))
+        return ref
+
+    def ports(pack):
+        return replace(pack, entries=tuple((k,relative(v)) for k,v in pack.items()))
+
+    def normalized(node):
+        # The first frame initializes the persistent objects. Subsequent
+        # frames keep the same objects and skip this cold-only instruction.
+        if node.op == "PreviousState" and node.traits.get("state_access") == "initialize":
+            node = replace(node, op="Initialize", phase="initialize", attrs=dict(node.attrs, cold_start_only=True))
+        return replace(node, inputs=ports(node.inputs), outputs=ports(node.outputs))
+
+    if version or attempt:
+        nodes = tuple(map(normalized, graph.calls))
+        refs = {k:relative(v) for k,v in graph.values.refs.items()}
+        graph = replace(graph, calls=nodes, values=replace(graph.values, refs=refs))
+    routes = {layer:tuple(tuple(row.active()) for row in table.rows)
+              for layer,table in update.routes.items()}
+    packs = tuple(replace(p, sample=None) for p in update.packs)
+    positions = tuple(row[2:] for row in getattr(update, "positions", ()))
+    return dict(routes=routes, overflow=update.overflow, packs=packs, positions=positions,
+                template=replace(graph, metadata=meta, attempts={}))
 
 
 class CandidateRunner:
@@ -156,13 +199,14 @@ class CandidateRunner:
 
     def evaluate(self, plan):
         ref = self.reference
-        error = plan if isinstance(plan, Failure) else ref.check() or self.validate(plan.base, plan.schedule)
+        if isinstance(plan, Failure):
+            return self.evaluator.evaluate(plan, (), ref)
+        error = ref.check() or self.validate(plan.base, plan.schedule)
+        if not error:
+            ref = self.timed_reference(plan)
+            error = next((issue for issue in ref.issues if issue.status == "REJECTED"), None)
         if error:
-            return self.evaluator.evaluate(error, (), ref)
-        ref = self.timed_reference(plan)
-        for issue in ref.issues:
-            if issue.status == "REJECTED":
-                return self.evaluator.evaluate(issue, (), ref)
+            return self.evaluator.evaluate(plan, (), ref, issue=error)
         records = []
         for sequence in ref.sequences:
             stop = None
@@ -179,15 +223,24 @@ class CandidateRunner:
             mismatch = validate_binding(prepared, base, schedule, graph, selected)
             if mismatch:
                 return mismatch
-            # The simulator accepts one topology. Incompatible steps must first be recompiled.
-            def signature(g):
-                return tuple((n.op, n.phase, n.work, n.domain) for n in g.calls)
-            topology = signature(graph)
+            topology = None
             for sequence in self.reference.sequences:
+                version = 0
                 for index in range(len(sequence.updates)):
                     key = sequence.index, index
-                    if key != selected and signature(prepared.graph.at(*key)) != topology:
-                        return Failure("PENDING", "topology_change", str(key), work=base.work)
+                    meta = prepared.graph.at(*key).metadata
+                    actual = meta.get("sequence",0), meta.get("attempt",0), meta.get("version",0)
+                    if actual != (*key,version):
+                        return Failure("PENDING", "topology_change", str(key), work=base.work,
+                                       actual=actual, required=(*key,version))
+                    version = meta.get("published", version)
+                    if key != selected:
+                        topology = topology or _topology(prepared, selected)
+                        actual = _topology(prepared, key)
+                        for field in topology:
+                            if actual[field] != topology[field]:
+                                return Failure("PENDING", "topology_change", str(key), work=base.work,
+                                               actual=field, causes=(selected, key))
         except (KeyError, IndexError, TypeError, ValueError) as exc:
             return Failure("REJECTED", "candidate", "base", actual=str(exc))
 
@@ -201,19 +254,12 @@ class CandidateRunner:
 
 class CostModel(Compiler):
     def replay(self, prepared, base, schedule):
-        for value in (prepared, base, schedule):
-            if isinstance(value, Failure):
-                return Evaluator().evaluate(value, (), Reference((), 0))
-        issue = prepared.require_registry(self.registry)
-        if isinstance(issue, Failure):
-            return Evaluator().evaluate(issue, (), Reference((), 0))
-        plan = PlanCompiler(prepared, registry=self.registry).bind(base, schedule)
-        try:
-            runner = CandidateRunner(prepared, None if isinstance(plan, Failure) else plan)
-        except InputError as exc:
-            error = replace(exc.failure, work=base.work)
-        except (KeyError, ValueError, TypeError, IndexError, AttributeError) as exc:
-            error = Failure("INVALID_INPUT", "configuration", "replay", work=base.work, actual=str(exc))
-        else:
-            return runner.evaluate(plan)
-        return Evaluator().evaluate(error, (), Reference((), 0))
+        registry = self._registry(prepared, base, schedule)
+        if isinstance(registry, Failure):
+            return Evaluator().evaluate(registry, (), Reference((), 0))
+        plan = PlanCompiler(prepared, registry=registry).bind(base, schedule)
+        runner = self._checked("replay", CandidateRunner, prepared, None if isinstance(plan, Failure) else plan,
+                               reason="configuration", work=base.work)
+        if isinstance(runner, Failure):
+            return Evaluator().evaluate(runner, (), Reference((), 0))
+        return runner.evaluate(plan)

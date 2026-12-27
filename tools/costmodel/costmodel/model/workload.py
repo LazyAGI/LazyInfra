@@ -1,34 +1,26 @@
 """Freeze complete update attempts before any placement or schedule decision."""
 from bisect import bisect_left
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import replace
 from fractions import Fraction
-from itertools import accumulate
+from itertools import accumulate, pairwise
 from operator import attrgetter
 from typing import Optional
 
-from ..common.contracts import Failure, InputError, Record, freeze
-from ..common.units import ratio
-from ..hardware.specification import fields, positive
-from .routing import build_routes, histogram
+from ..common.contracts import (Failure, FrozenRecord, InputError, check as _check, freeze, validate,
+                                validate_count as _integer, validate_fields as fields)
+from ..hardware.specification import positive
+from .routing import build_routes, fraction, histogram
 from .operators.embedding import engram_rows
 
 
-def _integer(value, path, minimum=0):
-    if type(value) is not int or value < minimum:
-        raise InputError("range", path, value, f"integer >= {minimum}")
-    return value
-
-
-@dataclass(frozen=True)
-class Image(Record):
+class Image(FrozenRecord):
     grid: tuple
     positions: tuple
     merge: tuple
 
 
-@dataclass(frozen=True)
-class Pack(Record):
+class Pack(FrozenRecord):
     sample: object
     capacity: int
     documents: tuple
@@ -40,16 +32,16 @@ class Pack(Record):
     def denominator(self):
         return sum((weight for _, _, weight in self.labels), Fraction(0))
 
-    def offsets(self):
-        doc = 0
-        for offset in self.valid:
-            while offset >= self.documents[doc][1]:
-                doc += 1
-            yield doc, offset - self.documents[doc][0]
+    def document_rows(self):
+        for start,stop in self.documents:
+            rows = self.valid[bisect_left(self.valid,start):bisect_left(self.valid,stop)]
+            yield tuple(pos-start for pos in rows)
+
+    def window_pairs(self, width):
+        return sum(j+1-bisect_left(rows,x+1-width) for rows in self.document_rows() for j,x in enumerate(rows))
 
 
-@dataclass(frozen=True)
-class Update(Record):
+class Update(FrozenRecord):
     attempt: int
     packs: tuple
     positions: tuple
@@ -62,23 +54,20 @@ class Update(Record):
         return len(self.positions)
 
 
-@dataclass(frozen=True)
-class Sequence(Record):
+class Sequence(FrozenRecord):
     updates: tuple
     weight: int = 1
     pressure: bool = False
     prefix: int = 0
 
 
-@dataclass(frozen=True)
-class Lag(Record):
+class Lag(FrozenRecord):
     lag: int
     refresh: int
     migration_bytes: int
 
 
-@dataclass(frozen=True)
-class RandomKey(Record):
+class RandomKey(FrozenRecord):
     sequence: int
     attempt: int
     layer: int
@@ -91,15 +80,13 @@ class RandomKey(Record):
 
     def __post_init__(self):
         super().__post_init__()
-        if (self.position is None) == (self.parameter is None):
-            raise InputError("draw_source", "random", None, "exactly one position or parameter")
-        if self.position is not None and (len(self.position) != 5 or
-                                          self.position[:2] != (self.sequence, self.attempt)):
-            raise InputError("position", "random.position", self.position, "same sequence and attempt")
+        validate((self.position is None) != (self.parameter is None), "draw_source", "random",
+                 required="exactly one position or parameter")
+        validate(self.position is None or len(self.position)==5 and self.position[:2]==(self.sequence,self.attempt),
+                 "position", "random.position", self.position, "same sequence and attempt")
 
 
-@dataclass(frozen=True)
-class Workload(Record):
+class Workload(FrozenRecord):
     length: int
     sequences: tuple
     seed: int
@@ -112,68 +99,54 @@ class Workload(Record):
 
 def _image(raw, valid, occupied, path):
     grid = tuple(raw.get("grid", ()))
-    if len(grid) != 2 or any(type(size) is not int or size <= 0 for size in grid):
-        raise InputError("grid", path, grid, "positive patch grid")
+    validate(len(grid) == 2 and all(type(n) is int and n > 0 for n in grid), "grid", path, grid, "positive patch grid")
     height, width = grid
     if "merge" in raw:
-        merge = tuple(tuple(group) for group in raw["merge"])
+        merge = tuple(map(tuple, raw["merge"]))
         patches = [i for group in merge for i in group]
-        if (not all(merge) or any(type(i) is not int for i in patches)
-                or sorted(patches) != list(range(height * width))):
-            raise InputError("merge", path, merge, "each patch once")
+        validate(all(merge) and all(type(i) is int for i in patches) and sorted(patches)==list(range(height*width)),
+                 "merge", path, merge, "each patch once")
     else:
-        if height % 3 or width % 3:
-            raise InputError("merge", path, grid, "explicit merge or grid divisible by 3")
+        validate(not (height % 3 or width % 3), "merge", path, grid, "explicit merge or grid divisible by 3")
         merge = tuple(tuple((r + i) * width + c + j for i in range(3) for j in range(3))
                       for r in range(0, height, 3) for c in range(0, width, 3))
     positions = tuple(raw.get("positions", ()))
-    if len(positions) != len(merge):
-        raise InputError("image_count", path, len(positions), len(merge))
+    validate(len(positions) == len(merge), "image_count", path, len(positions), len(merge))
     for pos in positions:
-        if type(pos) is not int or pos not in valid or pos in occupied:
-            raise InputError("image_position", path, pos, "distinct valid position")
+        validate(type(pos) is int and pos in valid and pos not in occupied,
+                 "image_position", path, pos, "distinct valid position")
         occupied.add(pos)
     return Image(grid, positions, merge)
 
 
 def _pack(raw, length, path):
     capacity = _integer(raw.get("capacity"), path + ".capacity")
-    if capacity > length:
-        raise InputError("capacity", path, capacity, length)
+    validate(capacity <= length, "capacity", path, capacity, length)
     documents = []
     previous = 0
     for d, pair in enumerate(raw.get("documents", ())):
         loc = f"{path}.documents[{d}]"
-        if len(pair) != 2 or any(type(v) is not int for v in pair):
-            raise InputError("interval", loc, pair, "integer pair")
+        validate(len(pair) == 2 and all(type(v) is int for v in pair), "interval", loc, pair, "integer pair")
         start, stop = pair
-        if not 0 <= start <= stop <= capacity:
-            raise InputError("interval", loc, pair, f"0 <= start <= stop <= {capacity}")
-        if start < previous:
-            raise InputError("overlap", loc, pair, f"start >= {previous}")
+        validate(0 <= start <= stop <= capacity, "interval", loc, pair, f"0 <= start <= stop <= {capacity}")
+        validate(start >= previous, "overlap", loc, pair, f"start >= {previous}")
         previous = stop
         documents.append((start, stop))
     covered = tuple(i for start, end in documents for i in range(start, end))
     valid = tuple(raw.get("valid", covered))
-    if (any(type(i) is not int for i in valid) or tuple(sorted(set(valid))) != valid
-            or not set(valid).issubset(covered)):
-        raise InputError("position_order", path + ".valid", valid, "unique ordered document indices")
     valid_set = set(valid)
+    validate(all(type(i) is int for i in valid) and tuple(sorted(valid_set)) == valid and valid_set.issubset(covered),
+             "position_order", path + ".valid", valid, "unique ordered document indices")
     labels = []
     seen = set()
     for i, item in enumerate(raw.get("labels", ())):
         loc = f"{path}.labels[{i}]"
-        if len(item) != 3:
-            raise InputError("invalid_label", loc, item, "offset, label, weight")
+        validate(len(item) == 3, "invalid_label", loc, item, "offset, label, weight")
         offset, label, weight = item
-        if type(offset) is not int or offset not in valid_set or offset in seen or label is None:
-            raise InputError("invalid_label", loc, item, "one label per valid input")
-        try:
-            weight = ratio(weight)
-        except (ValueError, ZeroDivisionError):
-            raise InputError("weight", loc, item, "finite rational") from None
-        if weight < 0:
-            raise InputError("weight", loc, weight, "nonnegative")
+        validate(type(offset) is int and offset in valid_set and offset not in seen and label is not None,
+                 "invalid_label", loc, item, "one label per valid input")
+        weight = fraction(weight, loc, "weight")
+        validate(weight >= 0, "weight", loc, weight, "nonnegative")
         labels.append((offset, label, weight))
         seen.add(offset)
     occupied = set()
@@ -186,18 +159,15 @@ def _lag(raw):
     if raw is None:
         return None
     lag = raw.get("lag")
-    if type(lag) is not int or lag < 1:
-        raise InputError("lag", "statistics.lag", lag, "at least one previous attempt")
+    validate(type(lag) is int and lag >= 1, "lag", "statistics.lag", lag, "at least one previous attempt")
     return Lag(lag, _integer(raw.get("refresh"), "statistics.refresh", 1),
                _integer(raw.get("migration_bytes"), "statistics.migration_bytes"))
 
 
 def _sparse(raw, positions):
-    if "entries" in raw and "mean" in raw:
-        raise InputError("sparse_conflict", "sparse", None, "entries or mean")
+    validate("entries" not in raw or "mean" not in raw, "sparse_conflict", "sparse", None, "entries or mean")
     for position, by_layer in raw.get("entries", {}).items():
-        if position not in positions:
-            raise InputError("position", "sparse.entries", position, "valid logical position")
+        validate(position in positions, "position", "sparse.entries", position, "valid logical position")
         for layer, entry in by_layer.items():
             _integer(layer, "sparse.layer")
             for name in ("indices", "blocks", "rows"):
@@ -218,8 +188,7 @@ def _overrides(load, available):
         keys = {(s, t, l) for s, t, l in available if first <= t < first + length
                 and ("sequence" not in rule or rule["sequence"] == s)
                 and ("layers" not in rule or l in rule["layers"])}
-        if not keys or keys.intersection(result):
-            raise InputError("override", path, rule, "existing disjoint sequence/step/layer ranges")
+        validate(keys and keys.isdisjoint(result), "override", path, rule, "existing disjoint sequence/step/layer ranges")
         result.update(dict.fromkeys(keys, rule["routing"]))
     return result
 
@@ -232,57 +201,53 @@ class WorkloadBuilder:
                 for update in sequence.updates:
                     for layer, table in update.routes.items():
                         path = f"routes[{layer}]"
-                        if layer not in routers or len(table.rows) != update.tokens:
-                            raise InputError("routing_conflict", path)
-                        if histogram(table.rows, *routers[layer], path) != table.histogram:
-                            raise InputError("histogram", path)
+                        validate(layer in routers and len(table.rows) == update.tokens, "routing_conflict", path)
+                        validate(histogram(table.rows, *routers[layer], path) == table.histogram, "histogram", path)
             return load
         length = _integer(load.get("length"), "length", 1)
         seed = _integer(load.get("seed", 0), "seed")
         stats = _lag(load.get("statistics"))
         layers = tuple(load.get("layers", routers))
-        if any(type(i) is not int or i not in routers for i in layers) or len(set(layers)) != len(layers):
-            raise InputError("layers", "layers", layers, tuple(routers))
+        validate(all(type(i) is int and i in routers for i in layers) and len(set(layers)) == len(layers),
+                 "layers", "layers", layers, tuple(routers))
         sequences = load.get("sequences", ())
-        if not sequences:
-            raise InputError("missing", "sequences", sequences, "nonempty replay sequences")
+        validate(sequences, "missing", "sequences", sequences, "nonempty replay sequences")
         steps = {}
         all_positions = set()
         for s, seq in enumerate(sequences):
-            if not seq.get("updates"):
-                raise InputError("missing", f"sequences[{s}].updates", None, "nonempty period")
+            validate(seq.get("updates"), "missing", f"sequences[{s}].updates", None, "nonempty period")
             for t, raw in enumerate(seq["updates"]):
                 path = f"sequences[{s}].updates[{t}]"
                 packs = tuple(_pack(p, length, f"{path}.packs[{i}]")
                               for i, p in enumerate(raw.get("packs", ())))
-                keys = tuple((s, t, p, d, i) for p, pack in enumerate(packs) for d, i in pack.offsets())
+                keys = tuple((s, t, p, doc, i) for p, pack in enumerate(packs)
+                             for doc, rows in enumerate(pack.document_rows()) for i in rows)
                 denominator = sum((p.denominator for p in packs), Fraction(0))
                 if denominator <= 0:
                     raise InputError("zero_denominator", path + ".labels", denominator, "> 0",
                                      work={"tokens": len(keys)})
-                if type(raw.get("overflow", False)) is not bool:
-                    raise InputError("overflow", path + ".overflow", raw["overflow"], "boolean")
-                steps[s, t] = packs, denominator, keys
+                overflow = raw.get("overflow", False)
+                validate(type(overflow) is bool, "overflow", path + ".overflow", overflow, "boolean")
+                steps[s, t] = packs, denominator, keys, overflow
                 all_positions.update(keys)
-        if "tokens" in load and len(all_positions) != load["tokens"]:
-            raise InputError("tokens", "tokens", load["tokens"], len(all_positions))
+        tokens = len(all_positions)
+        validate(load.get("tokens",tokens)==tokens, "tokens", "tokens", load.get("tokens"), tokens)
 
         # One call for all sequences and layers preserves joint correlations.
-        requests = {(s, t, layer): pos for (s, t), (_, _, pos) in steps.items() for layer in layers}
+        requests = {(s, t, layer): pos for (s, t), (_, _, pos, _) in steps.items() for layer in layers}
         generated = load["generator"](freeze(requests), seed) if "generator" in load else {}
         overrides = _overrides(load, requests)
         joint = generated.get("routes")
-        if joint is not None and (set(joint) != set(requests) or overrides or "routing" in load):
-            raise InputError("joint_coverage", "generator.routes", None, "all routing keys exactly once")
-        if "sparse" in generated and "sparse" in load:
-            raise InputError("sparse_conflict", "sparse", None, "one source")
+        validate(joint is None or (set(joint)==set(requests) and not overrides and "routing" not in load),
+                 "joint_coverage", "generator.routes", None, "all routing keys exactly once")
+        validate("sparse" not in generated or "sparse" not in load, "sparse_conflict", "sparse", None, "one source")
         sparse = generated.get("sparse", load.get("sparse", {}))
         gap = _sparse(sparse, all_positions)
         frozen = []
         for s, seq in enumerate(sequences):
             updates = []
-            for t, raw in enumerate(seq["updates"]):
-                packs, denominator, positions = steps[s, t]
+            for t, _ in enumerate(seq["updates"]):
+                packs, denominator, positions, overflow = steps[s, t]
                 routes = {}
                 for layer in layers:
                     key = s, t, layer
@@ -291,38 +256,34 @@ class WorkloadBuilder:
                         spec = {"mode": "joint", "rows": joint[key]}
                     if spec and "mean" in spec and gap is None:
                         gap = Failure("PENDING", "mean_only", "routing",
-                                      work={"tokens": len(all_positions)},
+                                      work={"tokens": tokens},
                                       actual=spec["mean"], required="exact choices or distribution")
                     try:
                         routes[layer] = build_routes(positions, layer, t, spec, seed,
                                                      f"routes[{s},{t},{layer}]", shape=routers[layer])
                     except InputError as exc:
-                        failure = exc.failure
-                        raise InputError(failure.reason, failure.location, failure.actual,
-                                         failure.required, {"tokens": len(positions),
-                                                            "denominator": denominator}) from exc
-                updates.append(Update(t, packs, positions, denominator, routes,
-                                      raw.get("overflow", False)))
+                        work = {"tokens": len(positions), "denominator": denominator}
+                        exc.failure = replace(exc.failure, work=work)
+                        raise
+                updates.append(Update(t, packs, positions, denominator, routes, overflow))
             weight = _integer(seq.get("weight", 1), f"sequences[{s}].weight", 1)
             pressure = seq.get("pressure", False)
             prefix = _integer(seq.get("prefix", 0), f"sequences[{s}].prefix")
-            if type(pressure) is not bool or (prefix and not pressure) or prefix >= len(updates):
-                raise InputError("prefix", f"sequences[{s}]", prefix, "prefix before pressure steps")
+            validate(type(pressure) is bool and (not prefix or pressure) and prefix < len(updates),
+                     "prefix", f"sequences[{s}]", prefix, "prefix before pressure steps")
             frozen.append(Sequence(tuple(updates), weight, pressure, prefix))
 
         draws = tuple(RandomKey(**draw) for draw in load.get("draws", ()))
         for key in draws:
-            if (key.sequence >= len(frozen) or key.attempt >= len(frozen[key.sequence].updates)
-                    or (key.position is not None and key.position not in all_positions)):
-                raise InputError("draw_position", "draws", key, "existing update and position")
+            validate((key.sequence,key.attempt) in steps and (key.position is None or key.position in all_positions),
+                     "draw_position", "draws", key, "existing update and position")
         synthetic = "generator" in load or any(table.mode != "actual" for seq in frozen
                                                 for u in seq.updates for table in u.routes.values())
         source = "synthetic" if synthetic else load.get("source", "synthetic")
         return Workload(length, tuple(frozen), seed, sparse, stats, source, gap, draws)
 
 
-@dataclass(frozen=True)
-class CountedUpdate(Record):
+class CountedUpdate(FrozenRecord):
     """A homogeneous batch described by counts, without per-token materialization."""
     tokens: object
     packs: tuple
@@ -341,70 +302,76 @@ def _packed(train):
     total = positive(packed["positions_per_dp"], "packed.positions_per_dp", integer=True)
     quantum = train["cp"] * train["micro_batch_size"]
     max_size = train["sequence_length"] * train["micro_batch_size"]
-    if total % quantum or not waves * quantum <= total <= waves * max_size:
-        raise ValueError("packed positions must fit the microbatches and be divisible by cp * micro_batch_size")
-    for field in wave_fields:
-        if field not in packed:
-            continue
-        values = packed[field]
-        if (not isinstance(values, list) or len(values) != waves
-                or any(type(value) is not int for value in values)):
-            raise ValueError(f"{field} must contain one integer per wave")
-    if "microbatch_positions" in packed:
-        sizes = packed["microbatch_positions"]
-        if sum(sizes) != total or any(not 0 < s <= max_size or s % quantum for s in sizes):
-            raise ValueError("microbatch_positions must match the count, total, capacity and CP layout")
+    _check(total % quantum == 0 and waves * quantum <= total <= waves * max_size,
+           "packed positions must fit the microbatches and be divisible by cp * micro_batch_size")
+    counts = {key: packed[key] for key in wave_fields if key in packed}
+    for field, values in counts.items():
+        _check(isinstance(values, list) and len(values) == waves and all(type(x) is int for x in values),
+               f"{field} must contain one integer per wave")
+    sizes = counts.get("microbatch_positions")
+    if sizes is not None:
+        _check(sum(sizes) == total and all(0 < s <= max_size and not s % quantum for s in sizes),
+               "microbatch_positions must match the count, total, capacity and CP layout")
         mode = "explicit"
     else:
         rows, tail = divmod(total // quantum, waves)
-        sizes = [(rows + int(i < tail)) * quantum for i in range(waves)]
+        sizes = counts["microbatch_positions"] = [(rows + int(i < tail)) * quantum for i in range(waves)]
         mode = "balanced"
-    if "microbatch_cp" in packed:
-        # Position counters are in static DP units. Regroup the same local
-        # rows across a wave, preserving the stage width and total tokens.
-        width = train["dp"] * train["cp"]
-        for cp, size in zip(packed["microbatch_cp"], sizes):
-            if cp <= 0 or width % cp or size // train["cp"] * cp > max_size:
-                raise ValueError("microbatch_cp must divide stage width and fit sequence_length")
-    head_rows = packed.get("microbatch_head_rows", ())
-    if any(not 0 <= m <= size // train["cp"] for m, size in zip(head_rows, sizes)):
-        raise ValueError("microbatch_head_rows must fit each local microbatch")
+    # Position counters are in static DP units. Regroup the same local
+    # rows across a wave, preserving the stage width and total tokens.
+    width = train["dp"] * train["cp"]
+    for cp, size in zip(counts.get("microbatch_cp", ()), sizes):
+        _check(cp > 0 and not width % cp and size // train["cp"] * cp <= max_size,
+               "microbatch_cp must divide stage width and fit sequence_length")
+    for head, size in zip(counts.get("microbatch_head_rows", ()), sizes):
+        _check(0 <= head <= size // train["cp"], "microbatch_head_rows must fit each local microbatch")
     return dict(mode=mode, nominal_positions=train["global_batch_size"] * train["sequence_length"],
-                physical_positions=total * train["dp"], positions_per_dp=total, microbatch_positions=sizes,
-                **{key: packed[key] for key in ("microbatch_cp", "microbatch_head_rows") if key in packed})
+                physical_positions=total * train["dp"], positions_per_dp=total, **counts)
 
 
-def _training(data):
+def _training(data, hardware=None):
     required = ("framework", "world_size", "global_batch_size", "sequence_length")
     degrees = dict(tp=1, cp=1, ep=1, pp=1, vpp=1, micro_batch_size=1)
     overlap = dict(overlap_p2p_comm=True, overlap_p2p_comm_warmup_flush=True,
                    overlap_grad_reduce=False, overlap_param_gather=False,
                    forward_prefetch=False, backward_prefetch=False, expand_replicas=False)
-    fields(data, "training", required, (*degrees, *overlap, "effective_tokens_per_step", "packed"))
+    block_fields = ("row_block", "route_blocks", "recompute", "optimizer") if "row_block" in data else ()
+    fields(data, "training", required, (*degrees, *overlap, "effective_tokens_per_step", "packed",
+                                       *block_fields, "mapping", "schedule"), flags=overlap)
     train = {**degrees, **overlap, **data}
-    if train["framework"] not in ("titan", "megatron"):
-        raise ValueError("framework must be titan or megatron")
+    _check(train["framework"] in ("titan", "megatron", "generic"), "unknown training framework")
     for key in (*required[1:], *degrees):
         positive(train[key], key, integer=True)
-    for key in overlap:
-        if type(train[key]) is not bool:
-            raise ValueError(f"{key} must be boolean")
     world, pp, cp = train["world_size"], train["pp"], train["cp"]
-    if train["tp"] != 1 or world % (pp * cp):
-        raise ValueError("requires tp=1 and world_size divisible by pp * cp")
+    _check(train["tp"] == 1 and not world % (pp * cp), "requires tp=1 and world_size divisible by pp * cp")
     train["dp"] = world // (pp * cp)
     local_batch = train["dp"] * train["micro_batch_size"]
     packing = _packed(train) if "packed" in train else None
     if packing:
         train["wave_count"] = len(packing["microbatch_positions"])
         tokens = packing["physical_positions"]
+        if "row_block" in train:
+            # This template covers one full sequence at fixed CP per replica.
+            length = train["sequence_length"]
+            for field, expected in (("microbatch_positions", length), ("microbatch_cp", cp),
+                                    ("microbatch_head_rows", length // cp)):
+                for wave, value in enumerate(packing.get(field, ())):
+                    validate(value == expected, "row_block_packing", f"training.packed.{field}[{wave}]",
+                             value, expected)
     else:
-        if train["global_batch_size"] % local_batch:
-            raise ValueError("global_batch_size must be divisible by dp * micro_batch_size")
+        _check(not train["global_batch_size"] % local_batch,
+               "global_batch_size must be divisible by dp * micro_batch_size")
         train["wave_count"] = train["global_batch_size"] // local_batch
         tokens = train["global_batch_size"] * train["sequence_length"]
     positive(train.setdefault("effective_tokens_per_step", tokens), "effective_tokens_per_step",
              maximum=tokens)
+    if "row_block" in train:
+        for key, default in overlap.items():
+            if key != "expand_replicas":
+                validate(train[key] == default, "unsupported_policy", f"training.{key}", train[key], default)
+    if hardware is not None:
+        per_node = hardware.get("topology", {}).get("devices_per_node", 8)
+        train["gpus_per_node"] = hardware.get("gpus_per_node", per_node)
     return train, packing
 
 
@@ -413,15 +380,11 @@ _STRUCTURAL = dict(index_projection="hidden", engram_projection="sum", engram_tr
 
 
 def _options(t, overrides, structure):
-    if not isinstance(overrides, dict):
-        raise ValueError("model must be an object")
-    ranks = t["world_size"] // t["pp"]
-    if ranks % t["ep"] or structure["experts"] % t["ep"]:
-        raise ValueError("ep must divide both the stage rank count and the expert count")
-    if structure["num_hidden_layers"] % (t["pp"] * t["vpp"]):
-        raise ValueError("pp * vpp must divide the model layer count")
-    if t["sequence_length"] % t["cp"]:
-        raise ValueError("sequence_length must be divisible by cp")
+    _check(isinstance(overrides, dict), "model must be an object")
+    ranks, depth = t["world_size"] // t["pp"], structure["num_hidden_layers"]
+    _check(not (ranks % t["ep"] or structure["experts"] % t["ep"]), "ep must divide rank and expert counts")
+    _check(depth % (t["pp"] * t["vpp"]) == 0, "pp * vpp must divide the model layer count")
+    _check(t["sequence_length"] % t["cp"] == 0, "sequence_length must be divisible by cp")
     positions = t["sequence_length"] * t["micro_batch_size"]
     codecs = ("bf16", "fp8", "fp4")
     floats = ("bf16", "fp32")
@@ -447,92 +410,106 @@ def _options(t, overrides, structure):
                         ("output_forward_precision", "output_precision")):
         opts[key] = overrides.get(key, opts[source])
     for key, default in defaults.items():
-        if type(opts[key]) is not type(default):
-            raise ValueError(f"model.{key} must be {type(default).__name__}")
-    for key, allowed in choices.items():
-        if opts[key] not in allowed:
-            raise ValueError(f"model.{key} must be one of {allowed}")
-    for key, size in (("fsdp", ranks), ("expert_fsdp", ranks // t["ep"]), ("engram_shards", ranks)):
-        if opts[key] <= 0 or size % opts[key]:
-            raise ValueError(f"model.{key} must be a positive divisor of {size}")
+        _check(type(opts[key]) is type(default), f"model.{key} must be {type(default).__name__}")
+        if key in choices:
+            _check(opts[key] in choices[key], f"model.{key} must be one of {choices[key]}")
+    for key in ("fsdp", "expert_fsdp", "engram_shards"):
+        _check(opts[key] > 0 and defaults[key] % opts[key] == 0, f"model.{key} must divide {defaults[key]}")
     for key in ("keep_dense_layers", "keep_expert_layers"):
-        if not 0 <= opts[key] <= structure["num_hidden_layers"]:
-            raise ValueError(f"model.{key} is outside the layer range")
-    if opts["muon_steps"] <= 0 or opts["expert_alignment"] <= 0:
-        raise ValueError("muon_steps and expert_alignment must be positive")
-    if opts["expert_packet_cache_bytes"] < 0:
-        raise ValueError("expert_packet_cache_bytes cannot be negative")
-    if opts["expert_packet_cache_bytes"] and (opts["expert_fsdp"] == 1 or opts["expert_weight_comm"] != "fp4"):
-        raise ValueError("expert_packet_cache_bytes requires expert_fsdp > 1 and fp4 expert_weight_comm")
-    if opts["dense_across"] and not opts["keep_dense_layers"]:
-        raise ValueError("dense_across requires keep_dense_layers > 0")
+        _check(0 <= opts[key] <= depth, f"model.{key} is outside the layer range")
+    for key in ("muon_steps", "expert_alignment"):
+        positive(opts[key], key, integer=True)
+    if opts["expert_packet_cache_bytes"]:
+        _integer(opts["expert_packet_cache_bytes"], "expert_packet_cache_bytes")
+        _check(opts["expert_fsdp"] > 1 and opts["expert_weight_comm"] == "fp4",
+               "expert_packet_cache_bytes requires expert_fsdp > 1 and fp4 expert_weight_comm")
+    _check(not opts["dense_across"] or opts["keep_dense_layers"], "dense_across requires keep_dense_layers > 0")
     docs = opts["document_lengths"]
-    if any(type(n) is not int or n <= 0 for n in docs) or sum(docs) != t["sequence_length"]:
-        raise ValueError("document_lengths must be positive integers summing to sequence_length")
-    if opts["vision_grids"] and not opts["vision_enabled"]:
-        raise ValueError("vision_grids requires vision_enabled")
+    _check(all(type(n) is int and n > 0 for n in docs) and sum(docs) == t["sequence_length"],
+           "document_lengths must be positive integers summing to sequence_length")
+    _check(0 <= opts["head_rows"] <= positions // t["cp"], "head_rows must fit one local microbatch")
+    local, grids, total = opts["vision_local"], opts["vision_grids"], opts["vision_total_rows"]
+    if local or grids:
+        _check(opts["vision_enabled"] and not (local and grids), "declare one enabled vision input")
+    scale = structure["downsample"]
     merged = 0
-    for grid in opts["vision_grids"]:
-        if (not isinstance(grid, list) or len(grid) != 2 or
-                any(type(n) is not int or n <= 0 or n % structure["downsample"] for n in grid)):
-            raise ValueError("vision_grids entries must be two positive patch counts divisible by 3")
-        merged += grid[0] * grid[1] // structure["downsample"]**2
-    if merged > t["sequence_length"]:
-        raise ValueError("merged image tokens exceed the sample length")
-    if not 0 <= opts["head_rows"] <= positions // t["cp"]:
-        raise ValueError("head_rows must fit one local microbatch")
-    local = opts["vision_local"]
+    for grid in grids:
+        _check(isinstance(grid, list) and len(grid) == 2 and all(type(n) is int and n > 0 and not n % scale for n in grid),
+               f"vision_grids entries must be two positive patch counts divisible by {scale}")
+        merged += grid[0] * grid[1] // scale**2
+    _check(merged <= t["sequence_length"], "merged image tokens exceed the sample length")
     if local:
         fields(local, "vision_local", ("patches", "merged_rows"), ("attention_pairs",))
-        if not opts["vision_enabled"] or opts["vision_grids"]:
-            raise ValueError("vision_local requires vision_enabled and empty vision_grids")
-        if any(type(n) is not int or n < 0 for n in local.values()):
-            raise ValueError("vision_local counts must be nonnegative integers")
         patches, rows = local["patches"], local["merged_rows"]
-        if bool(patches) != bool(rows) or rows > patches:
-            raise ValueError("vision_local must merge nonempty patches into a positive number of rows")
-        if "attention_pairs" in local and not patches <= local["attention_pairs"] <= patches**2:
-            raise ValueError("vision_local.attention_pairs must be the sum of squared image sizes")
-        if not rows <= opts["vision_total_rows"] <= positions:
-            raise ValueError("vision_total_rows must cover local rows and fit the CP microbatch")
-        if t["cp"] == 1 and rows != opts["vision_total_rows"]:
-            raise ValueError("vision_total_rows must equal local merged_rows for CP1")
-    elif opts["vision_total_rows"]:
-        raise ValueError("vision_total_rows requires vision_local")
+        _check(all(type(n) is int and n >= 0 for n in local.values()), "invalid vision_local counts")
+        _check(bool(patches) == bool(rows) and rows <= patches, "invalid merged_rows")
+        _check(patches <= local.get("attention_pairs", patches) <= patches**2, "invalid attention_pairs")
+        _check(rows <= total <= positions, "vision_total_rows must cover local rows and fit the CP microbatch")
+        _check(t["cp"] > 1 or rows == total, "vision_total_rows must equal local merged_rows for CP1")
+    else:
+        _check(not total, "vision_total_rows requires vision_local")
     return opts
 
 
-def packed_task(raw, structure=None, declaration=None):
+def packed_task(raw, structure=None, declaration=None, *, bundle=None):
     """Split homogeneous layout, structural choices, implementation policy and workload."""
-    if structure is None:
-        if declaration is not None:
-            raise InputError("conflict", "bundle.structure")
-        from .architectures.flash import STRUCTURE
-        structure = STRUCTURE
-
     fields(raw, "input", ("training", "hardware", "model"), ("microbenchmarks", "evidence", "schema"))
-    train, packing = _training(raw["training"])
-    train["gpus_per_node"] = raw["hardware"].get("gpus_per_node", 8)
-    overrides = raw["model"]
-    if declaration is not None:
-        controls = {key: declaration.get(key, default) for key, default in _STRUCTURAL.items()}
-        if any(key in overrides and overrides[key] != value for key, value in controls.items()):
-            raise InputError("conflict", "bundle.structure")
-        overrides = dict(controls, **overrides)
-    options = _options(train, overrides, structure)
-    if packing and "microbatch_head_rows" in packing and "head_rows" in raw["model"]:
-        raise ValueError("duplicate head row declaration")
-    structural = {key: options.pop(key) for key in _STRUCTURAL}
-    spec = dict(kind="flash", **structural) if declaration is None else declaration
+    train, packing = _training(raw["training"], raw["hardware"])
     batch, length = train["global_batch_size"], train["sequence_length"]
     update = CountedUpdate(Fraction(str(train["effective_tokens_per_step"])), tuple(range(batch)), {})
-    counts = dict(packing=packing, **{k: options.pop(k) for k in (
-        "document_lengths", "vision_grids", "vision_local", "vision_total_rows", "head_rows")})
-    if packing and "head_rows" not in raw["model"]:
-        counts["head_rows"] = None
-    load = Workload(length, (Sequence((update,)),), 0, counts, None, "synthetic", None, ())
-    task = dict(model=spec, load=load, length=length, global_batch=batch, precision="BF16",
-                optimizer=options["optimizer"], loss="cross_entropy", placement=train, policy=options)
+    task = dict(length=length, global_batch=batch, placement=train)
+    counts = dict(packing=packing)
+    overrides = raw["model"]
+    if bundle is not None:
+        structure = bundle.graph.metadata.get("structure")
+        declaration = bundle.structure["model"]
+    if "row_block" in train:
+        validate(bundle is not None and "sources" not in bundle.graph.metadata,
+                 "missing_implementation", "training.row_block", required="joint graph bundle")
+        positive(train["row_block"], "training.row_block", integer=True)
+        _check(train.get("recompute") in (None,"none","full"),"invalid training.recompute")
+        path = "training.route_blocks"
+        required = {part["layer"] for part in bundle.graph.metadata.get("partitions",()) if part["route"]}
+        layers = {str(layer):layer for layer in required}
+        routes = train.get("route_blocks",{})
+        validate(isinstance(routes,Mapping), "route", path)
+        normalized = {}
+        for key,matrix in routes.items():
+            layer = layers.get(key,key)
+            validate(type(layer) is int and layer in required, "route", path, key)
+            validate(layer not in normalized, "duplicate_route", path, key)
+            normalized[layer] = matrix
+        validate(required==normalized.keys(), "missing_route", path, sorted(required-normalized.keys()))
+        if required:
+            train["route_blocks"] = normalized
+        optimizer = train["optimizer"]
+        fields(optimizer, "training.optimizer", ("type","lr"), ("weight_decay","momentum"))
+        for key in ("lr","weight_decay","momentum"):
+            if key in optimizer and not (type(optimizer[key]) in (int,float) and optimizer[key] == 0):
+                positive(optimizer[key], "training.optimizer." + key)
+        fields(overrides, "model", ())
+        task.update(model=declaration, precision=bundle.structure["inputs"][0].dtype,
+                    optimizer=train["optimizer"], loss=bundle.structure["loss"])
+    else:
+        if declaration is None:
+            from .model import ModelAnalyzer
+            structure = structure or ModelAnalyzer().load("flash").graph.metadata["structure"]
+        else:
+            controls = {key: declaration.get(key, default) for key, default in _STRUCTURAL.items()}
+            validate(structure is not None and all(overrides.get(k,v)==v for k,v in controls.items()),
+                     "conflict", "bundle.structure")
+            overrides = dict(controls, **overrides)
+        options = _options(train, overrides, structure)
+        _check(not (packing and "microbatch_head_rows" in packing and "head_rows" in overrides),
+               "duplicate head row declaration")
+        structural = {key: options.pop(key) for key in _STRUCTURAL}
+        counts.update({k: options.pop(k) for k in (
+            "document_lengths", "vision_grids", "vision_local", "vision_total_rows", "head_rows")})
+        if packing and "head_rows" not in overrides:
+            counts["head_rows"] = None
+        task.update(model=declaration or dict(kind="flash", **structural), precision="BF16",
+                    optimizer=options["optimizer"], loss="cross_entropy", policy=options)
+    task["load"] = Workload(length, (Sequence((update,)),), 0, counts, None, "synthetic", None, ())
     return task, train
 
 
@@ -540,17 +517,14 @@ def access(b, load, update, sources, structure):
     """Count each document separately. Store only source-level logical domains."""
     entries = load.sparse.get("entries", {})
     meta = b.metadata
+    width = structure["block_size"]
     tables = meta["tables"] = {}
     attention = meta["attention"] = {}
     # Reuse document masks, especially when packs span many thousands of rows.
-    windows = 0
+    windows = sum(pack.window_pairs(structure["window"]) for pack in update.packs)
     valid_groups = {}
     for p, pack in enumerate(update.packs):
-        for doc, (start, stop) in enumerate(pack.documents):
-            first = bisect_left(pack.valid, start)
-            last = bisect_left(pack.valid, stop)
-            valid = tuple(x - start for x in pack.valid[first:last])
-            windows += sum(j + 1 - bisect_left(valid, x - 127) for j, x in enumerate(valid))
+        for doc,valid in enumerate(pack.document_rows()):
             mask = set(valid)
             valid_groups[p, doc, 1] = valid, mask
             pairs = tuple(x // 2 for x in valid if x % 2 == 0 and x + 1 in mask)
@@ -571,23 +545,22 @@ def access(b, load, update, sources, structure):
                 if source is None:
                     b.pending("missing_candidates", f"layer.{i}.attention", pos)
                     break
-                if blocks is not None and blocks != source:
-                    raise InputError("shared_blocks", f"layer.{i}.attention", blocks, source)
+                validate(blocks in (None,source), "shared_blocks", f"layer.{i}.attention", blocks, source)
                 blocks = source
             available = (pos[-1] + 1) // ratio
             ordered, valid = valid_groups[pos[2], pos[3], ratio]
             allowed = set(blocks) if blocks is not None else None
             compressed = tuple(j for j in indices if j < available and j in valid and
-                               (allowed is None or j // 8 in allowed))
-            if len(compressed) > 512 or len(blocks or ()) > 2048:
+                               (allowed is None or j // width in allowed))
+            if len(compressed) > structure["topk"] or len(blocks or ()) > structure["blocks"]:
                 raise InputError("index_range", f"layer.{i}.attention", pos)
             selected += len(compressed)
             if blocks is None:
                 comparisons += bisect_left(ordered, available)
                 scans += available
             else:
-                scans += 8*len(blocks)
-                comparisons += sum(j in valid for block in allowed for j in range(8*block, min(8*block+8, available)))
+                scans += width * len(blocks)
+                comparisons += sum(j in valid for block in allowed for j in range(width*block, min(width*(block+1), available)))
         count = sum(len(v[0]) for key, v in valid_groups.items() if key[-1] == ratio)
         attention[i] = {"window": windows, "selected": selected, "groups": count,
                         "comparisons": comparisons, "scan": scans}
@@ -615,8 +588,7 @@ def wave_shapes(workload, training):
         local = rows // training["cp"]
         cp = packing["microbatch_cp"][wave] if "microbatch_cp" in packing else training["cp"]
         head = packing["microbatch_head_rows"][wave] if "microbatch_head_rows" in packing else counts["head_rows"]
-        if head is not None and head > local:
-            raise ValueError("head_rows must fit each packed microbatch")
+        _check(head is None or head <= local, "head_rows must fit each packed microbatch")
         yield local, cp, local if head is None else head
 
 
@@ -627,9 +599,9 @@ def packed_counts(shape, workload, training, template, options):
     batch = training["micro_batch_size"]
     length = rows * cp // batch
     ends = [offset * length // workload.length for offset in accumulate(counts["document_lengths"], initial=0)]
-    docs = tuple(b - a for a, b in zip(ends, ends[1:]) if b > a)
+    docs = tuple(b - a for a, b in pairwise(ends) if b > a)
     shard = rows // batch
-    halo = max((end - 1) // shard * shard - start for start, end in zip(ends, ends[1:]))
+    halo = max((end - 1) // shard * shard - start for start, end in pairwise(ends))
     result = dict(tokens=rows, supervised=head, documents=docs, cp=cp, attention={},
                   halo=min(halo, spec["window"] - 1),
                   vision_total_rows=counts["vision_total_rows"])

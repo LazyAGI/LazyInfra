@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lazyinfra-costmodel"
+version = "2.0.0"
+requires-python = ">=3.12"
+dependencies = ["ortools==9.15.6755"]
+
+[project.scripts]
+costmodel = "costmodel.__main__:main"
+
+[project.optional-dependencies]
+capture = ["torch==2.10.0"]
+
+[tool.setuptools]
+packages = [
+    "costmodel", "costmodel.common", "costmodel.evaluation", "costmodel.hardware",
+    "costmodel.model", "costmodel.model.operators", "costmodel.models", "costmodel.planning",
+    "costmodel.search", "costmodel.simulation", "costmodel.task", "costmodel.validation",
+]
+
+[tool.setuptools.package-dir]
+"costmodel.models" = "models"
+
+[tool.setuptools.package-data]
+"costmodel.models" = ["*/*/manifest.json", "*/*/graph.jsonl"]

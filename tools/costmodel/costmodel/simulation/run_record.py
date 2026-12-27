@@ -1,10 +1,11 @@
 """Run-local event journal, finite replay inputs and detached snapshots."""
+from collections import Counter, defaultdict
 from functools import cached_property
 from graphlib import CycleError, TopologicalSorter
-from dataclasses import dataclass, field, replace
+from dataclasses import field, replace
 from typing import Optional
 
-from ..common.contracts import Failure, Record, SignalId, digest
+from ..common.contracts import Failure, Fields, FrozenRecord, SignalId, record_digest
 
 
 def signal_owner(signal, default=None):
@@ -16,16 +17,56 @@ def signal_owner(signal, default=None):
     return default
 
 
-@dataclass(frozen=True)
-class Limits(Record):
+def activity_tags(template, part):
+    if part in ("save", "restore", "wait", "record", "launch", "tail"):
+        return (part,)
+    tags = template.attrs.get("activity", template.attrs.get("runtime", {}).get("activity"))
+    if tags:
+        return tuple(tags)
+    if template.kind in ("collective", "p2p", "communication", "exchange"):
+        return ("comm",)
+    if template.kind in ("copy", "H2D", "D2H") or template.attrs.get("protocol") in ("H2D", "D2H"):
+        return ("copy",)
+    if template.kind == "control":
+        return ()
+    return ("compute",)
+
+
+class ActivityMeter:
+    """Sweep per-rank activity edges, distinguishing fused work from independent events."""
+    def __init__(self):
+        self.active = defaultdict(Counter)
+        self.partition = Counter()
+        self.last = self.crossed = self.fused = 0
+
+    def change(self, now, event, before=(), after=()):
+        elapsed = now - self.last
+        if elapsed:
+            self.last = now
+            labels = tuple(sorted(tag for tag, entries in self.active.items() if entries))
+            if labels:
+                self.partition[labels] += elapsed
+            if "comm" in labels and "compute" in labels:
+                comm, compute = self.active["comm"].keys(), self.active["compute"].keys()
+                self.crossed += elapsed if len(comm | compute) > 1 else 0
+                self.fused += elapsed if comm & compute else 0
+        for tag in before:
+            entries = self.active[tag]
+            entries[event] -= 1
+            if not entries[event]:
+                del entries[event]
+        for tag in after:
+            self.active[tag][event] += 1
+
+
+class Limits(FrozenRecord):
     events: Optional[int] = None
     resident: Optional[int] = None
     host_bytes: Optional[int] = None
     time: Optional[int] = None
 
 
-@dataclass(frozen=True)
-class ReplaySequence(Record):
+class ReplaySequence(FrozenRecord):
     """One period of per-attempt bindings and an explicit repetition count."""
     updates: tuple = field(default_factory=lambda: ({},))
     cycles: int = 1
@@ -43,8 +84,7 @@ class ReplaySequence(Record):
             raise ValueError("empty sequence")
 
 
-@dataclass(frozen=True)
-class Change(Record):
+class Change(FrozenRecord):
     time_ns: int
     ordinal: int
     kind: str
@@ -52,8 +92,7 @@ class Change(Record):
     detail: object
 
 
-@dataclass(frozen=True)
-class Boundary(Record):
+class Boundary(FrozenRecord):
     time_ns: int
     cycle: int
     attempt: int
@@ -61,8 +100,7 @@ class Boundary(Record):
     state: object
 
 
-@dataclass(frozen=True)
-class RunRecord(Record):
+class RunRecord(FrozenRecord):
     plan: str
     sequence: int
     source: str
@@ -78,12 +116,14 @@ class RunRecord(Record):
 
     @cached_property
     def fingerprint(self):
-        from ..common.contracts import AllocationId, ExecutionId, journal_digest
+        from ..common.contracts import AllocationId, ExecutionId, InstructionId, StorageId, journal_digest
         from ..hardware.performance import ServiceProfile
         from .memory import Block, Segment
 
-        pages = journal_digest(self.changes, (AllocationId, ExecutionId, ServiceProfile, Block, Segment))
-        return digest(replace(self, changes=pages))
+        shared = AllocationId, ExecutionId, InstructionId, SignalId, StorageId, ServiceProfile, Block, Segment
+        events = journal_digest(self.changes, shared)
+        signals = journal_digest(tuple(self.signals.items()), shared)
+        return record_digest(replace(self, changes=events, signals=signals))
 
     @property
     def status(self):
@@ -119,7 +159,7 @@ class TraceRecorder:
         self.bytes = 0
 
     def record(self, time_ns, kind, instance=None, **detail):
-        change = Change(time_ns, len(self.changes), kind, instance, detail)
+        change = Change(time_ns, len(self.changes), kind, instance, Fields(detail))
         self.changes.append(change)
         if instance is not None:
             self.index.setdefault(instance, []).append(change.ordinal)

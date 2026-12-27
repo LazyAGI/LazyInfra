@@ -1,16 +1,15 @@
 """Immutable candidate evaluation, with provenance-gated ranking."""
 from collections import Counter, defaultdict
-from dataclasses import dataclass, field
+from dataclasses import field
 
-from ..common.contracts import Failure, Record, digest, sort_key
+from ..common.contracts import Failure, FrozenRecord, digest, sort_key
 from ..hardware.performance import lower_bound
 from .capacity import assess_capacity, failed_resource
-from .exposure import overlap, segments, weighted_overlap
+from .exposure import Exposure, overlap, segments, weighted_overlap
 from .steady import WindowTracker, metrics, steps
 
 
-@dataclass(frozen=True)
-class Reference(Record):
+class Reference(FrozenRecord):
     sequences: tuple
     devices: int
     peaks: tuple = ()
@@ -60,8 +59,7 @@ class Reference(Record):
             return Failure("INVALID_INPUT", "simulation", "simulation", actual=str(exc))
 
 
-@dataclass(frozen=True)
-class Evaluation(Record):
+class Evaluation(FrozenRecord):
     status: str
     reasons: tuple
     plan: object
@@ -98,6 +96,12 @@ class Evaluation(Record):
                        self.reference, self.work, self.capacity, self.metrics, self.windows,
                        self.steps, self.overlap, tuple(r.fingerprint for r in self.records)))
 
+    def traced_plan(self, plan):
+        """Restore instruction metadata only for detailed journals."""
+        if plan.base.packed and any(r.select("register") for r in self.records):
+            return plan.materialize()
+        return plan
+
     def timeline(self, plan):
         from .timeline import Timeline
         return Timeline(plan, self)
@@ -105,10 +109,8 @@ class Evaluation(Record):
 
 def classify(reasons):
     states = {f.status for f in reasons}
-    for status in ("INVALID_INPUT", "REJECTED", "INCOMPLETE", "PENDING"):
-        if status in states:
-            return status
-    return "FEASIBLE"
+    priority = ("INVALID_INPUT", "REJECTED", "INCOMPLETE", "PENDING")
+    return next((status for status in priority if status in states), "FEASIBLE")
 
 
 def ordering(rows):
@@ -125,6 +127,8 @@ def ordering(rows):
 
 def work_snapshot(plan):
     """Static totals and individual service bounds, without any branch proof."""
+    if plan.base.packed is not None:
+        return plan.base.work
     sent = Counter()
     received = Counter()
     lower = {}
@@ -142,22 +146,23 @@ def work_snapshot(plan):
 
 
 def _sum_work(sequence, key, cycles):
-    values = [update.get(key) for update in sequence.updates]
+    values = [update.get(key) for update in sequence.updates if not update.get("overflow")]
     if all(v is not None for v in values):
         return sum(values)*cycles
 
 
 def _match(expected, records, key):
-    seen = set()
+    runs = {}
     for r in records:
-        if r.sequence not in expected or r.sequence in seen:
+        if r.sequence not in expected or r.sequence in runs:
             return Failure("INVALID_INPUT", "record_sequence", str(r.sequence),
                            actual=r.sequence, required=tuple(expected))
-        seen.add(r.sequence)
-        if r.plan != key or r.stats.get("sequence_key") != digest(expected[r.sequence]):
-            return Failure("INVALID_INPUT", "record_version", str(r.sequence),
-                           actual=(r.plan, r.stats.get("sequence_key")),
-                           required=(key, digest(expected[r.sequence])))
+        runs[r.sequence] = r
+        actual = r.plan, r.stats.get("sequence_key")
+        required = key, digest(expected[r.sequence])
+        if actual != required:
+            return Failure("INVALID_INPUT", "record_version", str(r.sequence), actual=actual, required=required)
+    return runs
 
 
 def _terminals(plan, record, seq):
@@ -193,7 +198,7 @@ def _qualification(plan, reference, source):
 
 
 class Evaluator:
-    def evaluate(self, plan, records, reference):
+    def evaluate(self, plan, records, reference, *, issue=None):
         records = tuple(records)
         synthetic = (reference.source == "synthetic" or getattr(plan, "source", "synthetic") == "synthetic"
                      or any(r.source == "synthetic" for r in records))
@@ -201,9 +206,9 @@ class Evaluator:
         failed = isinstance(plan, Failure)
         key = None if failed else plan.fingerprint
         sequences = {s.index: s for s in reference.sequences}
-        invalid = reference.check() or _match(sequences, records, key)
-        if failed or invalid:
-            reason = invalid or plan
+        runs = issue or reference.check() or _match(sequences, records, key)
+        if failed or isinstance(runs, Failure):
+            reason = runs if isinstance(runs, Failure) else plan
             return Evaluation(reason.status, (reason,), key, source, records, reference,
                               reason.work, {}, {}, {}, None, {}, None)
         issues = list(reference.issues)
@@ -215,7 +220,6 @@ class Evaluator:
                                                       actual=cap.peak, required=cap.budget))
         if not capacity:
             issues.append(Failure("PENDING", "missing_resources", "capacity"))
-        runs = {r.sequence:r for r in records}
         windows, attempts, rows = {}, {}, []
         rank_exposures = defaultdict(list)
         for i, seq in sequences.items():
@@ -223,17 +227,10 @@ class Evaluator:
             if r is None:
                 issues.append(Failure("PENDING", "missing_record", str(i)))
                 continue
-            if r.failure:
-                if failed_resource(r.failure) is None:
-                    issues.append(r.failure)
-                continue
-            terminal_gap = partial[i]
-            if terminal_gap:
-                issues.append(terminal_gap)
-                continue
-            progress = steps(r)
+            progress = r.failure or partial[i] or steps(r)
             if isinstance(progress, Failure):
-                issues.append(progress)
+                if failed_resource(progress) is None:
+                    issues.append(progress)
                 continue
             attempts[i] = progress
             if seq.pressure:
@@ -247,10 +244,16 @@ class Evaluator:
                          _sum_work(seq, "tokens", window.cycles),
                          _sum_work(seq, "effective_flops", window.cycles)))
             parts = defaultdict(list)
-            for s in segments(plan,r):
-                parts[s.event.instruction.rank].append(s)
+            if "exposure" not in r.stats:
+                for span in segments(plan, r):
+                    parts[span.event.instruction.rank].append(span)
             for rank in plan.ranks:
-                result = overlap(parts[rank], window.start_ns, window.end_ns)
+                if "exposure" in r.stats:
+                    tags = r.stats["exposure"].get(rank, {})
+                    crossed = sum(t for names,t in tags.items() if "comm" in names and "compute" in names)
+                    result = Exposure(tags, crossed, 0)
+                else:
+                    result = overlap(parts[rank], window.start_ns, window.end_ns)
                 rank_exposures[rank].append((seq.weight, result))
         speed = None
         exposures = {}

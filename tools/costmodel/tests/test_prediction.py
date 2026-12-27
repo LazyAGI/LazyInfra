@@ -1,47 +1,49 @@
 """End-to-end synthetic predictions, packed workloads and resource bounds."""
-from copy import deepcopy
+from collections import Counter
+from dataclasses import replace
 from fractions import Fraction
 import json
-import unittest
 
 from costmodel.__main__ import _unique
-from costmodel.common.contracts import Failure, freeze
+from costmodel.common.contracts import Failure, StorageId, freeze
+from costmodel.evaluation.exposure import overlap, segments
 from costmodel.hardware.performance import PerformanceModel, stages, theoretical_environment
 from costmodel.hardware.specification import traffic
 from costmodel.model.workload import packed_task
+from costmodel.planning.executable import StreamBinder
 from costmodel.planning.ir import DependencyBuilder
-from costmodel.planning.pipeline import chunk_order
+from costmodel.planning.schedule import SchedulePlanner
+from costmodel.planning.storage_plan import StorageObject
 from costmodel.prediction import CostModel, predict
 from costmodel.report import summary
+from costmodel.simulation.simulator import Simulator
 from tests.test_counted import audit, bundle, workload
-from tests.test_offline import ROOT, SyntheticCase
-from tests.test_traffic import emit, execute
+from tests import ROOT, config
+from tests.test_offline import SyntheticCase
+from tests.test_traffic import ProbeCase, emit, execute, bind_probe, isolated_measurement, machine, PROBE_HW, THEORY
 
 
 EXAMPLE = ROOT / "examples/absolute.json"
 
 
-def config(name="absolute"):
-    return json.loads(EXAMPLE.with_name(f"{name}.json").read_text())
-
-
-def estimate(raw):
+def estimate(raw, candidates=1, *, schedule=None):
     spec = packed_task(raw)[0]["model"]
-    return predict(raw, bundle=bundle(freeze(spec)), allow_static=True)
+    return predict(dict(raw, budget={"candidates": candidates}), bundle=bundle(freeze(spec)),
+                   schedule=schedule, allow_static=True)
 
 
-class PhysicalTests(unittest.TestCase):
+class PhysicalTests(ProbeCase):
     def setUp(self):
+        super().setUp()
         self.train = dict(pp=2, world_size=2)
-        self.hw = dict(gpu="H200")
+        self.hw = dict(PROBE_HW)
         self.op = dict(name="projection", dtype="bf16", flops=8_905_500, bytes=4320,
                        shape=(3, 2), inputs=("bf16",), output_encoding="bf16")
-        self.model = PerformanceModel.build(dict(version="v1", mode="theory"))
 
     def test_compute_and_memory_roofs(self):
         for dtype, size, ns in (("bf16", 4320, 10), ("fp8", 4320, 5), ("fp8", 86400, 20)):
             spec, = stages(0, [dict(self.op, dtype=dtype, bytes=size)], self.train, self.hw)
-            self.assertEqual(self.model.lookup(spec).body, ns)
+            self.assertEqual(THEORY.lookup(spec).body, ns)
 
     def test_hierarchical_traffic_and_stride(self):
         for collective, stride, expected in (("all_gather", 1, {"nvlink": 1400, "nic": 100}),
@@ -52,42 +54,134 @@ class PhysicalTests(unittest.TestCase):
             self.assertEqual(traffic(spec, 0, 16*stride, 8), expected, collective)
 
     def test_cross_rank_contention(self):
-        builder = DependencyBuilder()
-        emit(builder, "receive", 0, 8, slots={"rx": 1})
-        emit(builder, "sync", 1, 7, 1, slots={"rx": 1})
-        emit(builder, "local", 0, 12, 1)
-        run = execute(builder, slots={"rx": 1})
+        emit(self.builder, "receive", 0, 8, slots={"rx": 1})
+        emit(self.builder, "sync", 1, 7, 1, slots={"rx": 1})
+        emit(self.builder, "local", 0, 12, 1)
+        run = execute(self.builder, slots={"rx": 1})
         self.assertEqual(run.time_ns, 15)
         self.assertEqual([e.time_ns for e in run.select("finish")], [8, 12, 15])
 
+    def test_capacity_keeps_both_readers_before_the_next_allocation(self):
+        source = emit(self.builder, "write", 0, 1)
+        readers = [emit(self.builder, name, 0, 1, after=(source,)) for name in ("left", "right")]
+        competing = emit(self.builder, "allocate", 0, 20, after=(source,))
+        first, second = (StorageId(0, "device", i) for i in range(2))
+        objects = {first: StorageObject(first, "activation", 8, source, (source, *readers)),
+                   second: StorageObject(second, "workspace", 6, competing, (competing,))}
+        plan = bind_probe(self.builder, objects=objects)
+        hw = machine(1)
+        size = next(iter(hw.devices.values()))["memory"]
+        for budget, position in ((14, 1), (10, 3)):
+            planner = SchedulePlanner(hw, devices=plan.schedule.devices, reserve=size-budget)
+            order = planner.initial(plan.base).queues[0]
+            self.assertEqual(order.index(competing), position)
+
+    def test_capacity_promotes_both_readers_and_their_ancestors(self):
+        source = emit(self.builder, "producer", 0, 100)
+        gate = emit(self.builder, "adapter", 0, 1, after=(source,))
+        readers = [emit(self.builder, name, 0, 1, after=(gate,)) for name in ("left", "right")]
+        other = emit(self.builder, "other", 0, 90)
+        sink = emit(self.builder, "sink", 0, 1, after=(other,))
+        first, second = (StorageId(0, "device", i) for i in range(2))
+        objects = {first: StorageObject(first, "activation", 8, source, (source, *readers)),
+                   second: StorageObject(second, "activation", 7, other, (other, sink))}
+        plan = bind_probe(self.builder, objects=objects)
+        hw = machine(1)
+        size = next(iter(hw.devices.values()))["memory"]
+        single = {"counts": {0: 1}}
+        forced = dict(single, submit=((other, gate),))
+        for limit, locks, peak in ((15, {}, 15), (14, {}, 8), (8, single, 8), (8, forced, 15)):
+            planner = SchedulePlanner(hw, devices=plan.schedule.devices, policy={"locks": locks},
+                                      reserve=size-limit)
+            schedule = planner.initial(plan.base)
+            order = schedule.queues[0]
+            if peak == 8:
+                self.assertTrue(all(order.index(r) < order.index(other) for r in readers))
+            else:
+                self.assertLess(order.index(other), order.index(gate))
+            if locks:
+                self.assertEqual(len(set(schedule.lanes)), 1)
+            bound = StreamBinder().bind(plan.base, schedule)
+            run = Simulator(machine=hw, performance=THEORY).run(bound)
+            self.assertEqual(run.status, "COMPLETE")
+            self.assertEqual(run.peaks[0, "device"]["live"], peak)
+
+    def test_capacity_reordering_respects_lane_and_submission_locks(self):
+        source = emit(self.builder, "write", 0, 100)
+        gate = emit(self.builder, "gate", 0, 1, after=(source,))
+        read = emit(self.builder, "read", 0, 1, after=(gate,))
+        other = emit(self.builder, "other", 0, 90)
+        sink = emit(self.builder, "sink", 0, 1, after=(other,))
+        first, second = (StorageId(0, "device", i) for i in range(2))
+        objects = {first: StorageObject(first, "activation", 8, source, (source, read)),
+                   second: StorageObject(second, "activation", 7, other, (other, sink))}
+        hw = machine(1)
+        size = next(iter(hw.devices.values()))["memory"]
+
+        def replay(locks, limit, elapsed, peak):
+            plan = bind_probe(self.builder, objects=objects)
+            planner = SchedulePlanner(hw, devices=plan.schedule.devices, policy={"locks": locks},
+                                      reserve=size-limit)
+            schedule = planner.initial(plan.base)
+            self.assertNotIsInstance(schedule, Failure)
+            bound = StreamBinder().bind(plan.base, schedule)
+            self.assertNotIsInstance(bound, Failure)
+            run = Simulator(machine=hw, performance=THEORY).run(bound)
+            self.assertEqual((run.status, run.time_ns), ("COMPLETE", elapsed))
+            self.assertEqual(run.peaks[0, "device"]["live"], peak)
+            return schedule
+
+        priority = {"priority": {(0, 1): 0}}
+        for limit in (8, 14):
+            for locks in (priority, dict(priority, counts={0: 2})):
+                schedule = replay(locks, limit, 193, 8)
+                self.assertEqual(set(schedule.lanes), {0, 1})
+        # Last launch cannot occupy lane 1. Keep the original legal assignment.
+        fallback = replay(dict(priority, placement={sink: 0}, order=((source, gate),)), 8, 103, 15)
+        self.assertIn(sink, fallback.streams[0, 0])
+        self.assertIn(gate, fallback.streams[0, 0])
+
+        template = self.builder.templates[source]
+        self.builder.templates[source] = replace(template, attrs=dict(template.attrs, schedule={"submit_ns": 200}))
+        for locks in (dict(submit=((sink, source), (gate, source))),
+                      dict(submit=((gate, source),), priority={(0, 2): 0}, placement={read: 0})):
+            for limit in (8, 14):
+                schedule = replay(locks, limit, 302, 8)
+                self.assertLess(schedule.queues[0].index(gate), schedule.queues[0].index(source))
+
     def test_pipeline_writes_receive_buffer_once(self):
-        builder = DependencyBuilder()
-        previous = ()
-        for src in (0, 1):
-            op = dict(name="pipeline", domain="pp", collective="p2p", group_size=2,
-                      source=src, destination=1-src, bytes=40960)
-            spec, = stages(src, [op], self.train, self.hw)
-            for rank in (0, 1):
-                self.assertEqual(spec["totals"][f"g{rank}.hbm"], 40960)
-            previous = (emit(builder, "pipe", 0, 0, src, services=(spec,), after=previous),)
-        self.assertEqual(execute(builder).time_ns, 204)
+        for slots, elapsed in ((0, 204), (1, 214)):
+            builder = DependencyBuilder()
+            previous = ()
+            for src in (0, 1):
+                op = dict(name="pipeline", domain="pp", collective="p2p", group_size=2,
+                          source=src, destination=1-src, bytes=40960, slots=slots)
+                spec, = stages(src, [op], self.train, self.hw)
+                for rank in (0, 1):
+                    self.assertEqual(spec["totals"][f"g{rank}.hbm"], 40960)
+                previous = (emit(builder, "pipe", 0, 0, src, services=(spec,), after=previous),)
+            emit(builder, "local", 1, 0, services=stages(0, [self.op], self.train, self.hw))
+            self.assertEqual(execute(builder).time_ns, elapsed)
 
     def test_interleaving_short_tail(self):
         for rank in range(5):
-            order = chunk_order(5, 2, 7, rank)
-            self.assertEqual(len(order), 28)
-            self.assertEqual(len(set(order)), len(order))
-            for direction, wave, logical in order:
-                if direction == "F":
-                    self.assertLess(order.index(("F", wave, logical)), order.index(("B", wave, logical)))
+            for wave in range(7):
+                for stage in (0, 1):
+                    fwd = self.builder._add(rank, "forward", "original", ("forward", wave, (rank, stage)), "control")
+                    bwd = self.builder._add(rank, "backward", "original", ("backward", wave, (rank, stage)), "control")
+                    self.builder.edges[bwd][fwd] = "data"
+        plan = bind_probe(self.builder)
+        schedule = SchedulePlanner(devices=plan.schedule.devices).initial(plan.base)
+        self.assertEqual(len(schedule.queues), 5)
+        for queue in schedule.queues.values():
+            self.assertEqual(len(set(queue)), 28)
+            for i, key in enumerate(queue):
+                self.assertTrue(set(self.builder.edges[key]) <= set(queue[:i]))
 
     def test_isolated_key_and_stability(self):
-        self.hw.update(device_id="unit", condition_id="isolated", software_id="unit")
-        spec, = stages(0, [self.op], self.train, self.hw)
-        point = dict(key=self.model.lookup(spec).basis.id, groups_ns=[[100]*30]*3, warmup=5,
-                     resolution_ns=1, timestamps=True, counters=True)
-        table = dict(source="isolated_microbenchmark", points=[point])
-        raw = dict(hardware=self.hw, microbenchmarks=table)
+        spec, raw = isolated_measurement(self.hw, self.train, self.op, "isolated")
+        table = raw["microbenchmarks"]
+        point, = table["points"]
 
         def isolated():
             env = theoretical_environment(raw, self.train)
@@ -104,8 +198,7 @@ class PhysicalTests(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 isolated()
         table.update(source="training", points=[point])
-        with self.assertRaises(ValueError):
-            isolated()
+        self.assertRaises(ValueError, isolated)
 
 
 class PredictionTests(SyntheticCase):
@@ -130,13 +223,11 @@ class PredictionTests(SyntheticCase):
                 ("training", "tp", True), ("training", "ep", 7),
                 ("hardware", "reserve_gib", -1), ("hardware", "memory_efficiency", 1.1),
                 ("hardware", "nic_gbps", float("nan")), ("training", "forward_prefetch", 1)):
-            cfg = deepcopy(self.raw)
-            cfg[section][key] = value
+            cfg = {**self.raw, section: {**self.raw[section], key: value}}
             with self.subTest(key=key):
                 self.assertEqual(predict(cfg, allow_static=True).status, "INVALID_INPUT")
         self.assertIsInstance(predict(dict(self.raw, duration_ns=1), allow_static=True), Failure)
-        with self.assertRaises(ValueError):
-            json.loads('{"pp": 1, "pp": 2}', object_pairs_hook=_unique)
+        self.assertRaises(ValueError, json.loads, '{"pp": 1, "pp": 2}', object_pairs_hook=_unique)
 
     def test_bound_defaults_preserve_source_version(self):
         spec = freeze(dict(kind="flash", source_version="synthetic-v1"))
@@ -174,29 +265,87 @@ class PredictionTests(SyntheticCase):
                 self.assertEqual(model.lookup(b).lower, model.lookup(a).lower)
 
     def test_capacity_and_prefetch(self):
-        base = estimate(self.raw)
-        self.train.update(forward_prefetch=True, backward_prefetch=True)
-        faster = estimate(self.raw)
-        self.assertLess(faster.evaluation.step_ns, base.evaluation.step_ns)
-        key = 0, "device"
-        self.assertGreater(faster.evaluation.capacity[key].peak, base.evaluation.capacity[key].peak)
-        self.raw["hardware"]["reserve_gib"] = 100
-        blocked = summary(estimate(self.raw))
-        self.assertEqual(blocked["status"], "OOM")
-        self.assertIsNone(blocked["step_ms"])
-        self.assertIsNone(blocked["effective_tokens_per_second_per_gpu"])
-        self.assertEqual(blocked["hypothetical_step_ms"], faster.evaluation.step_ns / 10**6)
+        for length, expected in ((1024, (55748377064, 121584698848)), (262144, (120461119976, 120461119976))):
+            self.train.update(sequence_length=length, forward_prefetch=False, backward_prefetch=False)
+            self.raw["hardware"].pop("reserve_gib", None)
+            base = estimate(self.raw, candidates=2)
+            self.train.update(forward_prefetch=True, backward_prefetch=True)
+            faster = estimate(self.raw, candidates=2)
+            self.assertLess(faster.evaluation.step_ns, base.evaluation.step_ns)
+            self.assertEqual(tuple(r.evaluation.capacity[0, "device"].peak for r in (base, faster)), expected)
+            if length == 1024:
+                snapshot = faster.evaluation.capacity[0, "device"].snapshot
+                self.assertEqual(snapshot.time_ns, 1285656277)
+                active = {block.storage[1]: block for block in snapshot.blocks.values()}
+                self.assertEqual(len(active), 172)
+                self.assertTrue(active.keys() >= set(faster.plan.storage.initial))
+                totals = Counter()
+                for block in active.values():
+                    totals[block.kind] += block.size
+                self.assertEqual(totals, dict(parameter=5847240592, gradient=8620309232,
+                                              optimizer=35067714912, prefetch=72048778752, activation=655360))
+            objects = base.plan.base.storage.objects.values()
+            ce, = (s for s in objects if s.category == "ce")
+            self.assertEqual(ce.size, length // 16 * 129280 * 4)
+            self.assertEqual([k.operation for k in ce.release], ["loss.grad", "head.output.dy.Cast", "head.output.dy.Cast"])
+            self.assertEqual(len(set(ce.release)), 3)
+            replay = [s for s in objects if s.category == "replay" and s.acquire.layer == 14]
+            self.assertTrue(all(s.acquire.purpose == "replay" for s in replay))
+            self.assertTrue(any(len(s.release) > 2 for s in replay))
+            banks = [s for s in objects if s.category == "gathered"]
+            self.assertEqual(len(banks), 16)
+            keys, = (s for s in banks if s.acquire.layer == 20 and s.acquire.operation == "index.keys")
+            self.assertEqual((keys.size, keys.release[-1].operation), (length * 4096 * 2, "index.scan"))
+            parts = [s for s in objects if s.category == "adjoint" and s.acquire.operation == "compressed.dkv"]
+            self.assertEqual({s.acquire.layer for s in parts}, {2, 8, 14, 20})
+            for part in parts:
+                full, = (s for s in objects if part.acquire in s.release and s.category == "workspace")
+                self.assertEqual(full.acquire.operation, "attention.GradSum")
+                self.assertEqual(full.size, part.size * self.train["cp"])
+                self.assertEqual(part.release[-1].operation, "attention.Segment")
+            buckets = [s for s in objects if s.category == "gradient_bucket" and s.acquire.layer == 14]
+            self.assertEqual(sum(s.size for s in buckets), 4070970368)
+            self.assertTrue(all(s.release[-1].operation.endswith(".gradients") for s in buckets))
+            self.raw["hardware"]["reserve_gib"] = 100
+            blocked = estimate(self.raw, candidates=2)
+            self.assertFields(summary(blocked), status="OOM", step_ms=None, effective_tokens_per_second_per_gpu=None,
+                              hypothetical_step_ms=Fraction(blocked.evaluation.records[0].time_ns, 10**6))
+            # A tighter budget can change the search order. Replay the same
+            # physical queues to isolate the capacity decision from scheduling.
+            plan = blocked.plan.base
+            lock = replace(faster.plan.schedule, base=plan.fingerprint)
+            replayed = estimate(self.raw, schedule=lock)
+            self.assertFields(summary(replayed), status="OOM", step_ms=None, effective_tokens_per_second_per_gpu=None,
+                              hypothetical_step_ms=faster.evaluation.step_ns / 10**6)
+            self.assertEqual(replayed.evaluation.capacity[0, "device"].reason, "raw_excess")
+            self.assertEqual(replayed.evaluation.capacity[0, "device"].peak, expected[1])
+
+    def test_matrix_workspace_drains_before_publication(self):
+        self.train["sequence_length"] = 1024
+        self.raw["model"]["optimizer"] = "muon"
+        result = estimate(self.raw)
+        self.assertEqual(result.status, "ESTIMATED")
+        objects = result.plan.base.storage.objects.values()
+        matrix = [s for s in objects if s.category == "optimizer_workspace"]
+        self.assertEqual(len(matrix), 526)
+        self.assertEqual(max(s.size for s in matrix), 272629760)
+        self.assertTrue(all(s.acquire.operation.endswith(".momentum") and
+                            s.release[-1].operation.endswith(".muon.left") for s in matrix))
 
     def test_cached_expert_packet_excluded_from_backward_prefetch(self):
         self.train.update(sequence_length=1024, backward_prefetch=True)
         self.raw["model"].update(expert_weight_comm="fp4", expert_packet_cache_bytes=30*2**30)
         self.raw["hardware"]["memory_gb"] = 79
-        result = estimate(self.raw)
+        result = estimate(self.raw, candidates=2)
         self.assertEqual(result.status, "ESTIMATED")
         meta = result.prepared.graph.metadata
         storage = result.plan.base.storage.objects.values()
         backward = [s for s in storage if s.category == "prefetch" and s.acquire.stage == "backward"]
         self.assertTrue(backward)
+        unpack = [s for s in storage if s.acquire.operation == "expert.weights.receive.Unpack"
+                  and s.category == "workspace"]
+        self.assertEqual(len(unpack), 80)
+        self.assertTrue(all(s.release[-1].operation == "expert.weights.receive.Dequantize" for s in unpack))
         for obj in backward:
             dense = audit(meta, obj.acquire.layer, "dense.weights", "backward")
             self.assertEqual(obj.size, dense["wire"]["bytes"])
@@ -237,10 +386,10 @@ class PredictionTests(SyntheticCase):
         self.assertEqual(graph.effective_flops, long["effective_flops"] + 2*short["effective_flops"])
         self.assertEqual(graph.metadata["waves"], (0, 1, 0))
         self.assertEqual(sum(n.op == "Publish" for n in graph.calls), 1)
-        calls = [t for t in result.plan.base.instructions.values() if t.id.operation == "Region"]
+        calls = [t for t in result.plan.base.instructions.values() if t.stages]
         self.assertEqual(next(t.wave for t in calls if t.phase == "forward"), 0)
-        self.assertEqual([t.wave for t in calls if t.id.layer == 0 and any(
-            s["key"]["kernel"] == "expert.gate.add_previous" for s in t.stages)], [1, 2])
+        self.assertEqual([t.wave for t in calls if t.id.layer == 0
+                          and t.id.operation == "expert.gate.add_previous"], [1, 2])
         ref = workload(dict(self.train, global_batch_size=48, packed=dict(microbatches=3, positions_per_dp=3072)), **opts)
         self.assertEqual(audit(graph.metadata, 1, "engram.adamw", "optimizer"),
                          audit(ref, 1, "engram.adamw", "optimizer"))
@@ -258,8 +407,7 @@ class PredictionTests(SyntheticCase):
             with self.subTest(packed=packed):
                 self.assertEqual(predict(self.raw, allow_static=True).status, "INVALID_INPUT")
         self.train.update(packed=dict(microbatches=2, positions_per_dp=64), effective_tokens_per_step=1025)
-        with self.assertRaisesRegex(ValueError, "effective_tokens_per_step"):
-            packed_task(self.raw)
+        self.assertRaisesRegex(ValueError, "effective_tokens_per_step", packed_task, self.raw)
 
     def test_wave_cp_and_head_rows_conserve_tokens(self):
         self.train.update(world_size=16, cp=8, sequence_length=256, global_batch_size=8)
@@ -277,8 +425,7 @@ class PredictionTests(SyntheticCase):
             flops += workload(single, head_rows=kept)["effective_flops"]
         self.assertEqual(meta["effective_flops"], flops)
         for head in (1, [1, 2]):
-            with self.assertRaises(ValueError):
-                packed_task(dict(self.raw, model=dict(head_rows=head)))
+            self.assertRaises(ValueError, packed_task, dict(self.raw, model=dict(head_rows=head)))
         for field, values in (("microbatch_cp", [0, 4]), ("microbatch_cp", [8, 16]),
                               ("microbatch_cp", [3, 4]), ("microbatch_head_rows", [5]),
                               ("microbatch_head_rows", [0, 33]), ("microbatch_head_rows", [True, 8])):
@@ -301,14 +448,36 @@ class PredictionTests(SyntheticCase):
                           global_batch_size=24, sequence_length=8192,
                           overlap_grad_reduce=True, overlap_param_gather=True)
         self.raw["model"].update(precision="fp8", optimizer_shard=True, fsdp=1)
-        result = estimate(self.raw)
-        plan = result.plan.base
-        self.assertEqual(len(plan.ranks), 10)
-        self.assertEqual(plan.training["wave_count"], 12)
-        for rank in plan.ranks.values():
-            sends = [t for t in rank.instructions if t.id.purpose == "send"]
-            self.assertEqual({t.wave for t in sends}, set(range(12)))
-        self.train["overlap_p2p_comm_warmup_flush"] = False
-        serial = estimate(self.raw)
-        self.assertEqual(plan.work, serial.plan.base.work)
-        self.assertGreater(serial.evaluation.records[0].time_ns, result.evaluation.records[0].time_ns)
+        steps, loads = [], []
+        for enabled in (False, True):
+            self.train["overlap_p2p_comm_warmup_flush"] = enabled
+            result = estimate(self.raw, candidates=2)
+            plan = result.plan.base
+            steps.append(result.evaluation.step_ns)
+            loads.append(plan.work)
+            sends = {k: s["discrete"]["slots"] for k, t in plan.instructions.items()
+                     for s in t.stages if k.purpose == "send" and s["key"]["kernel"] == "pipeline"}
+            if enabled:
+                self.assertEqual(sends, dict.fromkeys(serial, 0))
+            else:
+                serial = sends
+                boundary = {k for k in sends if sends[k]}
+                # 20 virtual stages: fill sends span 19..1 downstream stages and drain sends 18..0.
+                self.assertEqual(len(sends), 2*19*12)
+                self.assertEqual(len(boundary), sum(min(12, n) + min(12, n-1) for n in range(1, 20)))
+            self.assertFields(result.coverage, evaluated=2)
+            self.assertEqual(len(plan.ranks), 10)
+            self.assertEqual(plan.training["wave_count"], 12)
+            for rank in plan.ranks.values():
+                self.assertEqual({t.wave for t in rank.instructions if t.id.purpose == "send"}, set(range(12)))
+            run = result.evaluation.records[0]
+            active = {rank: [] for rank in plan.ranks}
+            for span in segments(result.plan, run):
+                key = span.event.instruction
+                if key in boundary or "compute" in span.tags:
+                    active[key.rank].append(span)
+            covered = sum(overlap(rows, 0, run.time_ns).overlap_ns for rows in active.values())
+            self.assertEqual(covered > 0, enabled)
+            del result, plan, run, active
+        self.assertEqual(*loads)
+        self.assertLess(steps[1], steps[0])

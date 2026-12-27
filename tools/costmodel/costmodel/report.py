@@ -1,7 +1,7 @@
 """JSON presentation and post-prediction checks for one frozen result."""
 from collections import Counter, defaultdict
 from collections.abc import Mapping
-from dataclasses import is_dataclass
+from dataclasses import fields, is_dataclass
 from fractions import Fraction
 
 from .common.contracts import Failure
@@ -79,7 +79,7 @@ def _physical(result):
     for item in plan.base.instructions.values():
         for spec in item.stages:
             for key, amount in spec["totals"].items():
-                resources[key] += amount / Fraction(spec["peaks"][key])
+                resources[key] += amount / prepared.machine.capacities[key]
     for event in record.select("service"):
         if not window.first_cycle <= event.instance.cycle < window.first_cycle + window.cycles:
             continue
@@ -144,7 +144,10 @@ def summary(result, records=None):
 
 def readable(value):
     if is_dataclass(value):
-        return readable(vars(value))
+        # Live snapshots can compute fields on demand. Retain any extra
+        # attributes previously exposed by the report after the declared fields.
+        row = {field.name: getattr(value, field.name) for field in fields(value)}
+        return readable(row | getattr(value, "__dict__", {}))
     if isinstance(value, Mapping):
         return {str(k):readable(v) for k,v in value.items()}
     if isinstance(value,(list,tuple)):

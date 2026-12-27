@@ -1,16 +1,14 @@
 """Exclusive activity partitions and latest-release attribution on detached journals."""
 from collections import Counter, defaultdict
-from dataclasses import dataclass
 from fractions import Fraction
 
-from ..common.contracts import AllocationId, ExecutionId, Record, freeze, sort_key
+from ..common.contracts import AllocationId, ExecutionId, FrozenRecord, freeze, sort_key
 from ..planning.lowering import total
-from ..simulation.run_record import signal_owner
+from ..simulation.run_record import ActivityMeter, activity_tags, signal_owner
 from .steady import divided
 
 
-@dataclass(frozen=True)
-class Activity(Record):
+class Activity(FrozenRecord):
     event: object
     start_ns: int
     end_ns: int
@@ -18,8 +16,7 @@ class Activity(Record):
     lane: str = "device"
 
 
-@dataclass(frozen=True)
-class Exposure(Record):
+class Exposure(FrozenRecord):
     partition: object
     overlap_ns: int
     fused_ns: int
@@ -46,32 +43,13 @@ def overlap(segments, start_ns, end_ns, lane="device"):
     for s in segments:
         a, b = max(s.start_ns, start_ns), min(s.end_ns, end_ns)
         if a < b and s.lane == lane and s.tags:
-            edges[a].append((1, s))
-            edges[b].append((-1, s))
-    active = defaultdict(Counter)
-    partition = Counter()
-    previous = start_ns
-    crossed = fused = 0
+            edges[a].append((s.event, (), s.tags))
+            edges[b].append((s.event, s.tags, ()))
+    meter = ActivityMeter()
     for t in sorted(edges):
-        elapsed = t - previous
-        labels = tuple(sorted(tag for tag, events in active.items() if events))
-        if labels and elapsed:
-            partition[labels] += elapsed
-            if "comm" in labels and "compute" in labels:
-                comm = set(active["comm"])
-                comp = set(active["compute"])
-                if len(comp | comm) > 1:
-                    crossed += elapsed
-                if comp & comm:
-                    fused += elapsed
-        for delta, s in edges[t]:
-            for tag in s.tags:
-                events = active[tag]
-                events[s.event] += delta
-                if not events[s.event]:
-                    del events[s.event]
-        previous = t
-    return Exposure(partition, crossed, fused)
+        for change in edges[t]:
+            meter.change(t, *change)
+    return Exposure(meter.partition, meter.crossed, meter.fused)
 
 
 def weighted_overlap(rows):
@@ -128,32 +106,19 @@ def composition(prediction, path, *, sequence=0, attempt=0, cycle=0, rank=None, 
                        work_ns=sum(b - a for a, b in intervals.values()), union_ns=union_ns(intervals.values())))
 
 
-def activity_tags(template, part):
-    if part in ("save", "restore", "wait", "record", "launch", "tail"):
-        return (part,)
-    tags = template.attrs.get("activity", template.attrs.get("runtime", {}).get("activity"))
-    if tags:
-        return tuple(tags)
-    if template.kind in ("collective", "p2p", "communication", "exchange"):
-        return ("comm",)
-    if template.kind in ("copy", "H2D", "D2H") or template.attrs.get("protocol") in ("H2D", "D2H"):
-        return ("copy",)
-    if template.kind == "control":
-        return ()
-    return ("compute",)
-
-
 def segments(plan, record):
-    templates = plan.base.instructions
-    for c in record.select("interval"):
+    intervals = record.select("interval")
+    if not intervals:
+        return
+    templates = plan.base.materialize().instructions
+    for c in intervals:
         part = c.detail["part"]
         if part.speed:
             yield Activity(c.instance, part.start_ns, part.end_ns,
                            activity_tags(templates[c.instance.instruction], c.detail["phase"]))
 
 
-@dataclass(frozen=True)
-class Attribution(Record):
+class Attribution(FrozenRecord):
     terminal: tuple
     chain: tuple
     latest: object
@@ -166,13 +131,16 @@ class Attribution(Record):
     blocked_ns: int
 
 
-def _constraints(record):
-    finished = {c.instance: c.time_ns for c in record.select("finish")}
+def _critical(record, start_ns=0, end_ns=None):
+    """Wait and slowdown are diagnostics, never additional terms in the step time."""
+    if end_ns is None:
+        end_ns = record.boundaries[-1].time_ns if record.boundaries else record.time_ns
+    finished = {c.instance: c for c in record.select("finish")}
     submitted = {c.instance: c.time_ns for c in record.select("submitted")}
     releases = defaultdict(list)
-    prior, memory = {}, {}
+    prior, memory, last_thread = {}, {}, {}
+    latest, causes, waits = {}, {}, {}
     previous = ()
-    last_thread = {}
     for c in record.changes:
         eid, d = c.instance, c.detail
         if c.kind == "boundary":
@@ -188,75 +156,49 @@ def _constraints(record):
             last_thread[d["thread"]] = eid
         elif c.kind == "wake":
             owner = signal_owner(d["signal"])
-            t = finished.get(owner, record.signals.get(d["signal"], c.time_ns))
-            label = d["port"]
-            releases[eid].append((t, label, owner))
+            t = finished[owner].time_ns if owner in finished else record.signals.get(d["signal"], c.time_ns)
+            releases[eid].append((t, d["port"], owner))
         elif c.kind == "blocked":
             for holder in d["holders"]:
                 owners = memory.get(holder, ()) if isinstance(holder, AllocationId) else (holder,)
-                for owner in owners:
-                    if owner in finished:
-                        releases[eid].append((finished[owner], d["admission"].reason, owner))
+                releases[eid].extend((finished[p].time_ns, d["admission"].reason, p) for p in owners if p in finished)
         elif c.kind == "start":
-            for source in prior.get(eid, ()):
-                if source in finished:
-                    releases[eid].append((finished[source], "update", source))
-            if d["qualified"] is not None:
-                releases[eid].append((d["qualified"], "ready", None))
-            if eid in submitted:
-                releases[eid].append((submitted[eid], "submission", None))
-            releases[eid].append((c.time_ns, "admission", None))
-    return releases, finished
-
-
-def _critical(record, start_ns=0, end_ns=None):
-    """Wait and slowdown are diagnostics, never additional terms in the step time."""
-    end_ns = record.endpoints[-1] if end_ns is None and record.endpoints else end_ns
-    end_ns = record.time_ns if end_ns is None else end_ns
-    releases, finished = _constraints(record)
-    starts = {c.instance: c.time_ns for c in record.select("start")}
-    latest, causes, waits = {}, {}, {}
-    for eid, stop in starts.items():
-        rows = tuple(row for row in releases[eid] if row[0] <= stop)
-        causes[eid] = rows
-        owners = {p for t, label, p in rows if t == stop and isinstance(p, ExecutionId)
-                  and finished.get(p, stop + 1) <= stop}
+            rows = releases[eid]
+            rows.extend((finished[p].time_ns, "update", p) for p in prior.pop(eid, ()) if p in finished)
+            for label, time in (("ready", d["qualified"]), ("submission", submitted.get(eid)), ("admission", c.time_ns)):
+                if time is not None:
+                    rows.append((time, label, None))
+    for c in record.select("start"):
+        eid, stop = c.instance, c.time_ns
+        rows = causes[eid] = tuple(row for row in releases[eid] if row[0] <= stop)
+        owners = {p for t, _, p in rows if t == stop and isinstance(p, ExecutionId)
+                  and p in finished and finished[p].time_ns <= stop}
         latest[eid] = tuple(sorted(owners, key=sort_key))
-        earlier = [t for t, label, p in rows if t < stop and label != "admission"]
-        left = max(earlier, default=stop)
         # Equal independent releases do not each expose the full preceding interval.
-        if len(owners) > 1:
-            left = stop
-        waits[eid] = (max(start_ns, left), min(end_ns, stop)) if start_ns < stop <= end_ns else (0, 0)
-    ends = [b for b in record.boundaries if b.time_ns <= end_ns]
-    terminal = ()
-    if ends:
-        terminal = tuple(sorted({s.execution for s, t in ends[-1].terminals.items()
-                                 if t == ends[-1].time_ns and s.execution}, key=sort_key))
-    chain, seen = [], set()
-    node = terminal[0] if terminal else None
-    while node and node not in seen and finished.get(node, 0) > start_ns:
-        seen.add(node)
-        chain.append(node)
-        prior = latest.get(node)
-        node = prior[0] if prior else None
+        left = stop if len(owners) > 1 else max((t for t, _, _ in rows if t < stop), default=stop)
+        waits[eid] = (max(start_ns, left), stop) if start_ns < stop <= end_ns else (0, 0)
+    end = next((b for b in reversed(record.boundaries) if b.time_ns <= end_ns), None)
+    last = {s.execution for s, t in end.terminals.items() if t == end.time_ns and s.execution} if end else set()
+    terminal = tuple(sorted(last, key=sort_key))
+    chain = {}
+    node = next(iter(terminal), None)
+    while node in finished and node not in chain and finished[node].time_ns > start_ns:
+        chain[node] = finished[node]
+        node = next(iter(latest.get(node, ())), None)
     return terminal, chain, latest, causes, waits, end_ns
 
 
 def critical_path(record, start_ns=0, end_ns=None):
     chain = _critical(record, start_ns, end_ns)[1]
-    ends = {c.instance: c for c in record.select("finish")}
-    return tuple(ends[key] for key in reversed(chain))
+    return tuple(reversed(chain.values()))
 
 
 def attribution(record, start_ns=0, end_ns=None):
     terminal, chain, latest, causes, waits, end_ns = _critical(record, start_ns, end_ns)
-    seen = set(chain)
     # Recover actual exclusive progress from simulation interval demand and rate changes.
     windows = []
     users = defaultdict(list)
-    slowdown = Counter()
-    contributions = Counter()
+    slowdown, contributions = Counter(), Counter()
     occupied = []
     for c in record.select("interval"):
         part = c.detail["part"]
@@ -266,7 +208,7 @@ def attribution(record, start_ns=0, end_ns=None):
         windows.append((c, part, a, b))
         if not part.speed:
             continue
-        if c.instance in seen:
+        if c.instance in chain:
             contributions[c.instance] += b - a
             occupied.append((a,b))
         slowdown[c.instance] += (b - a) * max(Fraction(0), 1 - part.speed)
@@ -275,8 +217,7 @@ def attribution(record, start_ns=0, end_ns=None):
                 users[a, b, resource].append(c.instance)
     # Peer attribution and rate changes use the same interval/resource index.
     peers = defaultdict(set)
-    changes = {}
-    before = {}
+    changes, before = {}, {}
     for c, part, a, b in windows:
         eid = c.instance
         sharing = {}
@@ -291,7 +232,7 @@ def attribution(record, start_ns=0, end_ns=None):
                                       speed=part.speed, rates=part.rates, sharing=sharing)
     waits_on_chain = [waits[e] for e in chain if e in waits and latest.get(e)]
     blocked = union_ns(occupied + waits_on_chain) - union_ns(occupied)
-    return Attribution(terminal, chain, latest, causes, waits, slowdown,
+    return Attribution(terminal, tuple(chain), latest, causes, waits, slowdown,
                        {e: tuple(sorted(p, key=sort_key)) for e, p in peers.items()},
                        changes, contributions, blocked)
 

@@ -1,13 +1,15 @@
 """Immutable records, exact units and content keys shared by the offline stages."""
+from base64 import b64decode, b64encode
 from collections.abc import Mapping
-from dataclasses import dataclass, fields, is_dataclass
+from dataclasses import dataclass, field, fields, is_dataclass
 from fractions import Fraction
-from functools import lru_cache
+from functools import cache, lru_cache
 from hashlib import sha256
+from itertools import islice
 import json
 import math
 from types import MappingProxyType
-from typing import Optional
+from typing import Optional, dataclass_transform
 
 from .units import ratio
 
@@ -18,6 +20,18 @@ def count(value, name="count"):
     if type(value) is not int or value < 0:
         raise ValueError(f"{name} must be a nonnegative integer, got {value!r}")
     return value
+
+
+def validate_fields(data, label, required=(), optional=(), *, flags=()):
+    if not isinstance(data, Mapping):
+        raise ValueError(f"{label} must be an object")
+    missing = set(required) - data.keys()
+    extra = data.keys() - set(required) - set(optional)
+    if extra or missing:
+        raise ValueError(f"{label}: missing {sorted(missing)}, unknown {sorted(extra)}")
+    for key in flags:
+        if key in data and type(data[key]) is not bool:
+            raise ValueError(f"{key} must be boolean")
 
 
 def elements(shape):
@@ -33,7 +47,7 @@ def sort_key(value):
     if isinstance(value, str):
         return (2, value)
     if is_dataclass(value):
-        return (3, type(value).__qualname__, tuple(sort_key(getattr(value, f.name)) for f in _fields(type(value))))
+        return (3, type(value).__qualname__, tuple(sort_key(getattr(value, name)) for name in _fields(type(value))))
     return (4, tuple(map(sort_key, value)))
 
 
@@ -57,25 +71,83 @@ class FrozenMap(Mapping):
     def __len__(self):
         return len(self._data)
 
+    def _rows(self):
+        """Canonical item stream for encoding, including structurally shared maps."""
+        return self._data.items()
+
     def __hash__(self):
-        return hash(tuple(self.items()))
+        return hash(tuple(self._rows()))
 
     def __reduce__(self):
         return FrozenMap, (dict(self),)
 
 
+def _positions(keys):
+    return MappingProxyType({key: i for i, key in enumerate(keys)})
+
+
+_field_positions = lru_cache(maxsize=128)(_positions)
+_page_positions = lru_cache(maxsize=256)(_positions)
+
+
+class Fields(FrozenMap):
+    """Detach event and pool values while sharing an immutable hash index."""
+    __slots__ = ("_values",)
+
+    def __init__(self, data):
+        # Python treats False, 0 and signed floating zeros as equal keys.
+        # D01 preserves their encodings, including inside composite keys.
+        text = all(type(key) is str for key in data)
+        names = tuple(sorted(data, key=None if text else sort_key))
+        # Resource slots use (rank, engine) or (kind, rank). Exact str/int
+        # components cannot collide across different wire encodings.
+        shared = text or all(type(k) is tuple and all(type(v) in (str, int) for v in k)
+                             for k in names)
+        positions = _field_positions if shared else _positions
+        object.__setattr__(self, "_data", positions(names))
+        object.__setattr__(self, "_values", tuple(freeze(data[key]) for key in names))
+
+    @classmethod
+    def _from_pages(cls, pages):
+        """The snapshot builder supplies detached read-only pages in key order."""
+        result = cls.__new__(cls)
+        object.__setattr__(result, "_data", _page_positions(tuple(pages)))
+        object.__setattr__(result, "_values", tuple(pages.values()))
+        return result
+
+    def __getitem__(self, key):
+        return self._values[self._data[key]]
+
+    def _rows(self):
+        return zip(self._data, self._values)
+
+
+@cache
+def _frozen_type(cls):
+    """Classify immutable leaves and snapshot containers once per concrete type."""
+    if issubclass(cls, Mapping):
+        return None if issubclass(cls, FrozenMap) else FrozenMap
+    if issubclass(cls, (tuple, list)):
+        return tuple
+    if (issubclass(cls, (str, int, Fraction, bytes, type(None)))
+            or is_dataclass(cls) and cls.__dataclass_params__.frozen):
+        return None
+    return cls
+
+
 def freeze(value):
-    if isinstance(value, FrozenMap):
+    kind = _frozen_type(type(value))
+    if kind is None:
         return value
-    if isinstance(value, Mapping):
-        return FrozenMap(value)
-    if isinstance(value, (list, tuple)):
+    if kind is tuple:
+        # Keep immutable launch placements and ownership keys shared between
+        # snapshots. Subclasses and containers needing detachment still recurse.
+        if type(value) is tuple and all(_frozen_type(type(v)) is None for v in value):
+            return value
         return tuple(map(freeze, value))
-    if isinstance(value, (str, bool, int, Fraction, type(None))):
-        return value
-    if isinstance(value, float) and math.isfinite(value):
-        return value
-    if is_dataclass(value) and value.__dataclass_params__.frozen:
+    if kind is FrozenMap:
+        return FrozenMap(value)
+    if isinstance(value, float) and math.isfinite(value) or is_dataclass(value) and value.__dataclass_params__.frozen:
         return value
     raise TypeError(f"unsupported mutable or non-finite value {type(value).__name__}")
 
@@ -93,17 +165,22 @@ def snapshot_module(cls):
     return module
 
 
-@lru_cache(None)
+@cache
 def _record_key(cls):
     return snapshot_module(cls) + "." + cls.__qualname__
 
 
-_fields = lru_cache(None)(fields)
+@cache
+def _fields(cls):
+    """Keep declaration order for validation, sorting and serialization."""
+    return {f.name: (f.type == int, f.type == Optional[int]) for f in fields(cls)}
 
 
 class Record:
     """Opt into round-trip decoding, limited to explicitly loaded record types."""
-    def __init_subclass__(cls):
+    def __init_subclass__(cls, *, abstract=False):
+        if abstract:
+            return
         key = _record_key(cls)
         previous = _RECORDS.get(key)
         if previous is not None and previous.__module__ != cls.__module__:
@@ -111,27 +188,43 @@ class Record:
         _RECORDS[key] = cls
 
     def __post_init__(self):
-        for f in _fields(type(self)):
-            value = getattr(self, f.name)
-            if f.type == int or (f.type == Optional[int] and value is not None):
-                count(value, f.name)
-            if isinstance(value, (list, tuple, Mapping)):
-                object.__setattr__(self, f.name, freeze(value))
+        for name, (required, optional) in _fields(type(self)).items():
+            value = getattr(self, name)
+            if required or (optional and value is not None):
+                count(value, name)
+            elif _frozen_type(type(value)) in (tuple, FrozenMap):
+                object.__setattr__(self, name, freeze(value))
 
 
-def _encode(value, references=None):
+@dataclass_transform(frozen_default=True, field_specifiers=(field,))
+class FrozenRecord(Record, abstract=True):
+    """Freeze concrete snapshot records while keeping explicitly decorated extensions valid."""
+    def __getstate__(self):
+        """Workers receive the snapshot fields. Cached views and verification IDs are process-local."""
+        return {name: getattr(self, name) for name in _fields(type(self))}
+
+    def __init_subclass__(cls):
+        super().__init_subclass__()
+        if FrozenRecord in cls.__bases__:
+            dataclass(cls, frozen=True)
+
+
+def _encode(value, references=None, intern=True):
     if type(value) in (int, str, bool, float) or value is None:
         return value
-    if references and type(value) in references:
+    if isinstance(value, bytes):
+        return ["bytes", b64encode(value).decode("ascii")]
+    if intern and references and type(value) in references:
         cache = references[type(value)]
         if id(value) not in cache:
-            cache[id(value)] = ["ref", digest(value)]
+            payload = _json(_encode(value, references, False)).encode()
+            cache[id(value)] = ["ref", sha256(payload).hexdigest()]
         return cache[id(value)]
     if isinstance(value, FrozenMap):
-        return ["map", [[_encode(k, references), _encode(v, references)] for k, v in value._data.items()]]
+        return ["map", [[_encode(k, references), _encode(v, references)] for k, v in value._rows()]]
     if is_dataclass(value):
         key = _record_key(type(value))
-        return ["record", key, [[f.name, _encode(getattr(value, f.name), references)] for f in _fields(type(value))]]
+        return ["record", key, [[name, _encode(getattr(value, name), references)] for name in _fields(type(value))]]
     if isinstance(value, Mapping):
         return ["map", [[_encode(k, references), _encode(value[k], references)] for k in sorted(value, key=sort_key)]]
     if isinstance(value, (tuple, list)):
@@ -145,6 +238,11 @@ def _decode(value):
     if not isinstance(value, list):
         return value
     tag = value[0]
+    if tag == "bytes":
+        raw = b64decode(value[1], validate=True)
+        if _encode(raw) != value:
+            raise ValueError("noncanonical bytes")
+        return raw
     if tag == "rational":
         return Fraction(value[1], value[2])
     if tag == "list":
@@ -160,8 +258,45 @@ def dumps(value):
     return _json(_encode(value))
 
 
+def _compact_json(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
 def _json(encoded):
-    return json.dumps([SCHEMA, encoded], ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    return _compact_json([SCHEMA, encoded])
+
+
+def record_digest(value):
+    """Feed the D01 record in field order, bounding temporary index pages."""
+    result = sha256()
+
+    def write(item):
+        result.update(_compact_json(item).encode())
+
+    result.update(b'[')
+    write(SCHEMA)
+    result.update(b',["record",')
+    write(_record_key(type(value)))
+    result.update(b',[')
+    for i, name in enumerate(_fields(type(value))):
+        result.update(b',[' if i else b'[')
+        write(name)
+        result.update(b',')
+        field = getattr(value, name)
+        if isinstance(field, FrozenMap) and len(field) > 256:
+            result.update(b'["map",[')
+            rows = iter(field._rows())
+            for start in range(0, len(field), 256):
+                if start:
+                    result.update(b',')
+                page = [[_encode(k), _encode(v)] for k, v in islice(rows, 256)]
+                result.update(_compact_json(page)[1:-1].encode())
+            result.update(b']]')
+        else:
+            write(_encode(field))
+        result.update(b']')
+    result.update(b']]]')
+    return result.hexdigest()
 
 
 def journal_digest(changes, shared):
@@ -169,8 +304,14 @@ def journal_digest(changes, shared):
     references = {kind: {} for kind in shared}
     pages = []
     for i in range(0, len(changes), 256):
+        # Cache hits save encoding work only. The digest always hashes the
+        # referenced content, so entries may expire between canonical pages.
+        if i and i % 65536 == 0:
+            for cache in references.values():
+                cache.clear()
         page = _encode(changes[i:i+256], references)
         pages.append(sha256(_json(page).encode()).hexdigest())
+        del page
     return tuple(pages)
 
 
@@ -181,6 +322,14 @@ def loads(text):
     return _decode(data)
 
 
+def legacy_record_digest(record, added):
+    """Restore D01 bytes from before an absent optional field joined this record."""
+    require(getattr(record, added) is None, "recompile", added)
+    encoded = _encode(record)
+    encoded[2] = [pair for pair in encoded[2] if pair[0] != added]
+    return sha256(_json(encoded).encode()).hexdigest()
+
+
 def digest(value):
     return sha256(dumps(value).encode()).hexdigest()
 
@@ -189,8 +338,7 @@ def readiness(record):
     return "PENDING" if record.gaps else "READY"
 
 
-@dataclass(frozen=True)
-class Failure(Record):
+class Failure(FrozenRecord):
     status: str
     reason: str
     location: str
@@ -213,9 +361,9 @@ class Incompatible(ValueError):
         super().__init__(str(self.failure))
 
 
-def require(condition, reason, location, actual=None, required=None):
+def require(condition, reason, location, actual=None, required=None, *, pending=False):
     if not condition:
-        raise Incompatible(reason, location, actual, required)
+        raise Incompatible(reason, location, actual, required, pending=pending)
 
 
 class InputError(ValueError):
@@ -225,8 +373,25 @@ class InputError(ValueError):
         super().__init__(f"{location}: {reason}, requires {required!r}, got {actual!r}")
 
 
-@dataclass(frozen=True)
-class Interval(Record):
+def validate(valid, reason, path, actual=None, required=None):
+    """Report a schema violation at the original input path."""
+    if not valid:
+        raise InputError(reason, path, actual, required)
+
+
+def validate_count(value, path, minimum=0, required=None):
+    if type(value) is not int or value < minimum:
+        raise InputError("range", path, value, required or f"integer >= {minimum}")
+    return value
+
+
+def check(valid, reason):
+    """Primitive option validators expose ValueError to callers outside the task API."""
+    if not valid:
+        raise ValueError(reason)
+
+
+class Interval(FrozenRecord):
     start: int
     stop: int
 
@@ -241,23 +406,20 @@ class Interval(Record):
         return self.stop - self.start
 
 
-@dataclass(frozen=True)
-class NodeId(Record):
+class NodeId(FrozenRecord):
     index: int
 
     def __post_init__(self):
         count(self.index, "node")
 
 
-@dataclass(frozen=True)
-class ValueId(Record):
+class ValueId(FrozenRecord):
     node: NodeId
     port: str
     index: Optional[int] = None
 
 
-@dataclass(frozen=True)
-class ValueVersion(Record):
+class ValueVersion(FrozenRecord):
     value: ValueId
     positions: tuple
     attempt: int
@@ -269,8 +431,7 @@ class ValueVersion(Record):
     cycle: Optional[int] = None
 
 
-@dataclass(frozen=True)
-class ShardId(Record):
+class ShardId(FrozenRecord):
     version: ValueVersion
     indices: tuple
     layout: str
@@ -280,23 +441,20 @@ class ShardId(Record):
     ordinal: int = 0
 
 
-@dataclass(frozen=True)
-class MaterializationId(Record):
+class MaterializationId(FrozenRecord):
     shard: ShardId
     domain: str
     purpose: str
     ordinal: int = 0
 
 
-@dataclass(frozen=True)
-class StorageId(Record):
+class StorageId(FrozenRecord):
     device: int
     domain: str
     ordinal: int
 
 
-@dataclass(frozen=True)
-class AllocationId(Record):
+class AllocationId(FrozenRecord):
     device: int
     domain: str
     pool: str
@@ -305,8 +463,7 @@ class AllocationId(Record):
     generation: int
 
 
-@dataclass(frozen=True)
-class MessageKey(Record):
+class MessageKey(FrozenRecord):
     group: tuple
     update: int
     microbatch: int
@@ -320,8 +477,7 @@ class MessageKey(Record):
     block: int
 
 
-@dataclass(frozen=True)
-class InstructionId(Record):
+class InstructionId(FrozenRecord):
     rank: int
     stage: str
     layer: Optional[int]
@@ -331,8 +487,7 @@ class InstructionId(Record):
     purpose: str
 
 
-@dataclass(frozen=True)
-class ExecutionId(Record):
+class ExecutionId(FrozenRecord):
     config: str
     sequence: int
     cycle: int
@@ -341,8 +496,7 @@ class ExecutionId(Record):
     instruction: InstructionId
 
 
-@dataclass(frozen=True)
-class SignalId(Record):
+class SignalId(FrozenRecord):
     instruction: InstructionId
     result: str
     block: Optional[int]
@@ -355,16 +509,14 @@ class SignalId(Record):
             raise ValueError("signal and execution must identify the same instruction")
 
 
-@dataclass(frozen=True)
-class Due(Record):
+class Due(FrozenRecord):
     execution: ExecutionId
     revision: int
     time_ns: int
     stage: int = 0
 
 
-@dataclass(frozen=True)
-class SnapshotKeys(Record):
+class SnapshotKeys(FrozenRecord):
     comparison: str
     prediction: str
     formal: str
@@ -381,8 +533,8 @@ def normalize(value):
         if value.keys() == {"unit", "value"} and value["unit"] in _UNITS:
             unit, multiplier = _UNITS[value["unit"]]
             amount = ratio(value["value"]) * multiplier
-            if amount < 0 or (unit == "B" and amount.denominator != 1):
-                raise InputError("quantity", unit, value, "nonnegative, integral bytes")
+            validate(amount >= 0 and (unit != "B" or amount.denominator == 1),
+                     "quantity", unit, value, "nonnegative, integral bytes")
             return {"unit": unit, "value": int(amount) if amount.denominator == 1 else amount}
         return {k: normalize(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
@@ -390,8 +542,7 @@ def normalize(value):
     return value
 
 
-@dataclass(frozen=True)
-class Snapshot(Record):
+class Snapshot(FrozenRecord):
     task: Mapping
     workload: object
     hardware: Mapping
@@ -402,16 +553,12 @@ class Snapshot(Record):
 
     def __post_init__(self):
         for name in ("length", "global_batch", "precision", "optimizer", "model", "loss"):
-            if self.task.get(name) is None:
-                raise InputError("missing", "task." + name, None, "required")
+            validate(self.task.get(name) is not None, "missing", "task." + name, None, "required")
         for name in ("length", "global_batch"):
-            if type(self.task[name]) is not int or self.task[name] < 1:
-                raise InputError("range", "task." + name, self.task[name], "positive integer")
+            validate_count(self.task[name], "task." + name, 1, "positive integer")
         devices = self.hardware.get("devices")
-        if not devices:
-            raise InputError("missing", "hardware.devices", devices, "device ids")
-        if len(set(devices)) != len(devices):
-            raise InputError("duplicate", "hardware.devices", devices, "unique device ids")
+        validate(devices, "missing", "hardware.devices", devices, "device ids")
+        validate(len(set(devices)) == len(devices), "duplicate", "hardware.devices", devices, "unique device ids")
         if hasattr(self.workload, "length") and self.workload.length != self.task["length"]:
             raise InputError("length", "task.length", self.task["length"], self.workload.length)
         if hasattr(self.workload, "sequences"):
@@ -424,8 +571,8 @@ class Snapshot(Record):
         limits = {"events": None, "resident": None, "host_bytes": None, "time_ns": None,
                   **conditions.get("limits", {})}
         for name, value in limits.items():
-            if value is not None and (type(value) is not int or value < 0):
-                raise InputError("range", "conditions.limits." + name, value, "nonnegative integer")
+            if value is not None:
+                validate_count(value, "conditions.limits." + name, required="nonnegative integer")
         conditions["limits"] = limits
         conditions["simulation"] = {"stable_cycles": 3, "timed_cycles": 3, "cycle_cap": 30,
                                     "spread": Fraction(1, 100), **conditions.get("simulation", {})}
@@ -433,11 +580,9 @@ class Snapshot(Record):
             conditions.setdefault(name, None)
         object.__setattr__(self, "conditions", conditions)
         object.__setattr__(self, "constraints", {"reserve_bytes": 0, **(self.constraints or {})})
-        reserve = self.constraints["reserve_bytes"]
-        if type(reserve) is not int or reserve < 0:
-            raise InputError("range", "constraints.reserve_bytes", reserve, "nonnegative integer")
-        for f in _fields(type(self)):
-            object.__setattr__(self, f.name, freeze(normalize(getattr(self, f.name))))
+        validate_count(self.constraints["reserve_bytes"], "constraints.reserve_bytes", required="nonnegative integer")
+        for name in _fields(type(self)):
+            object.__setattr__(self, name, freeze(normalize(getattr(self, name))))
 
     @property
     def formal_inputs_ready(self):
@@ -448,12 +593,18 @@ class Snapshot(Record):
                 and acceptance.get("scope") is not None and self.conditions["calibration"] is not None)
 
     @property
+    def row_block(self):
+        # Placement is fixed at preparation and checked against every candidate.
+        placement = self.task.get("placement")
+        return isinstance(placement, Mapping) and "row_block" in placement
+
+    @property
     def keys(self):
+        return self._keys("D05.v8" if self.row_block else "D05.v7")
+
+    def _keys(self, version):
         comparison = digest((self.task, self.workload, self.hardware["devices"], self.source))
         run = {k: v for k, v in self.conditions.items() if k not in ("coverage", "acceptance")}
-        # A uniform reserve affects admissibility only. All other constraints
-        # conservatively invalidate a prediction if they may affect execution.
-        operative = {k: v for k, v in self.constraints.items() if k != "reserve_bytes"}
-        prediction = digest((comparison, self.hardware, self.implementation, run, operative))
+        prediction = digest((comparison, self.hardware, self.implementation, run, self.constraints, version))
         formal = digest((prediction, self.conditions["acceptance"], self.constraints))
         return SnapshotKeys(comparison, prediction, formal)

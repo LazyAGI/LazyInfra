@@ -1,12 +1,12 @@
 """CPU physical IR tests for exact byte, capacity and launch accounting."""
 from collections import defaultdict
 from dataclasses import replace
-import json
-from pathlib import Path
+from functools import partial
+from importlib.util import find_spec
 from types import SimpleNamespace
-import unittest
+from unittest import skipUnless
 
-from costmodel.common.contracts import InputError
+from costmodel.common.contracts import Incompatible, InputError
 from costmodel.hardware.calibration import Disabled, validate_key
 from costmodel.hardware.hardware import HardwareModel
 from costmodel.hardware.performance import PerformanceModel, stages, theoretical_environment
@@ -17,11 +17,20 @@ from costmodel.planning.ir import DependencyBuilder, complete
 from costmodel.planning.schedule import Device, Schedule, StreamSpec
 from costmodel.planning.storage_plan import StoragePlan
 from costmodel.simulation.simulator import Simulator
+from tests import FieldChecks, config
 from tests.test_counted import workload
 
+f5 = partial(config, "f5")
+THEORY = PerformanceModel.build(dict(version="v1", mode="theory"))
+PROBE_HW = dict(gpu="H200", sm_count=4, sm_limits=dict(blocks=2), concurrency=1)
 
-def f5():
-    return json.loads((Path(__file__).parents[1] / "examples/f5.json").read_text())
+
+def isolated_measurement(hw, train, op, condition="unit"):
+    hw.update(device_id="unit", software_id="unit", condition_id=condition)
+    spec, = stages(0, [op], train, hw)
+    sample = dict(key=THEORY.lookup(spec).basis.id, groups_ns=[[100]*30]*3, warmup=5, resolution_ns=1,
+                  timestamps=True, counters=True)
+    return spec, dict(hardware=hw, microbenchmarks=dict(source="isolated_microbenchmark", points=[sample]))
 
 
 def two_devices(raw, *, bandwidth=32, latency=3):
@@ -35,20 +44,18 @@ def two_devices(raw, *, bandwidth=32, latency=3):
 
 
 def machine(ranks=2, *, reject_peer=False):
-    raw = theoretical_environment({"hardware": {"gpu": "H200"}}, {"pp": ranks, "world_size": ranks})
-    for dev in raw["hardware"]["devices"]:
-        dev["sm_count"] = 4
-        dev["sm_limits"]["blocks"] = 2
+    raw = theoretical_environment({"hardware": PROBE_HW}, {"pp": ranks, "world_size": ranks})
     if reject_peer:
         peer = raw["hardware"]["devices"][1]
         peer["block_limits"] = dict(peer["block_limits"], threads=8)
     return HardwareModel.build(raw["hardware"])
 
 
-def bind_probe(builder, exchanges=(), *, queue=None, terminals=None, objects=None, depths=None, policy=None):
+def bind_probe(builder, exchanges=(), *, queue=None, terminals=None, objects=None, depths=None, policy=None,
+               states=None):
     order = ordered(builder.edges)
     train = dict(terminals=tuple(map(complete, terminals or order)))
-    storage = StoragePlan.indexed(objects or {}, {}, {}, (), {})
+    storage = StoragePlan.indexed(objects or {}, {}, {}, (), states or {})
     base = builder.finish("probe", train, storage, ExchangePlans(exchanges, {}),
                           SimpleNamespace(work={}), "synthetic", order)
     streams, queues, devices = defaultdict(list), defaultdict(list), {}
@@ -63,14 +70,13 @@ def bind_probe(builder, exchanges=(), *, queue=None, terminals=None, objects=Non
     return StreamBinder().bind(base, schedule)
 
 
-def execute(builder, exchanges=(), **runtime):
+def execute(builder, exchanges=(), *, performance=THEORY, **runtime):
     plan = bind_probe(builder, exchanges)
     if not hasattr(plan, "ranks"):
         raise ValueError(plan)
-    runtime.setdefault("performance", PerformanceModel.build(dict(version="v1", mode="theory")))
     if "machine" not in runtime:
         runtime["machine"] = machine()
-    return Simulator(**runtime).run(plan)
+    return Simulator(performance=performance, **runtime).run(plan)
 
 
 def emit(builder, name, lane, duration, rank=0, *, after=(), services=(), **options):
@@ -83,7 +89,96 @@ def emit(builder, name, lane, duration, rank=0, *, after=(), services=(), **opti
     return key
 
 
-class TrafficTests(unittest.TestCase):
+class ProbeCase(FieldChecks):
+    def setUp(self):
+        self.builder = DependencyBuilder()
+
+
+class TrafficTests(ProbeCase):
+    @skipUnless(find_spec("torch"), "optional offline intake")
+    def test_input_state_precedes_independent_parameter_initialization(self):
+        import torch
+        from costmodel.model.graph import TensorSpec
+        from tests.test_operator_reuse import ModelCase
+
+        class Branch(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.empty(3, 5, dtype=torch.bfloat16))
+                buf = torch.empty(2048, 3, dtype=torch.bfloat16)
+                if frozen:
+                    self.buf = torch.nn.Parameter(buf, requires_grad=False)
+                else:
+                    self.register_buffer("buf", buf)
+
+            def forward(self, x):
+                return (x.sum() + self.weight.sum() + self.buf.relu().relu().sum(),)
+
+        for frozen in (False, True):
+            case = ModelCase()
+            case.setUp()
+            inputs = [TensorSpec((2, 3), differentiable=True)]
+            bundle = case.model.extract(Branch, tensors=inputs, loss="sum")
+            case.captured(bundle)
+            policy = dict(window="drain", budget=dict(candidates=1))
+            for capacity in (50000, 30000):
+                case.env["hardware"]["devices"][0]["memory"] = capacity
+                for earlier in (True, False):
+                    edge = (0, 8) if frozen else (0, 2)
+                    if not earlier:
+                        edge = (10, 0) if frozen else (4, 0)
+                    config = dict(schedule=dict(locks=dict(order=[edge])))
+                    result = case.model.predict(bundle, config, case.env, policy)
+                    plan = result.plan
+                    run, = result.evaluation.records
+                    self.assertEqual(result.evaluation, case.model.replay(result.prepared, plan.base, plan.schedule))
+                    self.assertEqual(plan.base.order[0].operation, "Initialize")
+                    initial = plan.storage.initial
+                    self.assertEqual(sum(plan.storage.objects[s].size for s in initial), 12558)
+                    self.assertEqual({e.detail["storage"] for e in run.select("allocate") if e.time_ns == 0}
+                                     & set(initial), set(initial))
+                    if capacity == 50000:
+                        self.assertEqual(result.status, "ESTIMATED")
+                        self.assertEqual(run.peaks[0, "device"]["live"], 12558 + 2 * 12288)
+                    else:
+                        self.assertEqual(result.status, "OOM")
+                        self.assertFields(run.failure, status="REJECTED", reason="physical")
+
+    def test_dynamic_rows_preserve_operand_strides(self):
+        from costmodel.model.graph import WorkDomain
+        from costmodel.planning.ir import InstructionTemplate
+        from costmodel.planning.lowering import CostExpr
+        from costmodel.simulation.runtime_binding import RuntimeBinder
+
+        key = dict(shape=((2, 5), (5, 4), (2, 4)), layout="C",
+                   strides=((0, 0), (1, 5), (4, 1)), row_axes=(0, 2))
+        expr = CostExpr("Linear", WorkDomain(dict(m=3, k=5, n=4)))
+        template = InstructionTemplate(None, stages=[dict(key=key)], attrs=dict(expr=expr))
+        actual = RuntimeBinder().resolve(template, {}, instance=None)
+        bound = actual.stages[0]["key"]
+        self.assertEqual(bound["shape"], ((3, 5), (5, 4), (3, 4)))
+        self.assertEqual(bound["strides"], key["strides"])
+
+    def test_row_block_resources(self):
+        raw = config("row-block")
+        train, hw = raw["training"], raw["hardware"]
+        hw["topology"]["rank"] = "2*pp + 2*dp + cp"
+        theoretical_environment(raw, train)
+        for group, options in (
+            ("device", dict(host_issue_ns=-1, host_record_ns=False, sm_threads=0, efficiency=2)),
+            ("topology", dict(latency_intra_ns=-40, latency_inter_ns=True, devices_per_node=0,
+                              path_weight=0, protocol_header_bytes=1024, rank="4*pp + 2*dp + cp",
+                              inter_node="oversubscribed", intra_node="ring")),
+        ):
+            for key,value in options.items():
+                case = dict(hw, **{group:dict(hw[group], **{key:value})})
+                with self.subTest(key=key), self.assertRaises(ValueError):
+                    theoretical_environment(dict(hardware=case), train)
+        op = dict(name="Linear", destination=0, dtype="BF16")
+        with self.assertRaises(Incompatible) as caught:
+            stages(0, [op], train, hw)
+        self.assertFields(caught.exception.failure, status="PENDING", reason="missing_service", actual="BF16")
+
     def test_packetized_joint_launch(self):
         grid = dict(blocks=4, sm=4, registers=8, threads=32, launch_ns=7)
         service = dict(key=dict(device="g0", transport="kernel"), discrete=grid,
@@ -91,11 +186,9 @@ class TrafficTests(unittest.TestCase):
         rule = dict(service=service, channels=2, block_bytes=4096, header=64, alignment=256)
         request = Request("P2P", (0, 0), (0, 1), 10240, matrix={(0, 1): 10240})
         exchange = ExchangeRule(rule).plan(request)
-        builder = DependencyBuilder()
-        builder.s = SimpleNamespace(calls={}, mesh=SimpleNamespace(coordinates=((0,), (1,))))
-        builder._exchange(0, exchange)
-        record = execute(builder, [exchange], capacity=service["peaks"])
-        self.assertEqual(record.status, "COMPLETE", record.failure)
+        self.builder.s = SimpleNamespace(calls={}, mesh=SimpleNamespace(coordinates=((0,), (1,))))
+        self.builder._exchange(0, exchange)
+        record = execute(self.builder, [exchange], capacity=service["peaks"])
         messages = [c.detail["message"] for c in record.select("transfer")]
         messages.sort(key=lambda m: m.offset)
         self.assertEqual([m.payload for m in messages], [4096, 4096, 2048])
@@ -103,18 +196,18 @@ class TrafficTests(unittest.TestCase):
         self.assertEqual([sum(m.wire for m in messages if m.key.channel == i) for i in (0,1)],
                          [6656, 4352])
         self.assertEqual(record.time_ns, 11008 + 7)
-        self.assertEqual(len(record.select("lease")), 1)
-        self.assertEqual(len(record.select("release_lease")), 1)
         self.assertEqual(len(record.select("residency")), 2)
         self.assertFalse(record.boundaries[-1].state["held"])
         following = replace(request, position=(0, 1), after=(request.position,))
         second = ExchangeRule(rule).plan(following, serial=1)
-        builder._exchange(1, second)
-        two = execute(builder, [exchange, second], capacity=service["peaks"])
-        self.assertEqual(two.status, "COMPLETE", two.failure)
-        self.assertEqual(len(two.select("lease")), 2)
-        self.assertEqual(len(two.select("release_lease")), 2)
-        rejected = execute(builder, [exchange, second], capacity=service["peaks"], machine=machine(reject_peer=True))
+        self.builder._exchange(1, second)
+        two = execute(self.builder, [exchange, second], capacity=service["peaks"])
+        for count, run in enumerate((record, two), 1):
+            self.assertEqual(run.status, "COMPLETE", run.failure)
+            self.assertEqual(len(run.select("lease")), count)
+            self.assertEqual(len(run.select("release_lease")), count)
+        rejected = execute(self.builder, [exchange, second], capacity=service["peaks"],
+                           machine=machine(reject_peer=True))
         self.assertEqual((rejected.status, rejected.failure.reason), ("REJECTED", "nonresident"))
         self.assertFalse(rejected.select("lease"))
         self.assertFalse(rejected.select("rollback")[0].detail["sm"])
@@ -144,12 +237,27 @@ class TrafficTests(unittest.TestCase):
             self.assertEqual(run.time_ns, 20)
             self.assertTrue(all(not any(sm.values()) for sm in run.boundaries[-1].state["sm"]["g0"]))
 
+    def test_counted_communication_engine(self):
+        train = dict(pp=1, world_size=2)
+        ops = [dict(name="compute", dtype="bf16", flops=6_679_125, bytes=0),
+               dict(name="sync", domain="dp", collective="all_reduce", group_size=2, stride=1, bytes=4050)]
+        for sm, ns in ((2, 10), (3, 20), (0, 10)):
+            comm = dict(sm=sm, exclusive_sm=True) if sm else dict(transport="dma")
+            hw = dict(gpu="H200", sm_count=8, implementations=dict(compute=dict(sm=6, exclusive_sm=True),
+                                                                    collective=comm))
+            device = HardwareModel.build(theoretical_environment(dict(hardware=hw), train)["hardware"])
+            builder = DependencyBuilder()
+            for lane, stage in enumerate(stages(0, ops, train, hw)):
+                emit(builder, stage["key"]["kernel"], lane, 0, services=(stage,))
+            run = execute(builder, machine=device)
+            self.assertEqual((run.status, run.time_ns), ("COMPLETE", ns))
+            self.assertEqual([e.detail["sms"] for e in run.select("residency")], [6, sm] if sm else [6])
+
     def test_endpoint_competition_and_release(self):
-        builder = DependencyBuilder()
-        emit(builder, "work", 0, 10, demands={"hbm": 10})
-        delay = emit(builder, "delay", 1, 2)
-        emit(builder, "copy", 1, 3, after=(delay,), demands={"hbm": 10})
-        run = execute(builder, capacity=dict(hbm=10))
+        emit(self.builder, "work", 0, 10, demands={"hbm": 10})
+        delay = emit(self.builder, "delay", 1, 2)
+        emit(self.builder, "copy", 1, 3, after=(delay,), demands={"hbm": 10})
+        run = execute(self.builder, capacity=dict(hbm=10))
         self.assertEqual(run.time_ns, 13)
         self.assertEqual([v.time_ns for v in run.select("finish")], [2, 8, 13])
         builder = DependencyBuilder()
@@ -166,24 +274,22 @@ class TrafficTests(unittest.TestCase):
         point = catalog["points"][0]
         samples = [dict(point, id=str(n), key=dict(point["key"], wave=n, residency=n)) for n in (8, 2)]
         stage = dict(key=point["key"], discrete=dict(blocks=10, threads=32, registers=8))
-        builder = DependencyBuilder()
-        emit(builder, "grid", 0, 0, services=(stage,))
-        run = execute(builder, performance=PerformanceModel.build(dict(catalog, points=samples)))
+        emit(self.builder, "grid", 0, 0, services=(stage,))
+        run = execute(self.builder, performance=PerformanceModel.build(dict(catalog, points=samples)))
         self.assertEqual(run.time_ns, 2)
         self.assertEqual([e.detail["ctas"] for e in run.select("residency")], [8, 2])
-        missing = execute(builder, performance=PerformanceModel.build(dict(catalog, points=samples[:1])))
+        missing = execute(self.builder, performance=PerformanceModel.build(dict(catalog, points=samples[:1])))
         self.assertEqual((missing.status, missing.failure.reason), ("PENDING", "uncovered"))
         self.assertFalse(missing.select("publish"))
         self.assertTrue(all(not any(sm.values()) for sm in missing.select("rollback")[0].detail["sm"]["g0"]))
 
     def test_zero_release_and_shared_endpoint(self):
-        builder = DependencyBuilder()
-        first = emit(builder, "first", 0, 3, demands={"hbm": 10})
-        zero = emit(builder, "zero", 1, 0, after=(first,), slots={"port": 1})
-        a = emit(builder, "a", 1, 2, after=(zero,), slots={"port": 1})
-        emit(builder, "b", 0, 5, after=(zero,), slots={"port": 1})
-        emit(builder, "tail", 2, 8, after=(a,), demands={"hbm": 10})
-        run = execute(builder, capacity=dict(hbm=10), slots=dict(port=1))
+        first = emit(self.builder, "first", 0, 3, demands={"hbm": 10})
+        zero = emit(self.builder, "zero", 1, 0, after=(first,), slots={"port": 1})
+        a = emit(self.builder, "a", 1, 2, after=(zero,), slots={"port": 1})
+        emit(self.builder, "b", 0, 5, after=(zero,), slots={"port": 1})
+        emit(self.builder, "tail", 2, 8, after=(a,), demands={"hbm": 10})
+        run = execute(self.builder, capacity=dict(hbm=10), slots=dict(port=1))
         self.assertEqual(run.select("finish")[1].time_ns, 3)
         self.assertEqual(run.time_ns, 13)
         builder = DependencyBuilder()
@@ -192,27 +298,25 @@ class TrafficTests(unittest.TestCase):
         self.assertEqual(execute(builder).time_ns, 7)
 
     def test_receive_port_and_channel(self):
-        builder = DependencyBuilder()
-        emit(builder, "sync", 0, 9, 1, slots={"rx": 1})
-        src = emit(builder, "produce", 0, 3)
-        send = emit(builder, "send", 1, 7, after=(src,), slots={"rx": 1})
-        emit(builder, "other_direction", 1, 14, 1, slots={"tx": 1})
-        emit(builder, "consume", 2, 4, 1, after=(send,))
-        run = execute(builder, slots=dict(rx=1, tx=1))
+        emit(self.builder, "sync", 0, 9, 1, slots={"rx": 1})
+        src = emit(self.builder, "produce", 0, 3)
+        send = emit(self.builder, "send", 1, 7, after=(src,), slots={"rx": 1})
+        emit(self.builder, "other_direction", 1, 14, 1, slots={"tx": 1})
+        emit(self.builder, "consume", 2, 4, 1, after=(send,))
+        run = execute(self.builder, slots=dict(rx=1, tx=1))
         self.assertEqual(run.time_ns, 20)
         self.assertEqual([e.time_ns for e in run.select("start") if e.instance.instruction == send], [9])
 
     def test_halo_and_primitive_keys(self):
         hw = dict(gpu="H200", node_nic_gbps=1440)
         train = dict(pp=2, world_size=32, cp=16)
-        model = PerformanceModel.build(dict(version="v1", mode="theory"))
         comm = dict(name="halo", domain="cp", collective="p2p", bytes=4050, group_size=2)
         for size, ns, hbm in ((16, 200, 8100), (8, 10, 8100), (2, 10, 4050)):
             spec, = stages(0, [dict(comm, cp_size=size)], train, hw)
-            service = model.lookup(spec)
+            service = THEORY.lookup(spec)
             self.assertEqual((service.body, service.basis.totals["g0.hbm"]), (ns, hbm))
         with self.assertRaisesRegex(InputError, "invalid_work"):
-            model.lookup(dict(spec, totals={"g0.hbm":0}, effective={"g0.hbm":0}))
+            THEORY.lookup(dict(spec, totals={"g0.hbm":0}, effective={"g0.hbm":0}))
         op = dict(name="projection", bytes=320, flops=100, shape=(2, 3), dtype="bf16",
                   inputs=("bf16",), output_encoding="bf16")
         move = dict(comm, collective="all_gather", stride=1)
@@ -222,8 +326,7 @@ class TrafficTests(unittest.TestCase):
             for name in names:
                 bad = dict(key["primitive"])
                 del bad[name]
-                with self.assertRaisesRegex(Disabled, "key_" + name):
-                    validate_key(dict(key, primitive=bad))
+                self.assertRaisesRegex(Disabled, "key_" + name, validate_key, dict(key, primitive=bad))
 
     def test_hybrid_ep_metadata(self):
         train = dict(world_size=16, sequence_length=132, global_batch_size=4, pp=1, cp=4, ep=16,
@@ -232,45 +335,35 @@ class TrafficTests(unittest.TestCase):
         moves = [(p, t) for k, p in meta["placement"].items() if p["layer"] == 0
                  for t in meta["transfers"].get(k, ()) if t["domain"] == "ep"]
         maximum, mapping = [t for p, t in moves[:2] if p["phase"] == "forward" and p["replay"]]
-        self.assertEqual((maximum["name"], maximum["collective"], maximum["reduction"],
-                          maximum["dtype"], maximum["bytes"]),
-                         ("expert.token_max", "all_reduce", "max", "int64", 8))
-        self.assertEqual((mapping["name"], mapping["collective"], mapping["dtype"], mapping["bytes"]),
-                         ("expert.routing_map", "all_gather", "bool", 48*384*16))
+        self.assertFields(maximum, name="expert.token_max", collective="all_reduce", reduction="max",
+                          dtype="int64", bytes=8)
+        self.assertFields(mapping, name="expert.routing_map", collective="all_gather", dtype="bool", bytes=48*384*16)
         self.assertEqual(traffic(mapping, 0, 16, 8), dict(nvlink=258048, nic=18432))
         self.assertEqual(traffic(maximum, 0, 16, 8), dict(nvlink=14, nic=1))
         self.assertFalse({t["name"] for _, t in moves[2:]} &
                          {"expert.counts", "expert.token_max", "expert.routing_map"})
 
     def test_serial_service_retains_compute(self):
-        builder = DependencyBuilder()
         shared = dict(key={"device": "g0"}, totals={"hbm": 50}, peaks={"hbm": 10},
                       effective={"hbm": 10}, discrete={"slots": 1})
         private = dict(shared, totals={"compute": 50}, peaks={"compute": 10}, effective={"compute": 10})
-        emit(builder, "first", 0, 0, services=(shared, private))
-        emit(builder, "next", 1, 2, slots={("compute", 0): 1})
-        emit(builder, "transfer", 2, 8, demands={"hbm": 10})
-        run = execute(builder, capacity=dict(hbm=10, compute=10))
+        emit(self.builder, "first", 0, 0, services=(shared, private))
+        emit(self.builder, "next", 1, 2, slots={("compute", 0): 1})
+        emit(self.builder, "transfer", 2, 8, demands={"hbm": 10})
+        run = execute(self.builder, capacity=dict(hbm=10, compute=10))
         self.assertEqual([e.time_ns for e in run.select("finish")], [13, 15, 17])
 
     def test_independent_service_only_prices_matching_primitive(self):
-        hw = dict(gpu="H200", device_id="unit", software_id="unit", condition_id="unit")
         train = dict(pp=1, world_size=1)
         op = dict(name="op", shape=(2, 3), bytes=32, dtype="bf16", flops=100,
                   inputs=("bf16",), output_encoding="bf16")
-        spec, = stages(0, [op], train, hw)
-        model = PerformanceModel.build(dict(version="v1", mode="theory"))
-        key = model.lookup(spec).basis.id
-        sample = dict(key=key, groups_ns=[[100]*30]*3, warmup=5, resolution_ns=1,
-                      timestamps=True, counters=True)
-        raw = dict(hardware=hw, microbenchmarks=dict(source="isolated_microbenchmark", points=[sample]))
+        spec, raw = isolated_measurement(dict(PROBE_HW), train, op)
         service = theoretical_environment(raw, train)["catalogs"]["performance"]
-        builder = DependencyBuilder()
-        emit(builder, "op", 0, 0, services=(spec,))
-        run = execute(builder, performance=PerformanceModel.build(service))
+        emit(self.builder, "op", 0, 0, services=(spec,))
+        run = execute(self.builder, performance=PerformanceModel.build(service))
         self.assertEqual((run.status, run.time_ns), ("COMPLETE", 100))
         self.assertEqual(run.select("service")[0].detail["profile"].source, "isolated")
-        stale = dict(service, isolated={"stale": sample})
-        self.assertEqual(execute(builder, performance=PerformanceModel.build(stale)).failure.reason, "unmatched")
+        stale = dict(service, isolated={"stale": raw["microbenchmarks"]["points"][0]})
+        self.assertEqual(execute(self.builder, performance=PerformanceModel.build(stale)).failure.reason, "unmatched")
         strict = dict(service, isolated={}, mode="strict")
-        self.assertEqual(execute(builder, performance=PerformanceModel.build(strict)).status, "PENDING")
+        self.assertEqual(execute(self.builder, performance=PerformanceModel.build(strict)).status, "PENDING")

@@ -1,20 +1,24 @@
 """Symbolic placement. No message numbers, service estimates or buffer addresses."""
 from collections import defaultdict
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
-from itertools import accumulate
+from dataclasses import replace
+from itertools import accumulate, batched, count
+from functools import cached_property
 from math import prod
 from operator import attrgetter
+from types import SimpleNamespace
 from typing import Optional
 
-from ..common.contracts import (Failure, Incompatible, Record, ShardId, ValueVersion, digest, freeze,
-                                require)
+from ..common.contracts import (Failure, Incompatible, FrozenRecord, ShardId, ValueVersion, ValueId, NodeId,
+                                digest, freeze, require, journal_digest)
+from ..common.encoding import BITS, byte_size, contiguous_strides
 from ..model.graph import DimExpr, WorkDomain
+from ..model.model import _bind, row_reductions
+from ..task.prepare import require_bindings
 from .mesh import Index, Mesh, split_axis, split_positions
 
 
-@dataclass(frozen=True)
-class LayoutOptions(Record):
+class LayoutOptions(FrozenRecord):
     rule: tuple
     kind: str
     axes: Mapping
@@ -22,8 +26,7 @@ class LayoutOptions(Record):
     declaration: Mapping
 
 
-@dataclass(frozen=True)
-class Block(Record):
+class Block(FrozenRecord):
     shard: ShardId
     shape: tuple
     physical: tuple
@@ -33,8 +36,7 @@ class Block(Record):
     indices = property(attrgetter("shard.indices"))
 
 
-@dataclass(frozen=True)
-class ParameterLayout(Record):
+class ParameterLayout(FrozenRecord):
     name: str
     rank: int
     shape: tuple
@@ -46,8 +48,28 @@ class ParameterLayout(Record):
     axes: tuple
 
 
-@dataclass(frozen=True)
-class Demand(Record):
+def parameter_storage(graph, value, layout, storage_format=None):
+    """A resident replica keeps the source allocation. Repacked shards own local storage."""
+    tensor = graph.metadata.get("tensors", {}).get(value)
+    if not tensor or "storage_bytes" not in tensor:
+        return None
+    spec = graph.values[value].spec
+    if not spec.parameter:
+        return None
+    shape, dtype = spec.shape, spec.dtype
+    if layout and (layout.shape != shape or layout.resident != Index.full(prod(shape))):
+        return None
+    size = byte_size(shape, dtype)
+    if storage_format and (storage_format.get("bits", BITS[dtype]) != BITS[dtype]
+                           or byte_size(shape, dtype, storage_format) != size):
+        return None
+    if (tensor["storage_bytes"] != size or tensor["offset"] or tensor["stride"] != contiguous_strides(shape)
+            or any(spec.parameter.name in group for group in graph.metadata.get("shared_storage", ()))):
+        return tensor
+    return None
+
+
+class Demand(FrozenRecord):
     kind: str
     inverse: str
     members: tuple
@@ -58,8 +80,21 @@ class Demand(Record):
     scope: tuple = ()
 
 
-@dataclass(frozen=True)
-class LocalCall(Record):
+def tensor_dimensions(node, inputs, outputs, attribute):
+    """Use the same ordered tensor operands and primary result as FX capture."""
+    shape = attrgetter(attribute)
+    sizes = [prod(shape(inputs[str(k)])) for k, ref in node.inputs.items()
+             if hasattr(ref, "spec") and not (node.traits.get("rng_stream") and k.name == "rng")]
+    dims = dict(size=prod(shape(outputs["out0"])), input=sizes[0] if sizes else 0,
+                source=sizes[-1] if sizes else 0)
+    if ports := node.traits.get("expert_ports"):
+        port = ports[0]
+        block = inputs[port] if port in inputs else outputs[port]
+        dims["width"] = prod(shape(block)[1:])
+    return dims
+
+
+class LocalCall(FrozenRecord):
     node: object
     rank: int
     wave: Optional[int]
@@ -73,14 +108,25 @@ class LocalCall(Record):
     sources: Mapping
     demands: Mapping
 
-    key = property(attrgetter("node.id.index", "wave", "rank"))
+    def operands(self, output=False):
+        """Recover the schema order lost when block maps are frozen."""
+        ports,blocks = (self.node.outputs,self.outputs) if output else (self.node.inputs,self.inputs)
+        return ((str(k), blocks[str(k)]) for k, v in ports.items() if hasattr(v, "spec")
+                and not (self.node.traits.get("rng_stream") and k.name == "rng"))
+
+    def kernels(self, catalog):
+        declared = self.choice.declaration.get("kernel")
+        return (declared,) if declared else catalog.kernels(self, self.device)
+
+    @property
+    def key(self):
+        return self.choice.declaration.get("instance",self.node.id.index),self.wave,self.rank
     op = property(attrgetter("node.op"))
     version = property(attrgetter("node.version"))
-    phase = property(attrgetter("node.phase"))
+    phase = property(lambda self:self.choice.declaration.get("phase",self.node.phase))
 
 
-@dataclass(frozen=True)
-class ShardedGraph(Record):
+class ShardedGraph(FrozenRecord):
     graph: object
     mesh: Mesh
     calls: Mapping
@@ -90,6 +136,11 @@ class ShardedGraph(Record):
     terminal: tuple
     source: str = "synthetic"
     schema: str = "D04.v1"
+
+    @cached_property
+    def fingerprint(self):
+        calls = journal_digest(tuple(self.calls.items()), (Block, ShardId, LayoutOptions, ValueVersion))
+        return digest(replace(self, graph=self.graph.fingerprint, calls=calls))
 
     @property
     def demands(self):
@@ -119,7 +170,7 @@ class ShardedGraph(Record):
         senders = self.dispatchers(node, wave, port)
         layer = next(c.layer for k,c in self.calls.items() if k[:2] == (node,wave))
         for row, (owner, missing) in senders.items():
-            for slot, expert in enumerate(routes.rows[row].experts):
+            for slot, expert in routes.rows[row].active():
                 destinations = self.mesh.expert_destinations(owner, layer, expert)
                 yield row, slot, owner, missing, expert, destinations
 
@@ -172,8 +223,7 @@ _LAYOUTS = {
 
 def _options(call, rule):
     kind = rule.get("kind", "replicated")
-    if kind not in _LAYOUTS:
-        raise Incompatible("missing_implementation", call.op, kind, pending=True)
+    require(kind in _LAYOUTS, "missing_implementation",call.op,kind,pending=True)
     require(all(getattr(call, k, None) == v for k, v in rule.get("match", {}).items()),
             "incompatible", call.op)
     require(kind == "replicated" or "projection" in call.traits, "incompatible", call.op, kind)
@@ -183,31 +233,158 @@ def _options(call, rule):
     return LayoutOptions((rule["id"], rule["version"]), kind, axes, reduction, rule)
 
 
+def _aligned_inputs(node, inputs, result, rule):
+    """Map output coordinates back to pointwise and concatenation operands."""
+    shape = node.outputs["out0"].spec.shape
+    operands = [(str(k), v.spec.shape) for k, v in node.inputs.items()]
+    cat = rule == "concat"
+    axis = None
+    if cat and len(operands) > 1:
+        # Derive the axis from the full tensor contract before partitioning.
+        axes = [i for i, length in enumerate(shape)
+                if all(len(s) == len(shape) and s[:i] + s[i+1:] == shape[:i] + shape[i+1:]
+                       for _, s in operands) and sum(s[i] for _, s in operands) == length]
+        require(len(axes) == 1, "row_layout", node.id, "ambiguous concatenation axis", pending=True)
+        axis, = axes
+    offset = 0
+    for name, operand in operands:
+        block = inputs[name]
+        indices = []
+        for i, size in enumerate(operand):
+            j = len(shape) - len(operand) + i
+            require(j >= 0, "row_layout", node.id, name, pending=True)
+            selected = result.indices[j]
+            if j == axis:
+                if selected != Index.full(shape[j]):
+                    selected = Index.gather(p - offset for p in selected if offset <= p < offset + size)
+                else:
+                    selected = Index.full(size)
+                offset += size
+            elif not cat and size == 1 and size != shape[j]:
+                selected = Index.full(1)
+            else:
+                require(size == shape[j], "row_layout", node.id, name, pending=True)
+            indices.append(selected)
+        if tuple(indices) != block.indices:
+            # Only a proven subregion can use the source's physical pitches.
+            require(covers(block.indices, indices) and all(a == b or not b.pad
+                    for a, b in zip(block.indices, indices, strict=True)),
+                    "row_layout", node.id, name, pending=True)
+            inputs[name] = replace(block, shard=replace(block.shard, indices=tuple(indices)),
+                                   shape=tuple(i.valid for i in indices),
+                                   physical=tuple(i.extent for i in indices))
+
+
+def _state_copies(graph, state_path, sums, invocation):
+    """Find the pure subgraph needed at both invocation and update scope."""
+    # Trace update consumers backwards, stopping at the committed write.
+    # Reading the new buffer from the loss must never execute its writer twice.
+    roots = {value for mutation in graph.metadata.get("mutations", {}).values()
+             for value in mutation.get("history", (mutation["write"],))}
+    update = {graph.metadata.get("objective")}
+    for node in reversed(graph.calls):
+        if node.id not in state_path or any(v.value_id in update for _, v in node.outputs.items()):
+            update.update(v.value_id for key, v in node.inputs.items()
+                          if v and v.value_id not in roots and invocation.get((node.id, key.name)) != "copy")
+
+    # Propagate divergence only through actual data dependencies. Inputs
+    # independent of the sum (including read-only views) keep their owners.
+    divergent = set(sums)
+    copies = {}
+    for node in graph.calls:
+        # An explicitly slot-bound reader already has the same input as
+        # the transition, even if its result also feeds a differentiable loss.
+        if node.id not in state_path or not any(
+                ref and ref.value_id in divergent and invocation.get((node.id, key.name)) not in ("copy", "sum")
+                for key, ref in node.inputs.items()):
+            continue
+        outputs = {v.value_id for _, v in node.outputs.items()}
+        if not outputs.intersection(update) or outputs.intersection(roots):
+            continue
+        require(node.phase == "forward" and node.replay.allowed and not node.has_effects
+                and not outputs.intersection(sums) and not node.traits.get("route_port"),
+                "state_scope", node.id, "cannot separate invocation and update", pending=True)
+        copies[node.id.index] = len(graph.calls) + node.id.index
+        divergent.update(outputs)
+    return copies
+
+
+def _slot_copy(local, instance):
+    """Keep the logical node for work and kernel selection, version its physical result."""
+    attrs = dict(local.node.attrs, scope="invocation")
+    decl = dict(local.choice.declaration, instance=instance)
+    outputs = {}
+    for port, block in local.outputs.items():
+        version = block.shard.version
+        current = replace(version, positions=(*version.positions, "invocation"))
+        outputs[port] = replace(block, shard=replace(block.shard, version=current))
+    node = replace(local.node, attrs=attrs, traits=dict(local.node.traits, state_copy=True))
+    return replace(local, node=node, outputs=outputs, choice=replace(local.choice, declaration=decl))
+
+
 class _Context:
     def __init__(self,graph,mesh,update,devices):
         self.mesh, self.graph, self.update, self.devices = mesh,graph,update,devices
         self.tokens = graph.metadata.get("tokens")
+        self.row_axes = graph.metadata.get("row_axes", {})
+        self.row_dims = graph.metadata.get("row_dims", {})
+        self.row_work = graph.metadata.get("row_work", {})
+        self.reductions, self.once, self.tp_sums = {}, set(), set()
+        self.state_sums = set()
+        self.state_path = set()
+        self.state_copies = {}
+        self.partitioned = any(mesh.dims[k] > 1 for k in ("D", "C", "M"))
+        self.invocation = graph.metadata.get("invocation_ports", {}) if self.partitioned else {}
+        self.invoked_params = {graph.calls[node.index].attrs["name"]
+                               for node, port in self.invocation if port == "gradient"}
+        if self.invocation and mesh.config.get("waves"):
+            # A mutable value follows its physical rank across waves. A
+            # regrouped slot need not hold equivalent histories on all lanes.
+            width = mesh.dims["C"]
+            require(all(tuple(slot.members) == tuple(range(slot.index * width, (slot.index + 1) * width))
+                        for slot in mesh.slots), "state_scope", "waves", "moving CP owners", pending=True)
+        if (self.row_axes or self.invocation) and (self.partitioned or mesh.dims["T"] > 1):
+            self.reductions, gaps, once = row_reductions(graph)
+            # Mutable buffers belong to one replica invocation. Trace their
+            # data inputs, not the RNG stream or the next optimizer update.
+            ancestors = {slot["write"] for slot in graph.metadata.get("state_slots", {}).values()
+                         if "write" in slot and slot["name"] in graph.metadata["buffers"]}
+            ancestors.update(graph.calls[node.index].inputs[port].value_id
+                             for (node, port), scope in self.invocation.items() if scope == "copy")
+            if ancestors:
+                for node in reversed(graph.calls):
+                    if any(v.value_id in ancestors for _, v in node.outputs.items()):
+                        self.state_path.add(node.id)
+                        ancestors.update(v.value_id for _, v in node.inputs.items() if v)
+                self.state_sums = self.reductions.keys() & ancestors
+                if self.state_sums and (mesh.dims["M"] > 1 or mesh.dims["D"] > 1):
+                    self.state_copies = _state_copies(graph, self.state_path, self.state_sums, self.invocation)
+            if self.partitioned:
+                self.once = once
+                self.state_sums.update(graph.calls[node.index].inputs[port].value_id
+                                       for (node, port), scope in self.invocation.items() if scope == "sum")
+            if gaps:
+                node, reason = next(iter(gaps.items()))
+                raise Incompatible("row_layout", node, reason, pending=True)
         self.route = mesh.config.get("route_key",graph.metadata.get("input_key",""))
         self.random = mesh.config.get("random_key",self.route)
         self.positions = {}
         self.supervised = {}
         self.weights = {}
+        self.routing = {}
+        self.slot_indices = {}
         if update:
             require(len(update.packs)==mesh.dims["G"] and update.tokens==self.tokens,
                     "batch","workload",len(update.packs),mesh.dims["G"])
-            cursor = label = 0
-            self.offsets = []
-            for pack in update.packs:
-                self.offsets.append((cursor,label))
-                cursor += len(pack.valid)
-                label += sum(w>0 for _,_,w in pack.labels)
-            self.labels = label
+            tokens, labels = count(),count()
+            self.offsets = [(dict(zip(pack.valid,tokens)),dict(zip((p for p,_,w in pack.labels if w>0),labels)))
+                            for pack in update.packs]
 
     def bind(self,rank,wave,layer,stage):
         self.rank,self.wave,self.layer,self.stage = rank,wave,layer,stage
         self.device = self.devices[rank]
         if wave is None:
-            self.samples,self.rows = (),None
+            self.samples = ()
             return
         slot = self.mesh.slot(rank,wave)
         self.samples = slot.samples
@@ -217,42 +394,108 @@ class _Context:
             if self.update is None:
                 require(self.mesh.dims["G"]==1,"workload","positions")
                 self.positions[key] = split_positions(self.tokens or 0,len(cp.members),cp.ordinal)
+                labels = self.graph.metadata.get("supervised", 0)
+                if labels:
+                    require(len(cp.members)==1 or labels==self.tokens,"workload","labels")
+                self.supervised[key] = split_positions(labels,len(cp.members),cp.ordinal)
             else:
                 tokens, labels = [], []
                 for i in slot.samples:
                     pack = self.update.packs[i]
-                    base, y = self.offsets[i]
+                    valid, label = self.offsets[i]
                     cfg = self.mesh.config
                     part = split_positions(pack.capacity,len(cp.members),cp.ordinal,
                                            cfg.get("pattern","continuous"),cfg.get("shift",0))
-                    valid = {offset:j for j,offset in enumerate(pack.valid)}
-                    label = {pos:y+j for j,pos in enumerate(p for p,_,w in pack.labels if w>0)}
-                    for offset in part:
-                        if offset in valid:
-                            tokens.append(base+valid[offset])
-                        if offset in label:
-                            labels.append(label[offset])
+                    tokens.extend(valid[p] for p in part if p in valid)
+                    labels.extend(label[p] for p in part if p in label)
                 self.positions[key] = Index.gather(tokens)
                 self.supervised[key] = Index.gather(labels)
-        self.rows = self.positions[key]
-        self.label_rows = self.supervised.get(key)
-
-    def row_indices(self,call,size):
-        if self.wave is None:
-            return None
-        if self.update and size==self.labels and (
-                call.traits.get("supervised") or call.attrs.get("name") in ("labels","weights","supervised")
-                or size!=self.tokens):
-            return self.label_rows
-        return self.rows if size==self.tokens else None
+        self.row_sets = {"tokens": self.positions[key], "supervised": self.supervised[key]}
+        self.extents = {name:index.valid for name,index in self.row_sets.items()}
 
     def cut(self,size,group,decl):
         members = self.mesh.group(self.rank,group)
         return split_axis(size,len(members.members),members.ordinal,decl.get("tail","equal"),
                           decl.get("block",1),decl.get("block_tail",False),(group,self.rank))
 
+    def _owned_add(self, call):
+        # A static term contributes once per update. An invocation term
+        # added to a row sum contributes once per slot, on its first CP rank.
+        # Within a pure slot expression each CP lane forms its own identical
+        # result, so the static addend belongs to the first slot on every lane.
+        if self.wave is None or not (self.once or self.invocation):
+            return call
+        d, c = self.mesh.coordinates[self.rank][1:3]
+        static = None
+        for key, _ in call.inputs.items():
+            port = call.id, key.name
+            scope = self.invocation.get(port)
+            if ((port in self.once and (self.wave or d or c))
+                    or (scope == "slot" and c) or (scope == "update" and (self.wave or d))):
+                static = key
+                break
+        if static is None:
+            return call
+        inputs = call.inputs
+        require(call.op == "aten.add.Tensor" and len(inputs.entries) == 2,
+                "row_layout", call.id, "replicated contribution", pending=True)
+        if static == inputs.entries[0][0]:
+            require(call.attrs.get("alpha", 1) == 1, "row_layout", call.id,
+                    "scaled partial plus replicated destination", pending=True)
+            (left, x), (right, y) = inputs.entries
+            inputs = replace(inputs, entries=((left, y), (right, x)))
+        return replace(call, inputs=inputs, attrs=dict(call.attrs, alpha=0))
+
+    def _partial(self, call, choice, inputs, value):
+        role = self.reductions[value]
+        # The mesh already proves disjoint sample slots and CP positions.
+        # Only an actual TP cut of a contracted axis adds its lanes as
+        # contributors. Replicated TP copies must never multiply the value.
+        for port, block in inputs.items():
+            row = self.row_axes.get(block.value)
+            if not row or row[1] != role:
+                continue
+            axis = row[0]
+            if self.mesh.dims["T"] > 1 and (call.op == "aten.sum.default" or call.traits.get("reduce_axis")):
+                decl = choice.declaration
+                cut = choice.axes.get(port)
+                if cut is not None:
+                    cut, group = (cut, "TP") if isinstance(cut, int) else cut
+                    require(group in ("TP", "SP"), "row_layout", call.id, group, pending=True)
+                    cut %= len(block.indices)
+                sp = decl.get("sp", self.mesh.config.get("SP") and call.traits.get("sp"))
+                if sp and port not in decl.get("static", ()):
+                    require(cut in (None, axis), "row_layout", call.id, "diagonal cut", pending=True)
+                    cut = axis
+                if cut == axis or cut is not None and call.op == "aten.sum.default":
+                    self.tp_sums.add(value)
+                    if cut == axis:
+                        require(port not in decl.get("static", ()), "row_layout", call.id, port, pending=True)
+                        continue
+            require(block.indices[axis] == self.row_sets[role], "row_layout", call.id,
+                    "incomplete reduction input", pending=True)
+        return self.partial(value, self.rank, self.wave)
+
+    def partial(self, value, rank, wave):
+        if value in self.tp_sums:
+            return True
+        if value in self.state_sums:
+            return len(self.mesh.slot(rank, wave).members) > 1
+        return self.partitioned
+
     def partition(self, call, choice):
-        rank = self.rank
+        call = self._owned_add(call)
+        rank,domain,decl = self.rank,dict(call.domain.dims),choice.declaration
+        route = self.routing.get((self.layer, self.wave, self.rank))
+        role = call.traits.get("route_port")
+        experts = None
+        if (decl.get("expert") or call.traits.get("expert_ports")) and isinstance(domain.get("rows"),tuple):
+            rows = domain["rows"]
+            require(len(rows)==self.mesh.expert_count(self.layer),"expert_rows",self.layer,len(rows))
+            experts = self.mesh.expert_ids(rank,self.layer)
+            domain["rows"] = self.mesh.config.get("expert_rows", {}).get(
+                (self.layer, self.wave, rank), tuple(rows[i] for i in experts))
+            require(len(domain["rows"]) == len(experts), "expert_rows", call.id)
 
         def ports(pack, output):
             blocks = {}
@@ -265,77 +508,124 @@ class _Context:
                 axes = [i if isinstance(i,DimExpr) else Index.full(i) for i in shape]
                 state = "replicated"
                 param = getattr(spec,"parameter",None)
-                if param and param.name in self.weights:
-                    axes = self.weights[param.name].axes
-                    if shape != self.weights[param.name].shape:
-                        state = "shard"
+                slot_ids = self.slot_indices.get((ref.value_id, self.wave, rank))
+                if slot_ids is not None:
+                    axes[0] = slot_ids
+                    state = "shard"
+                elif param and (layout := self.weights.get((param.name,rank))):
+                    axes = layout.axes
+                    state = "replicated" if shape==layout.shape else "shard"
                 elif shape:
-                    axes, state = self._partition_axes(call,choice,name,output,axes,shape)
+                    axes, state = self._partition_axes(call,choice,name,output,axes,ref,experts)
+                if output and ref.value_id in self.reductions and self._partial(call, choice, inputs, ref.value_id):
+                    state = "sum"
                 blocks[name] = _version(ref,self,axes,state)
             return blocks
-        inputs,outputs = ports(call.inputs,False),ports(call.outputs,True)
-        domain = dict(call.domain.dims)
+        inputs = ports(call.inputs, False)
+        outputs = ports(call.outputs, True)
+        if call.traits.get("reduce_axis"):
+            axes = inputs["x"].indices
+            axis = call.attrs.get("axis", -1)
+            require(-len(axes) <= axis < len(axes), "axis", call.id, axis)
+            axis %= len(axes)
+            kept = (*axes[:axis], *axes[axis+1:])
+            unit = (*axes[:axis], Index.full(1), *axes[axis+1:])
+            require(outputs["y"].indices in (kept, unit), "row_layout", call.id,
+                    outputs["y"].indices, kept, pending=True)
+        if self.wave is not None and (call.id in self.row_dims or call.id in self.row_work):
+            local_rows = {}
+            for port, block in (*inputs.items(), *outputs.items()):
+                row = self.row_axes.get(block.value)
+                if row and port not in decl.get("static", ()):
+                    axis, name = row
+                    size = block.shape[axis]
+                    require(local_rows.setdefault(name, size) == size,
+                            "row_layout", call.id, size, local_rows[name], pending=True)
+            extents = {**self.extents, **local_rows}
+            if dims := self.row_dims.get(call.id):
+                domain.update(_bind(dims, extents))
+            if work := self.row_work.get(call.id):
+                # Unregistered VJPs carry the operation's own symbolic work.
+                # Localize its row terms without changing the logical graph.
+                terms = _bind(work, extents)
+                counts = {**call.work.counts, **terms.pop("counts")}
+                call = replace(call, work=replace(call.work, counts=counts, **terms))
+        if call.traits.get("captured") and "size" in domain:
+            if rule := self.graph.metadata.get("port_layouts", {}).get(call.id):
+                _aligned_inputs(call, inputs, outputs["out0"], rule)
+            domain.update(tensor_dimensions(call, inputs, outputs, "shape"))
+            # A returned slot is combined at its weighting owner. The tensor
+            # shard at the other end of the exchange can have a different size.
+            weighted = role in ("weighted_output", "gate_gradient", "expert_gradient")
+            if route and (role == "token_gradient" or weighted and route.weighting == "source"):
+                domain["rows"] = route.source_rows
         if "projection" in call.traits:
             x = inputs.get("x") or outputs.get("grad")
             y = inputs.get("dy") or outputs.get("y")
             if call.traits.get("matrix"):
                 m, n = y.shape
-                k = x.shape[0 if call.attrs.get("transpose_x") else 1]
+                rows, k = x.shape[::-1] if call.attrs.get("transpose_x") else x.shape
+                weight = inputs.get("w") or outputs["grad"]
+                expected = (n,k) if call.attrs.get("transpose_w") else (k,n)
+                require(rows == m and weight.shape == expected, "shape", call.id,
+                        (rows, weight.shape), (m, expected))
                 dims = {"y": (m,k,n), "x": (m,n,k), "w": (k,m,n)}
                 domain.update(zip("mkn", dims[call.traits["projection"]]))
-        elif "m" in domain and domain["m"]==self.tokens:
-            domain["m"] = self.rows.valid
-        if "rows" in domain and isinstance(domain["rows"],tuple) and choice.declaration.get("expert"):
-            ids = self.mesh.expert_ids(rank,self.layer)
-            domain["rows"] = tuple(domain["rows"][i] for i in ids)
-            for dim in ("k","n"):
-                if dim == choice.declaration.get("expert_axis"):
-                    domain[dim] = self.cut(domain[dim],"U",choice.declaration).valid
+        dim = decl.get("expert_axis")
+        if experts is not None and dim in ("k","n"):
+            domain[dim] = self.cut(domain[dim],"U",decl).valid
         return LocalCall(call,rank,self.wave,self.layer,self.stage,self.device,choice,inputs,outputs,
                          WorkDomain(domain),{},{})
 
-    def _partition_axes(self, call, choice, name, output, axes, shape):
+    def _partition_axes(self, call, choice, name, output, axes, ref, experts):
+        shape = ref.spec.shape
         decl = choice.declaration
         logical = name
         if "projection" in call.traits:
             logical = call.traits["projection"] if output else {"dy": "y"}.get(name, name)
         transposed = logical in ("x","w") and call.attrs.get("transpose_"+logical)
-        row_axis = 1 if transposed and logical=="x" else 0
-        state = "replicated"
-        weight_grad = output and call.traits.get("static_output")
-        is_row = (logical not in ("w","bias","gamma","offsets","counts","table") and
-                  not weight_grad and call.phase!="update" and name not in decl.get("static",()))
-        if is_row:
-            selected = self.row_indices(call,shape[row_axis])
-            if selected is not None:
-                sp = decl.get("sp",self.mesh.config.get("SP",False) and
-                              call.traits.get("sp"))
-                if sp and self.mesh.dims["T"]>1:
-                    team = self.mesh.group(self.rank,"TP")
-                    take = split_axis(selected.valid,len(team.members),team.ordinal,"uneven")
-                    indices = tuple(selected)
-                    selected = Index.gather(indices[i] for i in take)
-                    state = "shard"
-                axes[row_axis] = selected
         specification = choice.axes.get(logical)
+        axis = None
         if specification is not None:
             axis, group = (specification,"TP") if isinstance(specification,int) else specification
             if transposed:
                 axis = 1-axis
-            axes[axis] = self.cut(shape[axis],group,decl)
+        state = "replicated"
+        row = self.row_axes.get(ref.value_id)
+        if (row and self.wave is not None and name not in decl.get("static",())
+                and name not in call.traits.get("expert_ports",())):
+            row_axis, source = row
+            selected = self.row_sets[source]
+            sp = decl.get("sp",self.mesh.config.get("SP",False) and call.traits.get("sp"))
+            if sp and self.mesh.dims["T"]>1 and (axis is None or axis % len(shape) != row_axis):
+                team = self.mesh.group(self.rank,"TP")
+                take = split_axis(selected.valid,len(team.members),team.ordinal,"uneven")
+                indices = tuple(selected)
+                selected = Index.gather(indices[i] for i in take)
+                state = "shard"
+            axes[row_axis] = selected
+        if axis is not None:
+            parent = axes[axis]
+            if isinstance(parent, Index) and parent != Index.full(shape[axis]):
+                # Compose direct tensor cuts with the data/context partition.
+                cut = self.cut(parent.valid,group,decl)
+                indices = tuple(parent)
+                axes[axis] = replace(Index.gather(indices[i] for i in cut), pad=cut.pad)
+            else:
+                axes[axis] = self.cut(shape[axis],group,decl)
             state = "shard"
-        if decl.get("expert") and "rows" in call.domain.dims:
+        if experts is not None and name in call.traits.get("expert_ports",(name,)):
             rows = call.domain["rows"]
-            if isinstance(rows, tuple):
-                require(len(rows) == self.mesh.expert_count(self.layer), "expert_rows", self.layer, len(rows))
-                ids = self.mesh.expert_ids(self.rank,self.layer)
-                if len(shape)==3 and shape[0]==len(rows):
-                    axes[0] = Index.gather(ids)
-                    state = "shard"
-                elif shape and shape[0]==sum(rows):
-                    starts = tuple(accumulate(rows, initial=0))
-                    axes[0] = Index(tuple((starts[i],starts[i+1],1) for i in ids))
-                    state = "shard"
+            if len(shape)==3 and shape[0]==len(rows):
+                axes[0],state = Index.gather(experts),"shard"
+            elif shape[0]==sum(rows):
+                route = self.routing.get((self.layer, self.wave, self.rank))
+                if route:
+                    axes[0] = route.accepted
+                else:
+                    starts = tuple(accumulate(rows,initial=0))
+                    axes[0] = Index(tuple((starts[i],starts[i+1],1) for i in experts))
+                state = "shard"
         if output and self.mesh.dims["T"]>1 and (
                 choice.kind == call.traits.get("partial") or name in decl.get("partial",())):
             state = "sum"
@@ -348,7 +638,7 @@ def _parameter(ctx,param,base,decl):
     axes = [Index.full(i) for i in param.shape]
     expansion, replicas = "F","R"
     tp = mesh.group(rank,"TP")
-    split = False
+    axis = None
     if param.category=="engram":
         axes[0] = mesh.table_rows(name,rank)
         require(mesh.config["tables"][name]["rows"]==param.shape[0], "rows", name, param.shape[0])
@@ -363,68 +653,147 @@ def _parameter(ctx,param,base,decl):
         target = decl.get("expert_axis")
         if target:
             axis = -1 if (target=="n") != bool(base.attrs.get("transpose_w")) else -2
-            axes[axis] = ctx.cut(param.shape[axis],"U",decl)
-            split = True
     elif base.traits.get("projection") == "y":
-        kind = decl.get("kind","replicated")
-        bias = len(axes)==1
-        if kind=="column" or kind=="row" and not bias:
-            axis = 0 if bias else int((kind=="column") != bool(base.attrs.get("transpose_w")))
-            axes[axis] = ctx.cut(param.shape[axis],"TP",decl)
-            split = True
+        port = "bias" if len(axes)==1 else "w"
+        defaults,_ = _LAYOUTS[decl.get("kind","replicated")]
+        axis = defaults.get(port)
+        if axis is not None and port=="w" and base.attrs.get("transpose_w"):
+            axis = 1-axis
+    if axis is not None:
+        axes[axis] = ctx.cut(param.shape[axis],tp.kind,decl)
     shard, copies = mesh.group(rank,expansion), mesh.group(rank,replicas)
     shape = tuple(a.valid for a in axes)
     residents = mesh.config.get("residents",{}).get(name,{})
     storage = split_axis(prod(shape),len(shard.members),shard.ordinal,residents.get("tail","equal"),
                          residents.get("block",1),residents.get("block_tail",False),name)
-    accountable = copies.ordinal==0 and (split or tp.ordinal==0)
+    accountable = copies.ordinal==0 and (axis is not None or tp.ordinal==0)
     all_tp = decl.get("sp",mesh.config.get("SP",False) and base.traits.get("sp"))
-    contributors = []
-    for replica in copies.members:
-        for member in mesh.groups[replica,expansion]:
-            if split:
-                contributors.append(member)
-            else:
-                team = mesh.groups[member,tp.kind]
-                contributors.extend(team if all_tp else team[:1])
+    if name in ctx.invoked_params and mesh.dims["C"] > 1:
+        # Invocation gradients are already complete within the CP slot.
+        # Corresponding lanes of different slots still need gradient sync.
+        require(all(len(mesh.groups[r, expansion]) == 1 for r in copies.members) and expansion == "F",
+                "state_scope", name, "sharded invocation gradient", pending=True)
+        copies = mesh.group(rank, "DP")
+    members = [r for replica in copies.members for r in mesh.groups[replica,expansion]]
+    contributors = members
+    if axis is None:
+        teams = (mesh.groups[member,tp.kind] for member in members)
+        contributors = [r for team in teams for r in (team if all_tp else team[:1])]
     require(len(set(contributors))==len(contributors),"duplicate_gradient",name)
     return ParameterLayout(name,rank,shape,storage,shard.members,copies.members,
                            accountable,contributors,axes)
 
 
-def _covers(source,target):
-    return len(source.indices)==len(target.indices) and all(
+def covers(source, target):
+    return len(source)==len(target) and all(
         a==b or (isinstance(a,Index) and isinstance(b,Index) and a.covers(b))
-        for a,b in zip(source.indices,target.indices))
+        for a,b in zip(source,target))
+
+
+def _complete(source,target):
+    return ("AllReduce","identity") if source.indices==target.indices else ("ReduceScatter","AllGather")
+
+
+def _states(ctx, calls):
+    """Read each predecessor's immutable result after its single commit."""
+    for read, slot in ctx.graph.metadata.get("state_slots", {}).items():
+        if "write" not in slot:
+            continue
+        write, done, width = slot["write"], slot["done"], slot["width"]
+        for key, source in calls.items():
+            if key[0] != read.node.index:
+                continue
+            _, wave, rank = key
+            require(wave is not None, "state_wave", key, pending=True)
+            commit = done.node.index, wave, rank
+            require(commit in calls, "state_placement", slot["name"], key, pending=True)
+            start = wave * width
+            node = calls[commit].node
+            attrs = dict(node.attrs, versions=(start, start + width), period=ctx.mesh.dims["M"] * width)
+            calls[commit] = replace(calls[commit], node=replace(node, attrs=attrs))
+            if not wave:
+                continue
+            refs = {"previous": write, "ready": done}
+            inputs, sources = {}, {}
+            for port, value in refs.items():
+                previous = value.node.index, wave - 1, rank
+                require(previous in calls, "state_placement", slot["name"], previous, pending=True)
+                inputs[port] = calls[previous].outputs[value.port]
+                sources[port] = ((previous, value.port),)
+            node = replace(source.node, op="StateRead", attrs=dict(source.node.attrs, version=start),
+                           traits=dict(source.node.traits, alias=True))
+            calls[key] = replace(source, node=node, inputs=inputs, sources=sources)
 
 
 def _connect(ctx,local,calls,producers,parameters):
-    sources,demands = {},{}
+    inputs,sources,demands = dict(local.inputs),dict(local.sources),{}
     mesh = ctx.mesh
+    for name,((key,port),) in sources.items():
+        require(key in calls and port in calls[key].outputs, "no_source", local.key, key)
+        inputs[name] = calls[key].outputs[port]
     for name,target in local.inputs.items():
         value = target.value
         origin = ctx.graph.producer(value)
         wave = local.wave if origin.phase in ("forward","backward") or origin.traits.get("per_wave") else None
         output = value.port if value.index is None else f"{value.port}[{value.index}]"
-        waves = range(mesh.dims["M"]) if wave is None and origin.phase=="backward" else (wave,)
-        options = [calls[k] for w in waves for k in producers[origin.id.index,w]]
-        require(options,"no_source",local.key,value)
+        waves = range(mesh.dims["M"]) if wave is None and origin.phase=="backward" and not mesh.config.get("row_block") else (wave,)
+        # A saved coefficient may feed a state update, a per-slot loss,
+        # and a global term. Select its version by consumer port.
+        scope = ctx.invocation.get((local.node.id, name))
+        slot = scope == "copy" or local.node.traits.get("state_commit") or (
+            local.node.id in ctx.state_path and local.key[0] not in ctx.state_copies)
+        state_use = (slot and value in ctx.state_sums) or scope == "sum"
+        reduce_rows = value in ctx.reductions and (ctx.partial(value, local.rank, wave)
+                                                  or not state_use and ctx.partitioned)
+        if reduce_rows and not state_use:
+            waves = range(mesh.dims["M"])
+        index = ctx.state_copies.get(origin.id.index, origin.id.index) if slot else origin.id.index
+        options = [calls[k] for w in waves for k in producers[index,w]]
         ranks = {c.rank:c for c in options}
         rank = local.rank
         src = rank if rank in ranks else next((r for r in mesh.groups[rank,"PP"] if r in ranks),None)
         require(src is not None,"no_source",local.key,value)
         group = mesh.groups[src,"TP"]
         source = ranks[src].outputs[output]
+        if index != origin.id.index:
+            inputs[name] = target = replace(target, shard=replace(target.shard, version=source.shard.version))
         chosen = [ranks[src]]
         kind = None
         inverse = "identity"
         members = group
-        if local.node.traits.get("aggregate") and name=="gradient":
+        if reduce_rows:
+            stage, _, _, tp = mesh.coordinates[rank]
+            lanes = range(mesh.dims["T"]) if value in ctx.tp_sums else (tp,)
+            replicas = (mesh.slot(rank, wave).members if state_use
+                        else range(mesh.dims["D"] * mesh.dims["C"]))
+            members = tuple(mesh.rank(stage, j, lane) for j in replicas for lane in lanes)
+            chosen = [c for c in options if c.rank in members]
+            require(len(chosen) == len(members) * len(waves) and all(
+                c.outputs[output].indices == target.indices for c in chosen),
+                "row_layout", value, "incomplete row reduction group", pending=True)
+            kind = "RowSum"
+            # Only a complete update sum is shared across waves.
+            version = target.shard.version
+            if not state_use:
+                version = replace(version, positions=())
+            inputs[name] = target = replace(target, shard=replace(target.shard, version=version))
+        elif local.node.traits.get("aggregate") and name=="gradient":
             param = parameters[local.node.attrs["name"],rank]
+            if (local.node.id, name) in ctx.once:
+                selected = [c for c in options if c.rank == rank and c.wave == 0]
+                require(len(selected) == 1 and selected[0].outputs[output].indices == param.axes
+                        and len(param.expansion) == 1, "row_layout", value,
+                        "replicated gradient owner", pending=True)
+                sources[name] = ((selected[0].key, output),)
+                continue
             members = param.contributors
             chosen = [c for c in options if c.rank in members]
             require(len(members)==len(set(members)) and members,"gradient_coverage",local.key)
             require(len(chosen)==len(members)*len(waves),"gradient_coverage",local.key)
+            for contributor in chosen:
+                actual = contributor.outputs[output].indices
+                expected = parameters[param.name, contributor.rank].axes
+                require(actual == expected, "gradient_coverage", contributor.key, actual, expected)
             if len(members)>1 or chosen[0].rank!=rank:
                 kind,inverse = "GradientSum","distribute"
                 members = tuple(dict.fromkeys((*members,*param.expansion,*param.replicas,rank)))
@@ -434,15 +803,9 @@ def _connect(ctx,local,calls,producers,parameters):
             if len(members)>1:
                 chosen = [ranks[r] for r in members]
                 kind,inverse = "Expand","ReduceScatter"
-        elif source.shard.reduction=="sum":
+        elif source.shard.reduction=="sum" or not covers(source.indices,target.indices):
             chosen = [ranks[r] for r in group]
-            if source.indices==target.indices:
-                kind,inverse = "AllReduce","identity"
-            else:
-                kind,inverse = "ReduceScatter","AllGather"
-        elif not _covers(source,target):
-            chosen = [ranks[r] for r in group]
-            kind,inverse = "AllGather","ReduceScatter"
+            kind,inverse = _complete(source,target) if source.shard.reduction=="sum" else ("AllGather","ReduceScatter")
         if name in local.node.traits.get("context", ()):
             cp = mesh.group(src,"CP",wave)
             if len(cp.members)>1 or mesh.config.get("kv_mode")=="replicate":
@@ -450,26 +813,23 @@ def _connect(ctx,local,calls,producers,parameters):
                 chosen = [ranks[r] for r in origins]
                 members = tuple(dict.fromkeys((*origins,*group)))
                 kind,inverse = "Context","sum_to_source"
-        if src!=rank:
-            if kind is None:
-                kind,inverse = "P2P","P2P"
-                members = (src,rank)
-            elif rank not in members:
-                members = (*members,rank)
+        if src!=rank and not kind:
+            kind,inverse,members = "P2P","P2P",(src,rank)
+        elif src!=rank and rank not in members:
+            members = (*members,rank)
         refs = tuple((c.key,output) for c in chosen)
         sources[name] = refs
         if kind:
             demands[name] = Demand(kind,inverse,members,refs,local.key,name,target)
-    return replace(local,sources=sources,demands=demands)
+    return replace(local,inputs=inputs,sources=sources,demands=demands)
 
 
 def _terminal_gradients(graph,mesh,calls):
     demands = []
     for local in calls.values():
-        if local.node.traits.get("projection") != "x" or local.outputs["grad"].shard.reduction!="sum":
-            continue
-        block = local.outputs["grad"]
-        if graph.uses(block.value):
+        block = local.outputs.get("grad")
+        if (not block or local.node.traits.get("projection")!="x" or
+                block.shard.reduction!="sum" or graph.uses(block.value)):
             continue
         group = mesh.groups[local.rank,"TP"]
         sources = tuple(((local.node.id.index,local.wave,rank),"grad") for rank in group)
@@ -477,74 +837,763 @@ def _terminal_gradients(graph,mesh,calls):
         key,port = next(((k,p) for k,p in forward.sources["x"] if k[-1]==local.rank),
                         forward.sources["x"][0])
         original = calls[key].outputs[port]
-        state = original.shard.layout
-        axes = original.indices
-        target = replace(block,shape=original.shape,physical=original.physical,
-                         shard=replace(block.shard,indices=axes,replicas=original.shard.replicas,
-                                       layout=state,reduction="complete"))
-        kind,inverse = ("AllReduce","identity") if axes==block.indices else ("ReduceScatter","AllGather")
+        shard = replace(original.shard,version=block.shard.version,rank=block.shard.rank,reduction="complete")
+        target = replace(block,shard=shard,shape=original.shape,physical=original.physical)
+        kind,inverse = _complete(block,target)
         demands.append(Demand(kind,inverse,group,sources,local.key,"grad",target))
     return tuple(demands)
 
 
-class LayoutPlanner:
-    def __init__(self,catalog,workload=None,devices=()):
-        self.catalog,self.workload,self.devices = catalog,workload,tuple(devices)
+class _LeafStorage:
+    """One physical wave. Endpoints are (local call, primitive index) until emission."""
+    def __init__(self, calls, caches):
+        self.calls = calls
+        self.caches = caches
+        self.values = {}
+        self.material = {}
+        self.auxiliary = {}
+        self.aggregates = defaultdict(set)
+        self.available = {}
+        self.ingress = {}
+        self.staged = {}
+        self.external_reads = defaultdict(set)
+        self.aliases = {}
+        self.writers = {}
+        self.weights = {}
+        self.users = defaultdict(set)
 
-    def partition(self, graph, training):
+    def add(self, start, kind, size, readers):
+        if size:
+            key, index = start
+            self.calls[key].buffers.append((kind, size, index, readers))
+
+    def read(self, source, reader):
+        for owner in self.aliases.get(source, (source,)):
+            if owner in self.values:
+                self.values[owner].add(reader)
+
+    def compute(self, output, price, offset, selected, inputs, group, replay):
+        call = self.calls[output]
+        def leaf(index):
+            return output, offset + selected[index]
+
+        cached = {}
+        for kind, size, first, last in price.get("spans", ()):
+            if first not in selected:
+                continue
+            readers = {leaf(last)}
+            if kind == "cache":
+                cached[first] = readers
+            self.add(leaf(first), kind, size, readers)
+        if price.get("alias"):
+            self.aliases[output] = {owner for src in inputs.values()
+                                    for owner in self.aliases.get(src, (src,))}
+            return
+        if "write_index" not in price:
+            return
+        # Activation caches live for one wave. Reused weight casts retain
+        # their producer across waves, keyed by version, layout and encoding.
+        for port, slot in price.get("slots", {}).items():
+            reader = price["reads"][port]
+            identity = output[-1], None if slot[0] else output[1], slot
+            if reader not in selected or price["audit"]["inputs"][port]["reused"]:
+                require(identity in self.caches, "missing_cache_producer", (output, port))
+                owner, readers = self.caches[identity]
+                if owner != output:
+                    call.uses.add(owner)
+                if readers is not None:
+                    readers.add(leaf(price["compute_index"]))
+            else:
+                end = min((i for i in price["reads"].values() if i > reader), default=price["compute_index"])
+                self.caches[identity] = output, cached.get(end-1)
+        start = leaf(price["write_index"])
+        self.writers[output] = start
+        kind = "replay" if replay else "activation" if call.phase == "forward" else "adjoint"
+        if size := price.get("material_bytes"):
+            self.values[output] = set()
+            self.material[output] = start, price.get("material_kind", kind), size
+            if "material_transfer" not in price:
+                self.add(*self.material[output], self.values[output])
+        for value, size in price.get("auxiliary", {}).items():
+            readers = self.auxiliary[output, value] = set()
+            self.add(leaf(price["compute_index"]), kind, size, readers)
+        def adapt(start, chain, readers):
+            for i, op in enumerate(chain, start):
+                last = readers if i+1 == start+len(chain) else ((output,i+1),)
+                self.add((output,i), "workspace", op["temporary_bytes"], last)
+            return {(output,start)} if chain else readers
+
+        start = offset - sum(map(len, price.get("adapters", {}).values()))
+        if "row_read" in price:
+            chain = price.get("row_adapter", ())
+            readers = adapt(start-len(chain), chain, {leaf(price["row_read"])})
+            self.aggregates[output[-1], call.node.id].update(readers)
+        for value, indices in price.get("input_reads", {}).items():
+            if value.node not in inputs:
+                # A shared source Input is staged once on its transmitting
+                # rank. Other ranks read the received packet of that value.
+                identity = value, output[-1]
+                readers = self.external_reads[identity]
+                for index in indices:
+                    if index in selected:
+                        readers.add(leaf(index))
+                if size := price.get("staged_inputs", {}).get(value):
+                    material = leaf(indices[0]), "input", size
+                    self.staged[identity] = material
+                    self.add(*material, readers)
+                continue
+            source = inputs[value.node]
+            readers = {leaf(index) for index in indices if index in selected}
+            if chain := price.get("adapters", {}).get(value):
+                readers = adapt(start, chain, readers)
+                start += len(chain)
+            if price.get("ingress") == value:
+                self.ingress[output] = source, readers
+            elif anchor := price.get("aggregate_from", {}).get(value):
+                self.aggregates[output[-1], anchor].update(readers)
+            elif (source, value) in self.auxiliary:
+                self.auxiliary[source, value].update(readers)
+            else:
+                for reader in readers:
+                    self.read(source, reader)
+        for name, indices in price.get("weight_reads", {}).items():
+            self.users[group, name].update(leaf(i) for i in indices if i in selected)
+
+    def accumulate(self, output, price, offset, selected, written, member):
+        for index, (producer, size) in price.get("accumulates", {}).items():
+            if index in selected:
+                source = written[producer, member]
+                if source != output:
+                    self.calls[output].uses.add(source)
+                self.add(self.writers[source], "gradient_input", size, ((output, offset + selected[index]),))
+
+    def transfers(self, output, fetched, moves, price, group, written, member, inputs, replay):
+        # A transfer can be split across a prefetch, a receive conversion and
+        # a compute chain. Each emitted operation still has a unique position.
+        position = {id(op): (key, i) for key in (fetched, output) if key is not None
+                    for i, op in enumerate(self.calls[key].kernel["chain"])}
+        weights = {spec["index"]: spec for spec in price.get("weights", ())}
+        for i, (index, size) in price.get("post_reduce", {}).items():
+            op = price["ops"][i]
+            if id(op) in position:
+                move = moves[index]
+                source = move["after"][-1] if move["after"] else move
+                self.add(position[id(source)], "gradient_input", size, (position[id(op)],))
+        def first(i):
+            move = moves[i]
+            return position[id(move["before"][0] if move.get("before") else move)]
+
+        if "row_gradient" in price:
+            index, producer, size = price["row_gradient"]
+            origin = written[producer, member]
+            if origin != output:
+                self.calls[output].uses.add(origin)
+            self.add(self.writers[origin], "row_gradient", size, (first(index),))
+        route = price.get("route")
+        for index, move in enumerate(moves):
+            if id(move) not in position:
+                continue
+            transfer = position[id(move)]
+            encode = [position[id(op)] for op in move.get("before", ())]
+            decode = [position[id(op)] for op in move.get("after", ())]
+            traces = price.get("packets", {}).get(index, {})
+            if index in price.get("handoffs", {}):
+                ready = decode[-1] if decode else transfer
+                size = traces["receive"]["result"]["bytes"]
+                if "row_tags" in price and price["row_tags"][0] == index:
+                    size += price["row_tags"][1]
+                self.add(ready, "workspace", size, (first(price["handoffs"][index]),))
+            if lookup := price.get("row_packets", {}).get(index):
+                owner = output[-1], lookup
+                self.available[owner] = output
+                self.add(decode[-1] if decode else transfer, "rows",
+                         traces["receive"]["result"]["bytes"], self.aggregates[owner])
+            if route and route[1] == index and output in self.ingress:
+                source, readers = self.ingress[output]
+                self.read(source, first(route[0]))
+                self.add(decode[-1] if decode else transfer, "decoded", traces["receive"]["result"]["bytes"], readers)
+            if "collect" in price and index == price["collect"][0]:
+                _, value, _ = price["collect"]
+                require(value.node in inputs, "missing_collect_source", value, pending=True)
+                self.read(inputs[value.node], encode[0] if encode else transfer)
+                owner = output[-1], (self.calls[output].node.id, bool(replay))
+                self.available[owner] = output
+                self.add(decode[-1] if decode else transfer, "gathered",
+                         traces["receive"]["result"]["bytes"], self.aggregates[owner])
+            if index == price.get("material_transfer"):
+                local, kind, size = self.material[output]
+                self.add(local, "workspace", price["send_bytes"], (first(route[0] if route else index),))
+                self.material[output] = decode[-1] if decode else transfer, kind, size
+                self.add(*self.material[output], self.values[output])
+            # Fused conversion intermediates are register-local. The encoded
+            # packet itself must exist until the link and receive codec drain.
+            for i, op in enumerate(move.get("before", ())):
+                if i+1 < len(encode):
+                    kind = "host" if op.get("host") else "workspace"
+                    self.add(encode[i], kind, op["temporary_bytes"], (encode[i+1],))
+                else:
+                    size = traces["send"]["result"]["bytes"]
+                    self.add(encode[i], "host" if op.get("host") else "encode", size, (transfer,))
+            if decode and not weights.get(index, {}).get("cached"):
+                kind = "prefetch" if transfer[0] == fetched else "wire"
+                self.add(transfer, "host" if move["after"][0].get("host") else kind,
+                         traces["receive"]["source_bytes"], (decode[0],))
+            for i, op in enumerate(move.get("after", ())[:-1]):
+                self.add(decode[i], "host" if op.get("host") else "workspace",
+                         op["temporary_bytes"], (decode[i+1],))
+            if index in weights:
+                weight = weights[index]
+                start = decode[-1] if decode else transfer
+                kind = "prefetch" if start[0] == fetched else "expanded"
+                charged = weight.get("retained") or weight.get("cached") and not decode
+                size = 0 if charged else weight["size"]
+                self.weights[group, weight["group"]] = output, start, kind, size
+            slices = price.get("buckets", {}).get(index, ())
+            for producer, size in slices:
+                source = written[producer, member]
+                if source != output:
+                    self.calls[output].uses.add(source)
+                self.add(self.writers[source], "gradient_bucket", size, (encode[0] if encode else transfer,))
+        if None in weights:
+            weight = weights[None]
+            if gather := price.get("gather"):
+                for i, op in enumerate(gather[:-1]):
+                    self.add(position[id(op)], "workspace", op["temporary_bytes"],
+                             (position[id(gather[i+1])],))
+                self.weights[group, weight["group"]] = output, position[id(gather[-1])], "expanded", weight["size"]
+
+    def parts(self, sources, rank):
+        owners = {owner for src in sources for owner in self.aliases.get(src, (src,))}
+        return [(owner, {leaf for leaf in self.values[owner] if leaf[0][-1] == rank})
+                for owner in sorted(owners) if owner in self.values
+                and any(key[-1] == rank for key, index in self.values[owner])]
+
+    def pipeline(self, src, dst, parts, packet):
+        # Transport distinct slices in one message. Views on the receiving
+        # rank share its packet, never the remote sender's allocation.
+        inputs, consumers = [], set()
+        encode, decode = packet.get("before", ()), packet.get("after", ())
+        for i, (owner, readers) in enumerate(parts):
+            self.values[owner].difference_update(readers)
+            if encode:
+                self.values[owner].add((src, i * len(encode)))
+            else:
+                inputs.append(self.material[owner])
+            if decode:
+                offset = i * len(decode)
+                consumers.add((dst, offset))
+                size = packet["audit"]["inputs"]["receive"]["result"]["bytes"]
+                self.add((dst, offset + len(decode)-1), "decoded", size, readers)
+            else:
+                consumers.update(readers)
+            for key, chain in ((src, encode), (dst, decode)):
+                for n, op in enumerate(chain[:-1], i * len(chain)):
+                    self.add((key,n), "workspace", op["temporary_bytes"], ((key,n+1),))
+        self.calls[dst].packets[src] = tuple(inputs), tuple(sorted(consumers)), len(encode)-1
+
+    def finish(self):
+        for identity, users in self.aggregates.items():
+            require(identity in self.available, "missing_collect", identity, pending=True)
+            ready = self.available[identity]
+            for reader, _ in users:
+                if reader != ready:
+                    self.calls[reader].uses.add(ready)
+        for identity, ((ready, _), _, _) in self.staged.items():
+            for reader, _ in self.external_reads[identity]:
+                if reader != ready:
+                    self.calls[reader].uses.add(ready)
+        for group, (ready, start, kind, size) in self.weights.items():
+            self.add(start, kind, size, self.users[group])
+            for reader, index in self.users[group]:
+                if reader != ready:
+                    self.calls[reader].uses.add(ready)
+
+
+
+def _regions(ctx, positions):
+    """Normalize grouped input to logical leaves, retaining data and storage dependencies."""
+    graph, mesh = ctx.graph, ctx.mesh
+    meta, training = graph.metadata, mesh.config["training"]
+    copies = mesh.dims["D"] * mesh.dims["C"]
+    shapes = [meta, *(g.metadata for g in meta.get("variants", ()))]
+    sources, inputs, needed = {}, {}, set()
+    caches = {}
+    groups = {phase: [] for phase in ("setup", "forward", "backward", "sync", "barrier", "optimizer")}
+    for node in graph.calls:
+        if node.id in positions:
+            spec = positions[node.id]
+            groups[spec["phase"]].append(node.id)
+            if spec.get("replay") and (node.replay.suppress or node.traits.get("writes") or "rng" in node.replay.restore):
+                needed.add(node.id)
+        else:
+            require(node.traits.get("control") or node.phase == "source" or node.id in meta.get("inactive", ()),
+                    "missing_placement", node.id)
+        refs = {p for _, v in node.inputs.items() if hasattr(v, "value_id") for p in sources[v.value_id.node]}
+        if node.traits.get("wait_forward") and node.forward:
+            refs.add(node.forward)
+        inputs[node.id] = refs
+        sources[node.id] = {node.id} if node.id in positions else refs
+    # A checkpoint rebuild only reaches tensors consumed in its own region's backward.
+    for key in reversed(groups["forward"] + groups["backward"]):
+        spec = positions[key]
+        if spec["phase"] == "backward" or key in needed:
+            for p in inputs[key]:
+                if positions[p].get("replay") and positions[p]["layer"] == spec["layer"]:
+                    needed.add(meta["precision"][p].get("fused_into", p))
+    calls, terminal, gradients = {}, defaultdict(list), defaultdict(list)
+    setup, previous, reduced = defaultdict(list), {}, defaultdict(list)
+    halo_completion = {}
+
+    def exchange_halos():
+        from .patterns import window_exchange
+        batch = training["micro_batch_size"]
+        cp = variant["cp"]
+        rows = variant["tokens"] // batch
+        ends = tuple(accumulate(variant["documents"], initial=0))
+        require(rows and rows*cp == ends[-1] and not copies % cp, "collective_mismatch", "cp", ends[-1])
+        owners = [i//rows for i in range(ends[-1])]
+        pairs = window_exchange(zip(ends, ends[1:]), owners, variant["halo"]+1, 1).inverse
+        for (node,purpose,move), endpoints in halos.items():
+            before = move["timing"] == "before"
+            require(move["group_size"] == 2 and move["cp_size"] == cp and len(endpoints) == copies,
+                    "collective_mismatch", node)
+            require(pairs and variant["halo"]>0, "halo", node, move)
+            row_bytes, tail = divmod(move["bytes"], variant["halo"])
+            require(not tail, "halo", node, move)
+            anchors = {}
+            for start in range(0,copies,cp):
+                for (left,right), positions in pairs.items():
+                    source = endpoints[start+(left if before else right)]
+                    target = endpoints[start+(right if before else left)]
+                    # A forward packet reads the local operands. In reverse, the
+                    # adjoint must be computed before it travels back to the owner.
+                    if before:
+                        if source not in anchors:
+                            anchors[source] = add(node,source[-1],calls[source].uses,purpose=purpose)
+                            calls[source].uses.add(anchors[source])
+                        source = anchors[source]
+                    else:
+                        if target not in halo_completion:
+                            halo_completion[target] = add(node,target[-1],(target,),purpose=purpose)
+                        target = halo_completion[target]
+                    packet = dict(move, bytes=row_bytes*len(positions))
+                    calls[target].transfers.append((source,packet))
+
+    def participants(rank, move):
+        size, stride = move["group_size"], move["stride"]
+        protocol = move["collective"]
+        if protocol == "p2p" and move["domain"] == "cp":
+            # Compact CP uses the busiest endpoint of a symmetric replica.
+            size = move["cp_size"]
+        else:
+            require(protocol in ("all_reduce", "reduce_scatter", "all_gather", "all_to_all"),
+                    "missing_implementation", move["name"], protocol, pending=True)
+        width = meta["replicas"]
+        if move["domain"] == "global":
+            require(size == training["world_size"] and stride == 1, "collective_mismatch", move["name"])
+            return mesh.physical
+        require(type(size) is int and type(stride) is int and min(size,stride)>0 and not width % (size*stride),
+                "collective_mismatch", move["name"], (size,stride), width)
+        if copies == 1:
+            return (rank,)
+        pp, dp, cp, _ = mesh.coordinates[rank]
+        member = dp * mesh.dims["C"] + cp
+        first = member - member // stride % size * stride
+        return tuple(mesh.rank(pp, first + i*stride, 0) for i in range(size))
+
+    def add(node, rank, values, ops=(), purpose="original", **traits):
+        key = len(graph.calls)+len(calls),wave,rank
+        logical = graph.calls[node.index] if node else graph.calls[-1]
+        region = dict(layer=0,phase="update",vpp=0) if traits.get("publish") else positions[node]
+        stage = mesh.coordinates[rank][0],region["vpp"]
+        rule = dict(id=logical.op,version=logical.version,chain=ops,traits=traits,purpose=purpose,shape=shape)
+        teams = {i:participants(rank, op) for i,op in enumerate(ops)
+                 if "collective" in op and op["domain"] != "host"}
+        if teams:
+            rule["participants"] = teams
+        calls[key] = SimpleNamespace(node=logical,layer=region["layer"],stage=stage,phase=region["phase"],
+                                     uses=set(values),kernel=rule,covered=[],buffers=[],transfers=[],packets={})
+        terminal[rank].append(key)
+        return key
+
+    for wave, shape in enumerate(meta["waves"]):
+        variant = shapes[shape]
+        halos = defaultdict(dict)
+        written, restored = {}, {}
+        readers, remote, norms, complete = defaultdict(list), [], {}, {}
+        crossings = defaultdict(set)
+        storage = _LeafStorage(calls, caches)
+        # Per-update setup, repeated waves and final reductions have distinct multiplicities.
+        for phase in groups:
+            if (phase == "setup" and wave) or (phase in ("sync", "barrier", "optimizer") and wave+1 < len(meta["waves"])):
+                continue
+            for key in groups[phase]:
+                spec = positions[key]
+                layer = spec["layer"]
+                costs = variant["precision"].get(key, {})
+                if phase == "barrier":
+                    moves = variant["transfers"].get(key, ())
+                    norms = {r:add(key,r,reduced[r],(costs["ops"][mesh.coordinates[r][0]],)) for r in mesh.physical}
+                    if moves:
+                        norms = {r:add(key,r,norms.values(),moves) for r in norms}
+                    continue
+                for member in range(copies):
+                    rank = mesh.rank(spec["pp"],member,0)
+                    ident = key, member
+                    if fused := costs.get("fused_into"):
+                        source = fused, member
+                        written[ident] = written[source]
+                        calls[written[source]].covered.append(key)
+                        restored[ident] = restored.get(source, written[source])
+                        continue
+                    for replay in range(1 + (key in needed)):
+                        price = costs.get("recompute", costs) if replay else costs
+                        moves = variant["transfers"].get(key, ())
+                        if "replace_transfer" in price:
+                            index = price["collect"][0]
+                            moves = list(moves)
+                            moves[index] = dict(moves[index], **price["replace_transfer"])
+                        parents = set(setup[rank, layer])
+                        sources = {}
+                        for p in inputs[key]:
+                            slot = p, member
+                            if slot not in written:
+                                continue
+                            left = positions[p]["layer"]
+                            recover = left == layer and (replay or phase == "backward")
+                            source = restored.get(slot, written[slot]) if recover else written[slot]
+                            parents.add(source)
+                            sources[p] = source
+                            if (not replay and phase in ("forward", "backward") and source[-1] != rank
+                                    and calls[source].phase == phase and abs(left-layer) == 1):
+                                crossings[phase, member, left, layer].add((source, ident))
+                        if replay:
+                            parents.add(written[ident])
+                        if phase == "sync":
+                            if not training.get("overlap_grad_reduce") and rank not in complete:
+                                complete[rank] = (add(key, rank, reduced[rank]),)
+                            parents.update(complete.get(rank, gradients[rank, layer]))
+                        if phase == "optimizer":
+                            parents.update(norms.values())
+                        selected = {}
+                        ops, reductions = [], {}
+                        for i, op in enumerate(price.get("ops", ())):
+                            if not wave and op.get("after_first_wave") or wave and op.get("once_per_step"):
+                                continue
+                            if post := price.get("post_reduce", {}).get(i):
+                                reductions[post[0]] = op
+                                continue
+                            selected[i] = len(ops)
+                            ops.append(op)
+                        if reductions or any(op.get("after_first_wave") for op in ops):
+                            parents.add(previous[ident])
+                        fetch, before, after, neighbors = [], [], [], []
+                        for i, move in enumerate(moves):
+                            if move["domain"] == "pp" or replay and (
+                                    not move.get("replay", True) or move["domain"] in ("dp", "edp", "host")):
+                                continue
+                            if copies > 1 and move["domain"] == "cp" and move["collective"] == "p2p":
+                                neighbors.append(move)
+                                continue
+                            dest = before if move.get("timing") == "before" else after
+                            if move.get("prefetch") and training.get(phase + "_prefetch"):
+                                dest = fetch
+                            dest.extend((*move.get("before", ()), move))
+                            (before if dest is fetch else dest).extend(move.get("after", ()))
+                            if i in reductions:
+                                dest.append(reductions[i])
+                        fetched = None
+                        if fetch:
+                            parents.add(fetched := add(key, rank, (), fetch))
+                        before.extend(price.get("row_adapter", ()))
+                        for steps in price.get("adapters", {}).values():
+                            before.extend(steps)
+                        chain = [*before, *price.get("gather", ()), *ops, *after]
+                        output = add(key, rank, parents, chain, "replay" if replay else "original")
+                        for move in neighbors:
+                            halos[key,calls[output].kernel["purpose"],move][member] = output
+                        group = rank, layer, "backward" if replay else phase
+                        offset = len(before) + len(price.get("gather", ()))
+                        storage.compute(output, price, offset, selected, sources, group, replay)
+                        if not replay:
+                            written[ident] = output
+                            storage.accumulate(output, price, offset, selected, written, member)
+                        if moves or price.get("gather"):
+                            transfer_cost = price if "replace_transfer" in price else costs
+                            storage.transfers(output, fetched, moves, transfer_cost, group, written, member, sources, replay)
+                        if replay:
+                            restored[ident] = output
+                            continue
+                        calls[output].covered.append(key)
+                        readers[rank, layer, phase].append(output)
+                        if phase == "setup":
+                            setup[rank,layer].append(output)
+                        if phase in ("sync","backward"):
+                            gradients[rank,layer].append(output)
+                            reduced[rank].append(output)
+                            previous[ident] = output
+                        payloads = costs.get("payloads", {})
+                        remote.extend((output, m, member, payloads.get(i, ()))
+                                      for i,m in enumerate(moves) if m["domain"] == "pp")
+        storage.finish()
+        for (rank,layer,phase),items in readers.items():
+            if phase != "forward":
+                continue
+            scratch = calls[items[0]].buffers
+            if "pipeline" not in variant:
+                uses = tuple((key,-1) for key in readers.get((rank,layer,"backward"),()))
+                scratch.append(("activation",variant["storage"][layer]["activation_bytes"],0,uses))
+            if not wave:
+                for category in ("parameter","gradient","optimizer","retained_weight","host"):
+                    size = max(v["storage"][layer].get(category+"_bytes",0) for v in shapes)
+                    if size:
+                        scratch.append((category,size,0,None))
+        for src, packet, member, values in remote:
+            target = mesh.rank(packet["target_pp_rank"],member,0), packet["target_layer"], calls[src].phase
+            if not training["overlap_p2p_comm"]:
+                packet = dict(packet, slots=1)
+            require(values, "missing_payload", (src, target), pending=True)
+            dst = add(calls[readers[target][0]].node.id, target[0], ())
+            staged = storage.staged.get((values[0], src[-1]))
+            if staged:
+                src = staged[0][0]
+                consumers = storage.external_reads[values[0], target[0]]
+                calls[dst].packets[src] = (staged,), tuple(sorted(consumers)), -1
+            else:
+                for value in values:
+                    require((value.node, member) in written and
+                            graph.calls[value.node.index].outputs.entries[0][1].value_id == value,
+                            "missing_payload", value, pending=True)
+                parts = storage.parts((written[value.node,member] for value in values), target[0])
+                owners = [owner for owner,_ in parts]
+                require(owners and all(owner[-1] == src[-1] for owner in owners),
+                        "missing_payload_source", values, pending=True)
+                src = owners[0] if len(owners) == 1 else add(calls[src].node.id,src[-1],owners)
+                consumers = set().union(*(uses for _, uses in parts))
+                packet = dict(packet, bytes=sum(storage.material[owner][2] for owner in owners))
+                storage.pipeline(src, dst, parts, packet)
+            for reader, index in consumers:
+                calls[reader].uses.add(dst)
+            calls[dst].transfers.append((src,packet))
+        for (phase, member, left, right), edges in crossings.items():
+            packet = variant["pipeline"][phase]
+            deps = sorted({src for src, _ in edges})
+            targets = sorted({written[ident] for _, ident in edges})
+            src, dst = deps[0], targets[0]
+            parts = storage.parts(deps, dst[-1])
+            slices = max(1, len(parts))
+            if packet["before"] or len(deps)>1:
+                src = add(calls[src].node.id,src[-1],deps,packet["before"] * slices)
+            p, v = calls[src].stage
+            if packet["after"] or len(targets)>1:
+                dst = add(calls[dst].node.id,dst[-1],(),packet["after"] * slices)
+                for t in targets:
+                    calls[t].uses.add(dst)
+            storage.pipeline(src, dst, parts, packet)
+            wire = dict(name="pipeline", domain="pp", collective="p2p", group_size=2,
+                        ordinal=max(s[0] for s,_ in edges), bytes=packet["wire_bytes"] * slices, stride=meta["replicas"])
+            distance = training["pp"] * (training["vpp"] - v) - p - 1
+            boundary = wave if phase == "forward" else len(meta["waves"]) - wave - 1
+            if not training["overlap_p2p_comm"] or (boundary < distance and not training["overlap_p2p_comm_warmup_flush"]):
+                wire["slots"] = 1
+            calls[dst].transfers.append((src, wire))
+        if halos:
+            exchange_halos()
+    if halo_completion:
+        from .exchange import ordered
+        for key, item in calls.items():
+            item.uses.update(halo_completion[p] for p in tuple(item.uses)
+                             if p in halo_completion and halo_completion[p] != key)
+            item.transfers = [(halo_completion.get(src,src) if packet["domain"]=="pp" else src,packet)
+                              for src,packet in item.transfers]
+        # Replay packets can be produced in the reverse of the original layer
+        # order. Number a channel by producer readiness, not template index.
+        deps = {k:(*item.uses,*(src for src,_ in item.transfers)) for k,item in calls.items()}
+        order = {k:i for i,k in enumerate(ordered(deps,lambda k:k[0]))}
+        for item in calls.values():
+            for src, packet in item.transfers:
+                if packet["domain"] == "cp":
+                    packet["ordinal"] = order[src]
+    publication = next((n.id for n in graph.calls if n.traits.get("publish")), None)
+    for rank, deps in terminal.items():
+        add(publication, rank, deps, publish=True)
+    for key, item in calls.items():
+        ordinal,wave,rank = key
+        node = item.node
+        rule = dict(kernel=item.kernel,instance=ordinal,phase=item.phase,covered=item.covered,
+                    buffers=[(kind,size,start,None if uses is None else tuple(sorted(uses)))
+                             for kind,size,start,uses in item.buffers],transfers=item.transfers)
+        if item.packets:
+            rule["packets"] = item.packets
+        choice = LayoutOptions(node.key,"replicated",{},"",rule)
+        # A fused result is a versioned completion token. Its buffers own the tensor storage.
+        version = ValueVersion(ValueId(NodeId(ordinal),"done"),(wave,),0,0,ctx.route,ctx.random,"effect")
+        token = Block(ShardId(version,(),"replicated",rank,(rank,),"complete"),(),())
+        sources = {str(src[0]):((src,"done"),) for src in sorted(item.uses)}
+        calls[key] = LocalCall(node,rank,wave,item.layer,item.stage,ctx.devices[rank],choice,
+                               {},{"done":token},node.domain,sources,{})
+    return calls, {}
+
+
+def row_layouts(graph, vector):
+    from ..model.operators.tensor import AtenOp
+
+    layouts = {}
+    services = {p[k]:p["role"] for l in graph.metadata.get("partitions",())
+                for p in l["projections"] for k in ("forward","dx","dw") if k in p}
+    defaults = {"broadcast":"seed_block","sum":"loss_row_block_sum"}
+    for node in graph.calls:
+        action = AtenOp.row_layout.get(node.op.removeprefix("aten."))
+        if node.traits.get("partition"):
+            action = "map"
+        elif node.phase=="source":
+            action = "input"
+        require(action and node.attrs.get("alpha", 1) == 1, "missing_implementation", node.key, pending=True)
+        impl = dict(id=node.op,version=node.version,vector=vector,action=action,
+                    service=services.get(node.id.index,defaults.get(action,node.op)))
+        layouts[node.id.index] = impl
+    return layouts
+
+
+class LayoutPlanner:
+    def __init__(self, catalog, workload=None, devices=()):
+        self.catalog, self.workload, self.devices = catalog, workload, tuple(devices)
+
+    def partition(self, graph, training, supplied=None):
+        require_bindings(graph)
+        supplied = supplied or {}
         training = freeze(training)
         if graph.gaps:
             return replace(graph.gaps[0],work=graph.work)
         meta = graph.metadata
         update = None
-        if self.workload:
+        if self.workload and "placement" not in meta:
             update = self.workload.sequences[meta["sequence"]].updates[meta["attempt"]]
             require(meta["input_key"]==digest((update.positions,update.packs)),"version","workload")
+        nodes = graph.calls
         layers = [node.layer for node in graph.calls]
         config = dict(training)
         count = 1+max((i for i in layers if i is not None),default=0)
-        config.setdefault("layers",count)
+        config.setdefault("layers",max(count,config.get("P",1)*config.get("virtual",1)))
         if update:
             config.setdefault("G",len(update.packs))
             config.setdefault("attempt",meta["attempt"])
             config.setdefault("route_key",digest((update.routes,self.workload.sparse)))
             config.setdefault("random_key",digest((self.workload.seed,self.workload.draws)))
-        for node in graph.calls:
+        for node in nodes:
             if node.traits.get("context") and node.forward is None:
                 config.setdefault("kv_heads",node.inputs["kv"].spec.shape[1]//node.attrs["d"])
                 config.setdefault("heads",node.attrs["heads"])
-        mesh = Mesh.build(config, graph.routers, update.packs if update else ())
+        layers_with_routes = {n.layer for n in nodes if n.traits.get("router")}
+        routers = {k:v for k,v in graph.routers.items() if k in layers_with_routes}
+        mesh = Mesh.build(config,routers,update.packs if update else ())
+        gaps = meta.get("row_gaps")
+        if gaps and (any(mesh.dims[k] > 1 for k in ("D","C","M")) or config.get("SP")):
+            node, reason = next(iter(gaps.items()))
+            raise Incompatible("row_layout", node, reason, pending=True)
         require(len(mesh.stages)>=count,"stage","layers")
         devices = self.devices or tuple(range(mesh.dims["N"]))
         require(len(devices)==mesh.dims["N"],"mesh_size","devices",len(devices),mesh.dims["N"])
         ctx = _Context(graph,mesh,update,devices)
-        choices = {}
-        mapping = training.get("layouts",{})
-        for node in graph.calls:
-            ref = selection(mapping,node)
-            options = self.catalog.layouts(node.key)
-            if ref is None and node.forward is not None and "projection" in node.traits:
-                kind = choices[node.forward.index].kind
-                options = [o for o in options if o.get("kind","replicated")==kind]
-            decl = choose(self.catalog,options,ref,node,"layout")
-            choice = _options(node, decl)
-            if node.forward is not None and "projection" in node.traits:
-                require(choices[node.forward.index].kind == choice.kind, "inverse", node.id.index, choice.kind)
-            choices[node.id.index] = choice
+        calls, parameters = _regions(ctx,supplied) if supplied else self._propagate(ctx,layers)
+        producers = defaultdict(list)
+        routed = update and any(n.traits.get("route_port") == "expert_input" for n in nodes)
+        if routed:
+            # Resolve the input senders before partitioning accepted rows. Each
+            # replica sees only its own wave, including when it owns all experts.
+            inputs = dict(calls)
+            for key, local in calls.items():
+                if local.node.traits.get("route_port") == "expert_input":
+                    inputs[key] = _connect(ctx,local,calls,producers,parameters)
+                producers[key[:2]].append(key)
+            provisional = ShardedGraph(graph,mesh,inputs,parameters,self.catalog,ctx.positions,())
+            mesh = ctx.mesh = self._route(provisional, ctx)
+            producers.clear()
+        if ctx.state_copies:
+            expanded = {}
+            for key, local in calls.items():
+                expanded[key] = local
+                if key[0] in ctx.state_copies:
+                    slot = _slot_copy(local, ctx.state_copies[key[0]])
+                    expanded[slot.key] = slot
+            calls = expanded
+        for key, local in calls.items():
+            if routed and ("rows" in local.node.domain.dims or local.node.traits.get("per_wave")):
+                ctx.bind(local.rank, local.wave, local.layer, local.stage)
+                local = ctx.partition(local.node, local.choice)
+            calls[key] = _connect(ctx,local,calls,producers,parameters)
+            producers[key[:2]].append(key)
+        _states(ctx, calls)
+        terminal = _terminal_gradients(graph,mesh,calls)
+        return ShardedGraph(graph,mesh,calls,parameters,self.catalog,ctx.positions,terminal,
+                            meta.get("source","synthetic"))
 
+    def layouts(self, nodes, mapping, vector=None):
+        """Resolve inverses once their forward layout is known, in logical order."""
+        choices, pending = {}, []
+        for node in nodes:
+            ref = selection(mapping,node)
+            inverse = node.forward is not None and "projection" in node.traits
+            if inverse and node.forward.index not in choices:
+                continue
+            options = self.catalog.layouts(node.key)
+            if inverse and ref is None:
+                kind = choices[node.forward.index].kind
+                options = tuple(o for o in options if o.get("kind","replicated")==kind)
+            if not vector and ref is None and len(options)>1:
+                pending.append((node,options))
+                continue
+            decl = dict(ref,kernel=ref) if vector else choose(self.catalog,options,ref,node,"layout")
+            choice = _options(node,decl)
+            if inverse:
+                require(choices[node.forward.index].kind==choice.kind,"inverse",node.id.index,choice.kind)
+            choices[node.id.index] = choice
+        return choices,pending
+
+    def _propagate(self,ctx,layers):
+        mesh,graph = ctx.mesh,ctx.graph
+        training, nodes = mesh.config,graph.calls
+        count = len(mesh.stages)
+        vector = training.get("row_block") if "training" in training else None
+        ranks = (0,) if vector else mesh.physical
+        pp = mesh.dims["P"]
+        by_stage = (ranks,)*pp if vector else tuple(batched(ranks,len(ranks)//pp))
+        choices, pending = self.layouts(nodes, training.get("layouts",{}), vector)
+        require(not pending, "unbound","layouts",required=tuple(pending),pending=True)
+        if vector:
+            # Unannotated views inherit their nearest consuming layer. Reductions
+            # and scalar seeds propagate from the preceding stage boundary.
+            for i, layer in enumerate(layers):
+                if layer is None:
+                    layers[i] = layers[i-1] if i else 0
+            for node in reversed(nodes):
+                for _,v in node.inputs.items():
+                    if v:
+                        origin = graph.producer(v.value_id)
+                        if origin.layer is None and node.phase == origin.phase:
+                            layers[origin.id.index] = layers[node.id.index]
         # Resolve layerless sources, parameter state and updates from their actual users.
         param_layers = {}
-        users = {}
-        for node in graph.calls:
-            if node.traits.get("parameter"):
-                ref = node.outputs["value"]
-                if not ref.spec.parameter.frozen and graph.metadata.get("states"):
-                    require(ref.value_id in graph.gradients,"gradient_coverage",node.id.index)
-                uses = [graph.calls[u.node.index] for u in graph.uses(ref.value_id)
-                        if graph.calls[u.node.index].phase=="forward"]
-                users[node.attrs["name"]] = uses or [node]
-                param_layers[node.attrs["name"]] = layers[uses[0].id.index] if uses else layers[node.id.index]
-        for i,node in enumerate(graph.calls):
+        for node in nodes:
+            if not node.traits.get("parameter"):
+                continue
+            ref = node.outputs["value"]
+            if not ref.spec.parameter.frozen and graph.metadata.get("states"):
+                require(ref.value_id in graph.gradients,"gradient_coverage",node.id.index)
+            name = node.attrs["name"]
+            users = [graph.calls[u.node.index] for u in graph.uses(ref.value_id)
+                     if graph.calls[u.node.index].phase=="forward"] or [node]
+            layer = param_layers[name] = layers[users[0].id.index]
+            stage = mesh.stages[layer or 0]
+            for rank in by_stage[stage[0]]:
+                ctx.bind(rank,None,layer,stage)
+                for user in users:
+                    pl = _parameter(ctx,graph.parameters[name],user,choices[user.id.index].declaration)
+                    require(ctx.weights.setdefault((name,rank),pl)==pl,"parameter_layout",name)
+        objective = getattr(graph.metadata.get("objective"),"node",None)
+        calls = {}
+        for node in nodes:
+            i = node.id.index
             if node.forward is not None:
                 layers[i] = layers[node.forward.index]
             elif node.traits.get("per_wave"):
@@ -556,40 +1605,75 @@ class LayoutPlanner:
                 layers[i] = param_layers.get(node.attrs.get("name",state),layers[i])
             if layers[i] is None and node.module in ("loss","head"):
                 layers[i] = count-1
-
-        parameters = {}
-        per_rank = defaultdict(dict)
-        for name,uses in users.items():
-            layer = param_layers[name]
-            stage = mesh.stages[layer or 0]
-            for rank in mesh.physical:
-                if mesh.coordinates[rank][0]!=stage[0]:
-                    continue
-                ctx.bind(rank,None,layer,stage)
-                for user in uses:
-                    pl = _parameter(ctx,graph.parameters[name],user,choices[user.id.index].declaration)
-                    require(parameters.setdefault((name,rank),pl)==pl,"parameter_layout",name)
-                    per_rank[rank][name] = pl
-
-        calls = {}
-        producers = defaultdict(list)
-        for node in graph.calls:
-            i = node.id.index
             layer = layers[i]
             stage = mesh.stages[layer or 0]
             repeat = node.phase in ("forward","backward") or node.traits.get("per_wave")
-            waves = range(mesh.dims["M"]) if repeat else (None,)
+            waves = range(mesh.dims["M"]) if repeat and not vector else (None,)
+            participants = ranks if layer is None and node.phase=="update" else by_stage[stage[0]]
             for wave in waves:
-                for rank in mesh.physical:
+                for rank in participants:
                     p = mesh.coordinates[rank][0]
-                    if stage[0]!=p and not (layer is None and node.phase=="update"):
-                        continue
-                    ctx.bind(rank,wave,layer,(p,stage[1]))
-                    ctx.weights = per_rank[rank]
+                    assigned = stage if vector else (p,stage[1])
+                    ctx.bind(rank,wave,None if vector and node.id==objective else layer,assigned)
                     local = ctx.partition(node, choices[i])
-                    local = _connect(ctx,local,calls,producers,parameters)
                     calls[local.key] = local
-                    producers[i,wave].append(local.key)
-        terminal = _terminal_gradients(graph,mesh,calls)
-        return ShardedGraph(graph,mesh,calls,parameters,self.catalog,ctx.positions,terminal,
-                            meta.get("source","synthetic"))
+        return calls, ctx.weights
+
+    @staticmethod
+    def _route(sharded, ctx):
+        from ..common.encoding import byte_size
+        from .patterns import bind_dispatch
+
+        mesh = sharded.mesh
+        routes = {}
+        supplied = mesh.config.get("expert_rows", {})
+        rows = {}
+        for node in sharded.graph.calls:
+            if node.traits.get("route_port") != "expert_input":
+                continue
+            layer = node.layer
+            table = ctx.update.routes[layer]
+            offsets = [count(start) for start in accumulate(table.histogram, initial=0)]
+            ordinal = {(row, slot): next(offsets[expert]) for row, entry in enumerate(table.rows)
+                       for slot, expert in entry.active()}
+            pending = set(ordinal)
+            ids = node.inputs.get("ids")
+            spec = node.inputs["x"].spec
+            width = byte_size(spec.shape[1:], spec.dtype)
+            team = tuple(r for r in mesh.physical if mesh.coordinates[r][0] == mesh.stages[layer][0])
+            for wave in range(mesh.dims["M"]):
+                active, selected = [], defaultdict(list)
+                sent = {r: [0] * len(table.histogram) for r in team}
+                slots = defaultdict(list)
+                for row, slot, source, missing, expert, destinations in sharded.route_slots(
+                        node.id.index, wave, table):
+                    require(not missing and len(destinations)==1, "dispatch_layout", node.id)
+                    require((row, slot) in pending, "duplicate_gradient", node.id, (row, slot))
+                    pending.remove((row, slot))
+                    dest, = destinations
+                    selected[dest, expert].append(ordinal[row, slot])
+                    sent[source][expert] += 1
+                    slots[source].append(ordinal[row, slot])
+                    active.append((row, slot, source, expert, dest))
+                for rank in team:
+                    key = layer, wave, rank
+                    groups = [selected[rank,e] for e in mesh.expert_ids(rank,layer)]
+                    accepted = Index.gather(i for group in groups for i in group)
+                    ctx.routing[key] = SimpleNamespace(accepted=accepted, source_rows=tuple(sent[rank]))
+                    if ids and ids.spec.shape == (len(ordinal),):
+                        index = ids.value_id, wave, rank
+                        local = Index.gather(slots[rank])
+                        require(ctx.slot_indices.setdefault(index, local) == local, "dispatch_layout", index)
+                    actual = tuple(map(len, groups))
+                    require(rows.setdefault(key, actual) == actual, "expert_rows", key, rows[key], actual)
+                prefix = mesh.config.get("attempt", 0), wave, layer
+                route = team, active, width
+                require(routes.setdefault(prefix, route) == route, "dispatch_layout", prefix)
+            require(not pending, "dispatch_layout", node.id, len(pending), 0)
+        for key, value in supplied.items():
+            require(key in rows and rows[key] == value, "expert_rows", key, value, rows.get(key))
+        patterns, weighting = bind_dispatch(mesh.config.get("patterns", ()), routes, mesh.dims["E"] > 1)
+        for (layer, wave, _), route in ctx.routing.items():
+            route.weighting = weighting.get((mesh.config.get("attempt", 0), wave, layer), "source")
+        config = dict(mesh.config, patterns=patterns, expert_rows=rows)
+        return replace(mesh, config=config)

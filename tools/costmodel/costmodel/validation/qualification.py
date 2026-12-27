@@ -4,15 +4,14 @@ Statistics are usable on synthetic fixtures. Only the measured, version-bound
 adapter can supply an acceptance to a search.
 """
 from collections import defaultdict
-from dataclasses import dataclass
 from fractions import Fraction
 from itertools import combinations
 from statistics import median
 
-from ..common.contracts import InputError, Record, digest, freeze
+from ..common.contracts import InputError, FrozenRecord, digest, freeze
 from ..common.units import ratio
 from ..search.decisions import Column, decision_key
-from .validation import Issue, observe, percentile, semantics, verdict
+from .validation import Issue, Issues, observe, percentile, prefix, semantics, verdict
 
 PARALLEL = ("ordinary", "expert", "table", "grouping", "pipeline")
 SCOPE = ("task", "platform", "hardware", "software", "implementation", "protocol",
@@ -22,10 +21,6 @@ PARTITIONS = ("calibration", "validation", "error", "blind")
 FAMILY = dict(ordinary="ordinary", expert="expert", table="table", grouping="expert",
               pipeline="device", implementation="communication", schedule="stream")
 QUERIES = ("Q1", "Q2", "Q3", "Q4", "Q5")
-
-
-def _prefix(key, issues):
-    return tuple(Issue((key,*q.location),q.reason,q.expected,q.actual,q.status) for q in issues)
 
 
 def _choices(columns, supplied):
@@ -56,10 +51,9 @@ def _partition(study):
         if not members or seen.intersection(members) or len(set(members)) != len(members):
             yield Issue(("partitions", name), "isolation")
         seen.update(members)
-    if set(registrations.get("error", ())) != set(study["errors"]):
-        yield Issue(("partitions", "error"), "registration")
-    if set(registrations.get("blind", ())) != set((*study["speeds"], *study["stress"])):
-        yield Issue(("partitions", "blind"), "registration")
+    for name, expected in (("error", study["errors"]), ("blind", (*study["speeds"], *study["stress"]))):
+        if set(registrations.get(name, ())) != set(expected):
+            yield Issue(("partitions", name), "registration")
     for group in study.get("tuned", ()):
         if group in study["groups"]:
             yield Issue((group,), "tuning_requires_new_group")
@@ -67,23 +61,21 @@ def _partition(study):
 
 def _domain(study):
     """Check supplied actual decisions against a separately enumerated domain."""
-    issues = list(_partition(study))
+    issues = Issues(_partition(study))
     columns = study["columns"]
     groups = study["groups"]
     bindings = set()
     for key, group in groups.items():
         parallel = _parallel(group.get("parallel", {}))
         binding = (parallel, group.get("load"), group.get("implementation"))
-        if None in parallel or None in binding or binding in bindings:
-            issues.append(Issue((key,), "coverage_group"))
+        issues.check(None not in parallel and None not in binding and binding not in bindings, (key,), "coverage_group")
         bindings.add(binding)
     for ident, data in study["implementations"].items():
-        issues.extend(_prefix(ident, semantics(data)))
+        issues.extend(prefix(ident, semantics(data)))
     candidates = study["candidates"]
     actual_choices = {}
     manifest = set((*study["errors"], *study["speeds"], *study["stress"]))
-    if manifest != set(candidates):
-        issues.append(Issue(("domain",), "unlisted_candidate", len(candidates), len(manifest)))
+    issues.check(manifest == candidates.keys(), ("domain",), "unlisted_candidate", len(candidates), len(manifest))
     chosen, by_role = {}, {}
     for role in ("errors", "speeds", "stress"):
         actual = {}
@@ -92,49 +84,39 @@ def _domain(study):
             group = groups.get(item.get("group"), {})
             choice = item.get("choices", {})
             decision = _choices(columns, choice)
-            if not decision:
-                issues.append(Issue((key,), "actual_choice"))
+            if not issues.check(decision, (key,), "actual_choice"):
                 continue
-            if (_parallel(choice) != _parallel(group.get("parallel", {}))
-                    or item.get("load") != group.get("load")
-                    or item.get("implementation") != group.get("implementation")):
-                issues.append(Issue((key,), "binding"))
-            if choice.get("implementation") not in study["implementations"]:
-                issues.append(Issue((key,), "unknown_implementation"))
-            if not item.get("complete") or not item.get("eligible"):
-                issues.append(Issue((key,), "incomplete"))
+            issues.check(_parallel(choice) == _parallel(group.get("parallel", {}))
+                         and item.get("load") == group.get("load")
+                         and item.get("implementation") == group.get("implementation"), (key,), "binding")
+            issues.check(choice.get("implementation") in study["implementations"], (key,), "unknown_implementation")
+            issues.check(item.get("complete") and item.get("eligible"), (key,), "incomplete")
             if study.get("source")=="measured":
                 actual_key = item.get("actual")
-                if not actual_key or actual_choices.setdefault(actual_key,decision) != decision:
-                    issues.append(Issue((key,), "decision_identity"))
+                issues.check(actual_key and actual_choices.setdefault(actual_key, decision) == decision,
+                             (key,), "decision_identity")
                 if (not item.get("plan") or not item.get("version") or not item.get("evidence")
                         or item.get("prediction") != digest((item.get("version"),item.get("plan")))):
                     issues.append(Issue((key,), "prediction_version"))
                 for rid, resource in study["scope"]["resources"].items():
-                    if item.get("budgets", {}).get(rid) != resource.get("budget"):
-                        issues.append(Issue((key,rid), "resource_budget"))
-            if decision in actual:
-                original = candidates[actual[decision]]
-                compare = ("step_ms", "peaks", "group", "version")
-                if any(original.get(k) != item.get(k) for k in compare):
-                    issues.append(Issue((key,), "duplicate_conflict"))
-                continue
-            actual[decision] = key
-            chosen[key] = decision
+                    issues.check(item.get("budgets", {}).get(rid) == resource.get("budget"),
+                                 (key, rid), "resource_budget")
+            original = actual.setdefault(decision, key)
+            if key == original:
+                chosen[key] = decision
+            elif any(candidates[original].get(k) != item.get(k) for k in ("step_ms", "peaks", "group", "version")):
+                issues.append(Issue((key,), "duplicate_conflict"))
         by_role[role] = actual
     errors, speeds, stress = (set(by_role[name]) for name in ("errors", "speeds", "stress"))
-    if errors & (speeds | stress) or speeds & stress:
-        issues.append(Issue(("partition",), "configuration_leak"))
+    issues.check(errors.isdisjoint(speeds | stress) and speeds.isdisjoint(stress), ("partition",), "configuration_leak")
     enumerated = {_choices(columns, row) for row in study.get("enumerated", ())}
     illegal = set()
     for key, item in study.get("illegal", {}).items():
-        if not item.get("proof"):
-            issues.append(Issue(("illegal", key), "missing_proof"))
+        issues.check(item.get("proof"), ("illegal", key), "missing_proof")
         illegal.add(_choices(columns, item.get("choices", {})))
     if None in enumerated or speeds & illegal or enumerated != speeds | illegal:
         issues.append(Issue(("domain",), "enumeration", len(enumerated), len(speeds | illegal)))
-    if study.get("pruned") != 0:
-        issues.append(Issue(("domain",), "speed_pruning"))
+    issues.check(study.get("pruned") == 0, ("domain",), "speed_pruning")
     return chosen, {role:tuple(rows.values()) for role, rows in by_role.items()}, issues
 
 
@@ -144,14 +126,11 @@ def _canonical(study, keys, records, issues):
     ids = {candidates[k]["choices"]:k for k in keys}
     aligned = {}
     for supplied, record in records.items():
-        choices = candidates.get(supplied, {}).get("choices")
-        key = ids.get(choices)
+        key = ids.get(candidates.get(supplied, {}).get("choices"))
         if key is None:
             issues.append(Issue((supplied,), "unregistered"))
-        elif key in aligned and aligned[key] != record:
+        elif aligned.setdefault(key, record) != record:
             issues.append(Issue((supplied,), "duplicate_observation"))
-        else:
-            aligned[key] = record
     return aligned
 
 
@@ -180,12 +159,11 @@ def _classes(study, group, resources, pairs):
             valid &= len(values) == 1 and None not in values
         swaps = spec.get("swaps", {}).get(group, {})
         tol = spec.get("tolerance", {})
-        for ident in pairs:
-            positions = {v.get("position") for v in swaps.get(ident, {}).values()}
-            valid &= positions == members
-        for key in keys:
-            for ident, (candidate, observed) in pairs.items():
-                reading = swaps.get(ident, {}).get(key, {})
+        for ident, (candidate, observed) in pairs.items():
+            readings = swaps.get(ident, {})
+            valid &= {v.get("position") for v in readings.values()} == members
+            for key in keys:
+                reading = readings.get(key, {})
                 peak = observed.peaks.get(key)
                 predicted = candidate.get("peaks", {}).get(key)
                 if peak is None or predicted is None or reading.get("position") not in members-{key}:
@@ -202,21 +180,25 @@ def _classes(study, group, resources, pairs):
     return classes, issues
 
 
-def _read(study, key, observations, stress):
-    candidate = study["candidates"][key]
-    row = observations.get(key)
-    if row is None or freeze(row.get("choices")) != candidate["choices"]:
-        return None, [Issue((key,), "missing_pair")]
-    if row.get("source") != study.get("source") or candidate.get("source") != study.get("source"):
-        return None, [Issue((key,), "provenance")]
-    if study.get("source")=="measured" and row.get("actual") != candidate.get("actual"):
-        return None, [Issue((key,), "decision_identity")]
-    observed = observe(study["runtime"], row, study["scope"]["resources"], stress=stress)
-    return observed, list(_prefix(key, observed.issues))
+def _pairs(study, keys, observations, issues, stress=()):
+    """Join registered choices to independently observed rows in registration order."""
+    source = study.get("source")
+    for key in keys:
+        candidate = study["candidates"][key]
+        row = observations.get(key)
+        if row is None or freeze(row.get("choices")) != candidate["choices"]:
+            issues.append(Issue((key,), "missing_pair"))
+        elif row.get("source") != source or candidate.get("source") != source:
+            issues.append(Issue((key,), "provenance"))
+        elif source == "measured" and row.get("actual") != candidate.get("actual"):
+            issues.append(Issue((key,), "decision_identity"))
+        else:
+            observed = observe(study["runtime"], row, study["scope"]["resources"], stress=key in stress)
+            issues.extend(prefix(key, observed.issues))
+            yield key, candidate, observed
 
 
-@dataclass(frozen=True)
-class Estimate(Record):
+class Estimate(FrozenRecord):
     corrections: object
     p95: object
     pairs: tuple
@@ -232,16 +214,17 @@ class Estimate(Record):
 
 
 def _estimate(study, group, keys, observations):
-    issues, pairs = [], {}
+    issues, rows = Issues(), {}
     resources = study["scope"]["resources"]
-    rows = {}
-    for key in keys:
-        candidate = study["candidates"][key]
-        observed, gaps = _read(study, key, observations, False)
-        issues.extend(gaps)
-        if observed is None:
-            continue
+    pairs = {}
+    errors = {rid: [] for rid in resources}
+    for key, candidate, observed in _pairs(study, keys, observations, issues):
         pairs[key] = candidate, observed
+        if candidate.get("complete") and len(observations[key].get("repeats", ())) >= 3:
+            for rid, measured in observed.peaks.items():
+                peak = candidate.get("peaks", {}).get(rid)
+                if type(peak) is int and peak >= 0:
+                    errors[rid].append(measured - peak)
         forecast = candidate.get("step_ms")
         if (forecast is None or ratio(forecast) <= 0 or observed.step_ms is None or
                 observations[key].get("semantic") != "PASS" or observed.first_failure):
@@ -250,20 +233,10 @@ def _estimate(study, group, keys, observations):
             value = ratio(forecast)
             rows[key] = (value, observed.step_ms, abs(value-observed.step_ms) / value)
     enough = len(rows) == len(keys) and len(keys) >= 20
-    if not enough:
-        issues.append(Issue((group,), "error_count", max(len(keys),20), len(rows)))
-    corrections = {}
-    for rid in resources:
-        deltas = []
-        for key, (predicted, observed) in pairs.items():
-            peak = predicted.get("peaks", {}).get(rid)
-            if (type(peak) == int and peak >= 0 and rid in observed.peaks and
-                    predicted.get("complete") and len(observations[key]["repeats"]) >= 3):
-                deltas.append(observed.peaks[rid]-peak)
-        if not deltas or len(deltas) != len(keys):
-            issues.append(Issue((group, rid), "error_peaks", len(keys), len(deltas)))
-            corrections[rid] = None
-        else:
+    issues.check(enough, (group,), "error_count", max(len(keys), 20), len(rows))
+    corrections = dict.fromkeys(resources)
+    for rid, deltas in errors.items():
+        if issues.check(deltas and len(deltas) == len(keys), (group, rid), "error_peaks", len(keys), len(deltas)):
             corrections[rid] = max(0, max(deltas))
     classes, gaps = _classes(study, group, resources, pairs)
     issues.extend(gaps)
@@ -273,8 +246,7 @@ def _estimate(study, group, keys, observations):
     return Estimate(corrections,p95,tuple(rows.items()),classes,issues,version)
 
 
-@dataclass(frozen=True)
-class Prediction(Record):
+class Prediction(FrozenRecord):
     step_ms: object
     capacity: object
     status: str
@@ -308,8 +280,7 @@ def _predict(candidate, resources, estimate):
     return Prediction(step, states, status, estimate.interval(step))
 
 
-@dataclass(frozen=True)
-class SealedDomain(Record):
+class SealedDomain(FrozenRecord):
     study: object
     errors: object
     orders: object
@@ -332,8 +303,7 @@ def seal(study, errors):
     study, errors = freeze(study), freeze(errors)
     chosen, roles, issues = _domain(study)
     issues.extend(scope_issues(study["scope"], study["scope"]))
-    if not study["scope"]["resources"]:
-        issues.append(Issue(("resources",), "missing"))
+    issues.check(study["scope"]["resources"], ("resources",), "missing")
     errors = _canonical(study, roles["errors"], errors, issues)
     candidates = study["candidates"]
     estimates, forecasts, orders = {}, {}, {}
@@ -343,8 +313,7 @@ def seal(study, errors):
     for key in (*roles["speeds"], *roles["stress"]):
         item = candidates[key]
         group = item.get("group")
-        if group not in estimates:
-            issues.append(Issue((key,), "unknown_group"))
+        if not issues.check(group in estimates, (key,), "unknown_group"):
             continue
         forecasts[key] = _predict(item, study["scope"]["resources"], estimates[group])
         orders[key] = decision_key(chosen[key])
@@ -364,7 +333,7 @@ def speed_metrics(pairs):
 
 def _coverage(key, observed, prediction, classes, data, stress):
     """Return per-resource proof sets and violations, independent of speed eligibility."""
-    issues = []
+    issues = Issues()
     over, near = set(), set()
     details = observed.first_failure or {}
     failure = details.get("resource")
@@ -377,16 +346,13 @@ def _coverage(key, observed, prediction, classes, data, stress):
     for rid, resource in prediction.capacity.items():
         peak = observed.peaks.get(rid)
         budget = resource["budget"]
-        if budget is None:
-            issues.append(Issue((key, rid), "budget"))
+        if not issues.check(budget is not None, (key, rid), "budget"):
             continue
         excess = peak is not None and peak > budget
         if excess or rid == failure:
             over.add(classes[rid])
-            if not details:
-                issues.append(Issue((key, rid), "first_allocation"))
-            if resource["status"] == "PASS":
-                issues.append(Issue((key, rid), "false_release", budget, peak, "FAIL"))
+            issues.check(details, (key, rid), "first_allocation")
+            issues.check(resource["status"] != "PASS", (key, rid), "false_release", budget, peak, "FAIL")
         elif resource["status"] == "PASS" and resource["margin"]*20 < budget:
             near.add(classes[rid])
     measured_overload = bool(details) or bool(over)
@@ -394,17 +360,16 @@ def _coverage(key, observed, prediction, classes, data, stress):
         over.clear()
         near.clear()
         issues.append(Issue((key,), "software_budget_only"))
-    if (measured_overload or data.get("semantic") == "FAIL") and prediction.status == "PASS":
-        issues.append(Issue((key,), "infeasible_accepted", status="FAIL"))
-    if data.get("semantic") == "FAIL":
-        issues.append(Issue((key,), "semantic", status="FAIL"))
+    semantic = data.get("semantic")
+    if measured_overload or semantic == "FAIL":
+        issues.check(prediction.status != "PASS", (key,), "infeasible_accepted", status="FAIL")
+    issues.check(semantic != "FAIL", (key,), "semantic", status="FAIL")
     complete = (not measured_overload and observed.peaks.keys() == prediction.capacity.keys()
-                and data.get("semantic") == "PASS" and observed.step_ms is not None)
+                and semantic == "PASS" and observed.step_ms is not None)
     return issues, near if complete else set(), over, complete and not stress
 
 
-@dataclass(frozen=True)
-class GroupReport(Record):
+class GroupReport(FrozenRecord):
     status: str
     issues: tuple
     rows: object
@@ -417,33 +382,24 @@ class GroupReport(Record):
 
 def _group(domain, group, observations, selected):
     estimate = domain.estimates[group]
-    issues = list(estimate.issues)
-    candidates = domain.study["candidates"]
+    issues = Issues(estimate.issues)
     near, over = defaultdict(list), defaultdict(list)
     observed, speed = {}, {}
-    unresolved, false_rejection = [], []
-    intervals = covered = total = 0
-    for key in selected:
-        if candidates[key].get("group") != group:
-            continue
-        total += 1
-        stress = key in domain.roles["stress"]
-        measurement, gaps = _read(domain.study, key, observations, stress)
-        issues.extend(gaps)
-        if measurement is None:
-            unresolved.append(key)
-            continue
+    resolved, false_rejection = set(), []
+    intervals = covered = 0
+    keys = tuple(k for k in selected if domain.study["candidates"][k].get("group") == group)
+    stress = domain.roles["stress"]
+    for key, _, measurement in _pairs(domain.study, keys, observations, issues, stress):
         observed[key] = measurement
         prediction = domain.predictions[key]
         failures, critical, exceeded, eligible = _coverage(
-            key, measurement, prediction, estimate.classes, observations[key], stress)
+            key, measurement, prediction, estimate.classes, observations[key], key in stress)
         issues.extend(failures)
-        if gaps or any(i.status == "PENDING" for i in failures):
-            unresolved.append(key)
-        for resource in critical:
-            near[resource].append(key)
-        for resource in exceeded:
-            over[resource].append(key)
+        if not measurement.issues and not any(i.status == "PENDING" for i in failures):
+            resolved.add(key)
+        for table, resources in ((near, critical), (over, exceeded)):
+            for resource in resources:
+                table[resource].append(key)
         if not eligible:
             continue
         truth = measurement.step_ms
@@ -461,21 +417,20 @@ def _group(domain, group, observations, selected):
             lo, hi = prediction.interval
             covered += int(lo <= truth <= hi)
     for ident in dict.fromkeys(estimate.classes.values()):
-        if ident not in near or ident not in over:
-            issues.append(Issue((group,ident), "capacity_coverage", (True,True),
-                                (ident in near,ident in over)))
-    if len(speed)<20:
-        issues.append(Issue((group,), "speed_count", 20, len(speed)))
+        covered_limits = ident in near, ident in over
+        issues.check(all(covered_limits), (group, ident), "capacity_coverage", (True, True), covered_limits)
+    issues.check(len(speed) >= 20, (group,), "speed_count", 20, len(speed))
     metrics = {}
     if speed and all(p is not None for p,t in speed.values()):
         metrics = speed_metrics(tuple(speed.values()))
         if len(speed)>=20 and (metrics["median"]>Fraction(1,20) or metrics["p95"]>Fraction(1,10)):
             issues.append(Issue((group,), "speed_error", (Fraction(1,20),Fraction(1,10)),
                                 (metrics["median"],metrics["p95"]), "FAIL"))
-    coverage = dict(total=total, paired=len(observed), unresolved=unresolved, false_rejection=false_rejection,
+    unresolved = [k for k in keys if k not in resolved]
+    coverage = dict(total=len(keys), paired=len(observed), unresolved=unresolved, false_rejection=false_rejection,
                     speed=len(speed), intervals=intervals, covered=covered,
                     interval_fraction=Fraction(covered, intervals) if intervals else None,
-                    fraction=Fraction(total-len(unresolved),total) if total else None)
+                    fraction=Fraction(len(resolved), len(keys)) if keys else None)
     return GroupReport(verdict(issues), issues, observed, speed, metrics, near, over, coverage)
 
 
@@ -491,9 +446,7 @@ def directions(speed, families):
         correct = x is not None and y is not None and (x-y)*(left-right)>0
         if not correct:
             wrong.append((a,b))
-        for name in ("all","cross"):
-            if name == "cross" and families[a] == families[b]:
-                continue
+        for name in ("all",) if families[a] == families[b] else ("all", "cross"):
             counts[name][0] += 1
             counts[name][1] += int(correct)
     return dict(**counts, wrong=wrong)
@@ -518,14 +471,12 @@ def _cost(study, rows, speed, order, approved):
         # Each prefix charge is for a whole config. For the exhaustively validated
         # comparison, use the shortest prefix of the sealed top three at its loss.
         costs.update(exhaustive_count=len(speed), exhaustive_hours=sum(ratio(rows[k]["card_hours"]) for k in speed))
-        best = min(speed[k][1] for k in order[:3])
-        n = next(i+1 for i,k in enumerate(order[:3]) if speed[k][1]==best)
+        _, n = min((speed[k][1], i) for i, k in enumerate(order[:3], 1))
         costs.update(screen_count=n, screen_hours=sum(ratio(rows[k]["card_hours"]) for k in order[:n]))
     return costs
 
 
-@dataclass(frozen=True)
-class Report(Record):
+class Report(FrozenRecord):
     source: str
     status: str
     scope: object
@@ -543,34 +494,30 @@ class Report(Record):
 def evaluate(domain, blind, subset=None):
     """Evaluate against the sealed prediction, including rejected and unknown rows."""
     study = domain.study
-    issues = list(domain.issues)
+    issues = Issues(domain.issues)
     candidates = study["candidates"]
     keys = (*domain.roles["speeds"], *domain.roles["stress"])
     blind = _canonical(study,keys,blind,issues)
     issues.extend(_launches(domain.errors, blind))
     requested = set(domain.roles["speeds"] if subset is None else subset)
-    if not requested or not requested <= set(domain.roles["speeds"]):
-        issues.append(Issue(("subset",), "unverified_domain"))
+    issues.check(requested and requested.issubset(domain.roles["speeds"]), ("subset",), "unverified_domain")
     selected = tuple(k for k in keys if k in requested or k in domain.roles["stress"])
     ranking = tuple(k for k in domain.ranking if k in requested)
     groups = {key:_group(domain,key,blind,selected) for key in study["groups"]}
-    speed = {}
-    for group in groups.values():
-        issues.extend(group.issues)
-        speed.update(group.speed)
+    issues.extend(issue for group in groups.values() for issue in group.issues)
+    speed = {key:pair for group in groups.values() for key, pair in group.speed.items()}
     families = {key: _parallel(candidates[key]["choices"]) for key in speed}
     table = directions(speed,families)
     multiple = len({_parallel(g["parallel"]) for g in study["groups"].values()})>1
     issues.extend(direction_issues(table,multiple))
     winner = shortlist = None
     measured = tuple(k for k in ranking[:3] if k in speed)
-    if len(measured) < 3:
-        issues.append(Issue(("top",), "unmeasured", ranking[:3], measured))
+    issues.check(len(measured) >= 3, ("top",), "unmeasured", ranking[:3], measured)
     if speed and ranking and ranking[0] in speed:
         best = min(t for _,t in speed.values())
         observed_loss = speed[ranking[0]][1]/best
-        if observed_loss > Fraction(21,20):
-            issues.append(Issue((ranking[0],), "winner", Fraction(21,20), observed_loss, "FAIL"))
+        threshold = Fraction(21, 20)
+        issues.check(observed_loss <= threshold, (ranking[0],), "winner", threshold, observed_loss, "FAIL")
         # A witnessed violation remains conclusive even if a different row is missing.
         # Withhold reported losses until the entire selected set has matched records.
         if not any(i.status=="PENDING" for i in issues):

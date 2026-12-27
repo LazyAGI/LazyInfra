@@ -1,9 +1,9 @@
 """Synthetic service observations with exact, fitted and interpolated costs."""
 from fractions import Fraction
-import unittest
 
 from costmodel.hardware.calibration import line
 from costmodel.hardware.performance import PerformanceModel
+from tests import FieldChecks
 
 
 def demand(size):
@@ -15,7 +15,7 @@ def check(size, ns):
                 observed=dict(ns=ns, totals=demand(size), progress=1))
 
 
-class CalibrationTests(unittest.TestCase):
+class CalibrationTests(FieldChecks):
     def setUp(self):
         key = dict(device="g0", hardware="h1", topology="t", software="s", precision="BF16",
                    layout="C", kernel="copy", kernel_version=1, stage="body", cache="cold",
@@ -44,11 +44,9 @@ class CalibrationTests(unittest.TestCase):
     def test_fit_and_exact_point_precedence(self):
         model = PerformanceModel.build(dict(version="v1", points=self.points, fits=[self.fit]))
         profile = model.lookup(self.stage)
-        self.assertEqual(profile.basis.method, "fit")
-        self.assertEqual(profile.duration, 21)
-        self.assertEqual(profile.body, 20)
+        self.assertFields(profile.basis, method="fit", dependencies=("left", "right", "check-150"))
+        self.assertFields(profile, duration=21, body=20)
         self.assertEqual(profile.rates["wire"], 10)
-        self.assertEqual(profile.basis.dependencies, ("left", "right", "check-150"))
         stage = dict(self.stage, key=self.points[0]["key"], essential=[{"wire": 50}])
         exact = model.lookup(stage)
         self.assertEqual(exact.basis.method, "exact")
@@ -61,9 +59,8 @@ class CalibrationTests(unittest.TestCase):
             with self.subTest(reason=reason):
                 table = dict(version="v1", points=self.points, fits=[dict(self.fit, **change)])
                 profile = PerformanceModel.build(table).lookup(self.stage)
-                self.assertEqual(profile.status, "PENDING")
+                self.assertFields(profile, status="PENDING", lower=Fraction(200, 15))
                 self.assertIsNone(profile.duration)
-                self.assertEqual(profile.lower, Fraction(200, 15))
                 self.assertEqual(profile.disabled["fit"], reason)
 
     def test_unstable_measurement_invalidates_interpolation(self):

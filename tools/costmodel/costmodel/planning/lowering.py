@@ -1,13 +1,14 @@
 """Physical launch domains and calibrated-service requests. No execution or timing."""
 from collections import Counter
 from collections.abc import Mapping
-from dataclasses import dataclass, field, replace
+from dataclasses import field, replace
 from math import prod
 
-from ..common.contracts import Incompatible, Record, require
-from ..common.encoding import align, byte_size
+from ..common.contracts import FrozenRecord, freeze, require
+from ..common.encoding import align, byte_size, contiguous_strides
 from ..model.graph import DimExpr, MathWork, WorkDomain
 from ..model.operators import default_registry
+from .layout import tensor_dimensions
 from .symbol_precision import enabled
 from .recovery import KernelModel as Requirements, KernelPlanner as Readers
 
@@ -21,8 +22,7 @@ def total(works):
     return MathWork(flops, counts, "sum")
 
 
-@dataclass(frozen=True)
-class BoundCost(Record):
+class BoundCost(FrozenRecord):
     valid: WorkDomain
     emitted: WorkDomain
     effective: MathWork
@@ -32,8 +32,7 @@ class BoundCost(Record):
     branch: object = None
 
 
-@dataclass(frozen=True)
-class CostExpr(Record):
+class CostExpr(FrozenRecord):
     op: str
     domain: WorkDomain
     attrs: Mapping = field(default_factory=dict)
@@ -60,8 +59,7 @@ class CostExpr(Record):
                 return tuple(map(resolve,v))
             return v
         required = tuple(r for r in self.symbols if r not in (bindings or {}))
-        if required:
-            raise Incompatible("unbound",self.op,required=required,pending=True)
+        require(not required,"unbound",self.op,required=required,pending=True)
         dims = {k:resolve(v) for k,v in self.domain.dims.items()}
         spec = dict(self.emission)
         selected = None
@@ -100,8 +98,7 @@ class CostExpr(Record):
         return BoundCost(valid,emitted,definition.work(valid,self.attrs),actual,payload,buffer,selected)
 
 
-@dataclass(frozen=True)
-class KernelPlan(Record):
+class KernelPlan(FrozenRecord):
     local: tuple
     implementation: Mapping
     covered: tuple
@@ -117,54 +114,75 @@ class KernelPlan(Record):
     blocks: tuple = ()
 
 
-def _shape(local, emitted, partition=None):
-    shape, inputs, outputs = [], [], []
-    for pack, blocks, types in ((local.node.inputs,local.inputs,inputs),
-                               (local.node.outputs,local.outputs,outputs)):
-        for key, ref in pack.items():
-            if ref is None or not hasattr(ref,"spec"):
-                continue
-            item = blocks[str(key)]
+def _shape(local, emitted, partition=None, views=None):
+    shape, inputs, outputs, ports = [], [], [], []
+    for output,types in enumerate((inputs,outputs)):
+        for name,item in local.operands(output):
             sizes = item.physical
-            if partition and (str(key) in partition["inputs"] or
-                              (types is outputs and not partition.get("reduce"))):
+            if partition and (name in partition["inputs"] or output and not partition.get("reduce")):
                 sizes = (emitted[partition["axis"]], *sizes[1:])
             shape.append(sizes)
+            ports.append((output, name))
             types.append(item.shard.version.dtype)
     if local.node.traits.get("projection") == "y":
         m,k,n = (emitted[i] for i in ("m","k","n"))
         shape[0] = (k,m) if local.node.attrs.get("transpose_x") else (m,k)
         shape[1] = (n,k) if local.node.attrs.get("transpose_w") else (k,n)
         shape[-1] = (m,n)
-    strides = tuple(tuple(prod(dims[i+1:]) for i in range(len(dims))) for dims in shape)
+    strides = tuple(views[port] if views and port in views else contiguous_strides(size)
+                    for port, size in zip(ports, shape))
     return dict(inputs=inputs,outputs=outputs,shape=shape,strides=strides)
 
 
-def _stage(local, impl, device, emitted, work, partition=None):
+def _stage(local, impl, device, emitted, work, partition=None, views=None):
     if impl.get("control"):
         return ()
     params = {k:impl[k] for k in ("discrete","peaks","workspace","required_resources","essential",
                                    "duration_ns","resources") if k in impl}
-    key = dict(impl.get("key",{}),device=device)
-    key.update(_shape(local,emitted,partition))
-    if partition and partition.get("reduce"):
-        key["outputs"] = (impl["merge"]["dtype"],)
+    physical = _shape(local, emitted, partition, views)
+    physical["device"] = device
+    if "alpha" in local.node.attrs:
+        physical["alpha"] = local.node.attrs["alpha"]
+    if partition and partition.get("reduce") and "merge" in impl:
+        physical["outputs"] = (impl["merge"]["dtype"],)
     if "rows" in emitted.dims and isinstance(emitted["rows"],tuple):
-        key["grouped"] = emitted["rows"]
-    if (partition or "essential" not in params) and work.flops:
-        params["essential"] = ({key.get("precision","BF16"):work.flops},)
-    params.update(key=key,location=str(local.key))
-    return tuple(dict(params,**stage) for stage in impl.get("stages",({},)))
+        physical["grouped"] = emitted["rows"]
+    stages = []
+    for stage in impl.get("stages", ({},)):
+        # A stage can refine the implementation, never its bound tensor ports.
+        key = dict(impl.get("key", {}), **stage.get("key", {}))
+        for field in ("alpha", "grouped"):
+            if field not in physical:
+                key.pop(field, None)
+        key.update(physical)
+        service = dict(params, location=str(local.key))
+        if (partition or "essential" not in params) and work.flops:
+            service["essential"] = ({key.get("precision", "BF16"): work.flops},)
+        service.update(stage)
+        service["key"] = key
+        stages.append(service)
+    return tuple(stages)
 
 
 class KernelModel(Requirements):
     def __init__(self, registry=None):
         self.registry = registry or default_registry()
 
-    def describe(self, local, impl, device):
+    def describe(self, local, impl, device, views=None):
         node = local.node
         domain = local.domain
+        if "chain" in impl:
+            work = MathWork(sum(op.get("flops",0) for op in impl["chain"]))
+            return KernelPlan(local.key,impl,(local.key,),domain,domain,work,work,
+                              (),0,tuple(local.outputs),())
         spec = impl.get("emission",{})
+        if node.traits.get("captured") and "size" in domain.dims:
+            physical = tensor_dimensions(node, local.inputs, local.outputs, "physical")
+            padded = {k: v for k, v in physical.items() if v != domain[k]}
+            if padded:
+                # The service key uses the padded extents. An implementation
+                # with predicated work can state its emitted dimensions.
+                spec = dict(spec, dims={**padded, **spec.get("dims", {})})
         if impl.get("dynamic"):
             domain = WorkDomain(dict(domain.dims,**impl["dynamic"]))
         if local.node.traits.get("projection") == "y" and local.choice.kind == "row":
@@ -176,6 +194,11 @@ class KernelModel(Requirements):
         if "input_dims" in node.traits:
             dims = zip(node.traits["input_dims"], local.inputs["x"].shape)
             domain = WorkDomain({**domain.dims, **dict(dims)})
+        row = node.traits.get("partition") if impl.get("vector") else None
+        if row:
+            axis, tile = row["axis"], impl["vector"]
+            require(not domain[axis] % tile and not tile % row.get("grain",1), "block",local.key)
+            domain = WorkDomain(dict(domain.dims, **{axis:tile}))
         expr = CostExpr(local.op,domain,node.attrs,spec,impl.get("branches",()),
                         traits=node.traits, version=node.version)
         dynamic = expr.symbols or expr.branches
@@ -195,12 +218,14 @@ class KernelModel(Requirements):
                 work = MathWork(counts={"add":max(0,m-1)*n})
             result = BoundCost(domain,domain,work,work)
         effective = result.effective if local.phase in ("forward","backward") else MathWork()
-        stages = _stage(local,impl,device,result.emitted,result.executed) if not expr.symbols else ()
+        stages = _stage(local,impl,device,result.emitted,result.executed,row,views) if not expr.symbols else ()
+        if row:
+            effective = node.work
         return KernelPlan(local.key,impl,(local.key,),domain,result.emitted,effective,result.executed,
                           stages,impl.get("workspace",0),tuple(local.outputs),(),expr if dynamic else None)
 
 
-def _partition(local, plan, tile, registry, call, aliases):
+def _partition(local, plan, tile, registry, call, views):
     rule = local.node.traits.get("partition")
     impl = plan.implementation
     if (not rule or plan.expression or impl.get("control") or local.node.attrs.get("transpose_x")
@@ -211,10 +236,12 @@ def _partition(local, plan, tile, registry, call, aliases):
     require(type(tile) is int and tile > 0, "block", local.key)
     rows = plan.valid[axis]
     ports = [local.inputs[k] for k in rule["inputs"]]
-    if any(p.shard.reduction == "sum" or p.value in aliases or
+    if any(p.shard.reduction == "sum" or (0,name) in views or
            call.reads[local.key, name].shard.indices != p.indices for name, p in zip(rule["inputs"], ports)):
         return plan
     if not rule.get("reduce"):
+        if any((1, name) in views for name in local.outputs):
+            return plan
         ports.extend(local.outputs.values())
     if (impl.get("block_axis", axis) != axis or tile % rule.get("grain", 1)
             or plan.emitted != plan.valid or any(p.shape[0] != rows or p.physical != p.shape for p in ports)
@@ -231,7 +258,7 @@ def _partition(local, plan, tile, registry, call, aliases):
             if not impl.get("tail_stages"):
                 return plan
             spec = dict(impl, stages=impl["tail_stages"])
-        stages = _stage(local, spec, local.device, part, work, rule)
+        stages = _stage(local, spec, local.device, part, work, rule, views)
         blocks.append((start, length, work, stages))
     return replace(plan, blocks=blocks)
 
@@ -248,23 +275,31 @@ class KernelPlanner(Readers):
             entry = recovery.read_sets.entries[call.local]
             spec = entry.implementation
             local = s.calls[call.local]
-            rows_key = (local.layer,local.wave,local.rank)
-            observed = s.mesh.config.get("expert_rows",{}).get(rows_key)
-            if observed is not None and local.choice.declaration.get("expert") and "rows" in local.domain.dims:
-                require(len(observed)==len(local.domain["rows"]),"expert_rows",local.key)
-                local = replace(local,domain=WorkDomain(dict(local.domain.dims,rows=observed)))
             model = self.models.get((spec["id"],spec["version"]), self.default)
-            plan = model.describe(local,spec,local.device)
+            views = {(output, port):layout[1]
+                     for output, ports in enumerate((call.reads, call.writes))
+                     for (key, port), m in ports.items()
+                     if key == local.key and (layout := recovery.view(m, (key,port)))}
+            if model is self.default:
+                plan = model.describe(local, spec, local.device, freeze(views))
+            else:
+                plan = model.describe(local, spec, local.device)
+            if "chain" in spec and spec["chain"]:
+                from ..hardware.performance import stages
+                cfg = s.mesh.config
+                services = stages(local.rank,spec["chain"],cfg["training"],cfg["hardware"],local.phase,
+                                  participants=spec.get("participants"))
+                plan = replace(plan, stages=services)
             rules = (exchanges.calls[exchanges.bindings[m]].rule
                      for m in call.reads.values() if m in exchanges.bindings)
             tile = spec.get("row_block") or next((r["row_block"] for r in rules if "row_block" in r), None)
             if tile and len(entry.covered) == 1 and not entry.internal and not enabled(s.graph):
-                plan = _partition(local, plan, tile, self.default.registry, call, s.graph.values.aliases)
+                plan = _partition(local, plan, tile, self.default.registry, call, views)
             covered = [plan]
             for key in entry.covered:
                 if key != call.local:
                     c = s.calls[key]
-                    covered.append(self.default.describe(c,{},c.device))
+                    covered.append(self.default.describe(c, freeze({}), c.device))
             work = [p.executed for p in covered]
             for item in entry.internal:
                 target = local.inputs[item.target[-1]]
@@ -276,7 +311,8 @@ class KernelPlanner(Readers):
                 work.append(MathWork(**spec["extra"]))
             effective = total(p.effective for p in covered) if call.purpose=="original" else MathWork()
             executed = total(work)
-            stages = _stage(local, spec, local.device, plan.emitted, executed) if len(covered) > 1 else plan.stages
+            stages = (_stage(local, spec, local.device, plan.emitted, executed, views=views)
+                      if len(covered) > 1 else plan.stages)
             plans.append(replace(plan,covered=entry.covered,visible=entry.visible,internal=entry.internal,
                                  effective=effective,executed=executed,stages=stages))
         return tuple(plans)

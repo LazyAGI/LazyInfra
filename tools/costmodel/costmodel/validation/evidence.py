@@ -1,13 +1,14 @@
 """Bind validation records to simulator traces and the search prediction identity."""
 from collections import defaultdict
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from fractions import Fraction
 import json
 from pathlib import Path
 
-from ..common.contracts import Record, digest, freeze
+from ..common.contracts import FrozenRecord, check, digest, freeze
 from ..common.units import NS_PER_MS
 from ..search.invalidation import reuse_keys
+from ..simulation.runtime_binding import lookup_service
 from .qualification import QUERIES, evaluate, scope_issues, seal
 from .validation import Issue, verdict
 
@@ -54,8 +55,7 @@ def _overlap(record, plan, sequence, model, loads):
             yield identity, None, "missing_load"
 
 
-@dataclass(frozen=True)
-class LocalAudit(Record):
+class LocalAudit(FrozenRecord):
     source: str
     version: str
     shapes: object
@@ -78,22 +78,20 @@ def local_audit(model, branches, *, loads=None):
     gaps = defaultdict(dict)
     source = model.source
     for key, (plan, evaluation) in branches.items():
-        if evaluation.plan != plan.fingerprint:
-            raise ValueError("foreign trace")
+        check(evaluation.plan == plan.fingerprint, "foreign trace")
         if evaluation.source != "measured" or plan.source != "measured":
             source = "synthetic"
+        plan = evaluation.traced_plan(plan)
         specs, tokens, prices = {}, {}, {}
-        def register(stage):
-            key = stage["key"]
-            if id(key) not in tokens:
-                token = digest(key)
-                tokens[id(key)] = token
-                specs[token] = stage
-                shapes[token] = key
+        def register(instructions):
+            for instruction in instructions:
+                for stage in instruction.stages:
+                    shape = stage["key"]
+                    if id(shape) not in tokens:
+                        token = tokens[id(shape)] = digest(shape)
+                        specs[token], shapes[token] = stage, shape
 
-        for template in plan.base.instructions.values():
-            for stage in template.stages:
-                register(stage)
+        register(plan.base.instructions.values())
         for message in plan.messages.values():
             shape = (message.key.kind, message.payload, message.wire, message.path)
             messages[digest(shape)] = shape
@@ -104,21 +102,16 @@ def local_audit(model, branches, *, loads=None):
         for record in evaluation.records:
             if record.failure:
                 gaps[key][record.failure.location] = record.failure
-            for change in record.select("bind"):
-                for stage in change.detail["instruction"].stages:
-                    register(stage)
+            register(change.detail["instruction"] for change in record.select("bind"))
             for change in record.select("service"):
                 has_services = True
                 profile = change.detail["profile"]
                 state = change.detail["state"]
                 identity = tokens.get(id(profile.key)) or digest(profile.key)
-                if "totals" in specs.get(identity, {}):
-                    if identity not in prices:
-                        prices[identity] = model.lookup(specs[identity], state)
-                    current = prices[identity]
-                else:
+                stage = specs.get(identity, {})
+                if "totals" not in stage:
                     stage = dict(key=profile.key, discrete=profile.discrete, workspace=profile.workspace)
-                    current = model.lookup(stage, state)
+                current = lookup_service(model, prices, stage, state)
                 disabled.update(current.disabled or {})
                 if current.failure or profile.basis != current.basis or profile.version != model.version:
                     gaps[key][identity] = current.failure or "stale_service"
@@ -137,16 +130,16 @@ def local_audit(model, branches, *, loads=None):
 
 def prediction(prepared, result, key):
     """Convert one sealed configuration. Resource IDs remain physical tuples."""
+    check(result.outcomes[key].status != "INCOMPLETE", "incomplete prediction")
     plan = result.plans[key]
     ev = result.evaluations[key]
-    if (result.keys != prepared.keys or ev.plan != plan.fingerprint
-            or ev.reference.version != prepared.keys.prediction):
-        raise ValueError("foreign prediction")
+    check(result.keys == prepared.keys and ev.plan == plan.fingerprint
+          and ev.reference.version == prepared.keys.prediction, "foreign prediction")
     return freeze(dict(source=ev.source, plan=ev.plan, version=ev.reference.version,
                        evidence=tuple(r.fingerprint for r in ev.records),
                        reuse=reuse_keys(prepared,plan), choices=key, order=result.outcomes[key].order,
                        training=plan.base.training, schedule=plan.schedule,
-                       complete=ev.status!="INCOMPLETE" and all(not r.failure for r in ev.records),
+                       complete=bool(ev.records) and ev.status!="INCOMPLETE" and all(not r.failure for r in ev.records),
                        step_ms=None if ev.step_ns is None else Fraction(ev.step_ns, NS_PER_MS),
                        peaks={k:v.peak for k,v in ev.capacity.items()},
                        budgets={k:v.budget for k,v in ev.capacity.items()}))
@@ -159,10 +152,9 @@ def bind_prediction(prepared, result, key, registration, resource_ids):
     plan identity links them to the chosen schedule across retries and revisions.
     """
     data = prediction(prepared,result,key)
-    if registration.get("actual") != key:
-        raise ValueError("actual decision key mismatch")
-    if set(resource_ids.values()) != data["budgets"].keys() or len(resource_ids) != len(data["budgets"]):
-        raise ValueError("physical resource mismatch")
+    check(registration.get("actual") == key, "actual decision key mismatch")
+    check(set(resource_ids.values()) == data["budgets"].keys() and len(resource_ids) == len(data["budgets"]),
+          "physical resource mismatch")
     peaks = {rid:data["peaks"][physical] for rid,physical in resource_ids.items()}
     budget = {rid:data["budgets"][physical] for rid,physical in resource_ids.items()}
     return freeze(dict(registration, version=data["version"], plan=data["plan"], evidence=data["evidence"],
@@ -170,8 +162,7 @@ def bind_prediction(prepared, result, key, registration, resource_ids):
                        complete=data["complete"], step_ms=data["step_ms"], source=data["source"]))
 
 
-@dataclass(frozen=True)
-class Qualification(Record):
+class Qualification(FrozenRecord):
     states: object
     scope: object
     issues: tuple
@@ -250,11 +241,10 @@ def attach(prepared, domain, qualification, key, plan, resource_ids):
              and candidate["plan"]==plan.fingerprint and key in domain.ranking
              and scope.get("task")==prepared.keys.comparison and scope.get("calibration")==prepared.performance.version
              and not scope_issues(study["scope"], scope))
-    if not valid:
-        raise ValueError("unqualified prediction")
+    check(valid, "unqualified prediction")
     estimate = domain.estimates[candidate["group"]]
-    if set(resource_ids) != estimate.corrections.keys() or len(set(resource_ids.values())) != len(resource_ids):
-        raise ValueError("incomplete resource mapping")
+    check(set(resource_ids) == estimate.corrections.keys() and len(set(resource_ids.values())) == len(resource_ids),
+          "incomplete resource mapping")
     coverage = dict(version=version, corrections={resource_ids[r]:n for r,n in estimate.corrections.items()})
     acceptance = dict(qualification.states, version=version, plan=plan.fingerprint,
                       scope=scope, source="measured", seal=qualification.seal,

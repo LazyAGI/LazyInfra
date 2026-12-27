@@ -1,20 +1,17 @@
-"""A single conditional prediction. Search supplies additional candidates only."""
-from dataclasses import dataclass, replace
-
-from .common.contracts import Failure, InputError, Record
-from .evaluation.replay import CandidateRunner, CostModel as ReplayModel, precision_gap
-from .planning.executable import PlanCompiler
-from .planning.schedule import Schedule, SchedulePlanner
-from .task.prepare import ModelBundle, reject_timings, split_model
+"""One configuration uses the same planning session as the outer search."""
+from .common.contracts import Failure, FrozenRecord, validate
+from .evaluation.replay import CandidateRunner, CostModel as ReplayModel
+from .task.prepare import ModelBundle, split_model
 
 
-@dataclass(frozen=True)
-class Prediction(Record):
+class Prediction(FrozenRecord):
     structure: str
     prepared: object
     plan: object
     evaluation: object
     schema: str = "Prediction.v1"
+    coverage: object = None
+    proposals: tuple = ()
 
     @property
     def status(self):
@@ -40,111 +37,109 @@ class CostModel(ReplayModel):
     def optimize(self, prepared, constraints=None, budget=None):
         from .search.search import SearchSession
 
-        if isinstance(prepared,Failure):
-            return prepared
-        registry = prepared.require_registry(self.registry)
-        if isinstance(registry,Failure):
+        registry = self._registry(prepared)
+        if isinstance(registry, Failure):
             return registry
-        try:
-            session = SearchSession(prepared,constraints,budget,registry=registry)
-            issue = CandidateRunner(prepared).reference.check()
-            return issue or session.run()
-        except InputError as exc:
-            return replace(exc.failure,work=prepared.work)
-        except (KeyError,IndexError,ValueError,TypeError,AttributeError) as exc:
-            return Failure("INVALID_INPUT","configuration","search",actual=str(exc),work=prepared.work)
+
+        def run():
+            session = SearchSession(prepared, constraints, budget, registry=registry)
+            return CandidateRunner(prepared).reference.check() or session.run()
+
+        return self._checked("search", run, reason="configuration", work=prepared.work)
 
     def predict(self, bundle, candidate, environment, policy):
         """Bind a structural template and execute exactly one training configuration."""
-        try:
-            reject_timings((candidate, policy, environment))
+        def run(bundle, candidate, environment, policy):
             if isinstance(bundle, Failure):
                 return bundle
-            if not isinstance(bundle, ModelBundle):
-                raise InputError("model_bundle", "bundle")
-            if set(policy) - {"allow_static", "schedule", "window", "evidence"}:
-                raise InputError("unknown", "policy", tuple(policy))
+            validate(isinstance(bundle, ModelBundle), "model_bundle", "bundle")
+            validate(set(policy) <= {"allow_static", "schedule", "window", "evidence", "budget"},
+                     "unknown", "policy", tuple(policy))
             if bundle.coverage["mode"] == "static" and policy.get("allow_static") is not True:
                 return Failure("PENDING", "static", "policy.allow_static", required=True)
             task = dict(environment["task"])
-            if task.get("model", bundle) != bundle:
-                raise InputError("conflict", "task.model")
-            task["model"] = bundle
+            validate(task.setdefault("model", bundle) == bundle, "conflict", "task.model")
             catalogs = dict(environment["catalogs"])
             if "window" in policy:
-                conditions = dict(task.get("conditions", {}))
-                conditions["simulation"] = dict(conditions.get("simulation", {}), mode=policy["window"])
-                task["conditions"] = conditions
+                conditions = task.get("conditions", {})
+                simulation = dict(conditions.get("simulation", {}), mode=policy["window"])
+                task["conditions"] = dict(conditions, simulation=simulation)
             if "evidence" in policy:
                 catalogs["performance"] = dict(catalogs["performance"], mode=policy["evidence"])
             prepared = self.prepare(task, environment["hardware"], catalogs)
-            base = self.compile(prepared, candidate)
-            if isinstance(base, Failure):
-                return base
-            gap = precision_gap(prepared, base)
-            if gap and gap.status == "REJECTED":
-                return replace(gap, work=base.work)
-            schedule = policy.get("schedule")
-            if schedule is None:
-                schedule = SchedulePlanner(prepared.machine).initial(base)
-            if isinstance(schedule, Failure):
-                return schedule
-            if not isinstance(schedule, Schedule):
-                raise InputError("schedule", "policy.schedule")
-            plan = PlanCompiler(prepared, registry=self.registry).bind(base, schedule)
-            if isinstance(plan, Failure):
-                return plan
-            evaluation = CandidateRunner(prepared, plan).evaluate(plan)
-            return Prediction(bundle.fingerprint, prepared, plan, evaluation)
-        except InputError as exc:
-            return exc.failure
-        except (KeyError, IndexError, ValueError, TypeError, AttributeError, StopIteration) as exc:
-            return Failure("INVALID_INPUT", "configuration", "predict", actual=str(exc))
+            options = {"training": candidate}
+            if policy.get("schedule") is not None:
+                options["schedule"] = policy["schedule"]
+            result = self.optimize(prepared, options, policy.get("budget"))
+            if isinstance(result, Failure):
+                return result
+            winner = result.best_key
+            if winner is None:
+                # Keep OOM or missing evidence when a run reached a physical diagnostic.
+                failures = [f for kind, _, f in result.history if kind == "failure"]
+                for key in result.coverage["proposals"]:
+                    blocked = next((r.failure for r in result.evaluations[key].records
+                                    if r.failure and r.failure.reason == "deadlock"), None)
+                    if not blocked:
+                        winner = key
+                        break
+                    failures.append(blocked)
+                else:
+                    if failures and not result.coverage["solves"] and not result.coverage["truncated"]:
+                        return failures[0]
+                    return Failure("INCOMPLETE", "no_feasible_plan", "schedule", work=prepared.work,
+                                   actual=result.coverage, causes=failures)
+            return Prediction(bundle.fingerprint, prepared, result.plans[winner], result.evaluations[winner],
+                              coverage=result.coverage, proposals=result.coverage["proposals"])
+
+        return self._checked("predict", run, bundle, candidate, environment, policy, reason="configuration")
+
+
+def counted_environment(raw, bundle=None):
+    """Expand counted input to the same prepare() arguments as a native task."""
+    from .hardware.performance import theoretical_environment
+    from .model.workload import packed_task
+
+    task, training = packed_task(raw, bundle=bundle)
+    hw = task["hardware"] = dict(raw["hardware"])
+    if "device" in hw:
+        hw.setdefault("service", {})
+    reserve = hw.get("device", {}).get("reserve_bytes", int(hw.get("reserve_gib", 4) * 2**30))
+    env = theoretical_environment(raw, training)
+    pools = {(r, "device"): dict(pools={"default": dict(ideal=True)}) for r, _ in enumerate(env["hardware"]["devices"])}
+    task.update(conditions=dict(simulation={"mode": "drain"}, runtime={"compact": True},
+                                pools=pools, reference_precision=task["precision"]), constraints=dict(reserve_bytes=reserve))
+    if bundle is not None:
+        task["model"] = bundle
+    return dict(env, task=task, training=training)
 
 
 def predict(raw, *, bundle=None, schedule=None, allow_static=False, without_services=False):
     model = CostModel()
-    try:
-        reject_timings(raw)
-        if raw.get("schema", "Predict.v1") != "Predict.v1":
-            raise InputError("version", "schema")
-        options = {k: raw[k] for k in ("window", "evidence") if k in raw}
-        if "task" not in raw:
-            from .hardware.performance import theoretical_environment
-            from .model.workload import packed_task
 
-            raw = {k: v for k, v in raw.items() if k not in ("schema", "window")}
-            structure = bundle.graph.metadata.get("structure") if bundle is not None else None
-            declaration = bundle.structure["model"] if bundle is not None else None
-            task, training = packed_task(raw, structure=structure, declaration=declaration)
-            task["hardware"] = raw["hardware"]
-            task["conditions"] = dict(simulation={"mode": "drain"}, runtime={"compact": True},
-                                      reference_precision="BF16")
-            task["constraints"] = dict(reserve_bytes=int(raw["hardware"].get("reserve_gib", 4) * 2**30))
-            raw = dict(theoretical_environment(raw, training), task=task, training=training)
-            if bundle is not None and declaration != task.pop("model"):
-                raise InputError("conflict", "bundle.structure")
-        extra = set(raw) - {"schema", "task", "hardware", "catalogs", "training", "window", "evidence",
+    def request(raw, bundle):
+        validate(raw.get("schema", "Predict.v1") == "Predict.v1", "version", "schema")
+        if isinstance(bundle, Failure):
+            return bundle
+        policy = {k: raw[k] for k in ("window", "evidence", "budget") if k in raw}
+        policy.update(allow_static=allow_static, schedule=schedule)
+        if "task" not in raw:
+            raw = counted_environment({k: v for k, v in raw.items() if k not in ("schema", "window", "budget")}, bundle)
+        extra = set(raw) - {"schema", "task", "hardware", "catalogs", "training", "window", "evidence", "budget",
                             "expected", "formal", "source"}
-        if extra:
-            raise InputError("unknown", "request", sorted(extra))
+        validate(not extra, "unknown", "request", sorted(extra))
         task = dict(raw["task"])
         if bundle is None:
-            if "model" not in task:
-                raise InputError("missing", "bundle")
-            bundle = model.extract(split_model(task), loss=task.get("loss", "cross_entropy"),
-                                   tensors=task.pop("tensors", ()))
-        elif "model" in task:
-            raise InputError("conflict", "task.model")
+            validate("model" in task, "missing", "bundle")
+            bundle = model.load(split_model(task), loss=task.get("loss"), tensors=task.pop("tensors", ()))
+        else:
+            validate(task.pop("model", bundle) is bundle, "conflict", "task.model")
         catalogs = dict(raw["catalogs"])
         if without_services:
             catalogs.pop("performance", None)
             task["conditions"] = dict(task.get("conditions", {}))
             task["conditions"].pop("calibration", None)
         environment = dict(task=task, hardware=raw["hardware"], catalogs=catalogs)
-        policy = dict(allow_static=allow_static, schedule=schedule, **options)
         return model.predict(bundle, raw.get("training", {}), environment, policy)
-    except InputError as exc:
-        return exc.failure
-    except (TypeError, ValueError, LookupError, AttributeError) as exc:
-        return Failure("INVALID_INPUT", "schema", "request", actual=str(exc))
+
+    return model._checked("request", request, raw, bundle)

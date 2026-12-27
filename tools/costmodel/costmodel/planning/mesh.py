@@ -1,11 +1,10 @@
 """Ordered physical groups, position maps and decision-visible CP allocation."""
 from collections import defaultdict
 from collections.abc import Mapping
-from dataclasses import dataclass
 from itertools import chain
 from math import prod
 
-from ..common.contracts import Incompatible, Record, freeze, require
+from ..common.contracts import Incompatible, FrozenRecord, freeze, require
 from ..common.units import ratio
 
 
@@ -17,8 +16,7 @@ def bounds(size, degree, index):
     return start, start + q + int(index < h)
 
 
-@dataclass(frozen=True)
-class Index(Record):
+class Index(FrozenRecord):
     """Ordered half-open runs. The inverse is defined only on visible coordinates."""
     runs: tuple
     pad: int = 0
@@ -63,8 +61,7 @@ class Index(Record):
         if len(self.runs) == 1 and self.runs[0][2] == 1:
             a, b, _ = self.runs[0]
             return all(a <= start and stop <= b for start, stop, _ in other.runs)
-        owned = set(self)
-        return all(i in owned for i in other)
+        return set(self).issuperset(other)
 
 
 def split_axis(size, degree, i, tail="equal", block=1, block_tail=False, location="axis"):
@@ -88,7 +85,8 @@ def split_positions(size, degree, i, pattern="continuous", shift=0):
         return Index.gather((x+shift) % size for x in range(a, b))
     if pattern == "mirror":
         # Pair the two ends, assigning any extra rows to the first shards.
-        left = sum((bounds(size, degree, j)[1]-bounds(size, degree, j)[0]+1)//2 for j in range(i))
+        q, extra = divmod(size,degree)
+        left = i*((q+1)//2) + (min(i,extra) if q%2==0 else 0)
         right = size-(a-left)
         return Index(((left, left+(b-a+1)//2, 1), (right-(b-a)//2, right, 1)))
     require(isinstance(pattern, tuple) and len(pattern) == degree and
@@ -96,8 +94,7 @@ def split_positions(size, degree, i, pattern="continuous", shift=0):
     return Index.gather(pattern[i])
 
 
-@dataclass(frozen=True)
-class Slot(Record):
+class Slot(FrozenRecord):
     wave: int
     index: int
     members: tuple
@@ -105,8 +102,7 @@ class Slot(Record):
     durations: tuple = ()
 
 
-@dataclass(frozen=True)
-class Migration(Record):
+class Migration(FrozenRecord):
     wave: int
     member: int
     before: tuple
@@ -117,12 +113,8 @@ class Migration(Record):
 def _waves(d, config):
     if not config.get("waves"):
         require(d["G"] == d["D"]*d["b"]*d["M"], "batch", "G", d["G"], d["D"]*d["b"]*d["M"])
-        slots = []
-        for m in range(d["M"]):
-            for r in range(d["D"]):
-                start = (m*d["D"]+r)*d["b"]
-                slots.append(Slot(m, r, range_tuple(r*d["C"], d["C"]), range_tuple(start, d["b"])))
-        return slots, ()
+        return [Slot(m,r,range_tuple(r*d["C"],d["C"]),range_tuple((m*d["D"]+r)*d["b"],d["b"]))
+                for m in range(d["M"]) for r in range(d["D"])], ()
     count = d["D"]*d["C"]
     peaks = config.get("peaks", ())
     visible = config.get("visible", ())
@@ -201,15 +193,13 @@ def _axes(dimensions, ids, names):
     return groups
 
 
-@dataclass(frozen=True)
-class RankGroup(Record):
+class RankGroup(FrozenRecord):
     kind: str
     members: tuple
     ordinal: int
 
 
-@dataclass(frozen=True)
-class Mesh(Record):
+class Mesh(FrozenRecord):
     dims: Mapping
     config: Mapping
     physical: tuple
@@ -247,10 +237,8 @@ class Mesh(Record):
         _permutation(ids, d["N"], "mapping", "physical")
         axes = ("PP", "DP", "CP", "TP")
         groups = _axes(tuple(d[k] for k in "PDCT"), ids, axes)
-        coord = {}
-        for rank in ids:
-            groups[rank,"SP"] = groups[rank,"TP"]
-            coord[rank] = tuple(groups[rank, name].index(rank) for name in axes)
+        groups.update({(rank,"SP"):groups[rank,"TP"] for rank in ids})
+        coord = {rank:tuple(groups[rank,name].index(rank) for name in axes) for rank in ids}
         tables = {}
         expert_map = cfg.get("expert_map", {})
         for p in range(d["P"]):
@@ -373,18 +361,14 @@ class Mesh(Record):
         raise Incompatible("expert_owner",layer,expert)
 
     def table_rows(self, name, rank):
-        if (name,rank) not in self.tables:
-            raise Incompatible("missing_table", name, rank, pending=True)
+        require((name,rank) in self.tables,"missing_table",name,rank,pending=True)
         return self.tables[name,rank]
 
     def table_target(self, name, requester, row):
         self.table_rows(name,requester)
         for owner in self.groups[requester,"L."+name]:
-            try:
-                self.table_rows(name,owner).inverse(row)
+            if any(row in range(*run) for run in self.table_rows(name,owner).runs):
                 return owner
-            except KeyError:
-                pass
         raise Incompatible("table_owner",name,row)
 
     def table_replicas(self, name, rank, row):
@@ -429,15 +413,7 @@ def visible_load(pack, stages, choices, window=128):
     valid = len(pack.valid)
     require(window>0,"length","window",window)
     # Sliding windows must not count keys in the previous document.
-    pairs = 0
-    left = 0
-    doc = 0
-    for right, pos in enumerate(pack.valid):
-        while pos >= pack.documents[doc][1]:
-            doc += 1
-        while pack.valid[left] < max(pack.documents[doc][0],pos-window+1):
-            left += 1
-        pairs += right-left+1
+    pairs = pack.window_pairs(window)
     units = {"positions":valid, "window_pairs":pairs,
              "supervised":sum(w>0 for _,_,w in pack.labels),
              "patches":sum(prod(image.grid) for image in pack.images),

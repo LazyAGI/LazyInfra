@@ -1,21 +1,26 @@
 """Immutable, rank-indexed base IR. Signals describe actual completion, not stream order."""
+from array import array
 from collections import Counter, defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
-from math import prod
+from math import ceil, prod
+from graphlib import TopologicalSorter
 from typing import Optional
-from functools import cached_property
+from functools import cache, cached_property
 
-from ..common.contracts import Incompatible, InstructionId, Record, SignalId, digest, freeze, require
-from ..common.encoding import byte_size
+from ..common.contracts import (FrozenRecord, Incompatible, InstructionId, MessageKey, SignalId, StorageId,
+                                digest, freeze, require, journal_digest, legacy_record_digest)
+from ..common.encoding import byte_size, contiguous_strides
 from ..model.graph import MathWork
-from .exchange import ordered
-from .storage_plan import OpCost, StoragePlanner, measure
+from ..hardware.performance import primitive_duration, stages
+from .exchange import prepare_graph, ExchangeRule, Message, Request, ordered
+from .layout import parameter_storage
+from .schedule import Schedule
+from .storage_plan import OpCost, StorageObject, StoragePlan, StoragePlanner, measure
 from .symbol_precision import enabled, lower_precision
 
 
-@dataclass(frozen=True)
-class InstructionTemplate(Record):
+class InstructionTemplate(FrozenRecord):
     id: InstructionId
     phase: str = "forward"
     wave: Optional[int] = 0
@@ -36,24 +41,795 @@ class InstructionTemplate(Record):
         return tuple(dict.fromkeys(s.instruction for s in self.requires))
 
 
-@dataclass(frozen=True)
-class RankIR(Record):
+class RankIR(FrozenRecord):
     rank: int
     instructions: tuple
 
 
-def service_keys(services):
-    """Hash each repeated service sequence once, regardless of object sharing."""
-    keys = {}
-    for key, specs in services.items():
-        identity = tuple(map(id, specs))
-        if identity not in keys:
-            keys[identity] = digest(specs)
-        yield key, keys[identity]
+class Columns:
+    """Dense ordinal access to physical launches. Offsets and parents form CSR."""
+
+    def __init__(self, keys):
+        self.keys = keys
+        self.index = {key:i for i,key in enumerate(keys)}
+        self.headers = dict(rank="I",kind="",duration="Q",released="Q",allowed="",group="i",
+                            demand="I",slots="Q")
+        for name,code in self.headers.items():
+            setattr(self,name,array(code) if code else [])
+        self.parents = array("I")
+        self.offset = array("I", [0])
+        self.optional = []
+
+    def deps(self, i):
+        return self.parents[self.offset[i]:self.offset[i+1]]
+
+    def append(self, rank, kind, ns, deps, released=0, allowed=0, group=-1, demand=0, slots=0):
+        for name,value in zip(self.headers,(rank,kind,ns,released,allowed,group,demand,slots)):
+            getattr(self,name).append(value)
+        self.parents.extend(deps)
+        self.offset.append(len(self.parents))
+
+    @staticmethod
+    def resources(stages,ns=None):
+        if ns is None:
+            ns = sum(s.get("launch_ns",0)+ceil(primitive_duration(s["totals"],s["effective"],estimate=True))
+                     if "effective" in s else 1 for s in stages)
+        sms = max((d.get("sm",0) for stage in stages if
+                   (d := stage.get("discrete", {})).get("exclusive_sm",True)),default=0)
+        return ceil(ns),sms
+
+    @classmethod
+    def project(cls, base):
+        columns = cls(base.order)
+        indices = columns.index
+        groups = {}
+        memory = base.storage.objects
+        for i,key in enumerate(base.order):
+            t = base.instructions[key]
+            runtime = t.attrs.get("runtime", {})
+            spec = t.attrs.get("schedule", {})
+            joint = -1
+            if runtime.get("joint"):
+                token = t.attrs["group"], t.attrs["serial"]
+                joint = groups.setdefault(token, len(groups))
+            fixed = spec.get("fixed")
+            ns,sms = cls.resources(t.stages,runtime.get("duration_ns",t.attrs.get("estimate_ns")))
+            columns.append(key.rank, t.kind, ns, (indices[p] for p in t.predecessors),
+                           sum(memory[s].size for s in t.release), 0 if fixed is None else 1 << fixed,
+                           joint, sms, sum(memory[s].size for s in t.allocate))
+            columns.optional.extend((indices[parent], i) for parent in spec.get("optional", ()))
+        return columns
+
+
+class Packed(FrozenRecord):
+    """Columnar encoding of repeated physical launches with static resource profiles."""
+    data: Mapping
+    profiles: tuple
+    terminals: tuple
+    hardware: Mapping
+    owners: tuple
+    templates: object = None
+
+    @cached_property
+    def fingerprint(self):
+        from hashlib import sha256
+        columns = {key:(code,sha256(blob).hexdigest()) for key,(code,blob) in self.data.items()}
+        return digest(replace(self, data=columns))
+
+    @cached_property
+    def columns(self):
+        c = Columns(())
+        for name,(code,blob) in self.data.items():
+            setattr(c, name, memoryview(blob).cast(code))
+        c.keys = range(len(c.rank))
+        c.kind = tuple(self.profiles[i]["kind"] for i in c.profile)
+        return c
+
+    def key(self, i):
+        c = self.columns
+        p = self.profiles[c.profile[i]]
+        if p["role"]=="publish":
+            return InstructionId(c.rank[i],"update",None,"publish",i,None,"control")
+        return InstructionId(c.rank[i],p.get("phase",p["role"]),c.layer[i],p["role"],i,c.block[i],
+                             p.get("purpose","original"))
+
+    @cached_property
+    def prototypes(self):
+        return tuple(InstructionTemplate(None,p.get("phase",p["role"]),None,kind=p["kind"],stages=p["stages"],
+                                         cost=OpCost(executedWork=MathWork(p["flops"])),
+                                         attrs=dict(traits=p.get("traits",{"publish":p["role"]=="publish"})))
+                     for p in self.profiles)
+
+    @cached_property
+    def objects(self):
+        return RowObjects(self)
+
+    @cached_property
+    def states(self):
+        c = self.columns
+        states = {}
+        for i in c.keys:
+            names = self.profiles[c.profile[i]].get("buffers")
+            if not names:
+                break
+            for name in names:
+                states[c.rank[i],name,"buffer"] = StorageId(c.rank[i],"device",i)
+        return freeze(states)
+
+    @cached_property
+    def initial(self):
+        # W denotes an existing physical version. Its command can be emitted
+        # at first use, independently of when its backing storage is admitted.
+        c = self.columns
+        weights = tuple(p["role"] == "W" for p in self.profiles)
+        owners = set(self.states.values())
+        owners.update(StorageId(c.peer[i], "device", i)
+                      for i, profile in enumerate(c.profile) if weights[profile])
+        return tuple(sorted(owners, key=lambda sid: (sid.device, sid.domain, sid.ordinal)))
+
+    def object(self,i):
+        c = self.columns
+        return self.objects[StorageId(c.peer[i],"device",i)]
+
+    def validate(self,base):
+        require(self.templates is not None and isinstance(self.owners,tuple), "recompile","columns")
+        c = self.columns
+        require(all(len(getattr(c,k))==len(c.rank) for k in self.data if k not in
+                    ("offset","parents","ends","uses")), "coverage","columns")
+        require(len(c.rank)+1==len(c.offset)==len(c.ends) and not c.offset[0] and not c.ends[0] and
+                c.offset[-1]==len(c.parents) and c.ends[-1]==len(c.uses),"coverage","columns")
+        require(set(c.rank)==set(base.ranks)==set(c.peer), "rank","columns")
+        messages = {m.call:m for m in base.messages}
+        require(len(messages)==len(base.messages),"message","ordinal")
+        expected = array("I",c.ends[:-1])
+        for i in c.keys:
+            first,last = c.offset[i],c.offset[i+1]
+            require(first+c.reads[i]<=last and c.ends[i]<=c.ends[i+1],"region",i)
+            require(c.slots[i]==self.profiles[c.profile[i]]["size"],"storage",i)
+            for j in range(first,last):
+                p = c.parents[j]
+                require(p<i,"cycle",i,p)
+                if j-first < c.reads[i]:
+                    require(c.peer[p] in (c.rank[i],c.peer[i]) and c.slots[p] and
+                            expected[p]<c.ends[p+1] and c.uses[expected[p]]==i,"no_producer",i,p)
+                    expected[p] += 1
+            if c.rank[i]!=c.peer[i]:
+                key = messages.pop(i,None)
+                require(key and key.source==c.rank[i] and key.destination==c.peer[i] and
+                        key.block==c.block[i] and key.microbatch==c.wave[i],"missing_receive",i,key)
+                msg = base.messages[key]
+                require(msg.key==key and msg.payload==msg.wire==c.slots[i]==c.slots[c.parents[first]],
+                        "message",i,key)
+        require(not messages and expected==c.ends[1:],"coverage","publication")
+        require(Counter(s.instruction.rank for s in self.terminals)==Counter(base.ranks.keys()),"terminal","ranks")
+        for terminal in self.terminals:
+            key = terminal.instruction
+            require(key.call in c.keys and not c.slots[key.call] and key.operation=="publish" and
+                    terminal==SignalId(self.key(key.call),"publish",None,"complete"),"terminal",key)
 
 
 @dataclass(frozen=True)
-class BasePlan(Record):
+class RowObjects(Mapping):
+    """Immutable storage index. Every tile has its own version and reader set."""
+    packed: Packed
+
+    def __len__(self):
+        return len(self.packed.columns.rank)
+
+    def __iter__(self):
+        c = self.packed.columns
+        return (StorageId(c.peer[i],"device",i) for i in c.keys)
+
+    def __getitem__(self, sid):
+        c = self.packed.columns
+        i = sid.ordinal
+        if sid.domain!="device" or i not in c.keys or sid.device!=c.peer[i]:
+            raise KeyError(sid)
+        users = c.uses[c.ends[i]:c.ends[i+1]]
+        return StorageObject(sid,self.packed.profiles[c.profile[i]]["role"],c.slots[i],i,(i,*users),
+                             bool(c.persistent[i]))
+
+    def values(self):
+        return map(self.__getitem__,self)
+
+
+
+
+def _projection_owner(graph, node):
+    """Trace F, DX and DW to the actual forward weight, even for a shared layer."""
+    origin = graph.calls[node.forward.index] if node.forward is not None else node
+    weight = origin.inputs.get("w")
+    require(weight and weight.spec.parameter, "route", node.id, required="projection weight")
+    if node.forward is not None:
+        operand = "w" if node.traits.get("direction") == "dx" else "x"
+        require(node.inputs[operand].value_id == origin.inputs[operand].value_id,
+                "route", node.id, operand, "matching forward operand")
+    return weight.spec.parameter.name
+
+
+def _block_routes(graph, mesh, coords, count, block):
+    """Prove the per-sequence permutation before assigning physical tiles."""
+    routes, projections = {}, {}
+    for layer in graph.metadata.get("partitions", ()):
+        route = layer["route"]
+        if not route:
+            continue
+        number = layer["layer"]
+        matrix = mesh.config["training"].get("route_blocks", {}).get(number, ())
+        require(route["topk"] == 1 and not route["padding"] and route["merge"] == "permutation"
+                and route["order"] == "source" and route["overflow"] == "none",
+                "route", number, route, "unmodified top-1 permutation in source order", pending=True)
+        cp = mesh.dims["C"]
+        experts = route["experts"]
+        require(type(experts) is int and experts > 0 and type(route["capacity"]) is int and
+                isinstance(matrix, tuple) and len(matrix) == cp and
+                all(isinstance(line, tuple) and len(line) == count and
+                    all(type(e) is int and 0 <= e < experts for e in line) for line in matrix),
+                "route", number, matrix, (cp, count))
+        histogram = Counter(expert for line in matrix for expert in line)
+        require(max(histogram.values()) * block <= route["capacity"], "route", number,
+                histogram, route["capacity"])
+        assignments = tuple(matrix[m % cp][tile] for _, m, tile in coords)
+        groups = [[] for _ in range(experts)]
+        for i, expert in enumerate(assignments):
+            groups[expert].append(i)
+        # A stable grouping preserves source order within each invocation.
+        permutation = tuple(i for group in groups for i in group)
+        pair = (route["index"], route["inverse"])
+        require(pair[0] != pair[1], "route", number, pair)
+        size = sum(byte_size((block,), graph.values[k].spec.dtype) for k in pair)
+        for key in pair:
+            spec = graph.values[key].spec
+            require(spec.shape == (count * cp * block,) and spec.dtype in ("int32", "int64"),
+                    "route", number, key, "one integer index per row")
+            if key in routes:
+                prior, old_pair, old_assignments, _, _ = routes[key]
+                require(pair == old_pair and assignments == old_assignments and
+                        mesh.expert_count(prior) == experts and
+                        mesh.expert_map.get(prior) == mesh.expert_map.get(number),
+                        "route", number, key, "one permutation per index pair")
+            routes[key] = number, pair, assignments, permutation, size
+        for projection in layer["projections"]:
+            expert, owner = projection.get("expert"), projection["owner"]
+            require(type(expert) is int and 0 <= expert < experts and owner not in projections,
+                    "route", number, (expert, owner), "one binding per expert weight")
+            # Capture stores one representative per direction. All occurrences
+            # are checked against the true owner below, including recomputation.
+            require("forward" in projection, "route", number, owner, "forward projection")
+            for phase in ("forward", "dw", "dx"):
+                if phase in projection:
+                    ordinal = projection[phase]
+                    require(type(ordinal) is int and 0 <= ordinal < len(graph.calls), "route", number, ordinal)
+                    product = graph.calls[ordinal]
+                    require(product.traits.get("partition") and product.traits.get("direction", "forward") == phase
+                            and _projection_owner(graph, product) == owner, "route", number, (owner, phase))
+            projections[owner] = number, expert, pair, tuple(groups[expert]), projection
+    return routes, projections
+
+
+def _block_split(graph, node, ref, dest, source, block, tiles):
+    """Split the ordered tiles within each invocation. Column views share storage."""
+    axis = graph.metadata.get("tile_axes", {}).get(node.id)
+    source_id = ref.shard.version.value
+    tensors = graph.metadata.get("tensors", {})
+    base = tensors.get(source_id)
+    require(axis is not None and base and source, "row_layout", node.id, pending=True)
+    shape = graph.values[source_id].spec.shape
+    stride = base["stride"][axis]
+    # Captured offsets count elements from the beginning of the backing.
+    cursor = 0
+    result = {}
+    for mat in dest:
+        value = mat.shard.version.value
+        view = tensors.get(value)
+        target = graph.values[value].spec.shape
+        require(view and view["storage"] == base["storage"] and
+                target[:axis] + target[axis+1:] == shape[:axis] + shape[axis+1:],
+                "row_layout", node.id, value, "view of the source", pending=True)
+        steps, original = view["stride"], base["stride"]
+        require(steps[:axis] + steps[axis+1:] == original[:axis] + original[axis+1:],
+                "row_layout", node.id, value, "one sliced dimension", pending=True)
+        delta = view["offset"] - base["offset"]
+        if axis and not stride and not steps[axis] and not delta:
+            start, step = cursor, 1  # A broadcast feature aliases one address.
+        else:
+            require(stride > 0 and delta >= 0 and not delta % stride and
+                    steps[axis] > 0 and not steps[axis] % stride,
+                    "row_layout", node.id, value, "addressable slice", pending=True)
+            start, step = delta // stride, steps[axis] // stride
+        if not axis or len(dest) > 1:
+            require(step == 1, "row_layout", node.id, step, "unit step", pending=True)
+        end = start + (target[axis] - 1)*step + 1 if target[axis] else start
+        require((len(dest) == 1 or cursor == start) and (axis or start < end) and end <= shape[axis],
+                "row_layout", node.id, (start, end), shape, pending=True)
+        cursor = end
+        if axis:
+            result[mat] = source
+            continue
+        require(not start % block and not end % block, "row_layout", node.id,
+                (start, end), "tile-aligned row slice", pending=True)
+        positions = Counter()
+        part = {}
+        for i, owner in source.items():
+            invocation = i // tiles
+            if start <= positions[invocation] < end:
+                part[i] = owner
+            positions[invocation] += block
+        require(set(positions.values()) == {shape[0]}, "row_layout", node.id, pending=True)
+        result[mat] = part
+    require(len(dest) == 1 or cursor == shape[axis], "row_layout", node.id, cursor, shape[axis], pending=True)
+    return result, axis
+
+
+def _row_join(streams, routed, rows, index, block, tiles, invocations):
+    # Only routed joins need the original tile IDs for the inverse permutation.
+    if routed:
+        joined = {i: value for stream in streams for i, value in stream.items()}
+        require(len(joined) == sum(map(len, streams)) and len(joined) * block == rows * invocations,
+                "row_layout", index, "overlapping route windows", pending=True)
+        return joined
+    # Concatenate within each invocation, also when an input appears twice.
+    groups = defaultdict(list)
+    for stream in streams:
+        for i, value in stream.items():
+            groups[i // tiles].append(value)
+    require(len(groups) == invocations and all(len(g) <= tiles and len(g)*block == rows for g in groups.values()),
+            "row_layout", index, "row join exceeds the sequence layout", pending=True)
+    return {slot*tiles+j: value for slot in sorted(groups) for j, value in enumerate(groups[slot])}
+
+
+class Blocks(Columns):
+    """Publish a distinct value version per launch. A DMA's output lives at its peer."""
+    def __init__(self, hardware):
+        super().__init__(())
+        self.hardware = hardware
+        self.profiles = []
+        self.describe = cache(self.describe)
+        self.allowed = array("Q")
+        self.details = ("profile","peer","layer","wave","block","node","users","reads","persistent")
+        for name in self.details:
+            setattr(self,name,array("I"))
+        self.sent = Counter()
+        self.received = Counter()
+        self.executed = Counter()
+        self.messages = {}
+        self.current = self.batch = self.tile = 0
+        self.ready = {}
+
+    def describe(self, role, service, rank, peer, size, phase, purpose, direction, demand, buffers):
+        if demand is not None:
+            spec = self.hardware["service"].get(service,{})
+            measured = spec.get("flops"),spec.get("hbm_bytes")
+            require(measured==demand,"missing_service",service,spec,demand,pending=True)
+        op = dict(name=service,destination=peer,bytes=size)
+        specs = stages(rank,(op,),self.training,self.hardware,role)
+        kind = "p2p" if peer!=rank else "compute" if specs else "control"
+        ns,sm = self.resources(specs)
+        flops = sum(spec["key"]["primitive"].get("flops",0) for spec in specs)
+        traits = dict(direction=direction, publish=role=="publish")
+        self.profiles.append(dict(role=role,kind=kind,stages=specs,flops=flops,size=size,service=service,
+                                  phase=phase,purpose=purpose,traits=traits))
+        if buffers:
+            self.profiles[-1]["buffers"] = buffers
+        return len(self.profiles)-1,kind,ns,sm,flops
+
+    def emit(self, role, rank, service, size, *deps, peer=None, node=0, after=(), keep=False,
+             direction=None, demand=None, buffers=()):
+        i = len(self.rank)
+        dest = rank if peer is None else peer
+        if ready := self.ready.get(dest):
+            parents = (*deps,*after)
+            if not any(self.peer[p] == dest and p >= self.first_work for p in parents):
+                after = (*after, *(p for p in ready if p not in parents))
+        index,kind,ns,sm,flops = self.describe(role,service,rank,dest,size,*self.origin,direction,demand,buffers)
+        released = size + sum(map(self.slots.__getitem__, deps))
+        self.append(rank, kind, ns, (*deps,*after), released, demand=sm, slots=size)
+        for name,value in zip(self.details,(index,dest,self.current,self.batch,self.tile,node,0,len(deps),int(keep))):
+            getattr(self,name).append(value)
+        self.executed[rank] += flops
+        for p in deps:
+            self.users[p] += 1
+        if rank != dest:
+            self.sent[rank] += size
+            self.received[dest] += size
+            packet = MessageKey((role,rank,dest),0,self.batch,role,i,0,0,rank,dest,"data",self.tile)
+            self.messages[packet] = Message(packet,size,size,(),False,(),None,"dma",0,0)
+        return i
+
+    def move(self, role, dest, value, *metadata):
+        src = self.peer[value]
+        if src == dest:
+            return value
+        return self.emit(role, src, "dma", self.slots[value], value, *metadata, peer=dest)
+
+    def reduce(self, values, add, elements):
+        members = tuple(sorted(values))
+        size = self.slots[next(value for value in values.values() if value is not None)]
+        collective = self.hardware["service"].get("collective")
+        if collective == "binary_tree":
+            edges = [(members[j & (j-1)],members[j]) for j in range(1,len(members))]
+            collective = dict(algorithm="tree",edges=edges)
+        require(isinstance(collective,Mapping) and collective.get("algorithm")=="tree",
+                "missing_service","collective",collective,pending=True)
+        request = Request("AllReduce",(0,self.batch),members,size)
+        for msg in ExchangeRule(collective).plan(request).messages:
+            src,dest = msg.key.source,msg.key.destination
+            require(msg.payload==msg.wire==size,"collective_mismatch",msg.key)
+            # Replicas without rows contribute the additive identity. Forward
+            # only populated subtrees and broadcast the sum to every owner.
+            if msg.reduce and values[src] is None:
+                continue
+            moved = self.move("reduce" if msg.reduce else "broadcast",dest,values[src])
+            if msg.reduce and values[dest] is not None:
+                moved = self.emit(add,dest,add,size,values[dest],moved,demand=(elements,3*size))
+            values[dest] = moved
+
+    def pack(self, terminals, owners):
+        from itertools import accumulate
+        self.ends = array("I",accumulate(self.users,initial=0))
+        self.uses = array("I",[0])*self.ends[-1]
+        cursor = self.ends[:-1]
+        for i,first in enumerate(self.offset[:-1]):
+            for p in self.parents[first:first+self.reads[i]]:
+                self.uses[cursor[p]] = i
+                cursor[p] += 1
+        del self.users  # The immutable CSR offset table also encodes the reader counts.
+        data = {key:(a.typecode,a.tobytes()) for key,a in vars(self).items() if isinstance(a,array)}
+        del self.describe  # Release the instance-local service cache with its mutable arrays.
+        return Packed(data, self.profiles, terminals, self.hardware, owners)
+
+
+    def map_ports(self, sharded, templates):
+        """Vectorize independent materializations. Logical port and version order
+        comes from the same recovery graph as the scalar lowering.
+        """
+        mesh,graph = sharded.mesh,sharded.graph
+        self.training = train = mesh.config["training"]
+        dims = mesh.dims
+        block, size = mesh.config["row_block"],train["sequence_length"]
+        count,tail = divmod(size,dims["C"]*block)
+        require(not tail and count and train["expand_replicas"] and train["micro_batch_size"]==1,
+                "layout","row_block")
+        # A logical row keeps its identity across permutations, slices and replay.
+        coords = [(w,m,b) for w in range(dims["M"]) for m in range(dims["D"]*dims["C"])
+                  for b in range(count)]
+        stages = {p:[mesh.rank(p,m,0) for _,m,_ in coords] for p in range(dims["P"])}
+        routes, projections = _block_routes(graph, mesh, coords, count, block)
+        source_order = tuple(range(len(coords)))
+        axes = graph.metadata.get("tile_axes", {})
+        routed, loss_tiles, projected = {}, {}, set()
+        metadata, seeds = {}, {}
+        destination = cache(mesh.expert_destinations)
+        owners = {v.value_id:k for k,v in graph.gradients.items() if graph.values[k].spec.parameter}
+        weights,totals = {},defaultdict(dict)
+        source_storage = {}
+        readers,packets,values = defaultdict(list),{},{}
+
+        def weight(param, rank):
+            if (param,rank) in weights:
+                return weights[param,rank]
+            spec = graph.values[param].spec
+            require(spec.parameter,"missing_input",param.node.index,param)
+            view = parameter_storage(graph, param, None)
+            owner = view["storage"] if view else param
+            if (owner,rank) not in source_storage:
+                width = view["storage_bytes"] if view else byte_size(spec.shape,spec.dtype)
+                source_storage[owner,rank] = self.emit("W",rank,"control",width,
+                        node=owner.node.index,keep=spec.parameter.frozen)
+            weights[param,rank] = source_storage[owner,rank]
+            return weights[param,rank]
+
+        def local(value,rank,meta=(),scope=None,ref=None):
+            if self.peer[value] == rank:
+                return value
+            if ref in partial_views:
+                raise Incompatible("row_layout",("buffer",self.node[value]),(self.peer[value],rank),
+                                   "DMA for a resident row view",pending=True)
+            pair = value,rank,meta,scope
+            if pair not in packets:
+                team = mesh.groups[rank,"E"]
+                role = "EP" if self.peer[value] in team else "PP"
+                packets[pair] = self.move(role,rank,value,*meta)
+            return packets[pair]
+
+        # Buffer views read one resident backing per stage replica. Unused
+        # registrations still own capacity. Keep their headers in the prefix.
+        slots = graph.metadata.get("state_slots", {})
+        buffers = {}
+        partial_views = set()
+        if slots:
+            aliases = defaultdict(list)
+            for slot in slots.values():
+                aliases[slot["owner"]].append(slot["name"])
+            self.origin = "source","original"
+            for t in templates:
+                for material in t.writes.values():
+                    value = material.shard.version.value
+                    if value not in slots:
+                        continue
+                    slot = slots[value]
+                    owner = graph.metadata["buffers"][slot["owner"]]
+                    self.current = t.id.layer or 0
+                    for rank in dict.fromkeys(stages[t.stage[0]]):
+                        if (owner,rank) not in buffers:
+                            buffers[owner,rank] = self.emit("buffer",rank,"control",slot["size"],
+                                node=owner.node.index,keep=True,buffers=tuple(aliases[slot["owner"]]))
+
+        # Emit explicit sources for frozen weights and replicas without local
+        # work. Packed.initial also covers sources emitted at their first use.
+        for t in templates:
+            for material in t.writes.values():
+                value = material.shard.version.value
+                param = graph.values[value].spec.parameter
+                if not param:
+                    continue
+                if param.name in projections:
+                    layer, expert, _, assigned, _ = projections[param.name]
+                    stage = stages[mesh.stages[layer][0]]
+                    residents = {destination(r, layer, expert)[0] for r in set(stage)}
+                    if not param.frozen:
+                        residents.difference_update(destination(stage[i], layer, expert)[0] for i in assigned)
+                else:
+                    # A partial row view can exclude an entire CP member.
+                    users = (graph.calls[use.node.index] for use in graph.uses(value))
+                    if not param.frozen and all(u.domain[rule["axis"]] == size for u in users
+                                                if (rule := u.traits.get("partition"))):
+                        continue
+                    residents = set(stages[t.stage[0]])
+                self.current = t.id.layer or 0
+                self.origin = t.phase,t.id.purpose
+                for rank in sorted(residents):
+                    weight(value, rank)
+        for (_,rank),source in source_storage.items():
+            self.ready.setdefault(rank, []).append(source)
+        self.first_work = len(self.rank)
+
+        for t in templates:
+            self.current = t.id.layer or 0
+            self.origin = t.phase,t.id.purpose
+            rank_for = stages[t.stage[0]]
+            local_call = sharded.calls[t.attrs["local"]]
+            n,impl = local_call.node,local_call.choice.declaration
+            action,service = impl["action"],impl["service"]
+            refs = [t.reads[local_call.key,k] for k,_ in local_call.operands()]
+            dest = [t.writes[local_call.key,k] for k,_ in local_call.operands(True)]
+            out = dest[0]
+            data = out.shard.version.value
+            index = n.id.index
+            tensor = graph.values[data].spec
+            rule = n.traits.get("partition")
+            if data in slots and not graph.uses(data):
+                continue
+            if data not in routes:
+                require(tensor.dtype == "FP32", "missing_service", (index,"dtype"), tensor.dtype,
+                        "FP32", pending=True)
+            if tensor.parameter or data in routes:
+                values[out] = None
+                continue
+            if action=="input":
+                if data in slots:
+                    require(tensor.shape and tensor.shape[0]==size,"row_layout",data,tensor.shape,
+                            f"{size} rows",pending=True)
+                    owner = graph.metadata["buffers"][slots[data]["owner"]]
+                    values[out] = {i:buffers[owner,r] for i,r in enumerate(rank_for)}
+                    slot = slots[data]
+                    if (size != block or slot["offset"] or slot["stride"] != contiguous_strides(tensor.shape)
+                            or slot["size"] != byte_size(tensor.shape,tensor.dtype)):
+                        partial_views.add(out)
+                    continue
+                require(tensor.shape[0]==size,"shape",data,tensor.shape[0],size)
+            if action in ("zeros","ones"):
+                uses = graph.uses(data)
+                consumer = "scatter" if action=="zeros" else "broadcast"
+                require(len(uses)==1 and mesh.config["layouts"][uses[0].node.index]["action"]==consumer,
+                        "fusion",index)
+                seeds[out] = refs[0]
+                continue
+            if action == "concat":
+                axis = axes.get(n.id)
+                streams = [values[ref] for ref in refs]
+                if any(ref in routed for ref in refs):
+                    require(len({routed.get(ref) for ref in refs}) == 1, "route", index,
+                            "different permutations at a join")
+                    routed[out] = routed[refs[0]]
+                require(axis is not None and streams and all(streams), "row_layout", index, pending=True)
+                specs = [graph.values[ref.shard.version.value].spec for ref in refs]
+                require(all(spec.shape[:axis] + spec.shape[axis+1:] ==
+                            tensor.shape[:axis] + tensor.shape[axis+1:] for spec in specs)
+                        and sum(spec.shape[axis] for spec in specs) == tensor.shape[axis],
+                        "row_layout", index, "incompatible concatenation shapes", pending=True)
+                if axis == 0:
+                    values[out] = _row_join(streams, out in routed, tensor.shape[0], index, block,
+                                            count * dims["C"], dims["M"] * dims["D"])
+                    if any(ref in partial_views for ref in refs):
+                        partial_views.add(out)
+                else:
+                    # Feature concatenation copies every nonempty port in order,
+                    # including repeated reads of the same backing.
+                    scope = tuple(streams[0])
+                    require(all(tuple(rows) == scope for rows in streams[1:]),
+                            "row_layout", index, "unaligned feature join", pending=True)
+                    width = byte_size((block, *tensor.shape[1:]), tensor.dtype)
+                    require(width > 0, "row_layout", index, "empty output tile", pending=True)
+                    ports = [(ref, rows) for ref, rows, spec in zip(refs, streams, specs)
+                             if spec.shape[axis]]
+                    values[out] = {}
+                    for i in scope:
+                        self.batch, _, self.tile = coords[i]
+                        rank = rank_for[i]
+                        inputs = [local(rows[i], rank, ref=ref) for ref, rows in ports]
+                        values[out][i] = self.emit("concat", rank, service, width, *inputs,
+                                                   node=index, demand=(0, 2*width))
+                continue
+            if action == "split":
+                source = refs[0]
+                parts, axis = _block_split(graph, n, source, dest, values[source], block, count*dims["C"])
+                values.update(parts)
+                if source in routed:
+                    routed.update(dict.fromkeys(dest, routed[source]))
+                if axis or source in partial_views:
+                    partial_views.update(dest)
+                continue
+            if action in ("gather","scatter"):
+                key = refs[1].shard.version.value
+                require(key in routes and axes.get(n.id) == 0, "row_layout", index, key,
+                        "declared axis-0 permutation", pending=True)
+                layer, pair, assignments, permutation, width = routes[key]
+                direct = (key == pair[0]) == (action=="gather")
+                source = refs[0] if action=="gather" else refs[2]
+                if action=="scatter":
+                    require(refs[0] in seeds and seeds[refs[0]]==source,"fusion",index)
+                require(routed.get(source) == (None if direct else pair), "route", index, source, pair)
+                if direct:
+                    routed[out] = pair
+                expected = source_order if direct else permutation
+                require(values[source] and tuple(values[source]) == expected,
+                        "route", index, source, "ordered complete permutation input")
+                rows = {}
+                for i in source_order:
+                    v = values[source][i]
+                    self.batch,member,self.tile = coords[i]
+                    r = rank_for[i] if direct else stages[mesh.coordinates[self.peer[v]][0]][i]
+                    x = local(v,r,ref=source) if direct else v
+                    table = pair,r,i
+                    if table not in metadata:
+                        # Only actual transfers read the pair. A local permutation
+                        # is a static view of the original tile, with no gather copy.
+                        metadata[table] = (self.emit("index", r, "control", width, node=pair[0].node.index),)
+                    if direct:
+                        target, = destination(r,layer,assignments[i])
+                        rows[i] = local(x,target,metadata[table],t.id.purpose,ref=source)
+                    else:
+                        rows[i] = local(x,r,metadata[table],ref=source)
+                values[out] = {i:rows[i] for i in permutation} if direct else rows
+                if source in partial_views:
+                    partial_views.add(out)
+                continue
+            scalar = action=="sum"
+            reduction = rule and rule.get("reduce")
+            row_size = byte_size(tensor.shape if scalar or reduction else (block,*tensor.shape[1:]),tensor.dtype)
+            values[out] = {}
+            rows = totals[owners[data]] if reduction else values[out]
+            scope = range(len(coords))
+            direction = n.traits.get("direction")
+            parameters = {}
+            if rule:
+                signature = t.stages[0]["key"]
+                hbm = sum(map(byte_size,signature["shape"],(*signature["inputs"],*signature["outputs"])))
+                demand = t.attrs["vector"].flops,hbm
+                sources = [values[ref] for ref in refs]
+                parameters = {j:ref.shard.version.value for j,ref in enumerate(refs) if sources[j] is None}
+                streams = [s for s in sources if s is not None]
+                require(streams and all(tuple(v)==tuple(streams[0]) for v in streams[1:]),
+                        "row_layout", index, "misaligned operand tiles", pending=True)
+                scope = streams[0]
+                if any(ref in routed for ref in refs):
+                    require(len({routed.get(ref) for ref in refs if values[ref] is not None}) == 1,
+                            "route", index, "misaligned routing inputs")
+                    routed[out] = next(routed[ref] for ref in refs if ref in routed)
+                if out in routed:
+                    owner = _projection_owner(graph, n)
+                    require(owner in projections, "route", index, owner, "declared expert weight")
+                    layer, expert, pair, assigned, projection = projections[owner]
+                    require(n.layer == layer and routed[out] == pair and (direction or "forward") in projection,
+                            "route", index, owner, (layer, pair))
+                    service = projection["role"]
+                    received = tuple(scope)
+                    require(received == assigned, "route", (layer, expert, index), received, assigned)
+                    if not direction:
+                        projected.add(owner)
+                require(len(scope)*block==n.domain[rule["axis"]]*dims["D"]*dims["M"],"shape",index)
+                role = "R" if t.id.purpose=="replay" else (direction or "F").upper()
+            elif action=="broadcast":
+                seed = values[seeds[refs[0]]]
+                require(seeds[refs[0]] in loss_tiles, "row_layout", index, "missing scalar domain", pending=True)
+                scope = loss_tiles[seeds[refs[0]]]
+                role,demand = "seed",(0,row_size)
+            elif scalar:
+                role = "loss"
+                scope = values[refs[0]]
+                require(scope and refs[0] not in routed, "row_layout", index,
+                        "unclosed permutation before reduction", pending=True)
+                loss_tiles[out] = tuple(scope)
+            elif not refs:
+                role,service,demand = "input","control",None
+            else:
+                raise Incompatible("missing_implementation",n.key,pending=True)
+            for i in scope:
+                self.batch,m,self.tile = coords[i]
+                r = rank_for[i]
+                if rule:
+                    if out in routed:
+                        r, = destination(r, layer, expert)
+                    inputs = []
+                    for j,source in enumerate(sources):
+                        if source is not None:
+                            inputs.append(local(source[i],r,ref=refs[j]))
+                            continue
+                        inputs.append(weight(parameters[j],r))
+                elif scalar:
+                    x = local(scope[i],r,ref=refs[0])
+                    width = self.slots[x]
+                    if refs[0] in partial_views or x < len(buffers):
+                        spec = graph.values[refs[0].shard.version.value].spec
+                        width = byte_size((block,*spec.shape[1:]),spec.dtype)
+                    inputs = (x,)
+                    require(width > 0, "row_layout", index, "empty reduction tile", pending=True)
+                    demand = width//row_size-1,width+row_size
+                else:
+                    inputs = (seed[r],) if refs else ()
+                y = self.emit(role,r,service,row_size,*inputs,node=index,direction=direction,demand=demand)
+                for j in parameters:
+                    readers[inputs[j]].append(y)
+                if scalar or reduction:
+                    if r in rows:
+                        op, add = ("loss_add","loss_scalar_add") if scalar else ("accumulate","add")
+                        elements = 1 if scalar else prod(tensor.shape)
+                        y = self.emit(op,r,add,row_size,rows[r],y,demand=(elements,3*row_size))
+                    rows[r] = y
+                else:
+                    rows[i] = y
+            if scalar:
+                self.reduce(rows,"loss_scalar_add",1)
+        require(projected == projections.keys(), "route", "unbound projections",
+                tuple(sorted(projections.keys() - projected)))
+        trainable = {(p,r) for p,r in weights if not graph.values[p].spec.parameter.frozen}
+        for (param, rank), old in weights.items():
+            if param in totals and not readers[old]:
+                totals[param].setdefault(rank, None)
+        require({(p,r) for p,team in totals.items() for r in team}==trainable and
+                set(owners.values())==totals.keys(),"gradient_coverage","parameters")
+        from ..model.operators.optimizer import UpdateBuilder
+        self.origin = "update","original"
+        fields, init, step, ops = UpdateBuilder.elementwise(train["optimizer"])
+        writes = 1 + len(fields)
+        for param,replicas in totals.items():
+            spec = graph.values[param].spec
+            width = byte_size(spec.shape,spec.dtype)
+            elements = prod(spec.shape)
+            self.current = self.layer[next(iter(replicas.values()))]
+            self.reduce(replicas,"add",elements)
+            for r,total in replicas.items():
+                # The old allocation survives through this read. The independent
+                # output packs the new logical weight and its optimizer fields.
+                old = weights[param,r]
+                size = width*len(fields)
+                state = [self.emit("init",r,init,size,demand=(0,size))] if init else ()
+                self.emit("update",r,step,width*writes,total,*state,old,
+                          after=readers[old],node=param.node.index,keep=True,demand=(ops*elements,(2*writes+1)*width))
+        # Drain every terminal version, including input gradients without a downstream reader.
+        terminals, outputs = [], defaultdict(list)
+        for i, readers in enumerate(self.users):
+            if not readers:
+                outputs[self.peer[i]].append(i)
+        for r in mesh.physical:
+            i = self.emit("publish",r,"control",0,after=outputs[r])
+            key = InstructionId(r,"update",None,"publish",i,None,"control")
+            terminals.append(SignalId(key,"publish",None,"complete"))
+        return self.pack(terminals,tuple(totals))
+
+
+class BasePlan(FrozenRecord):
     task: str
     config: str
     ranks: Mapping
@@ -65,15 +841,51 @@ class BasePlan(Record):
     order: tuple
     source: str = "synthetic"
     schema: str = "D05.v1"
+    packed: object = None
+
+    @cached_property
+    def columns(self):
+        return self.packed.columns if self.packed is not None else Columns.project(self)
 
     @cached_property
     def instructions(self):
         return freeze({t.id:t for rank in self.ranks.values() for t in rank.instructions})
 
+    def materialize(self):
+        """Expose the same launches as explicit rank IR for detailed replay."""
+        if not self.packed:
+            return self
+        c, rows = self.columns,self.packed
+        keys = tuple(map(rows.key,c.keys))
+        messages = {m.call:m for m in self.messages}
+        objects = {obj.id:replace(obj,acquire=keys[obj.acquire],release=tuple(keys[p] for p in obj.release))
+                   for obj in rows.objects.values() if obj.size or obj.persistent or obj.category == "W"}
+        storage = StoragePlan.indexed(objects,{}, {}, (), rows.states)
+        ranks = defaultdict(list)
+        publish = {s.instruction:s for s in rows.terminals}
+        for i,k in enumerate(keys):
+            prototype = rows.prototypes[c.profile[i]]
+            attrs = dict(prototype.attrs,ordinal=i,estimate_ns=c.duration[i],
+                         schedule={"submit_ns":rows.hardware["device"]["host_issue_ns"]})
+            if i in messages:
+                attrs["direct"] = messages[i]
+            ranks[k.rank].append(replace(prototype,id=k,wave=c.wave[i],
+                requires=tuple(complete(keys[p]) for p in c.deps(i)),
+                provides=(publish.get(k,complete(k)),),attrs=attrs,allocate=storage.acquire.get(k,()),
+                release=storage.release.get(k,())))
+        return replace(self,ranks={r:RankIR(r,v) for r,v in ranks.items()},order=keys,
+                       packed=None,storage=storage)
+
     @cached_property
     def endpoints(self):
-        pairs = {"send": {}, "receive": {}}
+        direct = {m:self.packed.key(m.call) for m in self.messages} if self.packed else {}
+        pairs = {"send":direct.copy(),"receive":direct.copy()}
         for key, template in self.instructions.items():
+            if "direct" in template.attrs:
+                msg = template.attrs["direct"]
+                require(key.rank==msg.source and msg in self.messages and msg not in pairs["send"],
+                        "message",msg)
+                pairs["send"][msg] = pairs["receive"][msg] = key
             if key.purpose not in pairs:
                 continue
             msg = template.attrs["message"]
@@ -91,12 +903,74 @@ class BasePlan(Record):
 
     @cached_property
     def fingerprint(self):
-        if not self.fixed:
-            return digest(self)
-        keys = dict(service_keys({k: t.stages for k, t in self.instructions.items()}))
-        ranks = {r: RankIR(rank.rank, tuple(replace(t, stages=(keys[t.id],)) for t in rank.instructions))
-                 for r, rank in self.ranks.items()}
-        return digest(replace(self, ranks=ranks))
+        pages = {r:journal_digest(ir.instructions,(InstructionId,SignalId))
+                 for r,ir in self.ranks.items()}
+        packed = self.packed.fingerprint if self.packed else None
+        return digest(replace(self,ranks=pages,packed=packed,storage=packed or self.storage))
+
+    def matches_lock(self, schedule, prepared=None):
+        if not isinstance(schedule, Schedule) or schedule.schema not in ("Schedule.v2", "D06.v1"):
+            return False
+        if schedule.base == self.fingerprint:
+            return True
+        legacy = schedule.schema == "D06.v1"
+        if legacy and (self.packed is not None or self.fixed):
+            return False
+        if legacy and schedule.base == legacy_record_digest(self, "packed"):
+            return True
+        if prepared is None:
+            return False
+        if self.config != digest((self.task, self.training)):
+            return False
+        from .compiler import task_key
+        from ..model.model import prior_parameters
+
+        def prior_graph(graph, added):
+            attempts = {key: prior_graph(g, added) for key, g in graph.attempts.items()}
+            if added.isdisjoint(graph.metadata) and all(g is graph.attempts[k] for k, g in attempts.items()):
+                return graph
+            metadata = {k: v for k, v in graph.metadata.items() if k not in added}
+            return replace(graph, metadata=metadata, attempts=attempts)
+
+        # Only reconstruct the old binder identity. The candidate must match
+        # every byte of the freshly lowered physical plan under that identity.
+        root, snapshot = prepared.graph, prepared.snapshot
+        if snapshot.implementation.get("graph") != root.fingerprint:
+            return False
+        # Project one binder revision at a time, preserving every physical
+        # launch, access and dependency. Several revisions shared D05.v6.
+        for version, added in (
+                ("D05.v7", set()),
+                ("D05.v7", {"tile_axes"}),
+                ("D05.v6", {"row_inputs", "invocation_ports"}),
+                ("D05.v6", None),  # Parameter evidence also changed the bundle.
+                ("D05.v5", {"port_layouts"}),
+                ("D05.v4", set()),
+                ("D05.v3", {"row_axes", "row_dims", "row_work", "row_gaps"}),
+                ("D05.v2", set())):
+            if version == "D05.v7" and not added and not snapshot.row_block:
+                continue
+            previous = root
+            if added is None:
+                root, snapshot = prior_parameters(root, snapshot)
+            elif added:
+                projected = prior_graph(root, added)
+                if projected is not root:
+                    root = projected
+                    snapshot = replace(snapshot, implementation=dict(snapshot.implementation, graph=root.fingerprint))
+            if added is None and root is previous:
+                continue
+            graph = root.at(self.training.get("sequence", 0), self.training.get("attempt", 0))
+            task = task_key(snapshot._keys(version).prediction, graph)
+            old = replace(self, task=task, config=digest((task, self.training)))
+            signature = legacy_record_digest(old, "packed") if legacy else old.fingerprint
+            if schedule.base == signature:
+                return True
+        return False
+
+    @cached_property
+    def verified(self):
+        return PlanVerifier().validate(self)
 
 
 def complete(key):
@@ -104,7 +978,10 @@ def complete(key):
 
 
 class DependencyBuilder:
-    def __init__(self):
+    def __init__(self,machine=None):
+        self.machine = machine
+        self.packed = None
+        self.leases = {}
         self.templates = {}
         self.producer = {}
         self.kernels = {}
@@ -135,33 +1012,46 @@ class DependencyBuilder:
             if assembled or exc.failure.reason != "cycle" or not any(
                     k in self.reuse.values() for k in exc.failure.actual):
                 raise
-            return DependencyBuilder().connect(recovery, kernels, exchanges, task, training, assembled=True)
+            return DependencyBuilder(self.machine).connect(recovery, kernels, exchanges, task, training, assembled=True)
         if enabled(s.graph):
             lower_precision(self, recovery, linear)
         templates = {k:self.templates[k] for k in linear}
+        if any(k.implementation.get("vector") for k in kernels):
+            blocks = Blocks(s.mesh.config["hardware"])
+            self.packed = blocks.map_ports(s,templates.values())
+            self.work = dict(sent=blocks.sent,received=blocks.received,static_execution=blocks.executed)
+            self.messages = blocks.messages
         storage = StoragePlanner().plan(recovery,templates,self.scratch)
-        for before,after,sid in storage.aliases:
-            self.edges[after][before] = "alias"
-        for key, template in self.templates.items():
-            cost = measure(s, template, self.kernels.get(key), exchanges, storage)
-            self.templates[key] = replace(template, cost=cost)
+        if storage.aliases:
+            for before,after,sid in storage.aliases:
+                self.edges[after][before] = "alias"
+            linear = self._reader_order()
+        if s.mesh.config.get("expert_rows"):
+            training = dict(training,expert_rows=s.mesh.config["expert_rows"],patterns=s.mesh.config["patterns"])
         if training.get("waves"):
             # Replay rebuilds the mesh without access to the original sample packs.
             training = {**s.mesh.config, **training}
-        return self.finish(task, training, storage, exchanges, s.graph, recovery.source, self._reader_order())
+        return self.finish(task, training, storage, exchanges, s.graph, recovery.source, linear, sharded=s)
 
-    def finish(self, task, training, storage, exchanges, graph, source, order):
+    def finish(self, task, training, storage, exchanges, graph, source, order, *, sharded=None):
         ranks = defaultdict(list)
         for key in order:
             template = self.templates[key]
             requires = tuple(complete(k) for k in self.edges[key])
             attrs = dict(template.attrs,edges=tuple(self.edges[key].values()))
-            t = replace(template,requires=requires,attrs=attrs,
+            cost = measure(sharded,template,self.kernels.get(key),exchanges,storage) if sharded else template.cost
+            t = replace(template,requires=requires,attrs=attrs,cost=cost,
                         allocate=storage.acquire.get(key,()),release=storage.release.get(key,()))
             ranks[key.rank].append(t)
         records = {rank:RankIR(rank,seq) for rank,seq in ranks.items()}
-        return BasePlan(task,digest((task,training)),records,{m.key:m for m in exchanges.messages},
-                        storage,exchanges,training,graph.work,order,source)
+        if self.packed:
+            self.packed = replace(self.packed,templates=storage)
+            for r in self.s.mesh.physical:
+                records.setdefault(r,RankIR(r,()))
+        messages = getattr(self,"messages",{m.key:m for m in exchanges.messages})
+        return BasePlan(task,digest((task,training)),records,messages,
+                        self.packed or storage,exchanges,training,dict(graph.work,**getattr(self,"work",{})),order,source,
+                        packed=self.packed)
 
     def _reader_order(self):
         # Linearize local readers consistently with the call cursor, without
@@ -195,34 +1085,116 @@ class DependencyBuilder:
         return ident
 
     def _kernels(self,recovery,kernels):
+        self.first = {}
+        endpoints = defaultdict(set)
+        occurrences = Counter()
         for call,kp in zip(recovery.calls, kernels):
             local = self.s.calls[call.local]
+            if local.node.traits.get("state_copy"):
+                kp = replace(kp, effective=MathWork())
             impl = kp.implementation
-            kind = "control" if impl.get("control") or kp.blocks else "compute"
+            kind = "control" if impl.get("control") or kp.blocks else impl.get("kind","compute")
             state = next((v.state for _,v in local.node.outputs.items() if hasattr(v,"state")),None)
             attrs = dict(local=call.local,covered=kp.covered,group=call.group,random_key=call.random_key,
                          route_key=call.route_key,suppress=call.suppress,restore=call.restore,
                          after=call.after,internal=kp.internal,implementation=(impl["id"],impl["version"]),
                          access=impl.get("access",{}),state=state,semantic=local.node.attrs,
                          schedule=impl.get("schedule",{}),expr=kp.expression,traits=local.node.traits)
-            direction = self.s.graph.metadata.get("precision_gradients", {}).get(local.node.id)
-            if direction == "dw":
-                attrs["schedule"] = {"weight_gradient": True, **attrs["schedule"]}
-            if local.node.traits.get("norm_owners"):
+            if impl.get("vector"):
+                attrs["vector"] = kp.executed
+            purpose = impl.get("purpose",call.purpose)
+            if "chain" in impl:
+                attrs.update(traits=impl["traits"],shape=impl["shape"],suppress=purpose=="replay")
+            if attrs["traits"].get("norm_owners"):
                 attrs["norm_owners"] = tuple(n for n in local.node.attrs["owners"]
                     if (n,local.rank) in self.s.parameters and self.s.parameters[n,local.rank].norm_owner)
-            if local.node.traits.get("projection") == "y" and kp.emitted["m"] != kp.valid["m"]:
+            if attrs["traits"].get("projection") == "y" and kp.emitted["m"] != kp.valid["m"]:
                 attrs["emitted_rows"] = kp.emitted["m"]
             meta = local.phase, local.wave, local.stage
-            ident = self._add(local.rank,local.op,call.purpose,meta,kind,local.layer,
-                              reads=call.reads,writes=call.writes,stages=() if kp.blocks else kp.stages,
-                              attrs=attrs)
-            self.kernels[ident] = kp
+            layer = local.layer if local.layer is None or local.layer >= 0 else None
+            parts = tuple((stage,) for stage in kp.stages) if "chain" in impl else ()
+            parts = parts or (kp.stages,)
+            traits = local.node.traits
+            commit = traits.get("state_commit")
+            if commit or (traits.get("state_source") and traits.get("per_wave") and not call.reads):
+                # A logical Commit copies one view back to the durable slot.
+                # Only the initial read needs a separate retained snapshot.
+                block = local.inputs["value"] if commit else local.outputs["value"]
+                size = byte_size(block.shape, block.shard.version.dtype)
+                device = local.device
+                hbm = f"{device}.hbm"
+                totals = {f"{hbm}.read": size, f"{hbm}.write": size}
+                require(self.machine is not None and totals.keys() <= self.machine.capacities.keys(),
+                        "missing_resource", hbm, pending=True)
+                if hbm in self.machine.capacities:
+                    totals[hbm] = 2 * size
+                peaks = {k: self.machine.capacities[k] for k in totals}
+                key = dict(device=device, kind="state_copy", size=size, operation=local.op)
+                parts = ((dict(key=key, totals=totals, peaks=peaks, effective=peaks, discrete={}),),)
+                kind = "copy"
+            prev = None
+            for n,part in enumerate(parts):
+                op = {}
+                details = attrs
+                if "chain" in impl:
+                    op = part[0]["key"]["primitive"] if part else {}
+                    attrs["covered"] = local.choice.declaration["covered"] if not n else ()
+                    kind = "control" if not part else "collective" if "collective" in op else "compute"
+                    if part and (members := part[0]["key"].get("participants")):
+                        position = local.node.id, local.wave, purpose, n, op["name"]
+                        cursor = position, members, local.rank
+                        serial = (*position, occurrences[cursor])
+                        occurrences[cursor] += 1
+                        endpoints[members,serial,op].add(local.rank)
+                        details = dict(attrs, group=("region", members), serial=serial, runtime=dict(joint=True))
+                ident = self._add(local.rank,op.get("name",local.op),purpose,meta,kind,layer,
+                                  reads=call.reads if not prev else {},writes=call.writes if n+1==len(parts) else {},
+                                  stages=() if kp.blocks else part,attrs=details)
+                if prev is None:
+                    self.first[call.local] = ident
+                else:
+                    self.edges[ident][prev] = "implementation"
+                self.kernels[ident] = kp if not op else replace(kp,executed=MathWork(op.get("flops",0)),
+                                                               effective=MathWork(op.get("flops",0)))
+                prev = ident
             if kp.workspace and not kp.blocks:
                 self.scratch[ident].append(("workspace",kp.workspace,()))
             if call.purpose == "original":
                 for key in kp.covered:
                     self.original[key] = ident
+        for (members,serial,op), ranks in endpoints.items():
+            require(set(members)==ranks,"collective_mismatch",serial,tuple(sorted(ranks)),members)
+        self.packet_buffers = {}
+        if not any(local.choice.declaration.get("buffers") for local in self.s.calls.values()):
+            return
+        leaves = defaultdict(list)
+        for ident in self.kernels:
+            leaves[self.templates[ident].attrs["local"]].append(ident)
+        for key, local in self.s.calls.items():
+            chain = local.choice.declaration["kernel"]["chain"]
+            if chain and len(chain) != len(leaves[key]):
+                # A zero-traffic transport emits no service. Retain the positions
+                # of all other leaves when converting local indices to signals.
+                emitted = iter(leaves[key])
+                ident = next(emitted, None)
+                projected = []
+                for op in chain:
+                    stages = self.templates[ident].stages if ident else ()
+                    if stages and stages[0]["key"]["primitive"] == op:
+                        projected.append(ident)
+                        ident = next(emitted, None)
+                    else:
+                        projected.append(None)
+                leaves[key] = projected
+        for key, local in self.s.calls.items():
+            for left, (inputs, readers, write) in local.choice.declaration.get("packets", {}).items():
+                owners = tuple((leaves[k][i], kind, size) for (k,i),kind,size in inputs)
+                self.packet_buffers[left,key] = owners, tuple(leaves[k][i] for k,i in readers), leaves[left][write]
+            for category, size, start, until in local.choice.declaration.get("buffers", ()):
+                first = leaves[key][start]
+                last = None if until is None else tuple(leaves[k][i] for k, i in until)
+                require(first and (last is None or all(last)), "missing_storage_leaf", key)
+                self.scratch[first].append((category, size, last))
 
     def _exchange(self,index,exchange):
         req = exchange.request
@@ -246,9 +1218,10 @@ class DependencyBuilder:
         offered, ends = {}, {}
         service = exchange.rule.get("service", {})
         copy = req.kind in ("D2H", "H2D") and not exchange.messages
+        scoped = exchange.rule.get("scope")=="packet"
         phased = "phase_index" in req.attributes
-        if (copy or phased) and (not service or "resources" in service and not service["resources"]):
-            raise Incompatible("missing_service", req.position, pending=True)
+        require(not (copy or phased) or service and service.get("resources",True),
+                "missing_service",req.position,pending=True)
         if phased:
             require(service.get("key", {}).get("transport") in ("dma", "kernel", "offload"),
                     "transport", req.position)
@@ -263,8 +1236,12 @@ class DependencyBuilder:
                        protocol=protocol, channels=exchange.rule.get("channels", 1))
             if message is None:
                 key.setdefault("kernel_version", exchange.rule["version"])
+            if req.attributes.get("row_sum"):
+                key.update(arity=len(req.inputs) if message is None else len(req.members),
+                           shape=req.attributes["shape"], dtype=req.attributes["dtype"],
+                           reduce=message is None or message.reduce)
             stage = dict(service, key=key, discrete=discrete,
-                         packet=message is not None and message.key.kind != "bitmap")
+                         packet=not scoped and message is not None and message.key.kind != "bitmap")
             if "resources" in service:
                 stage.setdefault("effective", service["peaks"])
                 if message and message.route:
@@ -274,38 +1251,47 @@ class DependencyBuilder:
                 stage["totals"] = {r:size for r in service["resources"]}
             return (stage,)
 
-        for rank in req.members:
+        reductions = req.attributes.get("reduction_inputs", req.inputs)
+        bias = False
+        if req.kind in ("AllReduce","ReduceScatter") and reductions and req.outputs:
+            producer = s.graph.producer(reductions[0].shard.version.value)
+            bias = producer.traits.get("projection")=="y" and producer.inputs.get("bias") is not None
+        inputs, results = defaultdict(dict), defaultdict(dict)
+        for table,port,items in ((inputs,"input",req.inputs),(results,"output",req.outputs)):
+            for j,material in enumerate(items):
+                table[material.shard.rank][port,j] = material
+        for n,rank in enumerate(req.members):
             stage = s.mesh.coordinates[rank][0],local.stage[1] if local else 0
             meta[rank] = phase,wave,stage
-            sources = {("input",j):v for j,v in enumerate(req.inputs) if v.shard.rank==rank}
-            destinations = {("output",j):v for j,v in enumerate(req.outputs) if v.shard.rank==rank}
             command = "Pack" if req.kind in ("P2P","Direct") else "Submit"
-            offered[rank] = self._add(rank,command,"submit",meta[rank],kind,layer, reads=sources,
+            offered[rank] = self._add(rank,command,"submit",meta[rank],kind,layer, reads=inputs[rank],
                                       attrs=attrs, stages=transfer(req.size, req.kind) if copy else ())
             for prior in req.after:
                 regional = self.finished[prior]
-                deps = (regional[rank],) if rank in regional else tuple(regional.values())
-                for dep in deps:
-                    self.edges[offered[rank]][dep] = "communication"
-            if effect is not None:
-                origin = self.original[effect,None,rank]
-                if req.attributes.get("publish"):
-                    item = self.templates[offered[rank]]
-                    self.templates[offered[rank]] = replace(item,attrs=dict(
-                        item.attrs,after=tuple(self.templates[origin].reads.values())))
-                else:
-                    self.edges[offered[rank]][origin] = "effect"
+                deps = (regional[rank],) if rank in regional else regional.values()
+                self.edges[offered[rank]].update(dict.fromkeys(deps,"communication"))
             extra = dict(attrs,normalized_shard=req.kind=="Finalize")
             op = "Unpack" if req.kind in ("P2P","Direct") else req.kind
             work = MathWork()
             if req.kind in ("Direct","ReduceScatter","Accumulate"):
-                n = req.parts[req.members.index(rank)] if req.parts else req.size
-                arity = len(req.members) if req.kind!="Accumulate" else len(sources)
-                work = MathWork(counts={"reduce_bytes":max(0,arity-1)*n})
-            end = self._add(rank,op,"complete",meta[rank],kind,layer,writes=destinations,
-                            attrs=extra,work=work)
+                amount = req.parts[n] if req.parts else req.size
+                arity = len(req.members) if req.kind!="Accumulate" else len(inputs[rank])
+                work = MathWork(counts={"reduce_bytes":max(0,arity-1)*amount})
+            stages = ()
+            if req.kind == "Accumulate" and req.attributes.get("row_sum"):
+                stages = transfer(work.counts["reduce_bytes"], req.kind)
+            end = self._add(rank,op,"complete",meta[rank],kind,layer,writes={} if bias else results[rank],
+                            attrs=extra,work=work,stages=stages)
             self.edges[end][offered[rank]] = "communication"
-            if discrete and exchange.messages:
+            if discrete and exchange.messages and not scoped:
+                engine = discrete.get("engines")
+                if self.machine and isinstance(engine,str):
+                    device = tuple(self.machine.devices.values())[rank]
+                    if device.get("dma",{}).get(engine)==1:
+                        token = req.group,rank,engine
+                        if token in self.leases:
+                            self.edges[offered[rank]][self.leases[token]] = "lease"
+                        self.leases[token] = end
                 submit = self.templates[offered[rank]]
                 runtime = dict(lease_until=end, discrete=discrete, joint=True,
                                duration_ns=discrete.get("launch_ns", 0))
@@ -316,7 +1302,7 @@ class DependencyBuilder:
                 self.scratch[previous].append(("handoff", handoff, (offered[rank], end)))
             if service.get("workspace") and not exchange.skipped:
                 self.scratch[offered[rank]].append(("workspace", service["workspace"], (end,)))
-            if req.kind == "Expand" and not destinations:
+            if req.kind == "Expand" and not results[rank]:
                 self.scratch[offered[rank]].append(("idle_receive",req.size,(end,)))
             if req.kind in ("Accumulate","Finalize","Direct") or req.purpose=="gradient":
                 self.scratch[offered[rank]].append(("accumulator",req.size,(end,)))
@@ -325,8 +1311,17 @@ class DependencyBuilder:
                 origin = self.original[effect,None,rank]
                 if req.attributes.get("publish"):
                     self.edges[origin][end] = "effect"
+                    submit = self.templates[offered[rank]]
+                    reads = tuple(self.templates[origin].reads.values())
+                    self.templates[submit.id] = replace(submit,attrs=dict(submit.attrs,after=reads))
                 else:
+                    self.edges[offered[rank]][origin] = "effect"
                     self.effects[origin] = end
+        if "endpoints" in req.attributes:
+            left,right = req.attributes["endpoints"]
+            origin,consumer = self.original[left],self.first[right]
+            self.edges[offered[origin.rank]][origin] = "data"
+            self.edges[consumer][ends[consumer.rank]] = "receive"
         self.offered[req.position] = offered
         self.finished[req.position] = ends
         control = {}
@@ -367,11 +1362,22 @@ class DependencyBuilder:
             self.arrivals[k] = receive
             self.edges[exit_[src]][send] = "safe"
             self.edges[exit_[dst]][receive] = "readable"
-            self.scratch[send].append(("send",msg.wire,(receive,)))
+            start, consumers, owners = send, (), ()
+            if endpoints := req.attributes.get("endpoints"):
+                left, right = endpoints
+                owners, consumers, start = self.packet_buffers.get(
+                    endpoints, ((), (self.original[right],), self.original[left]))
+            if owners and sum(n for _, _, n in owners) == msg.wire:
+                for producer, kind, size in owners:
+                    slots_at_start = self.scratch[producer]
+                    index = next(i for i, row in enumerate(slots_at_start) if row[:2] == (kind,size))
+                    slots_at_start[index] = kind,size,(*slots_at_start[index][2],send)
+            else:
+                self.scratch[start].append(("send",msg.wire,(receive,)))
             if buffers and k.kind == "data":
                 slots[dst].append((send, receive, msg.wire))
             else:
-                self.scratch[entry[dst]].append(("receive",msg.wire,(receive,exit_[dst])))
+                self.scratch[entry[dst]].append(("receive",msg.wire,(receive,exit_[dst],*consumers)))
         for dst, packets in slots.items():
             for slot in range(min(buffers, len(packets))):
                 lane = packets[slot::buffers]
@@ -384,31 +1390,22 @@ class DependencyBuilder:
                     if generation:
                         self.reuse[uses[generation-1]] = send
                         self.edges[send][uses[generation-1]] = "reuse"
-        reductions = req.attributes.get("reduction_inputs", req.inputs)
-        for rank in req.members:
-            if req.kind=="Direct":
-                end = ends[rank]
+        if req.kind=="Direct":
+            for rank,end in ends.items():
                 acc = self._add(rank,"LocalSum","reduce",meta[rank],"compute",layer,attrs=attrs)
                 self.edges[acc][end] = "reduction"
                 ends[rank] = acc
-            if req.kind not in ("AllReduce","ReduceScatter") or not reductions or not req.outputs:
-                continue
-            producer = s.graph.producer(reductions[0].shard.version.value)
-            if producer.traits.get("projection") == "y" and producer.inputs.get("bias") is not None:
-                old = ends[rank]
-                prior_end = self.templates[old]
-                self.templates[old] = replace(prior_end,writes={})
-                for material in prior_end.writes.values():
-                    del self.producer[material]
+        if bias:
+            for rank,old in ends.items():
                 source = next(m for m in reductions if m.shard.rank==rank)
                 parent = self.templates[self.producer[source]]
-                bias = {p:m for p,m in parent.reads.items() if p[-1]=="bias"}
-                self.templates[parent.id] = replace(parent,reads={p:m for p,m in parent.reads.items()
-                                                                   if p not in bias})
-                output = next(iter(prior_end.writes.values()))
+                reads = dict(parent.reads)
+                operands = {p:reads.pop(p) for p in parent.reads if p[-1]=="bias"}
+                self.templates[parent.id] = replace(parent,reads=reads)
+                output = next(iter(results[rank].values()))
                 elements = prod(axis.valid for axis in output.shard.indices)
-                add = self._add(rank,"Bias","post_reduce",meta[rank],"compute",layer,reads=bias,
-                                writes=prior_end.writes,attrs=attrs,work=MathWork(counts={"add":elements}))
+                add = self._add(rank,"Bias","post_reduce",meta[rank],"compute",layer,reads=operands,
+                                writes=results[rank],attrs=attrs,work=MathWork(counts={"add":elements}))
                 self.edges[add][old] = "reduction"
                 ends[rank] = add
 
@@ -424,7 +1421,10 @@ class DependencyBuilder:
             for (node,micro,rank),ident in self.original.items():
                 if micro != wave:
                     continue
-                port = self.s.calls[node,micro,rank].node.traits.get("route_port")
+                local = self.s.calls[node,micro,rank]
+                if len(pattern.requests[0].position) > 4 and pattern.requests[0].position[2] != local.layer:
+                    continue
+                port = local.node.traits.get("route_port")
                 if port:
                     locations[port][rank] = ident
             active = defaultdict(list)
@@ -445,7 +1445,13 @@ class DependencyBuilder:
                                 submit[self.producer[material]] = "route"
                     else:
                         submit[producer] = "route"
-                # Return traffic has a consumer only on a rank with no local slots.
+                # A mixed rank contributes its own partial result before the
+                # return transfer. Its readers need the completed remote slots
+                # too, but delaying the producer itself would create a cycle.
+                if not inputs and source != dest and dest in locations[op]:
+                    local = locations[op][dest]
+                    done = self.finished[position][dest]
+                    require(self.effects.setdefault(local, done) == done, "dispatch_layout", local)
                 if not readers and (inputs or not active.get(dest)):
                     readers = (op,)
                 for reader in readers:
@@ -456,8 +1462,9 @@ class DependencyBuilder:
                 for rank,ident in locations[op].items():
                     t = self.templates[ident]
                     attrs = dict(t.attrs,route_slots=tuple(active[rank]),weighting=weighting)
-                    self.templates[ident] = replace(t,attrs=attrs)
-                    if not active[rank]:
+                    if active[rank]:
+                        self.templates[ident] = replace(t,attrs=attrs)
+                    else:
                         self.templates[ident] = replace(t,attrs=attrs,kind="control",stages=())
                         self.kernels[ident] = replace(self.kernels[ident],executed=MathWork(),
                                                      effective=MathWork(),stages=())
@@ -472,7 +1479,8 @@ class DependencyBuilder:
                 else:
                     route("gates", source, dest, "weighted_output", "gates")
                     route("z", dest, source, "weighted_output")
-                    route("dz", source, dest, "gate_gradient", "dy", readers=("gate_gradient", "expert_gradient"))
+                    gradient = "gate_gradient" if source in locations["gate_gradient"] else "expert_gradient"
+                    route("dz", source, dest, gradient, "dy", readers=("gate_gradient", "expert_gradient"))
                     route("dg", dest, source, "gate_gradient")
                 route("dx", dest, source, "token_gradient", "dy")
                 route("dRelay", dest, None, "token_gradient", "dy")
@@ -526,13 +1534,6 @@ class DependencyBuilder:
                                                              regions=regions), work)
                 if plan.workspace:
                     self.scratch[part].append(("workspace", plan.workspace, ()))
-                for _, mode, _, source, _, _ in regions:
-                    if mode == "read":
-                        self.edges[part][source] = "region"
-                        if source in self.effects:
-                            self.edges[part][self.effects[source]] = "effect"
-                        if source in self.reuse:
-                            self.edges[self.reuse[source]][part] = "reuse"
                 if not merge:
                     self.edges[part][attrs["reserve"]] = "storage"
                     events.append((start*width, (start+n)*width, part))
@@ -585,7 +1586,13 @@ class DependencyBuilder:
                     for key in after:
                         self.edges[key][new] = "migration"
 
+    def _read(self, key, source, reason):
+        self.edges[key][source] = reason
+        if source in self.effects:
+            self.edges[key][self.effects[source]] = "effect"
+
     def _readers(self):
+        waits = self.s.mesh.config.get("wait_for",{})
         for key,t in self.templates.items():
             traits = t.attrs.get("traits", {})
             for material in (*t.reads.values(),*t.attrs.get("after",())):
@@ -594,32 +1601,42 @@ class DependencyBuilder:
                 reason = "effect" if material.shard.version.dtype=="effect" else "data"
                 if traits.get("reduction"):
                     reason = "reduction"
-                self.edges[key][src] = reason
-                if src in self.effects:
-                    self.edges[key][self.effects[src]] = "effect"
+                self._read(key, src, reason)
+            for _,mode,_,signal,_,_ in t.attrs.get("regions",()):
+                if mode=="read":
+                    self._read(key,signal,"region")
+                    if signal in self.reuse:
+                        self.edges[self.reuse[signal]][key] = "reuse"
             if traits.get("wait_forward"):
                 node = self.s.calls[t.attrs["local"]].node
                 if node.forward is not None:
                     fwd = self.original[node.forward.index,t.wave,key.rank]
                     self.edges[key][fwd] = "loss"
-            if traits.get("publish"):
+            if traits.get("publish") and t.attrs.get("local"):
                 for other,endpoint in self.templates.items():
-                    if other.rank==key.rank and (endpoint.phase=="backward" or other.purpose=="replay"):
+                    if other.rank==key.rank and (endpoint.phase=="backward" or other.purpose=="replay" or
+                                               endpoint.attrs.get("traits",{}).get("writes")):
                         self.edges[key][other] = "drain"
             expr = t.attrs.get("expr")
             if expr:
                 for scalar in expr.symbols:
                     origin = scalar.value_id.node.index,t.wave,key.rank
                     self.edges[key][self.original[origin]] = "dynamic"
-            for idx in t.attrs.get("covered",()):
-                if idx[0] in self.s.mesh.config.get("wait_for",{}):
-                    for before in self.s.mesh.config["wait_for"][idx[0]]:
+            if waits:
+                for idx in t.attrs.get("covered",()):
+                    for before in waits.get(idx[0],()):
                         self.edges[key][self.finished[before][key.rank]] = "communication"
 
 
 class PlanVerifier:
     def checkBase(self,base):
+        return base.verified or base
+
+    def validate(self,base):
         try:
+            if base.packed is not None:
+                require(base.storage==base.packed,"storage","columns")
+                base.packed.validate(base)
             seq = base.instructions
             require(len(seq) == len(base.order) and set(seq)==set(base.order),"coverage","rank_ir")
             signals = {s for t in seq.values() for s in t.provides}
@@ -637,7 +1654,7 @@ class PlanVerifier:
                             and all(a<=b for a,b in zip(port.shape,port.physical)),"shape",key,port)
                 for sig in t.requires:
                     require(sig in signals,"signal",key,sig)
-            ordered({key:t.predecessors for key,t in seq.items()})
+            prepare_graph(TopologicalSorter({key:t.predecessors for key,t in seq.items()}),"dependencies")
             for msg in base.messages:
                 require(msg in endpoints["send"] and msg in endpoints["receive"],"missing_receive",
                         (msg.group,msg.call,msg.round,msg.block),msg)
@@ -659,10 +1676,12 @@ class PlanVerifier:
                     gradients = [v for port,v in t.reads.items() if port[-1]=="gradient"]
                     require(gradients,"gradient_coverage",key)
                     require(len(gradients)==len(set(gradients)),"duplicate_gradient",key)
-            for item in base.storage.objects.values():
+            storage = base.packed.templates if base.packed else base.storage
+            for item in storage.objects.values():
                 require(item.acquire in seq and all(k in seq for k in item.release),"storage",item.id)
-            for first,last,sid in base.storage.aliases:
+            for first,last,sid in storage.aliases:
                 require(first in seq[last].predecessors,"alias",sid)
-            return base
         except Incompatible as exc:
             return replace(exc.failure,work=base.work)
+        except (TypeError,ValueError,LookupError,AttributeError) as exc:
+            return Incompatible("schema","base",str(exc)).failure

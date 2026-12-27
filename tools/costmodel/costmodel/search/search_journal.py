@@ -5,7 +5,7 @@ from pathlib import Path
 import sqlite3
 import zlib
 
-from ..common.contracts import digest, dumps, loads
+from ..common.contracts import check, digest, dumps, loads
 from .frontier import Frontier
 
 
@@ -73,11 +73,9 @@ class Journal:
 
     def get(self, key):
         row = self.db.execute("SELECT content FROM objects WHERE key=?", (key,)).fetchone()
-        if row is None:
-            raise ValueError("missing journal object " + key)
+        check(row is not None, "missing journal object " + key)
         raw = zlib.decompress(row[0])
-        if sha256(raw).hexdigest() != key:
-            raise ValueError("damaged journal object " + key)
+        check(sha256(raw).hexdigest() == key, "damaged journal object " + key)
         return loads(raw.decode())
 
     def frontier_stamp(self):
@@ -103,24 +101,20 @@ class Journal:
     def restore(self):
         checkpoint = self.db.execute("SELECT tx, refs FROM checkpoint").fetchone()
         if checkpoint is None:
-            if self.db.execute("SELECT 1 FROM log LIMIT 1").fetchone():
-                raise ValueError("missing checkpoint")
+            check(not self.db.execute("SELECT 1 FROM log LIMIT 1").fetchone(), "missing checkpoint")
             return None
         tx, raw = checkpoint
         refs = dict(loads(raw))
         seal = self.db.execute("SELECT seal FROM log WHERE tx=?", (tx,)).fetchone()
-        if seal != (digest((tx, refs)),):
-            raise ValueError("invalid checkpoint")
+        check(seal == (digest((tx, refs)),), "invalid checkpoint")
         self.replayed = []
         for number, delta, seal in self.db.execute(
                 "SELECT tx, delta, seal FROM log WHERE tx>? ORDER BY tx", (tx,)):
             refs.update(loads(delta))
-            if number != tx + 1 or digest((number, refs)) != seal:
-                raise ValueError("invalid committed transaction")
+            check(number == tx + 1 and digest((number, refs)) == seal, "invalid committed transaction")
             self.replayed.append(number)
             tx = number
-        if self.frontier_stamp() != refs["frontier_stamp"]:
-            raise ValueError("frontier does not match committed transactions")
+        check(self.frontier_stamp() == refs["frontier_stamp"], "frontier does not match committed transactions")
         self.tx, self.refs = tx, refs
         return {name: self.get(key) for name, key in refs.items() if name != "frontier_stamp"}
 
@@ -181,8 +175,7 @@ class StoredFrontier(Frontier):
             "SELECT key FROM frontier ORDER BY priority,id"))
 
     def exchange(self, old, new, reserve=None):
-        if not self.db.in_transaction:
-            raise ValueError("lost frontier ownership")
+        check(self.db.in_transaction, "lost frontier ownership")
         return super().exchange(old, new, reserve)
 
     def _pop(self):

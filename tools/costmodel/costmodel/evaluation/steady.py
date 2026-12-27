@@ -1,10 +1,10 @@
 """Periodic boundary equivalence and exact timed-window accounting."""
 from collections.abc import Mapping
-from dataclasses import dataclass, fields, is_dataclass
+from dataclasses import fields, is_dataclass
 from fractions import Fraction
 from statistics import median
 
-from ..common.contracts import AllocationId, ExecutionId, Failure, Record, digest, sort_key
+from ..common.contracts import AllocationId, ExecutionId, Failure, FrozenRecord, check, digest, sort_key
 from ..common.units import NS_PER_SECOND, ratio
 from ..simulation.memory import Block, MemorySnapshot
 
@@ -73,8 +73,7 @@ def normalize_boundary(boundary, period):
     return boundary.attempt, project(state)
 
 
-@dataclass(frozen=True)
-class Window(Record):
+class Window(FrozenRecord):
     start_ns: int
     end_ns: int
     first_cycle: int
@@ -89,15 +88,13 @@ class Window(Record):
 class WindowTracker:
     def __init__(self, period=1, stable_cycles=3, timed_cycles=3, cycle_cap=30,
                  spread=Fraction(1, 100), mode="steady"):
-        if mode not in ("steady", "drain"):
-            raise ValueError("window mode must be steady or drain")
+        check(mode in ("steady", "drain"), "window mode must be steady or drain")
         self.mode = mode
-        if any(type(v) is not int or v < 1 for v in (period, stable_cycles, timed_cycles, cycle_cap)):
-            raise ValueError("cycle counts must be positive integers")
+        counts = period, stable_cycles, timed_cycles, cycle_cap
+        check(all(type(v) is int and v > 0 for v in counts), "cycle counts must be positive integers")
         self.period, self.stable, self.timed = period, stable_cycles, timed_cycles
         self.cap, self.spread = cycle_cap, ratio(spread)
-        if self.spread < 0:
-            raise ValueError("negative spread")
+        check(self.spread >= 0, "negative spread")
         self.cold = self.count = self.last = self.discarded = 0
         self.states = []
         self.ends = [0]
@@ -152,8 +149,7 @@ class WindowTracker:
                                          actual=self.count, required=self.period)
 
 
-@dataclass(frozen=True)
-class Step(Record):
+class Step(FrozenRecord):
     cycle: int
     attempt: int
     start_ns: int
@@ -165,7 +161,7 @@ class Step(Record):
 
 def steps(record):
     """The end of an attempt is independent of a later drain or early submit."""
-    starts = {}
+    starts = dict(record.stats.get("first_starts", {}))
     outcomes = {}
     for c in record.changes:
         if c.kind == "update":
@@ -200,8 +196,7 @@ def divided(n, d):
     return Fraction(n, d) if n is not None and d and d > 0 else None
 
 
-@dataclass(frozen=True)
-class Metrics(Record):
+class Metrics(FrozenRecord):
     duration_ns: int
     attempts: int
     tokens: object

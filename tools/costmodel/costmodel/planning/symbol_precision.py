@@ -1,10 +1,9 @@
 """Bind logical precision policies to physical materializations and serial services."""
 from collections import Counter, defaultdict
 from dataclasses import replace
-from math import prod
 
-from ..common.contracts import Incompatible
-from ..common.encoding import byte_size
+from ..common.contracts import require
+from ..common.encoding import byte_size, contiguous_strides
 from ..model.model import precision_target
 from ..model.precision import BF16_PRODUCTS, BITS, PrecisionCompiler, layout
 
@@ -58,13 +57,14 @@ class LocalPolicy:
 def _conversion_stage(stage, op):
     """Service identity must include the actual codec work and local shape."""
     shape = tuple(op["shape"])
-    strides = tuple(prod(shape[i+1:]) for i in range(len(shape)))
+    strides = contiguous_strides(shape)
     key = dict(stage["key"])
     key.pop("grouped", None)
     key.update(kind="compute", kernel=op["conversion"], kernel_version=1, stage="body",
                layout="C", precision=op["dtype"].upper(), accumulate="FP32",
                inputs=(op["src_dtype"].upper(),), outputs=(op["dst_dtype"].upper(),),
-               shape=(shape, shape), strides=(strides, strides), tile=(1,), fusion=False,
+               shape=(shape, shape), strides=(op.get("strides", strides), op.get("output_strides", strides)),
+               tile=(1,), fusion=False,
                alignment=op["dst_encoding"].get("alignment", 1),
                src_encoding=op["src_encoding"], dst_encoding=op["dst_encoding"],
                instructions=op["instructions"], bytes=op["bytes"],
@@ -84,14 +84,23 @@ def _work(work, conversions, flops):
 
 def _services(stages, audit, before, after, inputs, outputs):
     fused = [op for op in (*before, *after) if op.get("fused")]
+    materialized = {op["port"] for op in before if "port" in op and not op.get("fused")}
+    materialized.update(port for port, trace in audit["inputs"].items() if trace["reused"])
+    converted = {i for i, port in enumerate(inputs) if port in materialized}
+    converted.update(op["output_index"] for op in after if "output_index" in op)
     result = [_conversion_stage(stages[0], op) for op in before if not op.get("fused")]
     for i, stage in enumerate(stages):
         key = dict(stage["key"])
+        if converted and "strides" in key:
+            steps = list(key["strides"])
+            for index in converted:
+                steps[index] = contiguous_strides(key["shape"][index])
+            key["strides"] = tuple(steps)
         precision = "bf16" if audit["compute"] in BF16_PRODUCTS else audit["compute"]
         if audit["compute"] in BF16_PRODUCTS:
             key.update(components=audit["components"], products=audit["products"])
         key.update(precision=precision.upper(), accumulate=audit["accumulate"].upper(),
-                   inputs=inputs, outputs=outputs,
+                   inputs=tuple(inputs.values()), outputs=tuple(outputs.values()),
                    operand_formats={port: trace["result"].get("encoding", trace["target"])
                                     for port, trace in audit["inputs"].items()})
         if fused:
@@ -113,12 +122,9 @@ def _ports(local, template, sharded, output=False):
     bindings = template.writes if output else template.reads
     for key in template.attrs["covered"]:
         call = sharded.calls[key]
-        pack = call.node.outputs if output else call.node.inputs
-        for label, ref in pack.items():
-            port = str(label)
-            if ref is None or not hasattr(ref, "spec") or (key, port) not in bindings:
+        for port,block in call.operands(output):
+            if (key,port) not in bindings:
                 continue
-            block = (call.outputs if output else call.inputs)[port]
             name = port if key == local.key else f"{key[0]}.{port}"
             yield name, block, bindings[key, port]
 
@@ -141,58 +147,57 @@ def _compile_kernel(compiler, policy, sharded, template, local, work):
                 or rule["accumulate"].upper() != key.get("accumulate"))
     rule.setdefault("compute", key.get("precision", sharded.graph.metadata["dtype"]))
     rule.setdefault("native_inputs", native)
-    for i, (port, block, material) in enumerate(_ports(local, template, sharded)):
-        shape = _operand_shape(template, block, i)
-        dtype = block.shard.version.dtype
-        dtypes[port] = dtype
-        if dtype.lower() not in BITS:
-            extra += byte_size(shape, dtype)
-            continue
-        spec = policy.format(material)
-        weight = block.parameter is not None
-        if local.phase == "update":
-            owner = sharded.graph.producer(material.shard.version.value)
-            param = block.parameter or owner.attrs.get("name")
-            if (param, local.rank) in sharded.parameters:
-                shape = (sharded.parameters[param, local.rank].resident.extent,)
-        identity = (material, block.indices, template.attrs.get("offset"))
-        if weight:
-            identity = (material.shard.version, local.rank, block.indices)
-        inputs[port] = dict(shape=shape, dtype=spec["format"], encoding=spec,
-                            id=identity, weight=weight)
-        # An unconfigured consumer still expects its schema's original dtype.
-        ports = rule["inputs"]
-        base_port = port.partition("[")[0]
-        if base_port in ports:
-            ports.setdefault(port, ports[base_port])
-        if native and port not in ports and spec["format"].lower() != dtype.lower():
-            ports[port] = {"storage": dtype}
-    for port, block, material in _ports(local, template, sharded, output=True):
-        dtype = block.shard.version.dtype
-        emitted[port] = dtype
-        if dtype.lower() not in BITS:
-            extra += byte_size(block.physical, dtype)
-            continue
-        shape = block.physical
-        if template.attrs.get("emitted_rows") and shape:
-            shape = (template.attrs["emitted_rows"], *shape[1:])
-        outputs[port] = (shape, policy.format(material))
+    for output, types in enumerate((dtypes,emitted)):
+        for i,(port,block,material) in enumerate(_ports(local,template,sharded,output)):
+            shape = block.physical if output else _operand_shape(template,block,i)
+            dtype = types[port] = block.shard.version.dtype
+            if dtype.lower() not in BITS:
+                extra += byte_size(shape,dtype)
+                continue
+            spec = policy.format(material)
+            if output:
+                if template.attrs.get("emitted_rows") and shape:
+                    shape = (template.attrs["emitted_rows"],*shape[1:])
+                outputs[port] = shape,spec
+                continue
+            if local.phase == "update":
+                owner = sharded.graph.producer(material.shard.version.value)
+                param = block.parameter or owner.attrs.get("name")
+                if (param,local.rank) in sharded.parameters:
+                    shape = (sharded.parameters[param,local.rank].resident.extent,)
+            weight = block.parameter is not None
+            identity = (material.shard.version,local.rank,block.indices) if weight else (
+                material,block.indices,template.attrs.get("offset"))
+            inputs[port] = dict(shape=shape,dtype=spec["format"],encoding=spec,id=identity,weight=weight)
+            if i < len(key.get("strides", ())) and key["strides"][i] != contiguous_strides(shape):
+                inputs[port]["strides"] = key["strides"][i]
+            # An unconfigured consumer still expects its schema's original dtype.
+            ports = rule["inputs"]
+            base_port = port.partition("[")[0]
+            if base_port in ports:
+                ports.setdefault(port,ports[base_port])
+            if native and port not in ports and spec["format"].lower()!=dtype.lower():
+                ports[port] = {"storage":dtype}
 
     before, after = [], []
     audit = None
-    if rule["compute"] in BF16_PRODUCTS and work.flops and not inputs:
-        # An effect-only update carries no physical operand shapes to split.
-        raise Incompatible("unbound_precision_shape", local.key, pending=True)
+    # An effect-only update carries no physical operand shapes to split.
+    require(rule["compute"] not in BF16_PRODUCTS or not work.flops or inputs,
+            "unbound_precision_shape",local.key,pending=True)
     # Auxiliary outputs use their own shape/format without issuing another main op.
     for port, (shape, spec) in (outputs or {None: ((0,), {"format": "bf16"})}).items():
         part = compiler.compile(name, phase, inputs if audit is None else {}, shape,
                                 work.flops if audit is None else 0, defaults=dict(rule, output=spec),
                                 extra_bytes=extra if audit is None else 0, op_name=local.op,
                                 matrix=local.node.traits.get("matrix", False))
-        main = next(op for op in part["ops"] if "conversion" not in op)
-        split = part["ops"].index(main)
+        split, main = next((i,op) for i,op in enumerate(part["ops"]) if "conversion" not in op)
         before.extend(part["ops"][:split])
-        after.extend(part["ops"][split+1:])
+        following = part["ops"][split+1:]
+        if following and not following[-1].get("fused"):
+            index = len(dtypes) + len(emitted)
+            if index < len(key.get("strides", ())) and key["strides"][index] != contiguous_strides(shape):
+                following[-1].update(output_index=index, output_strides=key["strides"][index])
+        after.extend(following)
         if port is not None:
             emitted[port] = main["output"].upper()
         if audit is None:
@@ -211,7 +216,7 @@ def _compile_kernel(compiler, policy, sharded, template, local, work):
         dtypes[port] = (trace["source"] if trace["fused"] else trace["target"]).upper()
     stages = template.stages
     if declared or before or after or any(trace["reused"] for trace in audit["inputs"].values()):
-        stages = _services(stages, audit, before, after, tuple(dtypes.values()), tuple(emitted.values()))
+        stages = _services(stages, audit, before, after, dtypes, emitted)
     audit["internal_bytes"] = 2 * sum(size for _, size in audit["intermediates"])
     return audit, stages, _work(work, audit["conversions"], audit["flops"])
 
@@ -235,8 +240,8 @@ def lower_precision(ir, recovery, order):
             continue
         local = ir.s.calls[template.attrs["local"]]
         kernel = ir.kernels.get(key)
-        if not template.stages or getattr(template.attrs.get("expr"), "symbols", ()):
-            raise Incompatible("unbound_precision_shape", local.key, pending=True)
+        require(template.stages and not getattr(template.attrs.get("expr"),"symbols",()),
+                "unbound_precision_shape",local.key,pending=True)
         work = kernel.executed if kernel else template.cost.executedWork
         audit, stages, executed = _compile_kernel(compiler, policy, ir.s, template, local, work)
         owners[audit["precision_id"]] = key
@@ -245,17 +250,13 @@ def lower_precision(ir, recovery, order):
                 owner = owners[trace["producer"]]
                 if owner != key:
                     ir.edges[key][owner] = "precision_cache"
-        ir.scratch[key].append(("precision_workspace", audit["workspace_bytes"], ()))
+        for category in ("workspace","cache","weight_cache"):
+            if size := audit[category + "_bytes"]:
+                ir.scratch[key].append(("precision_" + category,size,()))
         if kernel:
             ir.kernels[key] = replace(kernel, stages=stages, executed=executed)
         ir.templates[key] = replace(template, stages=stages, attrs=dict(template.attrs, precision=audit),
                                     cost=replace(template.cost, executedWork=executed))
-    for owner in owners.values():
-        audit = ir.templates[owner].attrs["precision"]
-        for category in ("cache", "weight_cache"):
-            size = audit[category + "_bytes"]
-            if size:
-                ir.scratch[owner].append(("precision_" + category, size, ()))
 
 
 def _floating_request(policy, req, sharded):
@@ -310,8 +311,7 @@ def _encode_request(compiler, req, name, phase, source, wire):
         src, dst = pair
         if src in pieces.get(dst, {}):
             return tuple(i.valid for i in pieces[dst][src])
-        if width is None or size * 8 % width:
-            raise Incompatible("unbound_precision_shape", req.position, pending=True)
+        require(width and not size*8%width,"unbound_precision_shape",req.position,pending=True)
         return (size * 8 // width,)
 
     def payload(shape, senders, receivers):
@@ -329,10 +329,8 @@ def _encode_request(compiler, req, name, phase, source, wire):
     matrix = {}
     sizes = []
     if req.kind in ("Direct", "P2P", "AllToAll", "Sparse"):
-        for pair, amount in req.matrix.items():
-            src, dst = pair
-            if src != dst and amount:
-                matrix[pair] = payload(shape_for(pair, amount), (src,), (dst,))
+        matrix = {(src,dst):payload(shape_for((src,dst),n),(src,),(dst,))
+                  for (src,dst),n in req.matrix.items() if src!=dst and n}
         size = sum(matrix.values())
         if req.parts:
             sizes = [next((n for (a,b), n in matrix.items() if b == rank), 0) for rank in team]
@@ -346,10 +344,8 @@ def _encode_request(compiler, req, name, phase, source, wire):
                 shape = tensor_shapes[rank]
             else:
                 shape = shape_for((team[0], rank), amount)
-            if req.kind == "ReduceScatter":
-                sizes.append(payload(shape, team, (rank,)))
-            else:
-                sizes.append(payload(shape, (rank,), team))
+            endpoints_for_part = (team,(rank,)) if req.kind=="ReduceScatter" else ((rank,),team)
+            sizes.append(payload(shape,*endpoints_for_part))
         size = sum(sizes)
     else:
         shape = next(iter(tensor_shapes.values()), None) or shape_for((None, None), req.size)

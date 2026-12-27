@@ -1,10 +1,9 @@
 """Reconstruct semantic event, stream, CPU and allocation tracks from run journals."""
 from collections import Counter, defaultdict
-from dataclasses import dataclass
 from hashlib import sha256
 import json
 
-from ..common.contracts import Record, digest, dumps, sort_key
+from ..common.contracts import FrozenRecord, digest, dumps, sort_key
 from .exposure import activity_tags, attribution, intensities, union_ns
 from .steady import Window
 
@@ -18,10 +17,9 @@ def semantic(template):
         return "publish"
     if traits.get("aggregate") or traits.get("synchronize") or k.purpose == "gradient":
         return "gradient_sync"
-    if traits.get("direction") == "dw":
-        return "backward_weight"
-    if traits.get("direction") == "dx":
-        return "backward_input"
+    backward = {"dw": "backward_weight", "dx": "backward_input"}
+    if traits.get("direction") in backward:
+        return backward[traits["direction"]]
     return {"source":"input", "update":"optimizer"}.get(template.phase, template.phase)
 
 
@@ -37,8 +35,7 @@ def default_ranks(stages, slow, memory, experts, exits, requested=()):
     return tuple(sorted(result))
 
 
-@dataclass(frozen=True)
-class Span(Record):
+class Span(FrozenRecord):
     instance: object
     ordinal: int
     track: str
@@ -49,8 +46,7 @@ class Span(Record):
     related: tuple = ()
 
 
-@dataclass(frozen=True)
-class View(Record):
+class View(FrozenRecord):
     sequence: int
     start_ns: int
     end_ns: int
@@ -58,8 +54,7 @@ class View(Record):
     events: tuple
 
 
-@dataclass(frozen=True)
-class TraceBundle(Record):
+class TraceBundle(FrozenRecord):
     summary: str
     index: tuple
     parts: tuple
@@ -77,14 +72,10 @@ def _memory_actions(record):
     allocations = {c.detail["allocation"]:c.instance for c in record.select("allocate")}
     before = {}
     for c in record.select("memory"):
-        snap = c.detail["snapshot"]
-        location = snap.device, snap.domain
-        ids = set(snap.blocks)
-        for aid in sorted(before.get(location,set()) - ids, key=sort_key):
+        for aid in sorted(c.detail["snapshot"].retired(before), key=sort_key):
             if aid in allocations:
                 yield Span(allocations[aid],c.ordinal,"memory","release",c.time_ns,c.time_ns,
                            related=(aid,))
-        before[location] = ids
 
 
 def _tracks(record, templates, path):
@@ -128,16 +119,8 @@ def _tracks(record, templates, path):
 
 def _event_cost(t, history, nodes):
     executed = t.cost.executedWork
-    actual = None
-    logical = t.cost.logical
-    if t.cost.accesses and all(a.actual is not None for a in t.cost.accesses):
-        actual = sum(a.actual for a in t.cost.accesses)
-    bandwidth = Counter()
-    traffic = Counter()
-    active = []
-    rates = []
-    durations = Counter()
-    demand = Counter()
+    traffic, durations, demand = Counter(), Counter(), Counter()
+    active, rates, bandwidth = [], [], []
     for c in history:
         if c.kind == "bind" and c.detail["instruction"].cost:
             executed = c.detail["instruction"].cost.executed
@@ -147,19 +130,16 @@ def _event_cost(t, history, nodes):
         elif c.kind == "phase":
             duration = c.detail["duration"]
             durations[c.detail["name"]] += duration
-            for resource, rate in c.detail["demands"].items():
-                if rate:
-                    demand[resource] += duration
+            demand.update({resource:duration for resource, rate in c.detail["demands"].items() if rate})
         elif c.kind == "interval":
             p = c.detail["part"]
             if p.speed and c.detail["phase"] not in ("save","restore"):
                 active.append((p.start_ns,p.end_ns))
             rates.append((c.ordinal,p))
-            for key, value in p.consumed.items():
-                if "hbm" in str(key).lower().split("."):
-                    bandwidth[key] += value
-    if bandwidth:
-        actual = sum(bandwidth.values())
+            bandwidth.extend(v for k, v in p.consumed.items() if "hbm" in str(k).lower().split("."))
+    volumes = bandwidth or [a.actual for a in t.cost.accesses]
+    actual = sum(volumes) if volumes and None not in volumes else None
+    logical = t.cost.logical
     ratios = intensities(executed.flops, actual, logical, traffic["intra"], traffic["inter"])
     return dict(phase=semantic(t), activity=active, active_ns=union_ns(active),
                 exclusive_ns=sum(durations.values()),
@@ -171,8 +151,8 @@ class Timeline:
     def __init__(self, plan, evaluation):
         if plan.fingerprint != evaluation.plan:
             raise ValueError("timeline plan mismatch")
-        self.plan = plan
-        self.templates = plan.base.instructions
+        self.plan = evaluation.traced_plan(plan)
+        self.templates = self.plan.base.instructions
         self.evaluation = evaluation
         self.records = {r.sequence:r for r in evaluation.records}
         self.paths = {}
@@ -183,7 +163,8 @@ class Timeline:
             bounds = (w.start_ns,w.end_ns) if isinstance(w, Window) else ()
             path = self.paths[index] = attribution(record,*bounds)
             # Full tracks remain available for cold start and pressure drilldown.
-            full = attribution(record) if bounds else path
+            end = record.boundaries[-1].time_ns if record.boundaries else record.time_ns
+            full = attribution(record) if bounds and bounds != (0, end) else path
             self.tracks[index] = tuple(_tracks(record,self.templates,full))
             for c in record.select("start"):
                 eid = c.instance
@@ -200,9 +181,13 @@ class Timeline:
     def dispatch(self):
         """Frozen schedule and counterpart links for individual timing records."""
         streams = {}
-        for lane, queue in self.plan.schedule.streams.items():
-            streams[lane] = dict(order=queue, priority=self.plan.schedule.priorities[lane],
-                                 kinds=tuple(sorted({self.templates[k].kind for k in queue})))
+        base = self.plan.base
+        for rank, program in self.plan.ranks.items():
+            for stream, queue in program.streams.items():
+                lane = rank, stream
+                kinds = {base.columns.kind[k] if base.packed else self.templates[k].kind for k in queue}
+                streams[lane] = dict(order=queue, priority=self.plan.schedule.priorities[lane],
+                                     kinds=tuple(sorted(kinds)))
         return dict(streams=streams, host=self.plan.threads, messages=self.plan.channels,
                     waits={r:prog.waits for r,prog in self.plan.ranks.items()},
                     signals={r:prog.records for r,prog in self.plan.ranks.items()},
@@ -226,11 +211,9 @@ class Timeline:
                     exits[msg.key.source] += msg.wire
             for c in record.select("bind"):
                 cost = c.detail["instruction"].cost
-                if cost and "rows" in cost.valid.dims:
-                    rows = cost.valid.dims["rows"]
-                    if isinstance(rows,tuple):
-                        rank = c.instance.instruction.rank
-                        expert[rank] = max(expert.get(rank,0),max(rows,default=0))
+                if cost and isinstance(cost.valid.dims.get("rows"), tuple):
+                    rank = c.instance.instruction.rank
+                    expert[rank] = max(expert.get(rank,0), max(cost.valid.dims["rows"], default=0))
         for key, counts in ref.expert_rows.items():
             rank = key[-1] if isinstance(key,tuple) else key
             expert[rank] = max(expert.get(rank,0),max(counts,default=0))
@@ -267,9 +250,8 @@ class Timeline:
         memory = {}
         for c in record.select("memory"):
             snap = c.detail["snapshot"]
-            loc = snap.device,snap.domain
-            if c.time_ns < start_ns or (c.time_ns == start_ns and loc not in memory):
-                memory[loc] = snap
+            if c.time_ns < start_ns or (c.time_ns == start_ns and snap.location not in memory):
+                memory[snap.location] = snap
         events = []
         for s in self.tracks[sequence]:
             if s.instance.instruction.rank not in ranks:

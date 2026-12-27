@@ -39,7 +39,10 @@ def main():
                 raise ValueError("snapshot round trip failed")
             with args.export.open("x", encoding="utf-8") as output:
                 output.write(saved)
-        print(json.dumps(readable(summary(result, args.records)), ensure_ascii=False, indent=2))
+        report = summary(result, args.records)
+        if not isinstance(result, Failure):
+            report["planning"] = result.coverage
+        print(json.dumps(readable(report), ensure_ascii=False, indent=2))
         return int(isinstance(result, Failure))
     except (TypeError, ValueError, LookupError, OSError, AttributeError, ArithmeticError) as exc:
         parser.error(str(exc))

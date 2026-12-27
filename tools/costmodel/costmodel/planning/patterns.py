@@ -1,17 +1,16 @@
 """Message demands derived from global positions and inverse maps, before numbering."""
 from collections import Counter, defaultdict
-from dataclasses import dataclass, field
+from dataclasses import field
 from collections.abc import Mapping
 from fractions import Fraction
 from math import prod
 
-from ..common.contracts import Record, require
+from ..common.contracts import FrozenRecord, require
 from .exchange import Request
 from .mesh import split_axis
 
 
-@dataclass(frozen=True)
-class Pattern(Record):
+class Pattern(FrozenRecord):
     requests: tuple
     inverse: Mapping
     stages: tuple = ()
@@ -24,15 +23,24 @@ class _Sequence:
         self.prefix = prefix
         self.requests = []
 
-    def step(self, name, matrix, mode="P2P", **attrs):
+    def step(self, name, matrix=None, mode="P2P", *, members=None, size=0, parts=(), undo="identity", **attrs):
         prior = (self.requests[-1].position,) if self.requests else ()
         position = (*self.prefix, len(self.requests), name)
-        self.requests.append(Request(mode, position, self.team, matrix=matrix,
+        self.requests.append(Request(mode, position, self.team if members is None else members,
+                                     sum(parts) if parts else size, parts, matrix or {}, undo,
                                      purpose=name, after=prior, attributes=attrs))
 
 
 def _transpose(matrix):
     return {(j, i): size for (i, j), size in matrix.items()}
+
+
+def _row_exchange(owners, rows, width, prefix, forward, backward, statistics=None, **inverse):
+    seq = _Sequence(sorted(set(owners)), prefix)
+    matrix = {k:len(v)*width for k,v in rows.items()}
+    seq.step(forward, matrix)
+    seq.step(backward, _transpose(matrix), **inverse)
+    return Pattern(seq.requests, rows, statistics=statistics or {})
 
 
 def window_exchange(documents, owners, width, row_bytes, prefix=(0, 0)):
@@ -49,11 +57,7 @@ def window_exchange(documents, owners, width, row_bytes, prefix=(0, 0)):
                 if src != dst:
                     rows[src, dst].add(j)
     indices = {k: tuple(sorted(v)) for k, v in rows.items()}
-    seq = _Sequence(sorted(set(owners)), prefix)
-    matrix = {k: len(v)*row_bytes for k, v in indices.items()}
-    seq.step("window", matrix)
-    seq.step("dKV", _transpose(matrix), reduction="sum")
-    return Pattern(seq.requests, indices)
+    return _row_exchange(owners, indices, row_bytes, prefix, "window", "dKV", reduction="sum")
 
 
 def compression_exchange(documents, owners, ratio, row_bytes, prefix=(0, 0)):
@@ -67,11 +71,7 @@ def compression_exchange(documents, owners, ratio, row_bytes, prefix=(0, 0)):
             for j in range(i, i+ratio):
                 if owners[j] != owners[i]:
                     rows[owners[j], owners[i]].append(j)
-    matrix = {k: len(v)*row_bytes for k, v in rows.items()}
-    seq = _Sequence(sorted(set(owners)), prefix)
-    seq.step("complete", matrix)
-    seq.step("unpack", _transpose(matrix))
-    return Pattern(seq.requests, rows, statistics={"groups": groups})
+    return _row_exchange(owners, rows, row_bytes, prefix, "complete", "unpack", {"groups":groups})
 
 
 def shared_kv(mesh, source, consumers, queries, size, prefix=(0, 0)):
@@ -152,10 +152,8 @@ def context(layout, members, rows, heads, kv_heads, width, byte=2, factors=None,
         seq.step("output", output, "AllToAll", wait_all=tuple(r.position for r in collect))
         seq.step("dOutput", _transpose(output), "AllToAll")
     for request in collect:
-        prior = (seq.requests[-1].position,)
-        seq.requests.append(Request("ReduceScatter", (*prefix,len(seq.requests),"dKV"), request.members,
-                                    request.size, request.parts, inverse="AllGather",
-                                    purpose="dKV", after=prior, attributes={"rebuild_mask": True}))
+        seq.step("dKV",mode="ReduceScatter",members=request.members,parts=request.parts,
+                 undo="AllGather",rebuild_mask=True)
     if heads_forward:
         seq.step("dHeads", _transpose(heads_forward), "AllToAll", reduction=inverse)
     return Pattern(seq.requests, mapping, stages)
@@ -189,16 +187,11 @@ def table(mesh, name, references, frozen=False, dense=False, prefix=(0,0)):
                 continue
             size_sync = size*(mesh.table_rows(name,group[0]).valid if dense else len(rows))
             if not dense:
-                matrix = Counter()
-                for (_, owner, row) in merged:
-                    if owner in group and row in rows:
-                        for dst in group:
-                            if dst != owner:
-                                matrix[owner,dst] += conf.get("id_bytes",4)
-                seq.step("row_union",matrix,"AllToAll")
-            seq.requests.append(Request("AllReduce", (*prefix,len(seq.requests),"row_sync"), group,
-                                        size_sync, purpose="row_sync", after=(seq.requests[-1].position,),
-                                        attributes={"rows":tuple(sorted(rows)), "missing":"zero"}))
+                width = conf.get("id_bytes",4)
+                messages = Counter((owner,dst) for _,owner,row in merged if owner in group and row in rows
+                                   for dst in group if dst!=owner)
+                seq.step("row_union",{k:n*width for k,n in messages.items()},"AllToAll")
+            seq.step("row_sync",mode="AllReduce",members=group,size=size_sync,rows=tuple(sorted(rows)),missing="zero")
     stats = {"weights":{r:mesh.table_rows(name,r).extent*size for r in mesh.physical},
              "gradients":{} if frozen else gradients}
     return Pattern(seq.requests, merged, stages, stats)
@@ -208,10 +201,15 @@ def dispatch(members, slots, row_bytes, mode="direct", weighted="source",
              fanout=False, domains=(), gate_bytes=4, prefix=(0,0)):
     """One ordered (position, slot, sender, expert, owner) entry per logical route."""
     require(weighted in ("source","destination"), "gate", weighted)
+    require(type(fanout) is bool and all(type(n) is int and n > 0 for n in (row_bytes, gate_bytes)),
+            "dispatch_layout", prefix)
+    if mode == "hierarchical":
+        require(Counter(r for group in domains for r in group) == Counter(members), "dispatch_layout", prefix)
     seq = _Sequence(members, prefix)
     triples, matrix, counts, distinct = Counter(), Counter(), Counter(), Counter()
     inverses = {}
     by_expert = Counter()
+    by_replica = Counter()
     by_target = Counter()
     seen = set()
     gateways, relay = Counter(), Counter()
@@ -219,7 +217,8 @@ def dispatch(members, slots, row_bytes, mode="direct", weighted="source",
     for pos, slot, src, expert, dst in slots:
         require((pos,slot) not in inverses, "duplicate_gradient", (pos,slot))
         require(src in members and dst in members, "dispatch", (src,dst))
-        inverses[pos,slot] = (src,dst,expert,by_expert[expert])
+        inverses[pos,slot] = (src,dst,expert,by_replica[dst,expert])
+        by_replica[dst,expert] += 1
         by_expert[expert] += 1
         by_target[dst] += 1
         triples[src,dst,expert] += 1
@@ -237,37 +236,29 @@ def dispatch(members, slots, row_bytes, mode="direct", weighted="source",
             if first or not fanout:
                 relay[gateway,dst] += row_bytes
     if mode == "collect":
-        entries = {(pos,src) for (pos,slot),(src,*_) in inverses.items()}
-        parts = tuple(sum(row_bytes for pos,owner in entries if owner==src)
-                      + sum(n*(4+gate_bytes) for (r,d),n in counts.items() if r == src)
-                      for src in members)
-        seq.requests.append(Request("AllGather",(*prefix,0,"collect"),tuple(members),sum(parts),parts,
-                                    purpose="collect",inverse="ReduceScatter"))
+        unique = Counter(src for pos,src in {(pos,src) for (pos,_),(src,*_) in inverses.items()})
+        totals = Counter(src for src,_,_,_ in inverses.values())
+        data = tuple(unique[src]*row_bytes for src in members)
+        parts = tuple(n+totals[src]*(4+gate_bytes) for src,n in zip(members,data))
+        seq.step("collect",mode="AllGather",parts=parts,undo="ReduceScatter")
     elif mode == "hierarchical":
         seq.step("gateway",gateways,"AllToAll")
         seq.step("relay",relay,"AllToAll")
     else:
         require(mode == "direct","dispatch",mode)
         seq.step("dispatch",matrix,"AllToAll")
-    gates = {pair:n*gate_bytes for pair,n in counts.items()}
-    outputs = _transpose({pair:n*row_bytes for pair,n in counts.items()})
-    combined = _transpose({pair:n*row_bytes for pair,n in distinct.items()})
-    if weighted == "destination":
-        seq.step("gates",gates)
-        seq.step("z",combined)
-        seq.step("dz",_transpose(combined))
-        seq.step("dg",_transpose(gates))
-    else:
-        seq.step("y",outputs)
-        seq.step("dy",_transpose(outputs))
+    weights = [("gates","dg",{pair:n*gate_bytes for pair,n in counts.items()})] if weighted=="destination" else []
+    name, volume = ("z",distinct) if weights else ("y",counts)
+    weights.append((name,"d"+name,_transpose({pair:n*row_bytes for pair,n in volume.items()})))
+    for forward,_,payload in weights:
+        seq.step(forward,payload)
+    for _,backward,payload in reversed(weights):
+        seq.step(backward,_transpose(payload))
     if mode == "hierarchical":
         seq.step("dRelay",_transpose(relay),reduction="sum")
         seq.step("dGateway",_transpose(gateways),reduction="sum")
     elif mode == "collect":
-        parts = tuple(sum(row_bytes for pos,owner in entries if owner==src) for src in members)
-        seq.requests.append(Request("ReduceScatter",(*prefix,len(seq.requests),"dCollect"),
-                                    tuple(members),sum(parts),parts,purpose="dCollect",
-                                    after=(seq.requests[-1].position,)))
+        seq.step("dCollect",mode="ReduceScatter",parts=data)
     else:
         seq.step("dx",_transpose(matrix),reduction="sum")
     stages = []
@@ -279,4 +270,36 @@ def dispatch(members, slots, row_bytes, mode="direct", weighted="source",
     stats = dict(triples=triples,rows=by_target,experts=by_expert,
                  peak=max(by_target.values())/mean if mean else None,
                  weighting=weighted)
+    if mode != "direct" or fanout or gate_bytes != 4:
+        stats["protocol"] = dict(mode=mode, fanout=fanout, domains=domains, gate_bytes=gate_bytes)
     return Pattern(seq.requests,inverses,stages,stats)
+
+
+def bind_dispatch(patterns, routes, implicit):
+    """Bind explicit dispatch protocols to actual slots. A two-part prefix
+    identifies a layer only when the wave contains a single routed layer.
+    """
+    result, assigned = [], {}
+    for pattern in patterns:
+        require(isinstance(pattern, Pattern), "schema", "patterns")
+        if "weighting" not in pattern.statistics:
+            require(all(q.purpose not in ("dispatch", "gateway", "collect") for q in pattern.requests),
+                    "dispatch_layout", "patterns")
+            result.append(pattern)
+            continue
+        require(pattern.requests, "dispatch_layout", "patterns")
+        prefix = pattern.requests[0].position[:-2]
+        matches = [key for key in routes if key[:len(prefix)] == prefix]
+        require(len(prefix) in (2, 3) and len(matches) == 1, "dispatch_layout", prefix)
+        key, = matches
+        expected = dispatch(*routes[key], prefix=prefix, weighted=pattern.statistics["weighting"],
+                            **pattern.statistics.get("protocol", {}))
+        require(pattern == expected, "dispatch_layout", prefix, pattern, expected)
+        if key in assigned:
+            require(assigned[key] == pattern, "dispatch_layout", prefix)
+            continue
+        assigned[key] = pattern
+        result.append(pattern)
+    if implicit:
+        result.extend(dispatch(*spec, prefix=key) for key, spec in routes.items() if key not in assigned)
+    return result, {k: p.statistics["weighting"] for k, p in assigned.items()}

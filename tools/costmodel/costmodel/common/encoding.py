@@ -9,6 +9,10 @@ def align(n, unit=1):
     return (n + unit - 1) // unit * unit
 
 
+def contiguous_strides(shape):
+    return tuple(prod(shape[i + 1:]) for i in range(len(shape)))
+
+
 def encoded(elements, bits, fmt=None, columns=None):
     """Each encoding row starts a new group. Pad the row only for fixed groups."""
     fmt = fmt or {}

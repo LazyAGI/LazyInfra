@@ -1,17 +1,17 @@
 """Finite ordered domains, actual choices and traffic-based placement."""
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Mapping
-from dataclasses import dataclass
 from fractions import Fraction
+from functools import cache
+from itertools import chain
 from math import isqrt
 
-from ..common.contracts import Failure, Incompatible, InputError, Record, digest, freeze, sort_key
+from ..common.contracts import Failure, Incompatible, FrozenRecord, freeze, sort_key, validate
 from ..common.units import ratio
 
 
 FAMILIES = ("device", "ordinary", "expert", "table", "placement",
             "communication", "storage", "stream")
-STREAM_ORDER = ("count", "assign", "order", "submit", "priority")
 
 
 def factors(n):
@@ -23,23 +23,18 @@ def finite(values):
     """Integer ranges are inclusive. Catalog order is significant."""
     if isinstance(values, Mapping):
         start, stop, step = (values[k] for k in ("start", "stop", "step"))
-        if type(step) is not int or step <= 0:
-            raise InputError("step", "range", step, "positive integer")
+        validate(type(step) is int and step > 0, "step", "range", step, "positive integer")
         values = range(start, stop+1, step)
     if isinstance(values, (set,frozenset)):
         values = sorted(values,key=sort_key)
-    if isinstance(values, str):
-        raise InputError("domain", "values", values, "finite array")
+    validate(not isinstance(values, str), "domain", "values", values, "finite array")
     return tuple(dict.fromkeys(freeze(v) for v in values))
 
 
-@dataclass(frozen=True)
-class Column(Record):
+class Column(FrozenRecord):
     family: str
     key: object
     values: tuple
-    default: object = None
-    condition: object = True
     allowed: object = None
     scores: tuple = ()
 
@@ -47,19 +42,12 @@ class Column(Record):
     def options(self):
         return self.values if self.allowed is None else self.allowed
 
-    def default_value(self):
-        if self.condition is None or self.default is None or self.default not in self.options:
-            raise ValueError(self.key)
-        return self.default
-
     def choose(self, value):
-        if value not in self.options:
-            raise InputError("conflict", str(self.key), value, self.options)
+        validate(value in self.options, "conflict", str(self.key), value, self.options)
         return Choice(self.family, self.key, value, self.values.index(value))
 
 
-@dataclass(frozen=True)
-class Choice(Record):
+class Choice(FrozenRecord):
     family: str
     key: object
     value: object
@@ -106,73 +94,47 @@ class DecisionTable:
                 self.domains[key] = allowed
             for key, value in limits.get("locks", {}).items():
                 value = freeze(value)
-                if key in self.locks and self.locks[key] != value:
-                    raise InputError("conflict", str(key), value, self.locks[key])
+                validate(self.locks.get(key, value) == value, "conflict", str(key), value, self.locks.get(key))
                 self.locks[key] = value
         for key, allowed in self.domains.items():
-            if not allowed or key in self.locks and self.locks[key] not in allowed:
-                raise InputError("conflict", str(key), self.locks.get(key), allowed)
+            validate(allowed and (key not in self.locks or self.locks[key] in allowed),
+                     "conflict", str(key), self.locks.get(key), allowed)
         self.hints = freeze({k:v for limits in restrictions
                              for k,v in limits.get("hints",{}).items()})
         self.columns = {}
 
+    def restricted(self, key):
+        locked = (self.locks[key],) if key in self.locks else None
+        return self.domains.get(key, locked)
+
     def permits(self, key, value):
         return self.locks.get(key, value) == value and (key not in self.domains or value in self.domains[key])
 
-    def column(self, family, key, values, *, condition=True, default=None, scores=()):
+    def column(self, family, key, values, *, scores=()):
         values = finite(values)
         allowed = tuple(x for x in values if self.permits(key, x))
-        if not allowed and condition is True:
+        if not allowed:
             raise Incompatible("empty_domain", key, self.locks.get(key), values)
-        allowed = preferred(key,allowed,self.hints)
-        if default is None and len(values)==1 and family!="stream":
-            default = values[0]
-        col = Column(family, key, values, default, condition, allowed, scores)
+        col = Column(family, key, values, preferred(key, allowed, self.hints), scores)
         self.columns[col] = col
         return col
 
-
-def restore_choices(common, rows):
-    """Rows are (source columns, source ordinals). Keep repeats as measurements."""
-    groups, pending = {}, []
-    for source, indices in rows:
-        try:
-            actual = {}
-            for col in source:
-                if col.condition is False:
-                    continue
-                if col.key not in indices:
-                    actual[col.key] = col.default_value()
-                    continue
-                n = indices[col.key]
-                if col.condition is None or type(n) is not int or not 0 <= n < len(col.options):
-                    raise ValueError(col.key)
-                actual[col.key] = col.options[n]
-            restored = []
-            for col in common:
-                if col.condition is False:
-                    continue
-                if col.condition is None:
-                    raise ValueError(col.key)
-                value = actual[col.key] if col.key in actual else col.default_value()
-                restored.append(col.choose(value))
-            if set(actual) - {item.key for item in restored}:
-                raise ValueError("extra column")
-            groups.setdefault(tuple(restored), []).append(indices)
-        except (ValueError, IndexError, KeyError) as exc:
-            pending.append(Failure("PENDING", "unresolved_choice", str(exc), actual=indices))
-    return tuple((k, tuple(groups[k])) for k in sorted(groups, key=decision_key)), tuple(pending)
+    def pick(self, family, key, values, *, scores=()):
+        column = self.column(family, key, values, scores=scores)
+        if len(column.options) == 1:
+            return column.options[0]
+        return (yield column)
 
 
 def average_traffic(sequences):
     """(weight, timed cycles, updates per cycle, group -> directed bytes)."""
-    totals = {}
+    totals = defaultdict(Counter)
     count = 0
     for weight, cycles, updates, groups in sequences:
         mult = ratio(weight) * cycles
         count += mult * updates
         for group, edges in groups.items():
-            bucket = totals.setdefault(group, Counter())
+            bucket = totals[group]
             for edge, amount in edges.items():
                 bucket[edge] += mult * amount
     return freeze({g: {edge: n / count for edge, n in edges.items()}
@@ -180,11 +142,9 @@ def average_traffic(sequences):
 
 
 def member_order(size, groups):
-    ordered = {}
-    for group in sorted(groups, key=lambda g: (-sum(groups[g].values()), sort_key(g))):
-        for m in sorted({i for pair in groups[group] for i in pair}):
-            ordered[m] = None
-    return tuple(dict.fromkeys((*ordered, *range(size))))
+    priority = sorted(groups, key=lambda g: (-sum(groups[g].values()), sort_key(g)))
+    members = (rank for g in priority for rank in sorted(set(chain.from_iterable(groups[g]))))
+    return tuple(dict.fromkeys(chain(members, range(size))))
 
 
 class Placement:
@@ -196,19 +156,15 @@ class Placement:
         for values in groups.values():
             self.edges.update(values)
         self.machine = machine
-        self.cache = {}
+        self.devices = tuple(machine.devices)
+        self.path = cache(self.path)
 
     def path(self, a, b, amount):
-        key = a, b, amount
-        if key not in self.cache:
-            devices = tuple(self.machine.devices)
-            result = self.machine.paths(devices[a], devices[b], max(1, int(amount)))
-            if isinstance(result, Failure):
-                self.cache[key] = False if result.reason == "unreachable" else None
-            else:
-                self.cache[key] = tuple(resource for hop in result[0].hops for link in hop.edges
-                                        for resource in self.machine.links[link]["resources"])
-        return self.cache[key]
+        result = self.machine.paths(self.devices[a], self.devices[b], max(1, int(amount)))
+        if isinstance(result, Failure):
+            return False if result.reason == "unreachable" else None
+        return tuple(resource for hop in result[0].hops for link in hop.edges
+                     for resource in self.machine.links[link]["resources"])
 
     def score(self, assigned):
         loads = Counter()
@@ -233,11 +189,8 @@ class Placement:
     def candidates(self, assigned, domains=()):
         member = self.order[len(assigned)]
         scores = {}
-        for device in range(self.size):
-            if device in assigned.values():
-                continue
-            mapping = dict(assigned)
-            mapping[member] = device
+        for device in sorted(set(range(self.size)).difference(assigned.values())):
+            mapping = {**assigned, member: device}
             if any(member in group and len(group) > 1 and
                    not any({mapping[i] for i in group if i in mapping} <= set(pool)
                            for pool in pools) for group, pools in domains):
@@ -247,26 +200,3 @@ class Placement:
             except Incompatible:
                 continue
         return tuple(sorted(scores, key=lambda d: (scores[d] is None, scores[d], d))), scores
-
-
-def plan_identity(plan, split):
-    """Rename only physically identical streams by first use in instruction order."""
-    schedule = plan.schedule
-    stream_map = {}
-    streams = []
-    for lane, seq in sorted(schedule.streams.items(),
-                            key=lambda pair: (pair[0][0], min(map(sort_key, pair[1])))):
-        rank, number = lane
-        device = schedule.devices[rank]
-        spec = device.streams[number]
-        stream_map[lane] = len(streams)
-        streams.append((rank, spec, schedule.priorities[lane], seq))
-    # Sync records may refer to actual lane labels. Retain full signal identities.
-    signals = ((rank, stream_map[rank, item.stream], item.kind, item.signal,
-                item.command, item.host_ns, item.device_ns) for rank, program in plan.ranks.items()
-               for item in (*program.records, *program.waits))
-    policy = {k:v for k,v in schedule.policy.items() if k not in ("locks", "fixed_submit")}
-    capacities = {r:(d.depth,d.record_ns,d.wait_ns,d.host_record_ns,d.host_wait_ns)
-                  for r,d in schedule.devices.items()}
-    return digest((split, streams, capacities, policy, schedule.queues,
-                   tuple(sorted(signals, key=sort_key)), plan.storage))

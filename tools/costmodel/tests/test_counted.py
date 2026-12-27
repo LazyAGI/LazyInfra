@@ -1,36 +1,31 @@
 """Semantic regression of counted workloads, independent of the event clock."""
-from functools import lru_cache
+from functools import lru_cache, partial
 from itertools import accumulate
-import unittest
 
 from costmodel.common.contracts import freeze
 from costmodel.model.model import ModelAnalyzer
 from costmodel.model.workload import packed_task
 from costmodel.planning.patterns import dispatch, window_exchange
+from tests import FieldChecks
 
 MIB = 2**20
-
-
-@lru_cache(maxsize=3)
-def bundle(spec):
-    return ModelAnalyzer().extract(spec, "cross_entropy", ())
+ANALYZER = ModelAnalyzer()
+bundle = lru_cache(maxsize=3)(partial(ANALYZER.load, loss="cross_entropy"))
 
 
 def workload(training=None, **options):
     train = dict(framework="titan", world_size=64, sequence_length=32768, global_batch_size=16, cp=4, ep=4)
     train.update(training or {})
     task, _ = packed_task(dict(training=train, model=options, hardware={"gpu": "H200"}))
-    return ModelAnalyzer().bind(bundle(freeze(task["model"])), freeze(task), task["load"]).metadata
+    return ANALYZER.bind(bundle(freeze(task["model"])), freeze(task), task["load"]).metadata
 
 
 def records(meta, layer, phase):
-    replay = phase == "recompute"
+    field, value = ("replay", True) if phase == "recompute" else ("phase", phase)
     for key, region in meta["placement"].items():
-        if region["layer"] != layer:
-            continue
-        if region["replay"] if replay else region["phase"] == phase:
+        if region["layer"] == layer and region[field] == value:
             cost = meta["precision"].get(key, {})
-            yield key, cost.get("recompute", cost) if replay else cost
+            yield key, cost.get("recompute", cost) if phase == "recompute" else cost
 
 
 def moves(meta, layer, phase):
@@ -51,12 +46,11 @@ def audit(meta, layer, name, phase="forward"):
     raise AssertionError((layer, name, phase))
 
 
-class CountedTests(unittest.TestCase):
+class CountedTests(FieldChecks):
     def test_route_hotspot_retains_all_gradient_slots(self):
         slots = ((0, 0, 0, 5, 1), (0, 1, 0, 6, 1), (1, 0, 0, 5, 1), (2, 0, 1, 0, 0))
         pattern = dispatch((0, 1), slots, 8, weighted="destination", fanout=True)
-        self.assertEqual(pattern.statistics["rows"], {0: 1, 1: 3})
-        self.assertEqual(pattern.statistics["peak"], 1.5)
+        self.assertFields(pattern.statistics, rows={0: 1, 1: 3}, peak=1.5)
         self.assertEqual(len(pattern.inverse), 4)
         matrices = {r.purpose: r.matrix for r in pattern.requests}
         self.assertEqual(matrices["dispatch"], {(0, 1): 16, (1, 0): 8})
@@ -73,8 +67,7 @@ class CountedTests(unittest.TestCase):
             self.assertEqual(move(common, layer, "sync", "dense.gradients")["bytes"],
                              move(limited, layer, "backward", "dense.gradients")["bytes"])
         self.assertTrue(all(move(limited, i, "sync", "dense.gradients") for i in range(40)))
-        with self.assertRaises(ValueError):
-            workload(dense_grad_scope="unknown")
+        self.assertRaises(ValueError, workload, dense_grad_scope="unknown")
 
     def test_latent_index_keys_and_concatenated_gram_slots(self):
         meta = workload(dict(sequence_length=1024, ep=16), index_projection="latent",
@@ -130,8 +123,7 @@ class CountedTests(unittest.TestCase):
             self.assertEqual(move(meta,20,"forward","compressed.kv")["bytes"], 32*MIB)
             self.assertEqual(meta["experts"]["assignments"]*waves,49152)
             self.assertEqual(meta["experts"]["rows_max"]*waves,512)
-            weights = move(meta,20,"forward","expert.weights")
-            self.assertEqual((weights["group_size"], weights["bytes"]), (16,6480*MIB))
+            self.assertFields(move(meta, 20, "forward", "expert.weights"), group_size=16, bytes=6480*MIB)
         self.assertEqual(*totals)
 
     def test_documents_and_padding(self):
@@ -188,8 +180,7 @@ class CountedTests(unittest.TestCase):
         full = workload(recompute="full")
         self.assertLess(full["storage"][2]["activation_bytes"],inactive["storage"][2]["activation_bytes"])
         self.assertTrue(move(full,0,"recompute","expert.combine"))
-        with self.assertRaises(AssertionError):
-            audit(full,2,"index.scan","recompute")
+        self.assertRaises(AssertionError, audit, full, 2, "index.scan", "recompute")
         self.assertTrue(audit(workload(recompute="full",index_cache=False),2,"index.scan","recompute"))
 
     def test_muon_and_communication_format(self):
@@ -268,8 +259,7 @@ class CountedTests(unittest.TestCase):
             meta = workload(head_rows=rows)
             self.assertEqual(audit(meta,40,"head.output")["flops"],2*rows*5120*129280)
             self.assertEqual(audit(meta,40,"loss.grad","backward")["output_shape"],(rows,129280))
-        with self.assertRaises(ValueError):
-            workload(head_rows=8193)
+        self.assertRaises(ValueError, workload, head_rows=8193)
 
     def test_cp_sharded_vision_aggregate(self):
         local = dict(patches=45,merged_rows=5)
@@ -281,10 +271,8 @@ class CountedTests(unittest.TestCase):
         self.assertEqual((comm["collective"],comm["group_size"],comm["bytes"]),("all_reduce",4,21*5120*4))
         exact = workload(vision_local=dict(local,attention_pairs=1377),vision_total_rows=21)
         self.assertEqual(exact["effective_flops"]-partial["effective_flops"],32*4*16*4*1024*1377)
-        with self.assertRaises(ValueError):
-            workload(vision_local=local,vision_total_rows=4)
-        with self.assertRaises(ValueError):
-            workload(vision_local=local,vision_total_rows=21,vision_grids=[[6,6]])
+        self.assertRaises(ValueError, workload, vision_local=local, vision_total_rows=4)
+        self.assertRaises(ValueError, workload, vision_local=local, vision_total_rows=21, vision_grids=[[6, 6]])
 
     def test_trainable_vision_group_work(self):
         local = dict(patches=45,merged_rows=5,attention_pairs=1377)

@@ -19,15 +19,21 @@ class VirtualMachine:
     def admit(self, requests):
         decisions = self.arbiter.admit(requests, self.clock.now)
         for decision in decisions:
-            for aid in decision.allocations:
-                block = self.memory.pool(aid).blocks[aid]
-                for signal in block.accesses:
-                    self.clock.tracker.on_signal(signal,
-                        lambda token, aid=aid: self.release(aid, access=token))
-                if block.capture is not None:
-                    self.clock.tracker.on_signal(block.capture,
-                        lambda token, aid=aid: self.release(aid, capture=token))
+            self.track(decision.allocations)
         return decisions
+
+    def track(self, allocations):
+        """Attach release signals only after the whole reservation commits."""
+        for aid in allocations:
+            block = self.memory.pool(aid).blocks[aid]
+            if block.accesses:
+                def release_access(token, aid=aid):
+                    self.release(aid, access=token)
+                for signal in block.accesses:
+                    self.clock.tracker.on_signal(signal, release_access)
+            if block.capture is not None:
+                self.clock.tracker.on_signal(block.capture,
+                    lambda token, aid=aid: self.release(aid, capture=token))
 
     def release(self, aid, **tokens):
         return self.memory.pool(aid).release(aid, self.clock.now, self.arbiter.held, **tokens)

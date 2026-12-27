@@ -1,15 +1,14 @@
 """Exact ranking and coverage proofs, independent of the simulation backend."""
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from fractions import Fraction
 
-from ..common.contracts import Record, sort_key
+from ..common.contracts import FrozenRecord, sort_key
 from ..common.units import NS_PER_SECOND
 from ..evaluation.evaluation import ordering
 from .bounds import Bound
 
 
-@dataclass(frozen=True)
-class Outcome(Record):
+class Outcome(FrozenRecord):
     key: object
     split: object
     order: tuple
@@ -31,8 +30,7 @@ class Outcome(Record):
                 and self.step_ns > 0 and not self.contradiction)
 
 
-@dataclass(frozen=True)
-class Region(Record):
+class Region(FrozenRecord):
     status: str
     bound: Bound
     split: object = None
@@ -41,15 +39,13 @@ class Region(Record):
     basis: tuple = ()
 
 
-@dataclass(frozen=True)
-class Ranked(Record):
+class Ranked(FrozenRecord):
     outcome: Outcome
     indistinguishable: bool
     schedule_optimal: bool
 
 
-@dataclass(frozen=True)
-class Assessment(Record):
+class Assessment(FrozenRecord):
     status: str
     ranking: tuple
     selected: tuple
@@ -80,9 +76,13 @@ def finalists(outcomes):
 
 
 def cutoff(ordered, k):
-    if k is None or len(ordered)<k:
-        return None
-    return ordered[k-1][0].step_ns
+    if k is not None and len(ordered) >= k:
+        return ordered[k-1][0].step_ns
+
+
+def ranking_cutoff(outcomes, k):
+    ordered = finalists(outcomes)
+    return ordered, cutoff(ordered, k)
 
 
 def assess(outcomes, regions=(), *, devices=1, tokens=None, k=1):
@@ -92,8 +92,7 @@ def assess(outcomes, regions=(), *, devices=1, tokens=None, k=1):
     outcomes = tuple(outcomes)
     regions = tuple(regions)
     invalid = tuple(o for o in outcomes if o.contradiction)
-    ordered = finalists(outcomes)
-    threshold = cutoff(ordered,k)
+    ordered, threshold = ranking_cutoff(outcomes, k)
     basis = {o.key for o in outcomes if o.eligible}
     reopened = tuple(r for r in regions if r.status == "PRUNED" and
                      (not set(r.basis) <= basis or not r.bound.prune(threshold)))
@@ -113,8 +112,8 @@ def assess(outcomes, regions=(), *, devices=1, tokens=None, k=1):
     lowest = min((r.bound.lower for r in pending),default=None)
     gap = None
     if fastest is not None:
-        best = min(fastest,lowest) if lowest is not None else fastest
-        gap = 1 - Fraction(best)/Fraction(fastest)
+        best = fastest if lowest is None else min(fastest, lowest)
+        gap = 1 - Fraction(best) / Fraction(fastest)
     physical = [o.bound.lower for o in outcomes if not o.necessary and not o.bound.failures]
     physical.extend(r.bound.lower for r in regions if not r.bound.failures)
     minimum = min(physical,default=None)
@@ -123,13 +122,9 @@ def assess(outcomes, regions=(), *, devices=1, tokens=None, k=1):
         upper = Fraction(tokens)*NS_PER_SECOND/(devices*Fraction(minimum))
     if invalid:
         status = "CONTRADICTION"
-    elif any(r.status != "PENDING" for r in remaining):
-        status = "INCOMPLETE"
     elif remaining:
-        status = "PENDING"
-    elif ranking:
-        status = "OPTIMAL"
+        status = "PENDING" if all(r.status == "PENDING" for r in remaining) else "INCOMPLETE"
     else:
-        status = "EXCLUDED"
+        status = "OPTIMAL" if ranking else "EXCLUDED"
     return Assessment(status,ranking,ranking[:k],threshold,status=="OPTIMAL",
                       pending,lowest,gap,minimum,upper,invalid,reopened)

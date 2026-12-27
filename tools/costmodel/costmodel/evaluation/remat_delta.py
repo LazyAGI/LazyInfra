@@ -1,12 +1,10 @@
 """Compare complete keep/replay simulations, never estimates from a single IR."""
-from dataclasses import dataclass
 
-from ..common.contracts import Record
+from ..common.contracts import FrozenRecord
 from .timeline import semantic
 
 
-@dataclass(frozen=True)
-class Footprint(Record):
+class Footprint(FrozenRecord):
     executed: int
     sent: int
     retained: int

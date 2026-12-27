@@ -1,10 +1,13 @@
 """A finite frontier of per-rank host queues over a shared executable template."""
-from collections import defaultdict, deque
+from array import array
+from collections import Counter, defaultdict, deque
+from heapq import heappush, heappop
+from struct import pack
 from dataclasses import dataclass, field, replace
 
-from ..common.contracts import ExecutionId, Failure
-from ..planning.pipeline import delayable
-from .run_record import StopRun
+from ..common.contracts import ExecutionId, Failure, InstructionId, SignalId
+from ..planning.ir import complete
+from .run_record import ActivityMeter, StopRun, activity_tags
 from .runtime_binding import MessageMatcher, ShapeEnv
 
 
@@ -24,31 +27,76 @@ class InstructionState:
     cache: tuple = ()
     grid: object = None
     next_wave: object = None
+    activity: tuple = ()
+    thread: object = None
 
     def __post_init__(self):
         # One execution belongs to one immutable rank program for its lifetime.
-        self.key = self.instance.instruction
-        rank = self.frame.ranks[self.key.rank]
-        self.template = self.frame.templates[self.key]
-        self.program = rank.program
-        self.launch = self.program.launches[self.key]
-        self.fetch = rank.fetches.get(self.key)
-        self.options = self.frame.options(self.key)
+        frame = self.frame
+        self.key = frame.rows.key(self.instance) if type(self.instance) is int else self.instance.instruction
+        self.row = self.key.call if frame.rows else self.key
+        index = frame.rows.columns.profile[self.row] if frame.rows else self.key
+        self.template = frame.templates[index]
+        self.message = frame.channels.get(self.row) if frame.rows else self.template.attrs.get("direct")
+        self.profile = index if frame.summary else None
+        self.bound = frame.run.profiles.get(self.profile, self.bound)
+        self.program = frame.plan.ranks[self.key.rank]
+        self.launch = self.program.launches[self.row]
+        self.fetch = frame.fetches.get(self.row)
+        self.options = frame.options(self.row)
+        self.barrier = self.key.purpose != "submit" and self.row in frame.joint
 
 
-class RankState:
-    def __init__(self, program, templates):
-        self.program = program
-        self.active = {}
-        self.tails = {}
-        self.position = 0
-        self.cursors = defaultdict(int)
-        self.selected = deque()
-        self.age = {}
-        self.dispatched = 0
-        self.dynamic = {k for segment in program.segments for k in segment.instructions}
-        self.delayable = {k for k in self.dynamic if delayable(templates[k])}
-        self.fetches = {f.command: f for f in program.fetches}
+class JournalSummary:
+    """Fold a drain's ordinal event journal without retaining per-launch objects."""
+    events = ("register", "submit", "submitted", "ready", "start", "phase", "finish",
+              "publish", "blocked", "transfer", "receive")
+
+    def __init__(self, columns):
+        from hashlib import sha256
+        self.codes = {name:i for i,name in enumerate(self.events)}
+        self.finished = array("Q",[0])*len(columns.rank)
+        self.cause = array("i",[-1])*len(columns.rank)
+        self.counts = [0]*len(self.events)
+        self.journal = sha256()
+        self.meters = defaultdict(ActivityMeter)
+        self.gaps = []
+        self.starts = {}
+
+    def record(self, now, kind, i, state):
+        code = self.codes.get(kind)
+        if code is None:
+            return
+        self.counts[code] += 1
+        self.journal.update(pack("<QIB",now,i,code))
+        if kind == "ready" and state.ports:
+            parents = state.ports.values() if type(state.instance) is int else state.frame.plan.predecessors[i]
+            self.cause[i] = max(parents, key=self.finished.__getitem__)
+        elif kind == "start":
+            self.starts.setdefault((0, 0, state.key.rank), now)
+            gap = now-state.ready_ns
+            if gap and (len(self.gaps)<64 or gap > self.gaps[0][0]):
+                heappush(self.gaps,(gap,i))
+                if len(self.gaps)>64:
+                    heappop(self.gaps)
+        elif kind in ("phase", "finish"):
+            tags = activity_tags(state.template, state.phase) if kind == "phase" else ()
+            self.meters[state.key.rank].change(now, i, state.activity, tags)
+            state.activity = tags
+            if kind == "finish":
+                self.finished[i] = now
+
+    def stats(self, terminals):
+        path = []
+        j = max(terminals,key=terminals.get).instruction.call
+        while j>=0:
+            path.append(j)
+            j = self.cause[j]
+        gaps = tuple(sorted(self.gaps,reverse=True))
+        return dict(first_starts=self.starts, path=tuple(reversed(path)), critical=tuple(i for _,i in gaps),
+                    waits=gaps, exposure={r:m.partition for r,m in self.meters.items()},
+                    events_by_kind=dict(zip(self.events,self.counts)),
+                    event_digest=self.journal.hexdigest())
 
 
 class Frame:
@@ -56,90 +104,171 @@ class Frame:
     def __init__(self, run, plan, number):
         self.run = run
         self.plan = plan
-        self.templates = plan.base.instructions
+        self.rows = plan.base.packed
+        # A row's identity and dynamic progress are never part of a shared service template.
+        self.summary = bool(self.rows and run.simulator.compact)
+        self.templates = self.rows.prototypes if self.rows else plan.base.instructions
+        self.channels = {m.call:m for m in plan.channels} if self.rows else {}
         self.number = number
         self.cycle, self.attempt = divmod(number, len(run.sequence.updates))
         self.update = run.sequence.updates[self.attempt]
-        self.origin = run.now
-        self.ranks = {r: RankState(p, self.templates) for r,p in plan.ranks.items()}
+        self.position = Counter()
+        self.multiqueue = plan.multiqueue
+        self.queue_position = defaultdict(Counter)
+        # Submission releases the thread and its dependent heads. Device
+        # admission independently returns one slot shared by all issuers.
+        self.host_waiters = defaultdict(set)
+        self.slot_waiters = defaultdict(set)
+        self.cursors = defaultdict(Counter)
+        self.fetches = {f.command:f for p in plan.ranks.values() for f in p.fetches}
         self.submitted = set()
         self.completed = set()
         self.started = set()
         self.qualified = {}
-        self.heads = defaultdict(int)
-        self.locked = {}
         self.env = ShapeEnv(run.clock.tracker)
         self.matcher = MessageMatcher(plan)
         self.mesh = run.binder.grouping(plan.base.training, self.update.get("visible"))
         self.groups = defaultdict(list)
+        self.arrivals = defaultdict(list)
         self.producers = {}
         self.decision = {}
-        self.joins = set()
-        for rank, state in self.ranks.items():
-            for k in state.program.queue:
-                t = self.templates[k]
-                if k.purpose == "submit":
-                    token = t.attrs["group"], t.attrs["serial"]
-                    self.groups[token].append(k)
-                    if self.options(k).get("joint"):
-                        self.joins.add(token)
-                for material in t.writes.values():
-                    self.producers[material] = k
-                for symbol in (*self.options(k).get("publish", {}), *self.options(k).get("route_counts", {})):
-                    self.decision[rank, t.wave, symbol] = k
-                if number and self.once(k):
-                    self.completed.add(k)
-                    self.submitted.add(k)
-            self.joins.update((f.group, f.serial) for f in state.fetches.values() if f.group is not None)
-        self.ordered = self._ordered()
+        joints = {(f.group,f.serial) for f in self.fetches.values() if f.group is not None}
+        self.local_host = bool(plan.schedule.order and not self.fetches and not self.update.get("bindings"))
+        for k, t in (() if self.rows else self.templates.items()):
+            launch = plan.ranks[k.rank].launches[k]
+            options = self.options(k)
+            if k.purpose == "submit" or launch.wait_device or options or (launch.host_after and not self.multiqueue):
+                self.local_host = False
+            joint = t.attrs.get("runtime", {}).get("joint")
+            if k.purpose == "submit" or joint:
+                token = t.attrs["group"], t.attrs["serial"]
+                self.groups[token].append(k)
+                if joint or options.get("joint"):
+                    joints.add(token)
+            self.producers.update(dict.fromkeys(t.writes.values(), k))
+            for symbol in (*options.get("publish", {}), *options.get("route_counts", {})):
+                self.decision[k.rank, t.wave, symbol] = k
+            if number and (t.attrs.get("semantic", {}).get("cold_start_only") or options.get("once")):
+                self.completed.add(k)
+                self.submitted.add(k)
+        self.joint = {k: self.groups[token] for token in joints for k in self.groups[token]}
+        self.fixed = plan.schedule.fixed_submit
+        queue_type = deque if self.fixed else dict.fromkeys
+        self.pending = {t:queue_type(k for k in seq if k not in self.submitted) for t,seq in plan.threads.items()}
+        if self.rows and self.multiqueue:
+            self.row_submitted = bytearray(len(self.rows.columns.rank))
+        self.lane_tail = {}
+        self.bridges = {}
+        # Skip cold-only launches without dropping FIFO order on either
+        # side of a skipped launch, including the next update's first head.
+        if self.multiqueue and run.total > 1:
+            for rank, program in plan.ranks.items():
+                for lane, stream in program.streams.items():
+                    last = None
+                    skipped = False
+                    for key in stream:
+                        if key in self.submitted:
+                            skipped = True
+                            continue
+                        if skipped and last is not None:
+                            self.bridges[key] = last
+                        last = key
+                        skipped = False
+                    if last is not None:
+                        self.lane_tail[rank, lane] = last
+        self.remaining = sum(map(len,self.pending.values()))
+        # All references to a launch in this attempt share its immutable ID.
+        # These indexes live only as long as the frame, never on the plan.
+        self._instances = {}
+        self._signals = {}
         self.terminals = tuple(self.signal(s) for s in plan.terminals)
+        self.final = {s.instruction.call:s for s in self.terminals} if self.rows else {}
         self.storage = {}
         self.done = False
 
-    def _ordered(self):
-        """Every wait decreases this global order, including waits for a full queue."""
-        policy = self.plan.schedule.policy
-        if (not policy.get("fixed_submit") or not policy.get("topological_submit")
-                or self.joins or self.update.get("bindings")
-                or any(r.dynamic or r.fetches for r in self.ranks.values())):
-            return False
-        position = {k: i for i, k in enumerate(self.plan.base.order)}
-        return (all(position[a] < position[b] for q in self.plan.threads.values()
-                    for a, b in zip(q, q[1:])) and
-                all(not self.options(k) and all(position[p] < position[k] for p in self.dependencies(k))
-                    for k in position))
-
     def options(self, key):
+        if self.rows:
+            return {}
         runtime = self.templates[key].attrs.get("runtime", {})
         override = self.update.get("bindings", {}).get(key)
         return dict(runtime, **override) if override else runtime
 
-    def once(self, k):
-        return self.templates[k].attrs.get("semantic", {}).get("cold_start_only") or self.options(k).get("once")
+    @staticmethod
+    def _shareable(k):
+        # Counts are type-checked on construction. Other fields may carry
+        # equal but differently encoded values, including nested signed zeros.
+        return type(k) is InstructionId and type(k.stage) is type(k.operation) is type(k.purpose) is str
 
     def eid(self, k):
-        return ExecutionId(self.run.config, self.run.sequence.index, self.cycle, self.attempt,
-                           self.templates[k].wave, k)
+        if self.rows and type(k) is int:
+            if self.summary:
+                return k
+            k = self.rows.key(k)
+        share = self._shareable(k)
+        if share and k in self._instances:
+            return self._instances[k]
+        wave = self.rows.columns.wave[k.call] if self.rows else self.templates[k].wave
+        instance = ExecutionId(self.run.config, self.run.sequence.index, self.cycle, self.attempt, wave, k)
+        if share:
+            self._instances[k] = instance
+        return instance
 
     def signal(self, signal):
-        return replace(signal, execution=self.eid(signal.instruction))
+        share = (type(signal) is SignalId and type(signal.result) is type(signal.phase) is str
+                 and self._shareable(signal.instruction) and signal.execution is None)
+        if share and signal in self._signals:
+            return self._signals[signal]
+        bound = replace(signal, execution=self.eid(signal.instruction))
+        if share:
+            self._signals[signal] = bound
+        return bound
 
     def outputs(self, key):
+        if self.summary:
+            return (key,)
+        eid = self.eid(key)
+        if self.rows:
+            return self.final.get(key) or self.signal(complete(eid.instruction)), ("finished", eid)
         signals = [self.signal(s) for s in self.templates[key].provides]
         if key.purpose in ("send", "receive"):
             channel = self.plan.channels[self.templates[key].attrs["message"]]
             signals.append(self.signal(channel.safe if key.purpose == "send" else channel.readable))
-        return tuple(signals)
+        return (*signals, ("finished",eid))
+
+    def arbitration_key(self, key, instance):
+        """An explicit replay of a column row retains its ordinal at both admissions."""
+        return key if self.rows else self.templates[key].attrs.get("ordinal", instance)
+
+    def prior_lane(self, key, lane):
+        """An early update boundary may leave a stream's tail on a different host queue."""
+        if not self.multiqueue or not self.number:
+            return
+        for prior in self.run.frames:
+            if prior is self:
+                break
+            tail = prior.lane_tail.get((key.rank, lane))
+            if tail is not None and tail not in prior.submitted:
+                yield prior, tail
+
+    def host_parents(self, key, launch):
+        yield from launch.host_after
+        if key in self.bridges:
+            yield self.bridges[key]
 
     def missing_host(self, k):
+        if self.rows:
+            launch = self.plan.ranks[self.rows.columns.rank[k]].launches[k]
+            return [self.eid(p) for p in launch.host_after if not self.row_submitted[p]]
         launch = self.plan.ranks[k.rank].launches[k]
-        missing = [self.eid(p) for p in launch.host_after if p not in self.submitted]
+        missing = [self.eid(p) for p in self.host_parents(k, launch) if p not in self.submitted]
+        if self.number and self.multiqueue:
+            missing.extend(frame.eid(p) for frame, p in self.prior_lane(k, launch.stream))
         missing.extend(self.eid(s.instruction) for s in launch.wait_device
                        if self.signal(s) not in self.run.clock.tracker.published)
         t = self.templates[k]
         if k.purpose == "submit":
             group = t.attrs["group"]
-            cursor = self.ranks[k.rank].cursors[group]
+            cursor = self.cursors[k.rank][group]
             if cursor != t.attrs["serial"]:
                 missing.extend(self.eid(p) for p in self.groups[group, cursor] if p.rank == k.rank)
         for ref, producer in self.options(k).get("host_counts", {}).items():
@@ -150,187 +279,226 @@ class Frame:
                                       required=ref, causes=(self.eid(producer),self.eid(k))))
             if (self.eid(producer), ref) not in self.env.values:
                 missing.append(self.eid(producer))
-        for _, action in self.options(k).get("host_timers", ()):
-            if self.timer(action) not in self.run.clock.tracker.published:
-                missing.append(self.timer(action))
+        timers = (self.timer(name) for _, name in self.options(k).get("host_timers", ()))
+        missing.extend(t for t in timers if t not in self.run.clock.tracker.published)
         return missing
 
     def timer(self, name):
         return "timer", self.number, name
 
     def slot(self, key):
-        return self.options(key).get("host_slot", ("host", key.rank))
+        rank = self.rows.columns.rank[key] if self.rows else key.rank
+        return self.options(key).get("host_slot", ("host", rank))
 
     def dependencies(self, key):
         yield from self.plan.predecessors[key]
+        if self.rows:
+            return
         yield from self.options(key).get("wait", ())
         launch = self.plan.ranks[key.rank].launches[key]
-        yield from (p for p in launch.host_after if p not in self.submitted)
         yield from (s.instruction for s in launch.wait_device)
-        if key in self.ranks[key.rank].fetches:
-            yield from (s.instruction for s in self.ranks[key.rank].fetches[key].demand)
+        fetch = self.fetches.get(key)
+        if fetch and fetch.trigger is None:
+            yield from (s.instruction for s in fetch.demand)
 
-    def safe(self, key, choice=None):
-        """Try the whole atomic segment without changing cursors or leases.
-        Commands need every predecessor. A full queue needs one releasable holder.
-        """
-        if self.ordered and len(self.run.frames) == 1:
+    def safe(self, key):
+        """Check queue capacity without changing cursors or leases."""
+        if self.fixed:
+            # Ordered plans must encounter actual backpressure in locked order.
             return True
-        segment = choice.segment.instructions if choice else (key,)
-        roots = {(self, p) for item in segment for p in self.dependencies(item)
-                 if p not in self.started and p not in self.completed and p not in segment}
-        if not roots:
+        arbiter = self.run.vm.arbiter
+        if arbiter.free.get(self.slot(key)) == 0:
             return True
-        holder = (self, key)
-        trial = self.slot(key)
-        held = defaultdict(set)
-        held[trial].add(holder)
-        for state in self.run.active.values():
-            if state.start_ns is None:
-                held[state.frame.slot(state.key)].add((state.frame, state.key))
-        blocked = {holder: roots}
-        work = list(roots)
+        active = {(s.frame, s.key): s for s in self.run.active.values() if s.start_ns is None}
+        held = frozenset((*active, (self, key)))
+        work = list(held)
+        host, gates, slots = {}, {}, {}
+        groups = {}
         while work:
-            job = work.pop()
-            if job in blocked:
+            job = frame, k = work.pop()
+            if job in slots:
                 continue
-            frame, k = job
-            parents = {(frame, p) for p in frame.dependencies(k)
-                       if p not in frame.completed and p not in frame.started}
-            blocked[job] = parents
-            work.extend(parents)
-            slot = frame.slot(k)
-            if job not in held[slot] and k not in frame.submitted:
-                # A later command in this segment cannot bypass a local producer.
-                if frame is self and job in roots and slot == trial:
-                    return False
-                if len(held[slot]) >= self.run.vm.arbiter.limits.get(slot, 1):
-                    parents.add(slot)
-                    work.extend(held[slot])
-        available = set()
-        while True:
-            prior = len(available)
-            available.update(k for k, parents in blocked.items() if parents <= available)
-            if holder in available:
-                return True
-            available.update(slot for slot, owners in held.items() if available.intersection(owners))
-            if len(available) == prior:
-                return False
+            slots[job] = frame.slot(k)
+            group = frozenset((frame, p) for p in frame.group(k))
+            if group not in groups:
+                groups[group] = set()
+                work.extend(group - slots.keys())
+            deps = {(frame, p) for p in frame.dependencies(k)
+                    if p not in frame.started and p not in frame.completed}
+            launch = frame.plan.ranks[k.rank].launches[k]
+            # The last registered execution on this lane may belong to a
+            # different update, even when the template key is identical.
+            if self.run.nframes > 1:
+                if job in active:
+                    previous = active[job].ports.get("stream", (None, None))[1]
+                else:
+                    previous = self.run.tails.get((k.rank, launch.stream))
+                tail = self.run.active.get(previous)
+                if tail and tail.start_ns is None and tail.frame is not frame:
+                    deps.add((tail.frame, tail.key))
+            host[job] = set()
+            gates[job] = set()
+            if job not in held:
+                host[job] = {(frame, p) for p in frame.host_parents(k, launch) if p not in frame.submitted}
+                host[job].update(frame.prior_lane(k, launch.stream))
+                # A joint cursor advances on start. Device signals and counts
+                # require publication; missing_host checks the actual time.
+                barriers = {s.instruction for s in launch.wait_device}
+                barriers.update(frame.options(k).get("host_counts", {}).values())
+                if k.purpose == "submit" and (serial := frame.templates[k].attrs["serial"]):
+                    prior = frame.groups[frame.templates[k].attrs["group"], serial - 1]
+                    barriers.update(p for p in prior if p.rank == k.rank and p in frame.joint)
+                gates[job] = {(frame, p) for p in barriers if p in frame.templates
+                              and p not in frame.started and p not in frame.completed}
+                deps.update(gates[job])
+            groups[group].update(deps)
+            work.extend(deps | host[job])
+        return self._can_release(held, groups, host, gates, slots, arbiter.limits)
 
-    def prioritize(self, choices):
-        rank = self.ranks[choices[0].instructions[0].rank]
-        limit = self.plan.schedule.policy.get("max_delay", 2)
+    def _can_release(self, held, groups, host, gates, slots, limits):
+        """Check capacity using only the prerequisites of currently occupied slots.
 
-        def order(segment):
-            key = segment.instructions[0]
-            since = rank.age.setdefault(key, rank.dispatched)
-            delayed = key in rank.delayable
-            urgent = delayed and (rank.dispatched - since >= limit or any(
-                key in self.plan.predecessors[k] for k in rank.active))
-            return (not urgent, delayed, -(segment.path or 0), since, segment.key)
+        Before the next joint start only that group and its missing host ancestors
+        need to issue. Other speculative submissions can only consume capacity.
+        """
+        frontier = [(frozenset(), held)]
+        seen = set()
+        while frontier:
+            done, held = frontier.pop()
+            if (done, held) in seen:
+                continue
+            seen.add((done, held))
+            if len(seen) % 256 == 0:
+                self.run.check_budget()
+            used = Counter(slots[j] for j in held)
+            while True:
+                if len(done) == len(slots):
+                    return True
+                choices = []
+                immediate = set()
+                for group, parents in groups.items():
+                    if group <= done or not parents <= done:
+                        continue
+                    required = set()
+                    pending = list(group - held)
+                    while pending:
+                        job = pending.pop()
+                        if job not in required and job not in done and job not in held:
+                            required.add(job)
+                            pending.extend(host[job])
+                    if any(not gates[j] <= done for j in required):
+                        continue
+                    demand = Counter(slots[j] for j in required)
+                    if any(used[s] + n > limits.get(s, 1) for s, n in demand.items()):
+                        continue
+                    if required <= group:
+                        # Reuse each released slot before trying speculative work.
+                        immediate.update(group)
+                    else:
+                        choices.append((group, required))
+                if not immediate:
+                    break
+                used.subtract(slots[j] for j in immediate & held)
+                done = done | immediate
+                held = held - immediate
+            for group, required in choices:
+                frontier.append((done | group, (held | required) - group))
+        return False
 
-        ready = sorted(choices, key=order)
-        first = ready[0]
-        pending = next((s for s in ready if s.instructions[0] in rank.delayable), None)
-        if pending and pending != first and not self.run.fits(self, first.instructions):
-            return pending
-        return first
+    def pending_deps(self, key):
+        waiting = []
+        for member in self.group(key):
+            if member != key and member not in self.submitted and self.missing_host(member):
+                waiting.append(self.eid(member))
+            waiting.extend(self.eid(p) for p in self.dependencies(member) if p not in self.completed)
+        return waiting
 
     def select(self, thread):
-        """Only commit a dynamic segment after the first admission succeeds."""
-        queue = self.plan.threads[thread]
-        while self.heads[thread] < len(queue) and queue[self.heads[thread]] in self.submitted:
-            self.heads[thread] += 1
-        seen = set()
-        locked = self.locked.get(thread)
-        fixed = self.plan.schedule.policy.get("fixed_submit")
-        candidates = (locked[0],) if locked else (queue[i] for i in range(self.heads[thread], len(queue)))
-        for k in candidates:
-            if k in self.submitted:
-                continue
-            state = self.ranks[k.rank]
-            choice = None
-            if not locked and k in state.dynamic:
-                if k.rank in seen:
+        deferred = None
+        arbiter = self.run.vm.arbiter
+        for key in self.pending[thread]:
+            missing = self.missing_host(key) if self.multiqueue or not self.local_host else ()
+            if not missing and self.safe(key):
+                # A different queue on the same host thread can still run.
+                # Keep the blocked candidate to report the wait if none can.
+                if not self.fixed and arbiter.free.get(slot := self.slot(key)) == 0 and arbiter.limits[slot]:
+                    if deferred is None:
+                        deferred = key
                     continue
-                seen.add(k.rank)
-                published = {sig for item in self.completed for sig in self.templates[item].provides}
-                choice = state.program.dispatch(self.submitted, published, state.cursors,
-                                                state.position, state.tails, k if fixed else None,
-                                                self.prioritize if self.plan.schedule.policy.get("delay_dw") else None)
-                if not choice:
-                    if fixed:
-                        break
-                    continue
-                k = choice.segment.instructions[0]
-            missing = self.missing_host(k)
-            if not missing and self.safe(k, choice):
-                return k, choice
-            self.run.edges[self.eid(k)] = missing or [
-                self.eid(p) for p in self.dependencies(k) if p not in self.completed]
-            if fixed:
+                return key
+            if self.local_host and missing:
+                # The fixed head will recheck all gates at its next wake.
+                self.host_waiters[missing[0]].add(thread)
+            self.run.edges[self.eid(key)] = missing or self.pending_deps(key)
+            if self.fixed:
                 break
-        return None
-
-    def commit(self, key, choice):
-        if choice:
-            state = self.ranks[key.rank]
-            state.dispatched += 1
-            state.selected.extend(choice.segment.instructions)
-            self.locked[state.program.thread] = state.selected
-            self.run.record("dispatch", self.eid(key), choice=choice)
+        return deferred
 
     def ports(self, key):
-        t = self.templates[key]
-        ports = {}
-        for name, material in t.reads.items():
-            source = self.producers[material]
-            signal = next((s for s in t.requires if s.instruction == source),
-                          self.templates[source].provides[0])
-            ports["read", name] = self.signal(signal)
-        for n, s in enumerate(t.requires):
-            token = self.signal(s)
-            if token not in ports.values():
-                ports["dependency", n] = token
-        for p in self.plan.predecessors[key]:
-            if p not in t.predecessors:
-                ports["order", p] = ("finished", self.eid(p))
-        for p in self.options(key).get("wait", ()):
-            ports["runtime", p] = ("finished", self.eid(p))
-        for timer in self.options(key).get("timers", ()):
-            ports["timer", timer] = self.timer(timer)
-        prev = self.run.tails.get((key.rank, self.plan.ranks[key.rank].launches[key].stream))
+        parents = self.plan.predecessors[key]
+        if self.summary:
+            return {p:p for p in parents}
+        if self.rows:
+            required = self.rows.columns.deps(key)
+            ports = {("dependency", n): self.outputs(p)[0] for n, p in enumerate(required)}
+            tail = self.plan.predecessors.tail[key]
+            prev = self.eid(tail) if tail >= 0 else None
+        else:
+            t = self.templates[key]
+            required = {s.instruction:s for s in reversed(t.requires)}
+            ports = {}
+            for name, material in t.reads.items():
+                source = self.producers[material]
+                signal = required.get(source, self.templates[source].provides[0])
+                ports["read", name] = self.signal(signal)
+            seen = set(ports.values())
+            for n, s in enumerate(t.requires):
+                token = self.signal(s)
+                if token not in seen:
+                    seen.add(token)
+                    ports["dependency", n] = token
+            prev = self.run.tails.get((key.rank, self.plan.ranks[key.rank].launches[key].stream))
+        options = self.options(key)
+        ports.update({("order", p): ("finished", self.eid(p)) for p in parents if p not in required})
+        ports.update({("runtime", p): ("finished", self.eid(p)) for p in options.get("wait", ())})
+        ports.update({("timer", t): self.timer(t) for t in options.get("timers", ())})
         if prev is not None:
             ports["stream"] = ("finished", prev)
-        for s in self.options(key).get("signals", ()):
-            ports["external", s] = s
+        ports.update({("external", s): s for s in options.get("signals", ())})
         return ports
 
-    def append(self, key, thread):
-        rank = self.ranks[key.rank]
-        if rank.selected and key == rank.selected[0]:
-            rank.selected.popleft()
-            if not rank.selected:
-                del self.locked[thread]
-        lane = self.plan.ranks[key.rank].launches[key].stream
-        rank.tails[lane] = key
+    def append(self, state):
+        queue = self.pending[state.thread]
+        if self.fixed:
+            queue.popleft()
+        else:
+            del queue[state.row]
+        self.qualified.pop(state.row)
+        self.position[state.key.rank] += 1
+        if self.multiqueue:
+            self.queue_position[state.key.rank][state.thread] += 1
+            self.run.threads.update(self.host_waiters.pop(state.instance, ()))
+        if self.rows:
+            if self.multiqueue:
+                self.row_submitted[state.row] = 1
+            return
+        key, lane = state.key, state.launch.stream
         old = self.run.tails.get((key.rank, lane))
-        if old and (old.cycle, old.attempt) != (self.cycle, self.attempt):
+        # Active updates can still register late readers on other threads.
+        # Retire clears their signals except for the last tail on each lane.
+        oldest = self.run.frames[0]
+        if old and (old.cycle, old.attempt) < (oldest.cycle, oldest.attempt):
             self.run.clock.tracker.published.discard(("finished", old))
-        self.run.tails[key.rank, lane] = self.eid(key)
-        rank.position += 1
+        self.run.tails[key.rank, lane] = state.instance
         self.submitted.add(key)
-        if key.purpose == "submit" and (self.templates[key].attrs["group"],
-                                        self.templates[key].attrs["serial"]) not in self.joins:
-            rank.cursors[self.templates[key].attrs["group"]] += 1
+        self.advance_group(key, joint=False)
+
+    def advance_group(self,key,joint):
+        if key.purpose == "submit" and (key in self.joint) == joint:
+            self.cursors[key.rank][self.templates[key].attrs["group"]] += 1
 
     def group(self, k):
-        if k.purpose == "submit":
-            attrs = self.templates[k].attrs
-            index = attrs["group"], attrs["serial"]
-            if index in self.joins:
-                return self.groups[index]
-        return (k,)
+        return self.joint.get(k,(k,))
 
     def inputs(self, state):
         condition = state.program.conditions.get(state.key)
@@ -347,16 +515,9 @@ class Frame:
                 producer = next((p for p in state.template.predecessors
                                  if self.templates[p].attrs.get("local", (None,))[0] ==
                                  ref.value_id.node.index), None)
-            if producer is None:
-                missing.append(("scalar", ref))
+            source = self.eid(producer) if producer is not None else ("scalar", ref)
+            if producer is not None and (source, ref) in self.env.values:
+                counts[ref] = self.env.values[source, ref]
             else:
-                pair = self.eid(producer), ref
-                if pair in self.env.values:
-                    counts[ref] = self.env.values[pair]
-                else:
-                    missing.append(pair[0])
+                missing.append(source)
         return counts, tuple(missing)
-
-    def pending(self):
-        for rank in self.ranks.values():
-            yield from rank.active.values()

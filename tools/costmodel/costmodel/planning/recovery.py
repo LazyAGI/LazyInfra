@@ -1,23 +1,25 @@
 """Kernel-specific external reads and per-materialization recovery, before lowering."""
 from collections import defaultdict
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import replace
+from functools import cached_property
+from itertools import batched, groupby
+from math import prod
 
-from ..common.contracts import MaterializationId, Record, digest, freeze, require, sort_key
+from ..common.contracts import MaterializationId, FrozenRecord, freeze, require, sort_key
+from ..common.encoding import contiguous_strides
 from .exchange import ordered
-from .layout import Demand, choose, selection
+from .layout import Demand, choose, covers, parameter_storage, selection
 
 
-@dataclass(frozen=True)
-class Restoration(Record):
+class Restoration(FrozenRecord):
     target: tuple
     inputs: tuple
     stage: str
     equivalence: object
 
 
-@dataclass(frozen=True)
-class ReadSet(Record):
+class ReadSet(FrozenRecord):
     implementation: Mapping
     covered: tuple
     external: tuple
@@ -26,8 +28,7 @@ class ReadSet(Record):
     forced: tuple
 
 
-@dataclass(frozen=True)
-class ReadSets(Record):
+class ReadSets(FrozenRecord):
     entries: Mapping
     leaders: Mapping
     source: str
@@ -63,6 +64,7 @@ class KernelModel:
 class KernelPlanner:
     def __init__(self,models=None):
         self.models = models or {}
+        self.default = KernelModel()
 
     def requirements(self, sharded, implementations=None):
         s = sharded
@@ -72,10 +74,10 @@ class KernelPlanner:
         for key,local in reversed(tuple(s.calls.items())):
             if key in leaders:
                 continue
-            options = s.catalog.kernels(local,local.device)
+            options = local.kernels(s.catalog)
             choice = selection(impls,local.node,local.rank)
             impl = choose(s.catalog,options,choice,local.node,"kernel")
-            model = self.models.get((impl["id"],impl["version"]),KernelModel())
+            model = self.models.get((impl["id"],impl["version"]),self.default)
             spec = model.requirements(local,impl)
             covered = tuple((i,*key[1:]) for i in impl.get("covers",(key[0],)))
             require(covered and covered[-1]==key and tuple(sorted(set(covered)))==covered,
@@ -97,7 +99,7 @@ class KernelPlanner:
             require(not missing,"hidden_output",key,tuple(sorted(missing,key=sort_key)))
             visible = [p for p in entry.visible if p not in hidden and (p not in optional or p in needed)]
             entries[key] = replace(entry,visible=visible)
-        return ReadSets(entries,leaders,s.source,digest(s))
+        return ReadSets(entries,leaders,s.source,s.fingerprint)
 
     @staticmethod
     def _fuse(s, local, spec, covered):
@@ -129,15 +131,13 @@ class KernelPlanner:
         return replace(spec, covered=covered, external=reads, visible=outputs)
 
 
-@dataclass(frozen=True)
-class Transfer(Record):
+class Transfer(FrozenRecord):
     demand: Demand
     sources: tuple
     result: MaterializationId
 
 
-@dataclass(frozen=True)
-class RecoveryCall(Record):
+class RecoveryCall(FrozenRecord):
     local: tuple
     group: tuple
     purpose: str
@@ -150,8 +150,7 @@ class RecoveryCall(Record):
     after: tuple
 
 
-@dataclass(frozen=True)
-class RecoveryPlan(Record):
+class RecoveryPlan(FrozenRecord):
     sharded: object
     read_sets: ReadSets
     groups: tuple
@@ -163,16 +162,138 @@ class RecoveryPlan(Record):
     source: str
     schema: str = "D04.v1"
 
+    @cached_property
+    def views(self):
+        """Element offset and strides on the storage actually bound to each use."""
+        graph = self.sharded.graph
+        tensors = graph.metadata.get("tensors", {})
+        aliases = graph.values.aliases
+        views = {}
+        for call in self.calls:
+            for ref, material in call.reads.items():
+                key, port = ref
+                block = self.sharded.calls[key].inputs[port]
+                source = material.shard.indices
+                if source != block.indices and covers(source, block.indices):
+                    layout = views.get((material, None))
+                    views[material, ref] = _slice(source, block.indices, layout, ref)
+            for material in call.writes.values():
+                value = material.shard.version.value
+                if value not in aliases and value not in tensors:
+                    continue
+                shape = tuple(i.extent for i in material.shard.indices)
+                slot = graph.metadata.get("state_slots", {}).get(value)
+                parameter = getattr(getattr(graph.values[value], "spec", None), "parameter", None)
+                if parameter:
+                    name = parameter.name
+                    rank = self.sharded.calls[call.local].rank
+                    layout = self.sharded.parameters[name, rank]
+                    fmt = self.sharded.mesh.config.get("formats", {}).get(name, {}).get("store")
+                    source = parameter_storage(graph, value, layout, fmt)
+                    if source:
+                        views[material, None] = source["offset"], source["stride"]
+                elif slot:
+                    if "write" not in slot:
+                        views[material, None] = slot["offset"], slot["stride"]
+                    elif call.reads:
+                        previous = next(v for (_, port), v in call.reads.items() if port == "previous")
+                        if layout := views.get((previous, None)):
+                            views[material, None] = layout
+                elif value in aliases:
+                    parent = aliases[value]
+                    ref = next((k for k,m in call.reads.items() if m.shard.version.value == parent), None)
+                    require(ref is not None, "alias", call.local, parent)
+                    base = call.reads[ref]
+                    parent_shape = self.sharded.calls[ref[0]].inputs[ref[1]].physical
+                    layout = views.get((base, ref)) or views.get((base, None)) or (0, contiguous_strides(parent_shape))
+                    views[material, None] = _alias(graph.producer(value), value.port, layout, parent_shape,
+                                                   tensors.get(parent), shape)
+                else:
+                    tensor = tensors[value]
+                    if tensor["stride"] != contiguous_strides(tensor["shape"]):
+                        views[material, None] = (0, _dense_strides(tensor, shape, value))
+        return freeze(views)
+
+    def view(self, material, ref=None):
+        return self.views.get((material, ref)) or self.views.get((material, None))
+
+
+def _slice(source, target, layout, ref):
+    """A direct subregion uses the producer's pitches, even for a padded consumer."""
+    offset, steps = layout or (0, contiguous_strides(tuple(i.extent for i in source)))
+    result = list(steps)
+    for i, (parent, child) in enumerate(zip(source, target, strict=True)):
+        if parent == child or not child.valid:
+            continue
+        start = parent.inverse(next(iter(child)))
+        offset += steps[i] * start
+        if child.valid > 1:
+            if len(parent.runs) == len(child.runs) == 1:
+                stride = child.runs[0][2] // parent.runs[0][2]
+            else:
+                positions = (parent.inverse(value) for value in child)
+                next(positions)
+                stride = next(positions) - start
+                require(stride > 0 and all(pos == start + n*stride for n,pos in enumerate(positions, 2)),
+                        "stride", ref, pending=True)
+            result[i] *= stride
+    return offset, tuple(result)
+
+
+def _dense_strides(tensor, shape, value):
+    """Keep the physical axis order of a freshly allocated, dense tensor."""
+    captured = tensor["shape"]
+    strides = tensor["stride"]
+    if shape == captured:
+        return strides
+    result = [0] * len(shape)
+    global_step = local_step = 1
+    for axis in sorted(range(len(shape)), key=lambda i: (strides[i], captured[i])):
+        require(captured[axis] <= 1 or strides[axis] == global_step, "stride", value, strides, pending=True)
+        result[axis] = local_step
+        global_step *= max(captured[axis], 1)
+        local_step *= max(shape[axis], 1)
+    return tuple(result)
+
+
+def _alias(node, port, layout, parent_shape, captured, shape):
+    """Compose the view with the local input, including a materialized copy."""
+    start, strides = layout
+    view = node.attrs.get("views", {}).get(port, node.attrs)
+    offset = view.get("offset", node.attrs.get("index", 0))
+    steps = view.get("strides") or contiguous_strides(shape)
+    if captured and (strides != captured["stride"] or parent_shape != captured["shape"]):
+        target = node.attrs.get("target")
+        original = captured["stride"]
+        if target == "aten.t.default":
+            steps = strides[::-1]
+        elif target == "aten.detach.default":
+            steps = strides
+        elif target == "aten.expand.default":
+            aligned = (0,) * (len(shape)-len(strides)) + strides
+            steps = tuple(s if step else 0 for s, step in zip(aligned, steps, strict=True))
+        elif target in ("aten.split.Tensor", "aten.slice.Tensor"):
+            steps = tuple(s * (step // old) if old else 0
+                          for s, step, old in zip(strides, steps, original, strict=True))
+            if offset:
+                axis = next((i for i, old in enumerate(original)
+                             if old and (shape[i] != parent_shape[i] or steps[i] != strides[i])), None)
+                require(axis is not None and offset % original[axis] == 0, "stride", node.id, pending=True)
+                offset = offset // original[axis] * strides[axis]
+        elif strides == contiguous_strides(parent_shape) and prod(parent_shape) == prod(shape):
+            steps = contiguous_strides(shape)
+        else:
+            require(strides == original, "stride", node.id, strides, original, pending=True)
+    return start + offset, steps
+
 
 def _groups(mesh,policy):
     size = len(mesh.stages)
     assigned = {}
-    default = policy.get("mode","keep")
-    rules = [dict(mode=default,size=policy.get("size",1),
-                  layers=policy.get("layers",tuple(range(size))))] if default!="keep" else []
-    rules.extend(policy.get("ranges",()))
-    for index,rule in enumerate(rules):
-        mode = rule["mode"]
+    for index, rule in enumerate((policy, *policy.get("ranges", ()))):
+        mode = rule["mode"] if index else rule.get("mode", "keep")
+        if index == 0 and mode == "keep":
+            continue
         require(mode in ("keep","group","layer","operator"),"mode","remat",mode)
         extent = rule.get("size",1) if mode=="group" else 1
         require(type(extent) is int and extent>0,"group_size","remat",extent)
@@ -180,27 +301,21 @@ def _groups(mesh,policy):
         for layer in layers:
             require(0<=layer<size,"layer","remat",layer)
             prior = assigned.get(layer)
-            specificity = size+1 if index==0 and default!="keep" else len(layers)
+            specificity = size+1 if index == 0 else len(layers)
             value = specificity,mode,extent,index
             if prior and prior[0]==specificity:
                 require(prior[1:3]==value[1:3],"strategy_conflict",layer,(prior[1:3],value[1:3]))
             elif not prior or specificity<prior[0]:
                 assigned[layer] = value
     groups = []
-    for i in range(size):
-        rule = assigned.get(i)
-        if not rule or rule[1]=="keep":
-            continue
-        if (groups and groups[-1][1]==i and i-groups[-1][0]<rule[2] and
-                mesh.stages[i]==mesh.stages[i-1] and assigned[i-1]==rule):
-            groups[-1] = (groups[-1][0],i+1)
-        else:
-            groups.append((i,i+1))
+    for (rule, stage), region in groupby(range(size), lambda i: (assigned.get(i), mesh.stages[i])):
+        if rule and rule[1] != "keep":
+            groups.extend((chunk[0], chunk[-1] + 1) for chunk in batched(region, rule[2]))
     return tuple(groups),{i:assigned[i][1] for i in assigned}
 
 
 def recover(sharded, read_sets, policy):
-    require(read_sets.fingerprint == digest(sharded), "version", "read_sets")
+    require(read_sets.fingerprint == sharded.fingerprint, "version", "read_sets")
     return _Rewrite(sharded, read_sets, freeze(policy or {})).build()
 
 
@@ -219,7 +334,6 @@ class _Rewrite:
         self.retained = set()
         self.checkpoints = set()
         self.memo = {}
-        self.replaying = set()
         self.ordinals = defaultdict(int)
         self._strategies()
 
@@ -242,25 +356,20 @@ class _Rewrite:
         for spec in self.policy.get("values",()):
             mode = spec["mode"]
             require(mode in ("keep","offload","replay","discard"),"mode","value",mode)
-            matched = False
-            for key,c in self.s.calls.items():
-                if key[0]!=spec["node"] or "rank" in spec and c.rank!=spec["rank"]:
-                    continue
-                for p in c.outputs:
-                    if "port" in spec and spec["port"]!=p:
-                        continue
-                    matched = True
-                    leader = self.rs.leaders[key]
-                    require((key,p) in self.rs.entries[leader].visible or mode=="discard",
-                            "hidden_output",(key,p))
-                    base = self._base((key,p))
-                    priority = int("rank" in spec)*2 + int("port" in spec)
-                    earlier = self.overrides.get(base)
-                    if earlier and priority==earlier[0]:
-                        require(earlier[1]==mode,"strategy_conflict",(key,p),(earlier[1],mode))
-                    elif not earlier or priority>earlier[0]:
-                        self.overrides[base] = (priority,mode)
-            require(matched,"strategy_target","values",spec)
+            matches = [(key, port) for key, call in self.s.calls.items()
+                       if key[0] == spec["node"] and call.rank == spec.get("rank", call.rank)
+                       for port in call.outputs if port == spec.get("port", port)]
+            require(matches, "strategy_target", "values", spec)
+            priority = "rank" in spec, "port" in spec
+            for ref in matches:
+                entry = self.rs.entries[self.rs.leaders[ref[0]]]
+                require(ref in entry.visible or mode == "discard", "hidden_output", ref)
+                base = self._base(ref)
+                earlier = self.overrides.get(base)
+                if earlier and priority == earlier[0]:
+                    require(earlier[1] == mode, "strategy_conflict", ref, (earlier[1], mode))
+                elif not earlier or priority > earlier[0]:
+                    self.overrides[base] = priority, mode
         for entry in self.rs.entries.values():
             for key,p in entry.external:
                 reader = self.s.calls[key]
@@ -271,7 +380,7 @@ class _Rewrite:
                     producer = self.s.calls[ref[0]]
                     if producer.node.traits.get("parameter") or reader.node.traits.get("supervised"):
                         continue
-                    external = (producer.layer not in group_range(group) or producer.phase=="source")
+                    external = self.per_layer.get(producer.layer) != group or producer.phase == "source"
                     if self.modes[reader.layer]=="operator":
                         external = self.selected(reader) and not self.selected(producer)
                     if external:
@@ -286,7 +395,8 @@ class _Rewrite:
         explicit = self.overrides.get(self._base(ref))
         if explicit:
             return explicit[1]
-        if ref in self.checkpoints or producer.layer not in group_range(group):
+        if self.per_layer.get(producer.layer) != group or (
+                ref in self.checkpoints and not (self.policy.get("entire_groups") and producer.phase == "forward")):
             return "keep"
         if self.modes[producer.layer] == "operator" and not self.selected(producer):
             return "keep"
@@ -325,37 +435,64 @@ class _Rewrite:
         leader = self.rs.leaders[key]
         require(mode=="replay" and local.phase=="forward","no_recovery",ref,mode)
         if (leader,group) not in self.instances:
-            require((leader,group) not in self.replaying,"no_recovery",ref,"cycle")
-            self.replaying.add((leader,group))
+            self.instances[leader,group] = None
             self.emit(leader,group,True)
-            self.replaying.remove((leader,group))
+        require(self.instances[leader,group] is not None, "no_recovery", ref, "cycle")
         return self.instances[leader,group][ref]
+
+    def row_sum(self, demand, materials):
+        # Share the completed value across all consumers, including the
+        # backward when storage was retained. Recomputed partials have a
+        # different materialization identity and need their own reduction.
+        scope = ("rows", tuple((m.purpose, m.ordinal) for m in materials))
+        partials = []
+        for rank in demand.members:
+            sources = tuple(m for m in materials if m.shard.rank == rank)
+            if len(sources) == 1:
+                partials.append(sources[0])
+                continue
+            refs = tuple(ref for ref in demand.sources if ref[0][-1] == rank)
+            block = demand.block
+            if len(demand.members) > 1:
+                shard = replace(sources[0].shard, version=block.shard.version)
+                block = replace(block, shard=shard)
+            key = (*demand.target[:2], rank)
+            local = Demand("Accumulate", "identity", (rank,), refs, key, demand.port, block)
+            partials.append(self.transfer(local, sources, "accumulate", scope))
+        if len(partials) == 1:
+            return partials[0]
+        return self.transfer(replace(demand, kind="AllReduce"), tuple(partials), "receive", scope)
 
     def bind(self,key,port,group,replay):
         local = self.s.calls[key]
         reverse = local.phase=="backward" or replay
+        refs = local.sources[port]
+        restore = replay and port in local.node.replay.restore
         materials = []
-        for ref in local.sources[port]:
+        for ref in refs:
             producer = self.s.calls[ref[0]]
-            if reverse and (producer.phase=="forward" or producer.node.traits.get("per_wave")):
-                materials.append(self.retrieve(ref,group))
-            else:
-                materials.append(self.originals[ref])
+            recover = reverse and not restore and (producer.phase == "forward" or (
+                producer.node.traits.get("per_wave") and not producer.node.traits.get("state_source")))
+            materials.append(self.retrieve(ref,group) if recover else self.originals[ref])
+        if restore:
+            self.retained.update(materials)
         demand = local.demands.get(port)
-        if (key,port) in self.copies:
-            if demand is not None:
-                materials = [self.transfer(demand,tuple(materials),"receive",(local.wave,group))]
-            duplicate = Demand("Copy","identity",(local.rank,),local.sources[port],key,port,
-                               local.inputs[port])
-            return self.transfer(duplicate,tuple(materials),"copy",(key,port,group))
-        if demand is None and len(materials)==1:
-            return materials[0]
-        if demand is None:
-            demand = Demand("Accumulate","identity",(local.rank,),local.sources[port],
-                            key,port,local.inputs[port])
+        copy = (key,port) in self.copies
+        if demand and demand.kind == "RowSum":
+            materials = [self.row_sum(demand, materials)]
+            demand = None
+        if copy and demand:
+            materials = [self.transfer(demand,tuple(materials),"receive",(local.wave,group))]
+        if copy or not demand:
+            if not copy and len(materials)==1:
+                return materials[0]
+            kind = "Copy" if copy else "Accumulate"
+            demand = Demand(kind,"identity",(local.rank,),refs,key,port,local.inputs[port])
         purpose = "receive"
         scope = (local.wave,group if reverse else ())
-        if demand.kind=="Expand":
+        if copy:
+            purpose,scope = "copy",(key,port,group)
+        elif demand.kind=="Expand":
             name = local.inputs[port].parameter
             method = self.policy.get("weights",{}).get(name,self.policy.get("weight","keep"))
             require(method in ("keep","reshard"),"strategy_conflict",name,method)
@@ -364,6 +501,28 @@ class _Rewrite:
         elif demand.kind in ("Context","P2P") and self.policy.get("keep_shared",False):
             scope = (local.wave,)
         return self.transfer(demand,tuple(materials),purpose,scope)
+
+    def _draw_origin(self, local):
+        """A replicated tensor draws once per invocation. Streams remain rank-local."""
+        mesh = self.s.mesh
+        instance, wave, rank = local.key
+        if wave is None:
+            return local.key
+
+        def region(call):
+            return tuple((name, block.shard.version, block.indices)
+                         for name, block in call.outputs.items())
+
+        identity = region(local)
+        peers = mesh.group(rank, "CP", wave).members
+        for peer in peers:
+            for other in mesh.groups[peer, "TP"]:
+                if other >= rank:
+                    continue
+                replica = self.s.calls.get((instance, wave, other))
+                if replica and replica.stage == local.stage and region(replica) == identity:
+                    rank = other
+        return instance, wave, rank
 
     def emit(self,leader,group,replay):
         local = self.s.calls[leader]
@@ -379,6 +538,8 @@ class _Rewrite:
                     require(port in member.inputs or port in member.outputs,"no_recovery",key,port)
                     restore.append((key,port))
                 suppress.extend(rule.suppress)
+            if suppress:
+                after.append(self.originals[entry.visible[0]])
             if "trigger" in self.policy:
                 index,port = self.policy["trigger"]
                 ref = ((index,*leader[1:]),port)
@@ -392,22 +553,34 @@ class _Rewrite:
             self.instances[leader,group] = writes
         else:
             self.originals.update(writes)
-        versions = [self.s.calls[key].outputs[p].shard.version for key,p in writes]
-        random = tuple((v.sequence,v.attempt,v.positions,v.parameter_version,v.random_state) for v in versions)
+        versions = [m.shard.version for m in writes.values()]
+        draw = self._draw_origin(local) if local.node.traits.get("rng_stream") else leader
+        random = tuple((v.sequence,v.attempt,v.positions,v.parameter_version,v.random_state,draw) for v in versions)
         route = tuple(v.route for v in versions)
         self.calls.append(RecoveryCall(leader,group,purpose,reads,writes,random,route,restore,suppress,after))
 
     def build(self):
         order = self.rs.entries
-        if len(order) != len(self.rs.leaders):
+        if len(order) != len(self.rs.leaders) or any(
+                source[0] >= key[0] for key, call in self.s.calls.items()
+                for refs in call.sources.values() for source, _ in refs):
             # Contracting a region can move an earlier reader after the fused launch.
             order = ordered({key: {self.rs.leaders[src] for member, port in entry.external
                                    for src, _ in self.s.calls[member].sources[port]}
                              for key, entry in order.items()})
+        pending = defaultdict(list)
         for key in order:
             call = self.s.calls[key]
-            group = self.per_layer.get(call.layer,()) if call.phase=="backward" else ()
-            self.emit(key,group,False)
+            group = self.per_layer.get(call.layer, ())
+            if group and self.policy.get("entire_groups"):
+                chunk = group, call.wave, call.rank
+                visible = self.rs.entries[key].visible
+                if call.phase == "forward" and visible and not call.node.traits.get("state_commit"):
+                    pending[chunk].append(visible[0])
+                elif call.phase == "backward":
+                    for ref in pending.pop(chunk, ()):
+                        self.retrieve(ref, group)
+            self.emit(key, group if call.phase == "backward" else (), False)
         for demand in self.s.terminal:
             require(all(ref in self.originals for ref in demand.sources),"hidden_output",demand.target)
             materials = tuple(self.originals[ref] for ref in demand.sources)
@@ -419,7 +592,3 @@ class _Rewrite:
         return RecoveryPlan(self.s,self.rs,self.groups,tuple(sorted(self.checkpoints,key=sort_key)),
                             tuple(sorted(self.retained,key=sort_key)),self.calls,self.transfers,
                             self.readers,self.s.source)
-
-
-def group_range(group):
-    return range(*group) if group else ()

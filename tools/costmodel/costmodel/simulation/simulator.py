@@ -1,22 +1,23 @@
 """Finite all-rank simulation over a verified executable and one virtual machine."""
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Mapping
 from fractions import Fraction
+import os
 import resource
 import sys
 from time import monotonic
 from dataclasses import replace
 
-from ..common.contracts import (Failure, Incompatible, InputError, SignalId, count, digest, dumps,
+from ..common.contracts import (ExecutionId, Failure, Fields, Incompatible, InputError, SignalId, count, digest, dumps,
                                 freeze, sort_key)
 from ..model.workload import Sequence
 from ..planning.executable import PlanVerifier
 from .arbiter import Admission, Member, Request
-from .memory import MemoryPool, Reservation
+from .memory import MemoryPool, PoolPolicy, Reservation
 from .run_record import Boundary, Limits, ReplaySequence, StopRun, TraceRecorder, WaitAnalyzer, signal_owner
 from .runtime_binding import LineCache, RuntimeBinder
 from .simulation_resources import Resources
-from .simulation_window import Frame, InstructionState
+from .simulation_window import Frame, InstructionState, JournalSummary
 from .virtual_machine import VirtualMachine
 
 
@@ -29,13 +30,10 @@ class Simulator:
         self.compact = compact
         self.machine = machine
         self.performance = performance
-        self.pools = freeze(pools or {})
-        self.slots = freeze(slots or {})
-        self.capacity = freeze(capacity or {})
-        self.loads = freeze(loads or {})
-        self.initial_cache = freeze(initial_cache or {})
-        self.catalog = freeze(catalog or {})
-        self.domains = freeze(domains or {})
+        settings = dict(pools=pools, slots=slots, capacity=capacity, loads=loads,
+                        initial_cache=initial_cache, catalog=catalog, domains=domains)
+        for name,table in settings.items():
+            setattr(self,name,freeze(table or {}))
 
     def run(self, plan, sequence=None, *, stop_at=None):
         if sequence is None:
@@ -50,12 +48,41 @@ class Simulator:
         return SimulationRun(self, plan, sequence, stop_at).run()
 
 
+def _ordered(requests):
+    if len(requests) > 1:
+        requests.sort(key=lambda row: row[0].order())
+    return requests
+
+
+def _peak_rss():
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return peak if sys.platform == "darwin" else peak * 1024
+
+
+def _current_rss():
+    """Only needed when an earlier process peak already exceeds the limit."""
+    if sys.platform == "linux":
+        with open("/proc/self/statm", "rb") as source:
+            return int(source.read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+    if sys.platform == "darwin":
+        import ctypes
+        # sys/proc_info.h: PROC_PIDTASKINFO (4), struct proc_taskinfo starts
+        # with virtual and resident byte counts, followed by 80 bytes of stats.
+        info = (ctypes.c_uint64 * 12)()
+        size = ctypes.sizeof(info)
+        read = ctypes.CDLL(None).proc_pidinfo(os.getpid(), 4, ctypes.c_uint64(0), info, size)
+        if read == size:
+            return info[1]
+    return None
+
+
 class SimulationRun:
-    wall_seconds = 300
+    wall_seconds = 1800
     rss_bytes = 8 * 2**30
 
     def __init__(self, simulator, plan, sequence, stop_at=None):
         self.started_at = monotonic()
+        self.initial_rss_peak = _peak_rss()
         self.next_check = 0
         self.stop_at = stop_at
         self.simulator = simulator
@@ -67,6 +94,11 @@ class SimulationRun:
             source = "synthetic"
         self.trace = TraceRecorder(self.config, sequence.index, source)
         self.frames = []
+        self.summary = None
+        self.threads = set()
+        self.ready = {}
+        self.blocked = defaultdict(dict)
+        self.profiles = {}
         self.active = {}
         self.tails = {}
         self.busy = {}
@@ -78,7 +110,6 @@ class SimulationRun:
         self.total = sequence.cycles * len(sequence.updates)
         self.events = self.peak_resident = self.peak_host = 0
         self.host = {}
-        self.sm_time = Counter()
         self.resource_work = Counter()
         self.clock = self.vm = None
         self.deferred_memory = None
@@ -90,6 +121,15 @@ class SimulationRun:
         return self.clock.now if self.clock else 0
 
     def record(self, kind, instance=None, **detail):
+        if self.summary and instance is not None:
+            row = instance.instruction.call if isinstance(instance, ExecutionId) else instance
+            self.summary.record(self.now, kind, row, self.active.get(instance))
+            if self.simulator.compact:
+                if kind == "publish" and row in self.frames[0].final:
+                    self.trace.signals[self.frames[0].final[row]] = self.now
+                return
+        if kind == "start" and "slots" in detail:
+            detail["slots"] = Fields(detail["slots"])
         return self.trace.record(self.now, kind, instance, **detail)
 
     def budget(self, category, value, trigger):
@@ -124,9 +164,13 @@ class SimulationRun:
         checked = PlanVerifier().checkExecutable(self.plan)
         if isinstance(checked, Failure):
             raise StopRun(checked)
+        if self.plan.base.packed and any(u.get("bindings") for u in self.sequence.updates):
+            # Runtime overrides address individual instructions, not shared profiles.
+            self.plan = self.plan.materialize()
+            if isinstance(self.plan, Failure):
+                raise StopRun(self.plan)
         if not self.plan.terminals:
             raise StopRun(Failure("PENDING", "terminals", "plan"))
-        self.templates = self.plan.base.instructions
         sim = self.simulator
         pools = dict(sim.pools)
         slots = {}
@@ -151,8 +195,9 @@ class SimulationRun:
                                  capacity=sim.capacity, loads=sim.loads,
                                  on_stale=lambda token: self.record("stale", notice=token))
         self.clock = self.vm.clock
-        if sim.compact and self.plan.base.fixed and self.total == 1 and self.sequence.drain:
+        if sim.compact and self.total == 1 and self.sequence.drain:
             self.clock.progress.flush = self._interval
+            self.clock.local_rates = bool(sim.performance and sim.performance.mode=="theory")
         self.resources = Resources(self)
         self.accounted = 0
         if self.sequence.limits.host_bytes is not None:
@@ -161,51 +206,63 @@ class SimulationRun:
         for pool in memory:
             pool.on_change = self.resources.snapshot
             self.resources.snapshot(pool.snapshot())
+        if self.plan.base.packed is not None:
+            if self.total != 1 or not self.sequence.drain:
+                raise StopRun(Failure("PENDING","window","column bindings"))
+            self.clock.progress.summary = sim.compact
+            if sim.compact:
+                self.clock.queue.on_stale = None
+            self.vm.memory.summary = sim.compact
+            for pool in memory:
+                pool.summary = sim.compact and pool.pools == {"default":PoolPolicy(ideal=True)}
+            self.summary = JournalSummary(self.plan.base.columns)
+        self.expand()
         if self.sequence.cancel_ns is not None:
             self.schedule(("cancel",), self.sequence.cancel_ns, "cancel", None)
-        self.expand()
 
     def schedule(self, token, time, action, arg):
         if token in self.timers:
             raise StopRun(Failure("INVALID_INPUT", "duplicate_timer", str(token)))
         self.timers[token] = action, arg
         if time == self.now:
-            self.clock.tracker.publish((token,))
+            if action != "submit":
+                self.clock.tracker.publish((token,))
             self._timer(token)
         else:
-            self.clock.queue.schedule(token, time)
+            self.clock.queue.schedule(token, time, 1)
 
     def expand(self):
-        self.scan_host = True
+        self.threads.update(self.plan.threads)
         frame = Frame(self, self.plan, self.nframes)
         self.nframes += 1
         self.frames.append(frame)
         frame.storage.update(self.resources.persistent)
-        self.record("update", number=frame.number, origin=frame.origin, terminals=frame.terminals,
+        self.record("update", number=frame.number, origin=self.now, terminals=frame.terminals,
                     overflow=frame.update.get("overflow", False))
+        if frame.number == 0:
+            self.resources.enter(frame)
         if frame.mesh:
             self.record("grouping", number=frame.number, slots=frame.mesh.slots,
                         migrations=frame.mesh.migrations)
         for key, receive in frame.matcher.posted.items():
-            self.record("post", frame.eid(receive), message=key)
+            self.record("post", frame.eid(key.call if frame.rows else receive), message=key)
         for name, spec in frame.update.get("timers", {}).items():
             offset = spec["ns"] if isinstance(spec, Mapping) else spec
             self.schedule(frame.timer(name), self.now + count(offset), "timer", spec)
         for k in sorted(frame.completed, key=sort_key):
-            self.clock.tracker.publish((*frame.outputs(k), ("finished", frame.eid(k))))
+            self.clock.tracker.publish(frame.outputs(k))
         self.account(("update", frame.number))
 
-    def _register(self, frame, key, thread, qualified):
-        eid = frame.eid(key)
+    def _register(self, frame, key, thread, eid, qualified):
         self.budget("resident", len(self.active)+1, eid)
-        rank = frame.ranks[key.rank]
-        state = InstructionState(eid, frame, qualified)
-        state.ports = frame.ports(key)
-        rank.active[key] = self.active[eid] = state
+        state = InstructionState(eid, frame, qualified, thread=thread, ports=frame.ports(key))
+        self.active[eid] = self.ready[eid] = state
         self.peak_resident = max(self.peak_resident, len(self.active))
         self.clock.tracker.register(eid, state.ports)
         self.record("register", eid, ports=state.ports, stream=state.launch.stream,
-                    priority=state.launch.priority, thread=thread, position=rank.position,
+                    priority=state.launch.priority, thread=thread,
+                    position=(frame.queue_position[state.key.rank][thread] if frame.multiqueue
+                              else frame.position[state.key.rank]),
                     phase=state.template.phase, stage=state.template.stage, kind_name=state.template.kind,
                     original=state.template.attrs.get("local"), physical=state.template.cost.accesses)
         cost = self.resources.host_cost(state)
@@ -214,49 +271,51 @@ class SimulationRun:
                 self.record("wake", eid, port=port, signal=signal, immediate=True)
         self.record("submit", eid, thread=thread, qualified=qualified, cost=cost)
         self.busy[thread] = state
-        if cost:
-            self.schedule(("submitted", eid), self.now + cost, "submit", state)
-        else:
-            self._submitted(state)
+        self.schedule(("submitted", eid), self.now + cost, "submit", state)
         self.account(("expand", eid))
-
-    def _submitted(self, state):
-        thread = state.program.thread
-        del self.busy[thread]
-        state.submitted = True
-        state.frame.append(state.key, thread)
-        self.record("submitted", state.instance, thread=thread)
 
     def submit(self):
         ready = []
         occupied = set(self.busy)
+        threads, self.threads = sorted(self.threads, key=sort_key), set()
         for frame in self.frames:
-            for thread in self.plan.threads:
-                if thread in occupied:
+            for thread in threads if frame.local_host and len(self.frames) == 1 else self.plan.threads:
+                if thread in occupied or not frame.pending[thread]:
                     continue
-                selection = frame.select(thread)
-                if selection is None:
-                    continue
+                # Keep each host queue in update order through its last submit.
                 occupied.add(thread)
-                k, choice = selection
+                k = frame.select(thread)
+                if k is None:
+                    continue
                 eid = frame.eid(k)
-                launch = self.plan.ranks[k.rank].launches[k]
                 qualified = frame.qualified.setdefault(k, self.now)
                 resource = frame.slot(k)
-                req = Request(("submit",eid), (Member(eid, launch.priority, qualified, k.rank),),
-                              {resource: 1})
-                ready.append((req, frame, k, thread, qualified, choice))
+                arbiter = self.vm.arbiter
+                if (frame.summary and not frame.multiqueue and arbiter.free.get(resource) == 0
+                        and arbiter.limits[resource]):
+                    # Another rank on the same thread can wake before this slot is released.
+                    if eid not in self.waits:
+                        self.waits[eid] = resource
+                        self.record("blocked", eid)
+                    continue
+                rank = frame.rows.columns.rank[k] if frame.rows else k.rank
+                launch = self.plan.ranks[rank].launches[k]
+                key = frame.arbitration_key(k, eid)
+                req = Request(("submit",eid), (Member(key, launch.priority, qualified, rank),), {resource: 1})
+                ready.append((req, frame, k, thread, eid, qualified))
         changed = False
-        for req, frame, k, thread, qualified, choice in sorted(ready, key=lambda row: row[0].order()):
-            if changed and not frame.safe(k, choice):
+        for req, frame, k, thread, eid, qualified in _ordered(ready):
+            if changed and not frame.safe(k):
+                self.threads.add(thread)
                 continue
             result, = self.vm.admit([req])
             if result.status == "START":
-                frame.commit(k, choice)
-                self._register(frame, k, thread, qualified)
+                self._register(frame, k, thread, eid, qualified)
                 changed = True
             else:
-                self.block(frame.eid(k), result)
+                self.block(eid, result)
+                if frame.multiqueue:
+                    frame.slot_waiters[result.reason].add(thread)
         return changed
 
     def block(self, eid, result):
@@ -268,53 +327,53 @@ class SimulationRun:
             status = "REJECTED" if result.status == "FAILED" else result.status
             raise StopRun(Failure(status, result.reason, str(eid), actual=result.detail,
                                   causes=(eid, *result.holders)))
+        if eid in self.active:
+            reason = "memory" if isinstance(result.detail, Reservation) else result.reason
+            if reason == "residency":
+                reason = "grid", result.detail
+            self.blocked[reason][eid] = self.active[eid]
         resource = ("resource", result.reason, eid)
         self.edges[eid] = [resource]
-        holders = []
+        holders = [owner[1] if isinstance(owner, tuple) else owner for owner in result.holders]
         for owner in result.holders:
             if hasattr(owner, "generation"):
                 block = self.vm.memory.pool(owner).blocks[owner]
-                self.edges[owner] = [a[1] for a in block.accesses if a[0] == "finished"]
-                holders.append(owner)
-            elif isinstance(owner, tuple):
-                holders.append(owner[1])
-            else:
-                holders.append(owner)
+                self.edges[owner] = [signal_owner(a, a) for a in block.accesses]
         self.edges[resource] = holders
         if self.waits.get(eid) != result:
             self.waits[eid] = result
             self.record("blocked", eid, admission=result, holders=holders)
 
     def resolve(self, state):
-        if state.bound is None:
-            bindings, missing = state.frame.inputs(state)
-            if missing:
-                self.edges[state.instance] = missing
-                return False
-            options = state.options
-            if "bitmap" in options:
-                group = state.template.attrs["group"], state.template.attrs["serial"]
-                flags = []
-                for peer in state.frame.groups[group]:
-                    for ref, producer in state.frame.options(peer)["bitmap"].items():
-                        pair = state.frame.eid(producer), ref
-                        if pair not in state.frame.env.values:
-                            self.edges[state.instance] = [pair[0]]
-                            return False
-                        flags.append(bool(state.frame.env.values[pair]))
-                options = dict(options, union=any(flags))
-            if state.key.purpose in ("send","receive"):
-                message = state.frame.plan.messages[state.template.attrs["message"]]
-                if state.key.purpose == "receive":
-                    message = state.frame.matcher.sent.get(message.key)
-                    if message is None:
-                        return False
-                options = dict({"payload": message.payload}, **options)
-            state.bound = self.binder.resolve(state.template, bindings, instance=state.instance,
-                options=options, condition=state.program.conditions.get(state.key), mesh=state.frame.mesh)
-            self.record("bind", state.instance, instruction=state.bound)
-            self.resources.select(state)
-        return True
+        bindings, missing = state.frame.inputs(state)
+        if missing:
+            self.edges[state.instance] = missing
+            return
+        options = state.options
+        if "bitmap" in options:
+            group = state.template.attrs["group"], state.template.attrs["serial"]
+            flags = []
+            for peer in state.frame.groups[group]:
+                for ref, producer in state.frame.options(peer)["bitmap"].items():
+                    pair = state.frame.eid(producer), ref
+                    if pair not in state.frame.env.values:
+                        self.edges[state.instance] = [pair[0]]
+                        return
+                    flags.append(bool(state.frame.env.values[pair]))
+            options = dict(options, union=any(flags))
+        if state.key.purpose in ("send","receive"):
+            message = state.frame.plan.messages[state.template.attrs["message"]]
+            if state.key.purpose == "receive":
+                message = state.frame.matcher.sent.get(message.key)
+                if message is None:
+                    return
+            options = dict({"payload": message.payload}, **options)
+        state.bound = self.binder.resolve(state.template, bindings, instance=state.instance,
+            options=options, condition=state.program.conditions.get(state.key), mesh=state.frame.mesh)
+        if state.profile is not None:
+            self.profiles[state.profile] = state.bound
+        self.record("bind", state.instance, instruction=state.bound)
+        self.resources.select(state)
 
     def _fetch(self, states):
         """A group's earliest real reader wins."""
@@ -333,8 +392,7 @@ class SimulationRun:
             triggered = f.trigger in frame.started
             if "trial" in state.options:
                 triggered = frame.timer(state.options["trial"]) in self.clock.tracker.published
-            if state.fallback or not triggered:
-                trial = False
+            trial = trial and triggered and not state.fallback
             if missing:
                 self.edges[state.instance] = [signal_owner(s, s) for s in missing]
         return "trial" if trial else "wait"
@@ -342,74 +400,60 @@ class SimulationRun:
     def requests(self):
         seen = set()
         waiting = self.clock.tracker.waiting
-        for frame in self.frames:
-            for state in frame.pending():
-                if state.start_ns is None:
-                    self.resolve(state)
-            for state in frame.pending():
-                if (state.ready_ns is None and state.submitted and state.bound
-                        and state.instance not in waiting and not state.fetch):
-                    state.ready_ns = self.now
-                    self.record("ready", state.instance)
-            for state in frame.pending():
-                if state.next_wave and state.instance not in self.clock.active:
-                    state.grid = state.next_wave
-                    yield self.resources.request([state], restore=True), [state], "wave"
+        ready, self.ready = self.ready, {}
+        for eid,state in ready.items():
+            if state.bound is None:
+                self.resolve(state)
+                if state.bound is None:
+                    self.ready[eid] = state
                     continue
-                if state.instance in seen or state.start_ns is not None:
+            if state.ready_ns is None and state.submitted and eid not in waiting and not state.fetch:
+                state.ready_ns = self.now
+                self.record("ready", eid)
+        for eid,state in ready.items():
+            if state.start_ns is not None:
+                state.grid = state.next_wave or state.grid
+                mode = "wave" if state.next_wave else "restore"
+                yield self.resources.request([state], restore=True), [state], mode
+                continue
+            if eid in seen or not state.submitted or eid in waiting:
+                continue
+            frame = state.frame
+            peers = ([self.active.get(frame.eid(k)) for k in frame.joint[state.row]]
+                     if state.row in frame.joint else [state])
+            if any(not s or not s.bound or not s.submitted or s.instance in waiting for s in peers):
+                continue
+            seen.update(s.instance for s in peers)
+            mode = "demand"
+            if any(s.fetch for s in peers):
+                mode = self._fetch(peers)
+                if mode == "wait":
+                    self.ready[eid] = state
                     continue
-                members = frame.group(state.key)
-                peers = [frame.ranks[k.rank].active.get(k) for k in members]
-                seen.update(frame.eid(k) for k in members)
-                if any(not s or not s.bound or not s.submitted for s in peers):
-                    continue
-                fetch = any(s.fetch for s in peers)
-                mode = self._fetch(peers) if fetch else "demand"
-                if mode == "wait" or any(s.instance in waiting for s in peers):
-                    continue
-                if fetch:
-                    for peer in peers:
-                        if peer.ready_ns is None:
-                            peer.ready_ns = self.now
-                            self.record("ready", peer.instance, mode=mode)
-                yield self.resources.request(peers, trial=mode == "trial"), peers, mode
-        for key in self.clock.paused:
-            if key not in self.clock.active:
-                state = self.active[key]
-                yield self.resources.request([state], restore=True), [state], "restore"
+                for peer in peers:
+                    if peer.ready_ns is None:
+                        peer.ready_ns = self.now
+                        self.record("ready", peer.instance, mode=mode)
+            yield self.resources.request(peers, trial=mode == "trial"), peers, mode
 
 
-    def fits(self, frame, keys, arbiter=None):
-        """Replay an indivisible mandatory segment on a detached allocator."""
-        trial = (arbiter or self.vm.arbiter).shadow(self.simulator.reserve_bytes)
-        for k in keys:
-            peers = []
-            for key in frame.group(k):
-                probe = InstructionState(frame.eid(key), frame, self.now)
-                counts, missing = frame.inputs(probe)
-                if missing or "bitmap" in probe.options:
-                    return False
-                probe.bound = self.binder.resolve(probe.template, counts, instance=probe.instance,
-                    options=probe.options, condition=probe.program.conditions.get(key), mesh=frame.mesh)
-                peers.append(probe)
-            request = self.resources.request(peers)
-            for peer in peers:
-                for p in self.plan.predecessors[peer.key]:
-                    eid = frame.eid(p)
-                    if eid in trial.held and "lease_until" not in frame.options(p):
-                        trial.release(eid)
-            result, = trial.admit([request])
-            if result.status != "START":
+    def fits(self, frame, candidate, trial):
+        """Check the next mandatory group after a proposed prefetch."""
+        shadow = trial.shadow(self.simulator.reserve_bytes)
+        peers = []
+        for key in frame.group(candidate):
+            probe = InstructionState(frame.eid(key), frame, self.now)
+            counts, missing = frame.inputs(probe)
+            if missing or "bitmap" in probe.options:
                 return False
-            if not any("lease_until" in peer.options for peer in peers):
-                trial.release(request.key)
-            for peer in peers:
-                for sid in self.plan.storage.release.get(peer.key, ()):
-                    pool = trial.memory.domains[self.domain(sid.device, sid.domain)]
-                    for aid, block in tuple(pool.blocks.items()):
-                        if block.storage == (frame.number, sid):
-                            pool.release(aid, access=("finished", peer.instance))
-        return True
+            probe.bound = self.binder.resolve(probe.template, counts, instance=probe.instance,
+                options=probe.options, condition=probe.program.conditions.get(key), mesh=frame.mesh)
+            peers.append(probe)
+            for parent in self.plan.predecessors[key]:
+                eid = frame.eid(parent)
+                if eid in shadow.held and "lease_until" not in frame.options(parent):
+                    shadow.release(eid)
+        return shadow._admit(self.resources.request(peers), self.now).status == "START"
 
     def guard(self, request, states):
         trial = self.vm.arbiter.shadow(self.simulator.reserve_bytes)
@@ -419,27 +463,23 @@ class SimulationRun:
         limit = self.plan.schedule.policy.get("staging_bytes")
         for peer in states:
             frame = peer.frame
-            rank = frame.ranks[peer.key.rank]
             if limit is not None:
                 sizes = sum(m.size for m in request.memory if m.device == peer.key.rank)
                 sizes += sum(block.size for pool in self.vm.memory.domains.values()
                              for aid, block in pool.blocks.items() if aid in self.staged and aid.device == peer.key.rank)
                 if sizes > limit:
                     return Admission(request.key, "FALLBACK", "staging_bytes")
-            # Check each possible next segment independently, including joint partners.
-            for stream in rank.program.streams.values():
+            # Verify the next mandatory operation of every stream, including joint partners.
+            for stream in peer.program.streams.values():
                 key = next((k for k in stream if k not in frame.started and k not in frame.completed
-                            and k not in rank.fetches and k not in frame.group(peer.key)), None)
-                if key is None:
-                    continue
-                segment = next((s.instructions for s in rank.program.segments if s.instructions[0] == key), (key,))
-                if not self.fits(frame, segment, trial):
-                    return Admission(request.key, "FALLBACK", "mandatory", detail=segment)
+                            and k not in frame.fetches and k not in frame.group(peer.key)), None)
+                if key is not None and not self.fits(frame, key, trial):
+                    return Admission(request.key, "FALLBACK", "mandatory", detail=(key,))
 
     def admit(self):
-        rows = sorted(self.requests(), key=lambda row: row[0].order())
+        rows = _ordered(list(self.requests()))
         changed = False
-        for request, states, mode in rows:
+        for offset, (request,states,mode) in enumerate(rows):
             state = states[0]
             if mode != "restore":
                 self.budget("events", self.events + len(states), state.instance)
@@ -448,6 +488,7 @@ class SimulationRun:
                 decision, = self.vm.admit([request])
             if decision.status == "FALLBACK":
                 for s in states:
+                    self.ready[s.instance] = s
                     s.fallback = True
                     s.ready_ns = None
                 self.record("fallback", state.instance, decision=decision,
@@ -475,42 +516,60 @@ class SimulationRun:
                     if i:
                         self.vm.admit([Request(s.instance)])
                     self.start(s, decision, mode)
-            if any(not s.remaining for s in self.clock.active.values()):
+            if self.clock.instant:
+                for req, peers, _ in rows[offset+1:]:
+                    self.ready[req.key] = peers[0]
                 break
         return changed
 
     def start(self, state, decision, mode):
         eid = state.instance
         self.vm.arbiter.release(("submit", eid))
-        self.scan_host = True
-        if state.key.purpose == "submit":
-            attrs = state.template.attrs
-            if (attrs["group"], attrs["serial"]) in state.frame.joins:
-                state.frame.ranks[state.key.rank].cursors[attrs["group"]] += 1
-        if state.key.purpose == "send":
-            message = state.template.attrs["message"]
-            c = self.plan.channels[message]
-            msg = state.frame.matcher.match((message, state.key, c.receive),
-                                            state.bound.payload if "payload" in state.options or
-                                            "payload_expr" in state.options else None,
-                                            state.options.get("wire"))
-            self.record("transfer", eid, message=msg, receive=state.frame.eid(c.receive))
-        state.stages.extend(self.resources.stages(state, decision))
+        self.threads.add(state.thread)
+        if state.frame.multiqueue:
+            self.threads.update(state.frame.slot_waiters.pop(state.frame.slot(state.row), ()))
         state.start_ns = self.now
         self.events += 1
-        state.frame.started.add(state.key)
+        direct = state.message
+        if state.key.purpose == "send" or direct:
+            message = direct or state.template.attrs["message"]
+            peer = self.plan.channels[message].receive
+            dynamic = "payload" in state.options or "payload_expr" in state.options
+            msg = state.frame.matcher.match((message, state.key, peer), state.bound.payload if dynamic else None,
+                                            state.options.get("wire"))
+            self.record("transfer", eid, message=msg, receive=eid if direct else state.frame.eid(peer))
+        state.frame.advance_group(state.key, joint=True)
+        state.stages.extend(self.resources.stages(state, decision))
+        if not state.frame.rows:
+            state.frame.started.add(state.key)
         self.record("start", eid, admission=decision, qualified=state.ready_ns,
                     mode=mode, slots=self.vm.arbiter.free)
         self.phase(state)
         self.account(("start", eid))
 
     def phase(self, state):
+        # Network work requires every endpoint's device waits and launch.
+        # Record only after the slowest body and protocol tail have drained.
+        if state.barrier and state.stages[0][0] in ("body", "record"):
+            frame = state.frame
+            group = frame.joint[state.row]
+            arrived = frame.arrivals[group[0]]
+            arrived.append(state)
+            if len(arrived) == len(group):
+                for peer in frame.arrivals.pop(group[0]):
+                    self._phase(peer)
+        else:
+            self._phase(state)
+
+    def _phase(self, state):
         name, stage = state.stages.popleft()
         state.phase = name
         stage.continuing = bool(state.stages)
         if not state.stages and not state.next_wave:
-            stage.signals = (*state.frame.outputs(state.key), ("finished", state.instance))
+            stage.signals = state.frame.outputs(state.row)
         self.clock.start(state.instance, stage)
+        if self.clock.progress.summary and stage.profile and stage.profile.basis.totals:
+            self.resource_work.update(stage.profile.basis.totals)
         self.record("phase", state.instance, name=name, duration=stage.duration,
                     demands=stage.demands)
         if name == "body" and state.options.get("pause"):
@@ -519,9 +578,15 @@ class SimulationRun:
     def _timer(self, token):
         action, arg = self.timers.pop(token)
         if action == "submit":
-            self._submitted(arg)
+            thread = arg.thread
+            del self.busy[thread]
+            arg.submitted = True
+            arg.frame.append(arg)
+            self.threads.add(thread)
+            self.ready[arg.instance] = arg
+            self.record("submitted", arg.instance, thread=thread)
             self.clock.tracker.published.discard(token)
-            self.clock.queue._revisions.pop((token, 0), None)
+            self.clock.queue._revisions.pop((token, 1), None)
         elif action == "cancel":
             raise StopRun(Failure("INCOMPLETE", "cancelled", str(self.now), actual=self.now))
         elif action == "pause":
@@ -536,9 +601,12 @@ class SimulationRun:
                 self.record("trim", segments=pool.trim(name, self.now, self.vm.arbiter.held))
 
     def finish(self, state):
-        frame = state.frame
-        eid = state.instance
-        key = state.key
+        frame,eid,key = state.frame,state.instance,state.key
+        self.waits.pop(eid,None)
+        direct = state.message
+        if key.purpose == "receive" or direct:
+            msg = frame.matcher.arrive(direct or state.template.attrs["message"])
+            self.record("receive",eid,message=msg)
         if state.cache:
             self.cache.complete(*state.cache)
             # A same-tick final reader may already have dropped the last reference.
@@ -546,12 +614,9 @@ class SimulationRun:
                        if line[0] not in self.vm.memory.pool(line[0]).blocks]
             self.cache.invalidate(expired)
         if state.template.attrs.get("traits", {}).get("invalidate"):
-            self.cache.invalidate(tuple(self.resources.persistent.values()))
+            self.cache.invalidate(self.resources.persistent.values())
         if "invalidate" in state.options:
-            self.cache.invalidate([frame.storage[sid] for sid in state.options["invalidate"]])
-        if key.purpose == "receive":
-            msg = frame.matcher.arrive(state.template.attrs["message"])
-            self.record("receive", eid, message=msg)
+            self.cache.invalidate({frame.storage[sid] for sid in state.options["invalidate"]})
         symbols = dict(state.options.get("publish", {}))
         for symbol, route in state.options.get("route_counts", {}).items():
             if route not in frame.update.get("routes", {}):
@@ -563,27 +628,46 @@ class SimulationRun:
                 value = frame.env.values[source, symbol]
             frame.env.bind(eid, symbol, value, frame.outputs(key)[0])
             self.record("scalar", eid, symbol=symbol, value=value)
+        if state.template.attrs.get("traits", {}).get("state_commit"):
+            attrs = state.template.attrs
+            semantics = attrs["semantic"]
+            versions = tuple(frame.number * semantics["period"] + n for n in semantics["versions"])
+            self.record("state_commit", eid, name=attrs["state"], versions=versions)
         self.record("finish", eid, start_ns=state.start_ns)
         del self.active[eid]
-        del frame.ranks[key.rank].active[key]
-        frame.completed.add(key)
-        self.waits.pop(eid, None)
+        self.clock.queue._revisions.pop((eid,0), None)
+        frame.remaining -= 1
+        if not frame.rows:
+            frame.completed.add(key)
 
     def settle(self, finished, wakeups, switching):
-        if wakeups.published:
-            self.scan_host = True
+        if wakeups.published and (not self.frames[-1].local_host or len(self.frames) > 1):
+            self.threads.update(self.plan.threads)
         for eid in finished:
             state = self.active[eid]
             if eid in switching:
+                if switching[eid] == "save":
+                    self.ready[eid] = state
                 self.record("saved" if switching[eid] == "save" else "resumed", eid)
             elif state.stages:
                 self.phase(state)
-            elif not state.next_wave:
+            elif state.next_wave:
+                self.ready[eid] = state
+            else:
                 self.finish(state)
+        released = self.vm.arbiter.released
+        if self.blocked:
+            released.add("memory")
+            for resource in sorted(self.blocked.keys() & released, key=sort_key):
+                self.ready.update(self.blocked.pop(resource, ()))
+        released.clear()
         for signal in wakeups.published:
             if isinstance(signal, SignalId):
                 self.record("publish", signal.execution, signal=signal)
+            elif type(signal) is int:
+                self.record("publish", signal)
         for target, port, signal in wakeups.ports:
+            self.ready[target] = self.active[target]
             self.record("wake", target, port=port, signal=signal)
         for token in wakeups.published:
             if token in self.timers:
@@ -591,18 +675,15 @@ class SimulationRun:
 
     def instant(self):
         """Flush zero stages as one batch before any new admission."""
-        finished = sorted((k for k, s in self.clock.active.items() if not s.remaining), key=sort_key)
-        if not finished:
-            return False
+        finished = sorted(self.clock.instant,key=sort_key)
         switching = self.clock.switching.copy()
         self.settle(finished, self.clock.complete(finished), switching)
-        return True
 
     def estimate(self):
         updates = self.clock.reestimate()
         if isinstance(updates, Failure):
             raise StopRun(updates)
-        for notice in updates:
+        for notice in updates or ():
             self.record("estimate", notice.execution, due=notice,
                         speed=self.clock.active[notice.execution].speed)
 
@@ -611,18 +692,15 @@ class SimulationRun:
         self.record("interval", interval.key, part=interval, phase=phase or self.active[interval.key].phase)
 
     def advance(self):
-        self.estimate()
+        if not self.clock.local_rates or self.clock.dirty:
+            self.estimate()
         switching = self.clock.switching.copy()
-        pending = self.clock.queue._pending.values()
-        if not pending:
+        if not self.clock.queue._pending:
             self.stall()
-        time = min(t.time_ns for t in pending)
+        time = self.clock.queue.next_time()
         self.budget("time", time, ("advance", time))
         self.account(("advance", time))
         self.deferred_memory = []
-        for device, rows in self.vm.arbiter.sm.items():
-            busy = sum(bool(row["blocks"]) for row in rows)
-            self.sm_time[device] += Fraction((time-self.now) * busy, len(rows))
         batch, progress, wakeups = self.clock.advance()
         for interval in progress.intervals:
             self._interval(interval, switching.get(interval.key))
@@ -632,17 +710,37 @@ class SimulationRun:
         self.settle(progress.finished, wakeups, switching)
 
     def stall(self):
+        grouped = defaultdict(list)
+        for state in self.active.values():
+            grouped[state.frame].append(state)
+        prior = {}
         for frame in self.frames:
-            for k in frame.templates:
-                if k not in frame.submitted:
-                    self.edges.setdefault(frame.eid(k), [
-                        frame.eid(p) for p in frame.dependencies(k) if p not in frame.completed])
-            for state in frame.pending():
+            for thread, queue in frame.pending.items():
+                previous = None
+                for k in queue:
+                    if thread in prior:
+                        deps = prior[thread]
+                    elif frame.fixed and previous is not None:
+                        deps = [previous]
+                    elif frame.multiqueue:
+                        deps = frame.missing_host(k)
+                        slot = frame.slot(k)
+                        if not deps and self.vm.arbiter.free.get(slot) == 0:
+                            deps = [owner[1] for owner in self.vm.arbiter.owners[slot]]
+                    else:
+                        deps = frame.pending_deps(k)
+                    previous = frame.eid(k)
+                    self.edges.setdefault(previous, deps)
+                if queue and frame is not self.frames[-1]:
+                    tail = ("queue", thread, frame.number)
+                    self.edges[tail] = [frame.eid(k) for k in queue]
+                    prior[thread] = [tail]
+            for state in grouped[frame]:
                 eid = state.instance
                 for signal in self.clock.tracker.waiting.get(eid, {}).values():
                     self.edges.setdefault(eid, []).append(signal_owner(signal, signal))
-                for member in frame.group(state.key):
-                    if member != state.key and member not in frame.started:
+                for member in frame.group(state.row):
+                    if member != state.row and member not in frame.started:
                         self.edges.setdefault(eid, []).append(frame.eid(member))
         failure = WaitAnalyzer.analyze(self.edges)
         self.record("stall", waiting=self.edges, limits=self.vm.arbiter.limits,
@@ -650,7 +748,7 @@ class SimulationRun:
         raise StopRun(failure)
 
     def snapshot(self, frame):
-        """Record continuation-relevant state before retiring the completed frontier."""
+        """Record continuation-relevant state before retiring the completed self."""
         pending = []
         for eid, state in sorted(self.active.items(), key=lambda pair: sort_key(pair[0])):
             current = self.clock.active.get(eid)
@@ -665,9 +763,9 @@ class SimulationRun:
                                 fallback=state.fallback,
                                 submitted=state.submitted, bound=state.bound))
         pools = {k: pool.snapshot(self.now) for k, pool in self.vm.memory.domains.items()}
-        cursors = {f.number: {r: (s.position, dict(s.cursors), tuple(s.selected))
-                              for r,s in f.ranks.items()} for f in self.frames
-                   if len(f.completed) < len(self.templates)}
+        cursors = {f.number: {r: (f.position[r], dict(f.cursors[r]), dict(f.queue_position[r]) if f.multiqueue else ())
+                              for r in self.plan.ranks}
+                   for f in self.frames if f.remaining}
         return freeze(dict(active=pending, pools=pools, slots=self.vm.arbiter.free,
                            timers={d.execution: d.time_ns-self.now for d in self.clock.queue._pending.values()},
                            cache={k:tuple(v) for k,v in self.cache.partitions.items()},
@@ -681,7 +779,7 @@ class SimulationRun:
             self.estimate()
             terminals = {s:self.trace.signals[s] for s in frame.terminals}
             boundary = Boundary(max(terminals.values()), frame.cycle, frame.attempt,
-                                terminals, self.snapshot(frame))
+                                terminals, {} if self.summary else self.snapshot(frame))
             self.trace.boundaries.append(boundary)
             self.record("boundary", cycle=frame.cycle, attempt=frame.attempt, terminals=terminals)
             frame.done = True
@@ -696,52 +794,67 @@ class SimulationRun:
         return False
 
     def retire(self):
-        while self.frames and self.frames[0].done and len(self.frames[0].completed) == len(self.templates):
+        while self.frames and self.frames[0].done and not self.frames[0].remaining:
             frame = self.frames.pop(0)
             for name in frame.update.get("timers", {}):
                 token = frame.timer(name)
                 if token not in self.timers:
                     self.clock.tracker.published.discard(token)
-                    self.clock.queue._revisions.pop((token, 0), None)
+                    self.clock.queue._revisions.pop((token, 1), None)
             for k in frame.completed:
                 eid = frame.eid(k)
-                self.clock.tracker.published.difference_update(frame.outputs(k))
+                self.clock.tracker.published.difference_update(frame.outputs(k)[:-1])
                 if eid not in self.tails.values():
                     self.clock.tracker.published.discard(("finished",eid))
-                self.clock.queue._revisions.pop((eid,0), None)
+
+    def check_budget(self):
+        rss = _peak_rss()
+        if rss > self.rss_bytes and rss == self.initial_rss_peak:
+            # A historical high-water mark never decays. Enforce absolute
+            # residency instead, retaining the stricter peak on read failure.
+            try:
+                current = _current_rss()
+            except (OSError, ImportError, AttributeError, IndexError, ValueError):
+                current = None
+            if current and current > 0:
+                rss = current
+        if rss > self.rss_bytes or monotonic() - self.started_at > self.wall_seconds:
+            raise StopRun(Failure("PENDING", "simulation_budget", "run",
+                                  required=(self.wall_seconds, self.rss_bytes)))
 
     def execute(self):
         self.initialize()
         while self.frames:
-            if self.simulator.compact and len(self.trace.changes) >= self.next_check:
-                self.next_check = len(self.trace.changes) + 2048
-                rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * (1 if sys.platform == "darwin" else 1024)
-                if rss > self.rss_bytes or monotonic() - self.started_at > self.wall_seconds:
-                    raise StopRun(Failure("PENDING", "simulation_budget", "run",
-                                          required=(self.wall_seconds, self.rss_bytes)))
-            self.edges = {}
-            if self.instant():
+            if self.simulator.compact and self.events >= self.next_check:
+                self.next_check = self.events + 2048
+                self.check_budget()
+            if not self.blocked:
+                self.edges.clear()
+            if self.clock.instant:
+                self.instant()
                 continue
             if (not self.sequence.drain and self.nframes == self.total and
                     all(s in self.trace.signals for s in self.frames[-1].terminals)):
                 self.boundary()
                 break
             # A serial primitive boundary changes rates but cannot release a host slot.
-            if self.scan_host or not self.clock.active:
-                if self.submit():
-                    continue
-                self.scan_host = False
-            if self.admit():
+            if self.threads and self.submit():
                 continue
-            expanded = self.boundary()
-            self.retire()
-            if self.frames and not expanded:
-                self.advance()
+            if self.ready and self.admit():
+                continue
+            if self.frames[-1].done or len(self.trace.signals) >= len(self.frames[-1].terminals):
+                expanded = self.boundary()
+                self.retire()
+                if expanded or not self.frames:
+                    continue
+            self.advance()
 
     def run(self):
         failure = None
         try:
             self.execute()
+            if self.simulator.compact:
+                self.check_budget()
             model = self.simulator.performance
             if model and model.isolated:
                 used = {p.basis.id for p in self.binder.primitives.values() if p.source == "isolated"}
@@ -768,6 +881,8 @@ class SimulationRun:
         peaks = {}
         if self.vm:
             for key, pool in self.vm.memory.domains.items():
+                if pool.summary:
+                    self.record("memory", snapshot=pool.peak_snapshot)
                 peaks[key] = dict(total=pool.peak, live=pool.live_peak, pinned=pool.pinned_peak,
                                   snapshot=pool.peak_snapshot)
         host_peak = self.peak_host if self.sequence.limits.host_bytes is not None else None
@@ -778,5 +893,9 @@ class SimulationRun:
             capacity = self.vm.arbiter.capacity
             stats["resource_utilization"] = {k: v / (capacity[k]*self.now)
                                              for k,v in self.resource_work.items() if v}
-            stats["sm_residency"] = {k: v/self.now for k, v in self.sm_time.items()}
+            arbiter = self.vm.arbiter
+            stats["sm_residency"] = {k: Fraction(v + arbiter.occupied[k]*self.now, self.now*len(arbiter.sm[k]))
+                                     for k,v in arbiter.sm_time.items()}
+        if self.summary and self.trace.boundaries:
+            stats.update(self.summary.stats(self.trace.boundaries[-1].terminals))
         return self.trace.seal(self.now, peaks, stats, failure)
