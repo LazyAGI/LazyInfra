@@ -1,24 +1,75 @@
 # 训练 Cost Model
 
-用 Python 3.9+ 标准库在 CPU 上估算训练步时、吞吐和显存。示例使用合成输入，可直接离线运行。
+Cost Model 在 CPU 上估算训练步时、吞吐和显存占用。日常使用从模型库读包，给出训练配置、负载和硬件即可。只有接入新结构时才需要 PyTorch。
 
-## 快速开始
+**[源码导读 · 从 F5 输入到预测报告](DESIGN.md#从-f5-输入到预测报告)**　沿调用链核对步时、显存峰值和调度锁回放。
 
-从仓库根目录进入工具目录。以下三条预测命令各执行一个配置，结果以 JSON 写到标准输出。
+1. **接入模型**。开发者用虚拟张量捕获前向与反向联合图，审核后发布 `ModelBundle.v2`。安装包已包含内置模型。
+2. **编译和调度**。编译器按配置生成各卡的计算、通信和存储依赖。规划器先给出可执行的调度，再用 OR-Tools 在预算内搜索其他候选。
+3. **仿真和比较**。离散事件仿真器计算每个候选的完成时间和显存峰值。比较时核对有效工作量、统计窗口和证据等级。
+
+## 运行第一个预测
+
+从仓库根目录执行。项目要求 Python 3.12 及以上版本。默认安装包含 OR-Tools 9.15.6755，无需安装 Torch、训练框架或 GPU 驱动。
 
 ```bash
 cd tools/costmodel
-python3 -B -m costmodel predict --input examples/f5.json --allow-static
-python3 -B -m costmodel predict --input examples/absolute.json --allow-static
-python3 -B -m costmodel predict --input examples/precision.json --allow-static
+python3.12 -m venv .venv
+source .venv/bin/activate
+python3 -m pip install .
+python3 -B -m costmodel predict --input examples/f5.json --allow-static > f5-result.json
 ```
 
-- **单卡投影**　两个 token 经过一次线性投影，前向工作量为 `2 × 2 × 3 × 5 = 60` FLOP。示例服务表给出的模拟步时为 7 ns。查看 `evaluations` 中的 `step_ns`、`capacity` 和 `reasons`。[原生输入](USAGE.md#从训练配置估算步时与显存)
-- **Flash 配置**　H200 样例使用 90% 的计算、显存和通信效率。查看 `step_ms`、`peak_memory_bytes`、`stages` 中的 `budget_bytes` 及 `limiting_resource`。[单配置预测](USAGE.md#单配置预测)
-- **混合精度**　通过 `precision_audit` 核对分片形状、转换和缓存，按 `services` 查询原语和设备资源。[精度策略](USAGE.md#混合精度与逐算子审计)
+示例将标准输出保存为 `f5-result.json`。进入工具目录后，`python3 -m costmodel` 优先使用当前源码和同级的 `models/`。安装的 `costmodel predict` 使用安装包内的模型库。下面的命令都在 `tools/costmodel` 目录执行。
 
-## 接入与迁移
+`evaluations` 用计划指纹作键。单次预测只返回所选计划的评价。读取步时和显存峰值时直接取这个值，无需手填指纹。
 
-先读模型源码，调用 `CostModel.extract` 封存结构、前反向与梯度接口。再绑定负载、设备和并行候选，编译逐卡执行计划，交给同一个仿真器。静态模型包需显式允许条件估算。正式资格见 `qualification` 和 `Q`。[接入和复用模型包](USAGE.md#接入和复用模型包)
+```bash
+python3 - <<'PY'
+import json
+from pathlib import Path
 
-原 `absolute` 与 `offline` 的训练输入统一交给 `costmodel predict`。搜索使用 Python 接口 `CostModel.optimize`。原 `projection` 阶段计时数据仅用于历史核对，改动收益由两个独立预测结果计算。[搜索与比较](USAGE.md#搜索与比较) · [架构与源码导航](DESIGN.md)
+report = json.loads(Path("f5-result.json").read_text())
+plan, = report["evaluations"].values()
+device = next(c for c in plan["capacity"] if c["resource"] == [0, "device"])
+print(report["status"], plan["step_ns"], device["peak_B"], report["qualification"])
+PY
+```
+
+预期输出为 `ESTIMATED 7 352 PENDING`。[F5 单卡示例](examples/f5.json) 把 2 个 token 从 3 维投影到 5 维。前向计算量为 2 × 2 × 3 × 5 = 60 FLOP。加上输入梯度和权重梯度，`work.effective_flops` 为 180。用示例的合成服务数据可核对以下结果。
+
+| 位置 | 预期值 | 含义 |
+| --- | --- | --- |
+| 顶层 `status` | `ESTIMATED` | `--allow-static` 允许基于静态模型包给出条件估算 |
+| `planning.evaluated` | 8 | 此次实际仿真的候选数 |
+| `evaluations` 中所选计划的 `step_ns` | 7 ns | 仿真步时 |
+| 同一计划的 `capacity` 中设备 0 的 `peak_B` | 352 B | 设备显存峰值 |
+| 顶层 `formal`、`qualification` | `false`、`PENDING` | 合成服务与校正证据不足，结果仅供演示 |
+
+要复现服务数据缺失的情况，运行 `costmodel predict --input examples/f5.json --allow-static --without-services`。此时 `step_ns` 为 `null`，查看计划的 `reasons` 可找到 `uncovered`。排查缺口时还可检查报告的 `Q`、`missing` 和 `gaps`。[原生输入](USAGE.md#从训练配置估算步时与显存) · [复核与排错](USAGE.md#复核与排错)
+
+## 估算多卡训练
+
+以下两个示例用紧凑的训练配置描述 Flash 模型的一次更新。输入规模更大，执行时间比 F5 长。报告包含逐项服务明细，建议分别保存到文件。
+
+```bash
+python3 -B -m costmodel predict --input examples/absolute.json --allow-static > absolute-result.json
+python3 -B -m costmodel predict --input examples/precision.json --allow-static > precision-result.json
+```
+
+- [多卡示例](examples/absolute.json) 配置 256 张 H200，计算、显存和网络效率默认均为 90%。先看 `step_ms`、`effective_tokens_per_second_per_gpu` 和 `peak_memory_bytes`，再查 `stages` 中各卡的 `budget_bytes`。报告的 `limiting_resource` 给出决定步时下界的资源或依赖。若该字段为 `dependency`，表示依赖路径决定下界。显存预算按卡计算，设备容量用十进制 GB，预留量用 GiB，报告中的峰值和预算单位为 B。[单配置预测](USAGE.md#单配置预测)
+- [混合精度示例](examples/precision.json) 在 `precision_audit` 中列出分片形状、转换和缓存。按 `services` 核对各原语的资源需求和计时依据。[混合精度与逐算子审计](USAGE.md#混合精度与逐算子审计)
+
+## 复用、接入和迁移
+
+`CostModel.load` 按模型名、版本和结构从库中选择模型包。支持范围内的批量、序列长度、并行方式、精度和硬件变化在编译时绑定。遇到缺包、版本歧义或形状越界，先核对清单及错误位置。需要新结构时，在独立环境安装 `.[capture]`，用 PyTorch 2.10.0 显式接入。[模型包用法](USAGE.md#接入和复用模型包) · [接入 Skill](.agents/skills/costmodel-intake/SKILL.md)
+
+跨行求和的通信取决于结果的用途。例如 `s = y.sum()` 作为可加损失时，各分片可保留局部和。计算 `s*s` 时，乘法要读完整的 `s`。多波执行时需为本地累加显式配置 `Accumulate`，跨卡执行时还需提供 `AllReduce` 服务。检查 `plan.base.exchanges.calls` 中带 `row_sum` 标记的请求，可逐项核对前向和反向的归约。
+
+选择模型时保留结构字段的类型。例如 `transpose` 取布尔值，整数 1 和小数 1.0 各有独立签名。含参数的联合图要封存实际底层存储范围，裁切参数的完整副本可能比可见张量大。遇到 `parameters.<名称>.storage_bytes` 提示时，按原工厂和输入签名重新接入，更新发布物后再准备任务。
+
+含注册缓冲区或随机源的模型可在无 Torch 环境复用。参数和缓冲区的空视图保留底层存储容量，读写该视图的字节数为零。旧包缺少缓冲区的底层字节数或完整写入记录时，按提示重新接入。用 `graph.metadata["state_slots"]` 核对持久存储和每波写入，按 `state_commit` 事件检查跨更新的版本。依赖缓冲区更新或随机抽样的梯度按调用累计。计数型行块将输入的符号行数绑定到每条序列的长度，支持只读缓冲区。涉及状态写入时用普通图。拼接和逐元素运算会沿实际分片坐标读取输入，静态输入也要核对视图偏移。[状态与分片检查](USAGE.md#状态与分片检查)
+
+要核对专家容量和反向路由，可在运行环境执行 `python -B -m unittest tests.test_operator_reuse.OperatorReuseTests.test_routed_rows`。该用例直接加载已发布的双专家模型，覆盖均衡、热点和超容量丢弃，逐项核对逆索引、通信字节与回放结果。[双专家模型](models/routed-rows/v1/manifest.json) · [接入与回放测试](tests/test_operator_reuse.py)
+
+原 `absolute` 与 `offline` 输入统一使用 `costmodel predict`。跨配置搜索调用 `CostModel.optimize`，原 `projection` 收益比较改用 `gain` 比较两个独立预测。旧任务快照提示 `required=prepare` 时，先用原任务、硬件和目录重新执行 `prepare`。复现实验可保存完整调度锁，旧锁与当前物理图不匹配时需重新编译。[搜索与比较](USAGE.md#搜索与比较) · [调度预算与回放](USAGE.md#调度预算与回放)
