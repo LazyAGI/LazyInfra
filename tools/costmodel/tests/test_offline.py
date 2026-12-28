@@ -16,11 +16,11 @@ from costmodel.prediction import CostModel, gain, predict
 from costmodel.search.search import SearchSession
 from costmodel.search.transactions import Policy, ResultStore
 from costmodel.simulation.simulator import Simulator
-from tests import FieldChecks, ROOT
+from tests import FieldChecks, INPUTS, ROOT
 from tests.test_traffic import f5
 
 
-EXAMPLE = ROOT / "examples" / "f5.json"
+F5_INPUT = INPUTS / "f5.json"
 
 
 class SyntheticCase(FieldChecks):
@@ -33,7 +33,7 @@ class SyntheticCase(FieldChecks):
     def cli(self, *args, cwd=ROOT, expected_exit=0):
         entry = ["-m", "costmodel", "predict", "--allow-static"]
         if "--input" not in args:
-            entry.extend(("--input", EXAMPLE))
+            entry.extend(("--input", F5_INPUT))
         result = subprocess.run(
             [sys.executable, "-B", *entry, *args], cwd=cwd, text=True, capture_output=True,
             env=dict(os.environ, PYTHONPATH=str(ROOT)),
@@ -431,7 +431,7 @@ class OfflineTests(SyntheticCase):
             mismatch = CostModel().replay(data.prepared, data.plan.base, legacy)
             self.assertEqual(mismatch.reasons[0].reason, "recompile")
             schedule.write_text(dumps(saved_schedule), encoding="utf-8")
-            locked = self.cli("--input", "examples/f5.json", "--schedule", schedule)
+            locked = self.cli("--input", F5_INPUT.relative_to(ROOT), "--schedule", schedule)
             self.assertEqual(locked["evaluations"], report["evaluations"])
 
     def test_missing_service_is_not_zero_duration(self):

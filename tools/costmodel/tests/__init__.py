@@ -8,12 +8,13 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "tests" / "fixtures"
+INPUTS = FIXTURES / "inputs"
 # Keep CLI subprocesses on the same deterministic fixture library.
 os.environ["COSTMODEL_MODEL_PATH"] = str(FIXTURES / "models")
 
 
 def config(name="absolute"):
-    return json.loads((ROOT / "examples" / f"{name}.json").read_text())
+    return json.loads((INPUTS / f"{name}.json").read_text())
 
 
 class FieldChecks(unittest.TestCase):

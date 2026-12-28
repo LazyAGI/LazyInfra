@@ -1,6 +1,6 @@
 # 训练 Cost Model 设计概览
 
-[简介](README.md) · [使用说明](USAGE.md) · [F5 源码导读](#从-f5-输入到预测报告) · [分层索引](#按软件层查找源码) · [算子索引](#按功能查找算子)
+[简介](README.md) · [使用说明](USAGE.md) · [F5 源码导读](#从-f5-输入到预测报告) · [分层索引](#按软件层查找源码) · [跨语言数据结构](#跨语言数据结构) · [算子索引](#按功能查找算子)
 
 假设某次通信从 4 ms 缩短为 2 ms，同时还有一段 3 ms 的计算。若两者一起启动，下一阶段又必须等两者完成，等待时间只会从 4 ms 降到 3 ms。要估算整步收益，先要知道哪些工作可以重叠、下一阶段在等谁。
 
@@ -8,31 +8,35 @@
 
 R4.3 将这个问题分成三步。模型接入者确定训练图的语义，编译器和规划器确定每张卡能做什么、按什么顺序提交，仿真器根据资源争用算出实际起止时间。
 
-1. [离线接入模型](#离线接入模型)保存前向、损失、反向和参数归属，发布可复用的 `ModelBundle.v2`。
+1. [离线接入模型](#离线接入模型)将结构、参数和共享关系写入 `model.yaml`。加载时由公共算子展开前向、损失和反向，生成可复用的 `ModelBundle.v2`。
 2. [绑定与编译](#执行计划编译器)将一次任务转换为 `BasePlan`。[调度规划](#调度规划)选择流、提交顺序与可选等待，绑定后得到 `ExecutablePlan`。
 3. [仿真与评估](#离散事件仿真器与性能评估器)核算步时、容量和等待原因。[配置搜索器](#配置搜索器)根据整份计划的仿真结果选择候选，保留调度锁和覆盖范围。
 
 ```mermaid
 flowchart TB
-    Capture["① Transformers · MS-Swift · TorchTitan"] --> FX["PyTorch FX 捕获与映射"]
-    FX --> IR["ModelIR.v1 · model.yaml"]
-    IR --> Expand["按签名展开公共算子与反向"]
-    Expand --> Load["ModelBundle.v2 · TrainingGraph"]
-    Load <--> Cache["本地缓存 · manifest.json + graph.jsonl"]
-    Library["已有模型包"] --> Load
-    Load --> Compile["② 绑定负载、编译基础计划"]
+    Capture["① Transformers · MS-Swift · TorchTitan"] --> FX["Python · PyTorch FX 捕获与映射"]
+    FX --> IR["Git · ModelIR.v1 · model.yaml"]
+    IR --> Key{"Python · 按结构签名查缓存"}
+    Key -->|未命中| Expand["Python · 展开公共块与前反向"]
+    Expand --> Load["Python · ModelBundle.v2 与 TrainingGraph"]
+    Expand -->|publish| Cache["本地 · manifest.json + graph.jsonl"]
+    Key -->|磁盘命中| Cache
+    Cache -->|_read 与校验| Load
+    Key -->|进程内命中| Load
+    Library["外部模型包"] --> Load
+    Load --> Compile["② Python · 绑定负载与编译"]
     Inputs["训练配置、硬件、实现目录"] --> Compile
-    Compile --> Base["BasePlan · 共享基础列 BaseRows"]
-    Base --> Initial["确定性首解"]
-    Initial --> Bind["绑定并校验完整调度"]
+    Compile --> Base["Python BasePlan 持有 C++ BaseRows"]
+    Base --> Initial["Python · 确定性首解"]
+    Initial --> Bind["Python · 绑定并校验完整调度"]
     Base -->|校验计划指纹| Bind
     Lock["已有完整锁 Schedule.v2"] --> Bind
-    Bind --> Bound["ExecutablePlan · 调度绑定列 BoundRows"]
-    Bound --> Run["③ C++ 离散事件仿真"]
-    Run --> Record["运行记录 RunRecord"]
-    Record --> Evaluate["按窗口评估步时、容量和覆盖范围"]
-    Evaluate --> Result["按步时、峰值和锁指纹择优"]
-    Evaluate -->|阻塞与峰值反馈| CP["预算内局部 CP-SAT 提案"]
+    Bind --> Bound["Python ExecutablePlan 持有 C++ BoundRows"]
+    Bound --> Run["③ C++ · 离散事件仿真"]
+    Run --> Record["C++ Result → Python RunRecord"]
+    Record --> Evaluate["Python · 按窗口评估步时、容量和覆盖范围"]
+    Evaluate --> Result["Python · 按步时、峰值和锁指纹择优"]
+    Evaluate -->|阻塞与峰值反馈| CP["Python 调用 OR-Tools 提案"]
     CP --> Bind
 ```
 
@@ -44,7 +48,7 @@ flowchart TB
 
 ## 从 F5 输入到预测报告
 
-在 `tools/costmodel` 下运行 `COSTMODEL_MODEL_PATH="$PWD/tests/fixtures/models" python3 -B -m costmodel predict --input examples/f5.json --allow-static`。[命令行入口](costmodel/__main__.py) 的 `main` 读取 [F5 请求](examples/f5.json)，交给 [`predict(raw, …)`](costmodel/prediction.py)。请求中已有 `task`，因此直接使用其中的模型名、损失和负载。F5 已完成离线接入，日常运行从读取模型包开始。
+在 `tools/costmodel` 下运行 `COSTMODEL_MODEL_PATH="$PWD/tests/fixtures/models" python3 -B -m costmodel predict --input tests/fixtures/inputs/f5.json --allow-static`。[命令行入口](costmodel/__main__.py) 的 `main` 读取 [F5 请求](tests/fixtures/inputs/f5.json)，交给 [`predict(raw, …)`](costmodel/prediction.py)。请求中已有 `task`，因此直接使用其中的模型名、损失和负载。F5 已完成离线接入，日常运行从读取模型包开始。
 
 | 阶段 | 调用路径 | 可核对的结果 |
 | --- | --- | --- |
@@ -62,6 +66,13 @@ flowchart TB
 ## 离线接入模型
 
 ### 结构与性能语义
+
+| 需要改变的内容 | 维护位置 | 如何核对 |
+| --- | --- | --- |
+| 层数、循环例外、权重共享、输入与输出 | 每个版本一份 [model.yaml](models/DeepSeek-V4.1-Flash/v1/model.yaml) | 用 `load` 检查签名、模块路径、参数和别名 |
+| 已有算子的组合或框架类名 | [公共块 YAML](models/operators/) 的 `match`、`requires`、`config`、`extends` 和 `replace` | 查看 `capture_ir` 的 `source_map` 和 `counts`，核对折叠后的每层 |
+| 新的计算、保存值或梯度规则 | Python [公共算子](costmodel/model/operators/)及[注册表](costmodel/model/operators/__init__.py)，按需补[组合层](costmodel/model/layers/)与布局、内核和服务 | 以真实端口核算 FLOP、访存、常驻量、重算、切分和通信 |
+| 已捕获的细粒度操作 | [联合图接入](costmodel/model/torch_capture.py)或受支持的 [ATen 片段](costmodel/model/capture/trace.py) | 核对操作数、别名、版本和梯度来源。未识别的模块按捕获诊断补映射后重试 |
 
 三个适配器用本地配置构造 `nn.Module`。FX 沿残差流识别公共模块、共享位置表与重复层，编译后核对参数形状、可训练性和共享投影。每个模型版本用一份 `model.yaml` 保存配置、网络、参数引用和例外。加载器按 `defaults`、`matrix` 与 `variants` 枚举带类型的签名，选中后才应用 `bind` 并构图。Flash 的 24 个配置组合和 `synthetic-v1` 共用一份网络。[捕获](costmodel/model/capture/) · [结构与签名](costmodel/model/ir.py) · [Flash 结构](models/DeepSeek-V4.1-Flash/v1/model.yaml)
 
@@ -86,16 +97,20 @@ flowchart TB
 
 ## 按软件层查找源码
 
+下表中 `costmodel/` 下的模块由 Python 实现，`native/` 下的模块由 C++20 实现。两边都有 `planning` 和 `simulation`。在 `planning` 中，Python 选择切分与顺序，C++ 持有执行列。在 `simulation` 中，Python 准备服务与查询记录，C++ 推进事件。
+
 | 软件层 | 主要职责 | 代码入口 |
 | --- | --- | --- |
 | [common](costmodel/common/) | 共享记录、标识符、快照编解码、单位换算与字节计数 | [contracts.py](costmodel/common/contracts.py) · [units.py](costmodel/common/units.py) · [encoding.py](costmodel/common/encoding.py) |
 | [task](costmodel/task/) | 固定比较条件，把负载、模型图、设备和实现目录组合成任务快照 | [prepare.py](costmodel/task/prepare.py) |
-| [model](costmodel/model/) | 捕获和装载模型包，绑定符号与更新 | [model.py](costmodel/model/model.py) · [graph.py](costmodel/model/graph.py) · [builder.py](costmodel/model/builder.py) |
+| [model/capture](costmodel/model/capture/) | 调用框架适配器，识别模块并折叠重复层 | [CLI](costmodel/model/capture/__main__.py) · [capture_ir](costmodel/model/capture/__init__.py) |
+| [model](costmodel/model/) | 选签名、加载或编译 Model IR，绑定符号与更新 | [model.py](costmodel/model/model.py) · [ir.py](costmodel/model/ir.py) · [cache.py](costmodel/model/cache.py) · [compiler.py](costmodel/model/compiler.py) |
+| [model/layers](costmodel/model/layers/) | 展开层级符号、共享来源和组合区域 | [层规则](costmodel/model/layers/__init__.py) · [构图](costmodel/model/builder.py) · [逻辑图](costmodel/model/graph.py) |
 | [model/operators](costmodel/model/operators/) | 按功能组织算子与组合逻辑，复用形状和工作量规则 | [默认注册表](costmodel/model/operators/__init__.py) · [注册接口](costmodel/model/operators/registry.py) · [公共规则](costmodel/model/operators/common.py) |
 | [hardware](costmodel/hardware/) | 描述设备与拓扑，查询单事件时长和资源需求 | [hardware.py](costmodel/hardware/hardware.py) · [performance.py](costmodel/hardware/performance.py) |
 | [planning](costmodel/planning/) | 推导逐卡操作与依赖，绑定执行流和同步信号 | [compiler.py](costmodel/planning/compiler.py) · [executable.py](costmodel/planning/executable.py) |
 | [simulation](costmodel/simulation/) | 校验执行输入，绑定服务与运行选项，提供只读结果视图 | [simulator.py](costmodel/simulation/simulator.py) |
-| [native](native/) | 持有计划列，推进全局时钟，处理共享资源、内存分配与结果分页 | [simulation.cpp](native/bindings/simulation.cpp) · [execution.cpp](native/simulation/execution.cpp) |
+| [native](native/)（C++） | 持有计划列，推进全局时钟，处理共享资源、内存分配与结果分页 | [simulation.cpp](native/bindings/simulation.cpp) · [execution.cpp](native/simulation/execution.cpp) |
 | [evaluation](costmodel/evaluation/) | 回放候选，计算稳态指标与容量，生成时间线 | [replay.py](costmodel/evaluation/replay.py) · [evaluation.py](costmodel/evaluation/evaluation.py) |
 | [search](costmodel/search/) | 按预算探索配置和调度，计算下界，记录覆盖范围与排名 | [search.py](costmodel/search/search.py) · [bounds.py](costmodel/search/bounds.py) |
 | [validation](costmodel/validation/) | 核对服务覆盖、盲测和版本适用范围 | [evidence.py](costmodel/validation/evidence.py) |
@@ -109,6 +124,24 @@ flowchart TB
 | [simulation](native/simulation/) | 推进事件时钟，处理依赖、资源仲裁、内存分配与共享速率。 |
 | [records](native/records/) | 将状态变化写成事件，累计统计、建立索引并管理结果页。 |
 | [bindings](native/bindings/) | 通过 pybind11 接收计划与服务，提交仿真并向 Python 提供查询、评价和报告接口。 |
+
+### 跨语言数据结构
+
+[扩展入口](native/bindings/module.cpp)注册 `_lazyinfra_costmodel`。沿 [F5](#从-f5-输入到预测报告) 调用链，先分清 Python 记录与它引用的 C++ 对象。`ModelBundle`、`TrainingGraph`、`PreparedTask`、`BasePlan`、`Schedule`、`ExecutablePlan`、`RunRecord` 和 `Evaluation` 都由 Python 定义，继承 [FrozenRecord](costmodel/common/contracts.py)。例如 `TrainingGraph.fingerprint` 可以调用 C++ 的 [training_digest](native/bindings/proofs.cpp)，图本身仍由 [Python](costmodel/model/graph.py) 定义。
+
+| C++ 定义 → Python 导出名 | Python 入口 | 能读什么，如何修改 |
+| --- | --- | --- |
+| [Column](native/bindings/column.hpp) | [column](costmodel/planning/columns.py) | 构造时借用符合条件的不可变缓冲区，或复制并规范化。导出的缓冲区只读，可查 `borrowed` 和 `copied_bytes`。 |
+| [PlanDraft](native/bindings/plan_io.hpp) 和 [Annotations](native/planning/annotations.hpp) | [seal_graph、annotations](costmodel/planning/extension.py) | 草稿按批 `extend` 指令与服务，`seal` 后得到只供传递的注解句柄。 |
+| [Draft](native/planning/draft.hpp) → `RowDraft` | [RowBatch](costmodel/planning/columns.py) | 行块按批 `extend` 数值行与前驱，`seal` 产生 `BaseRows`。两类草稿封存后都关闭。 |
+| [BaseRows、BoundRows](native/planning/sealed.hpp) | [plan.base.columns.handle](costmodel/planning/ir.py) 和 [plan.native](costmodel/planning/executable.py) | 基础列保存发射、依赖和服务索引。`bind_view` 创建持有基础列的新绑定，附加流、队列和同步。两者均支持 `layout()` 和 `column(name)`。`BoundRows.submit(i)` 和 `priority(i)` 均为查询。 |
+| [ReadOnly](native/bindings/column.hpp) → `SealedColumn` | [view](costmodel/planning/columns.py) | `memoryview` 只读并保留所属表。改流序要用新调度重新绑定。[列绑定](native/bindings/columns.cpp) |
+| [Promise](native/common/host_budget.hpp) → `_Promise` | [holding](costmodel/planning/columns.py) | `admit(retain=True)` 预留主机预算。进入和退出上下文标记使用线程，`shrink` 缩减预留，`close` 释放。 |
+| [Result](native/records/result.hpp) 和 [Buffer](native/records/result_blocks.hpp) → `ResultBuffer` | [run_record、Changes](costmodel/simulation/native_records.py) | 原生记录按索引读事件，`block` 和 `column` 返回只读缓冲区。`evict()` 释放当前缓存窗口的引用，已借出的页由视图保活。 |
+| [Archive](native/bindings/result_bindings.cpp) → `ResultArchive` | [搜索历史](costmodel/search/history.py) | `archive_result` 或 `import_archive` 创建归档。`open` 产生新读取句柄，共享封存的数据。 |
+| [Lower](native/bindings/assessment.cpp) → `EventLower` | [Python 同名映射](costmodel/evaluation/facts.py) | `assessment_work` 返回事件下界。Python 封装 `key`、`lookup` 和 `page`，按键查值或分页读。 |
+
+[Python 批量入口](costmodel/simulation/native_run.py)将计划、服务、停止条件与指标字典交给 [simulate](native/bindings/simulation.cpp)。C++ 将运行统计写回 Python 字典，把执行轨迹封存为 `Result`。时钟、资源仲裁器和内存池在 C++ 内部维护。失败时 Python 也能直接构造 `RunRecord`，读取记录时优先使用 `inspect`、`select` 和 `changes`。[检查计划列和回放](USAGE.md#检查计划列和回放)
 
 ## 按功能查找算子
 
@@ -145,7 +178,7 @@ flowchart TB
 | 调用位置 | 输入与权重 | 输出与前向计算量 |
 | --- | --- | --- |
 | 单卡样例的 `F5` | 输入为 `2 × 3`，权重 `W` 为 `5 × 3`，调用时转置权重 | 输出为 `2 × 5`，共 `2 × 2 × 3 × 5 = 60` FLOP |
-| DeepSeek Flash 注意力的第一段 Q 投影 | 输入为 `m × 5120`，该层的 `q1` 权重为 `5120 × 1280` | 输出为 `m × 1280`，共 `2 × m × 5120 × 1280` FLOP |
+| DeepSeek V4.1 Flash 注意力的第一段 Q 投影 | 输入为 `m × 5120`，该层的 `q1` 权重为 `5120 × 1280` | 输出为 `m × 1280`，共 `2 × m × 5120 × 1280` FLOP |
 
 这里的 `m` 是输入行数。Flash 还包含稀疏注意力、专家路由与分组矩阵乘。展开训练图需要提供逐层操作、梯度、共享关系与匹配的负载，估算步时还需要对应的实现规则与服务数据。
 

@@ -10,9 +10,9 @@
 | 配置 Flash | [训练配置](#训练配置) · [变长打包](#变长打包) · [模型选项](#模型选项) · [读取结果](#读取结果) |
 | 核算计算量、资源和通信 | [混合精度与逐算子审计](#混合精度与逐算子审计) · [硬件、服务与调度](#硬件服务与调度) · [独立原语测量](#可选的独立原语测量) · [跨块依赖与分段通信](#跨块依赖与分段通信) |
 | 搜索、迁移和复现 | [搜索与比较](#搜索与比较) · [调度预算与回放](#调度预算与回放) · [旧配置迁移](#旧配置迁移) · [缓存与中断恢复](#缓存与中断恢复) · [导出与复现](#导出与复现) |
-| 检查仿真与安装 | [读懂结果](#读懂结果) · [查询和保存仿真记录](#查询和保存仿真记录) · [复核与排错](#复核与排错) · [源码测试](#源码测试) |
+| 检查仿真与安装 | [检查计划列和回放](#检查计划列和回放) · [读懂结果](#读懂结果) · [查询和保存仿真记录](#查询和保存仿真记录) · [复核与排错](#复核与排错) · [源码测试](#源码测试) |
 
-从仓库根目录执行下面的安装命令。后文以 `tools/costmodel` 为工作目录，使用 Python 3.12 及以上版本。安装时会一并安装 OR-Tools 9.15.6755 和内置模型。日常预测、搜索和回放均可在无 PyTorch 的进程内完成。
+从仓库根目录执行下面的安装命令。后文以 `tools/costmodel` 为工作目录，使用 Python 3.12 及以上版本。安装时会一并安装 PyYAML 6.0.3、OR-Tools 9.15.6755 和正式模型。日常预测、搜索和回放均可在无 PyTorch 的进程内完成。
 
 源码安装会编译 C++20 扩展，构建依赖见[安装说明](README.md#运行第一个预测)。修改 `native/` 后重新安装，使 Python 源码与扩展匹配。已有匹配的 wheel 时，可将下方的 `pip install .` 换成 `pip install 路径/文件名.whl`。
 
@@ -29,6 +29,27 @@ python3 -m pip install .
 2. **接入新结构**。按[生成 Model IR](#生成-model-ir)提取结构并核对公共算子映射。需要捕获原始联合图时，在独立源码环境用 `python3 -m pip install '.[capture]'` 安装 torch 2.10.0。将模型工厂定义在可读取的源码文件中，按[接入指南](.agents/skills/costmodel-intake/SKILL.md)用 CPU 虚拟张量和 AOTAutograd 提取联合图，核对梯度、端口、共享关系、别名、状态及算子覆盖后发布新版本。运行 `python3 -B -m unittest tests.test_operator_reuse.CaptureTests.test_joint_to_daily_prediction` 可复现发布、读包、绑定和预测。[接入示例](tests/test_operator_reuse.py)
 3. **验证发布物**。新结构在独立进程重载 YAML，核对包指纹与性能语义。使用已有联合图包时，版本目录中 `manifest.json` 记录结构签名、版本、摘要和图索引，`graph.jsonl` 存放图数据。通过 `COSTMODEL_MODEL_PATH` 指定联合图发布库，在日常环境核对模型摘要。旧 `ModelBundle.v1` 需要经过审核的 v2 发布物，或从原源码重新接入。CLI 只接受当前格式。
 
+正式库位于 [models](models/)。每个模型版本用一份 `model.yaml` 描述结构，加载后按 `bundle.graph.calls` 查看逻辑调用、阶段和算子。
+
+| 要找的文件 | 路径或入口 |
+| --- | --- |
+| 正式模型与公共块 | [DeepSeek-V4.1-Flash/v1/model.yaml](models/DeepSeek-V4.1-Flash/v1/model.yaml) 和 [models/operators/](models/operators/) |
+| 源码回归请求 | [tests/fixtures/inputs/](tests/fixtures/inputs/) 下的 `f5.json`、`absolute.json`、`precision.json`、`row-block.json` |
+| 测试模型 | [tests/fixtures/models/](tests/fixtures/models/) 下的 `F5/v1/model.yaml` 等。F5 命令需指定该库，Flash 请求直接使用正式库 |
+| 展开后的图 | `$COSTMODEL_CACHE_DIR/<缓存键>/`，默认根目录为 `~/.cache/costmodel`。由加载器管理 `manifest.json` 与 `graph.jsonl` |
+
+```bash
+python3 -B - <<'PY'
+from costmodel.prediction import CostModel
+
+bundle = CostModel().load("DeepSeek-V4.1-Flash")
+for node in bundle.graph.calls[:10]:
+    print(node.id.index, node.phase, node.op)
+PY
+```
+
+`COSTMODEL_MODEL_PATH` 指向库根目录，其下按 `<模型>/<版本>/` 组织。多个路径按系统路径分隔符分开，按顺序查找，最后查正式库。首个匹配名称或别名的库负责该模型的全部版本。一个版本目录放 `model.yaml` 或外部发布的联合图包，两者并存会返回 `conflict`。
+
 ### 生成 Model IR
 
 源码和 wheel 共用 [Flash 结构](models/DeepSeek-V4.1-Flash/v1/model.yaml) 和 [公共块](models/operators/)。在 `tools/costmodel` 目录执行下面的命令，可核对两个名称对应的模型指纹。
@@ -44,7 +65,7 @@ print(len(bundle.graph.calls), len(bundle.graph.parameters), len(bundle.graph.va
 PY
 ```
 
-默认 Flash 输出 `3899 586 161`。`COSTMODEL_MODEL_PATH` 按系统路径分隔符列出库根目录，首个匹配名称或别名的库负责该模型的全部版本。测试模型可指定 `"$PWD/tests/fixtures/models"`。同一版本目录只选一种格式。首次加载把图写入 `~/.cache/costmodel/<指纹>/`，可用 `COSTMODEL_CACHE_DIR` 指定目录。模型、公共块、算子实现或编译器更新会触发重新编译。
+默认 Flash 输出 `3899 586 161`，依次为调用、参数和别名数。`bundle.fingerprint` 标识模型包。磁盘目录名使用独立的缓存键，包含模型内容、公共块、选中签名、编译实现和算子版本。修改 YAML 后重新加载。修改 Python 实现后启动新进程。缓存损坏时加载器会重建，目录不可写时仍可在内存中编译。[缓存实现](costmodel/model/cache.py)
 
 按来源选择下面一组安装和捕获命令，将输入路径替换为本地文件。输出路径的模型名和版本写入 YAML，已有版本会被拒绝。
 
@@ -95,7 +116,7 @@ from costmodel.prediction import CostModel, predict
 group = dict(path="unit", nodes=[2], inputs={"x": [0, "value"]}, outputs={"y": [2, "y"]})
 saved = dumps(CostModel().load(dict(kind="F5", compositions=[group]), loss="sum"))
 
-raw = json.loads(Path("examples/f5.json").read_text())
+raw = json.loads(Path("tests/fixtures/inputs/f5.json").read_text())
 del raw["task"]["model"]
 package = loads(saved)
 result = predict(raw, bundle=package, allow_static=True)
@@ -119,7 +140,7 @@ PY
 
 ### 按行切分矩形投影
 
-在安装了 `capture` 的环境中将以下代码保存到 Python 文件后执行。示例把 8 行输入分给 2 个 rank，每次发射处理 2 行。权重大小为 6×4，采用全重算和无动量 SGD。行块的服务声明需要与局部工作量吻合，例如前向投影的工作量为 96 FLOP，读写量为 176 B。[声明输入](examples/row-block.json)
+在安装了 `capture` 的环境中将以下代码保存到 Python 文件后执行。示例把 8 行输入分给 2 个 rank，每次发射处理 2 行。权重大小为 6×4，采用全重算和无动量 SGD。行块的服务声明需要与局部工作量吻合，例如前向投影的工作量为 96 FLOP，读写量为 176 B。[声明输入](tests/fixtures/inputs/row-block.json)
 
 ```python
 import json
@@ -139,7 +160,7 @@ class Rectangular(torch.nn.Module):
 
 model = CostModel()
 bundle = model.extract(Rectangular, loss="sum", tensors=(TensorSpec((8, 4), "FP32"),))
-raw = json.loads(Path("examples/row-block.json").read_text())
+raw = json.loads(Path("tests/fixtures/inputs/row-block.json").read_text())
 result = predict(raw, bundle=bundle, allow_static=True)
 plain = result.plan.materialize()
 explicit = model.replay(result.prepared, plain.base, plain.schedule)
@@ -152,10 +173,10 @@ print(result.status, result.evaluation.records[0].stats["events"])
 ## 单配置预测
 
 ```bash
-python3 -B -m costmodel predict --input examples/absolute.json --allow-static > absolute-result.json
+python3 -B -m costmodel predict --input tests/fixtures/inputs/absolute.json --allow-static > absolute-result.json
 ```
 
-[Flash 示例](examples/absolute.json)用 `hardware`、`training` 和 `model` 描述一个固定训练配置。可在顶层添加 `window`、`budget`、`evidence` 和 `microbenchmarks`。一次预测可在该配置内仿真多个调度，最终报告只展示选中的计划。Python 入口为 `costmodel.prediction.predict(config, allow_static=True)`，用 `costmodel.report.summary(result)` 获取报告。CLI 拒绝重复 JSON 键。训练实测步时、阶段耗时和验收记录只用于预测结束后的独立核对。
+[Flash 示例](tests/fixtures/inputs/absolute.json)用 `hardware`、`training` 和 `model` 描述一个固定训练配置。可在顶层添加 `window`、`budget`、`evidence` 和 `microbenchmarks`。一次预测可在该配置内仿真多个调度，最终报告只展示选中的计划。Python 入口为 `costmodel.prediction.predict(config, allow_static=True)`，用 `costmodel.report.summary(result)` 获取报告。CLI 拒绝重复 JSON 键。训练实测步时、阶段耗时和验收记录只用于预测结束后的独立核对。
 
 ### 读取结果
 
@@ -186,7 +207,7 @@ python3 -B -m costmodel predict --input examples/absolute.json --allow-static > 
 
 #### 变长打包
 
-已知实际微批数和位置总量时，在 `training` 中添加 `packed`。例如将 [Flash 示例](examples/absolute.json) 的 `training` 改为 160 卡、PP=10、VPP=2、CP=8、EP=16、全局批量 40，保留序列上限 262144 和微批量 1。此时 DP=2，可把以下字段加入 `training` 描述一次更新。
+已知实际微批数和位置总量时，在 `training` 中添加 `packed`。例如将 [Flash 示例](tests/fixtures/inputs/absolute.json) 的 `training` 改为 160 卡、PP=10、VPP=2、CP=8、EP=16、全局批量 40，保留序列上限 262144 和微批量 1。此时 DP=2，可把以下字段加入 `training` 描述一次更新。
 
 ```json
 {
@@ -232,10 +253,10 @@ CP 按连续均分切片估计滑窗。代表卡取各边界所需的文档内�
 
 ### 混合精度与逐算子审计
 
-运行[完整混合精度示例](examples/precision.json)，或在 Python 中读取 `summary(result)["precision_audit"]`。
+运行[完整混合精度示例](tests/fixtures/inputs/precision.json)，或在 Python 中读取 `summary(result)["precision_audit"]`。
 
 ```bash
-python3 -B -m costmodel predict --input examples/precision.json --allow-static > precision-result.json
+python3 -B -m costmodel predict --input tests/fixtures/inputs/precision.json --allow-static > precision-result.json
 ```
 
 `model.precision_policy.default` 为各方向提供通用策略，`operators` 用算子名或末尾带星号的前缀选择算子。按框架默认值、模型默认值、由短到长的匹配前缀、精确算子名、实例声明的顺序覆盖。支持 `forward`、`dx`、`dw`、`recompute`、`backward`、`setup`、`sync`、`optimizer`。重算在每层策略内继承前向设置，再应用 `recompute` 的覆盖。线性投影的 DX 和 DW 用前向名选择。
@@ -321,7 +342,7 @@ from pathlib import Path
 from costmodel.prediction import predict
 from costmodel.report import summary
 
-config = json.loads(Path("examples/absolute.json").read_text())
+config = json.loads(Path("tests/fixtures/inputs/absolute.json").read_text())
 config["hardware"]["dense_tflops"] = {"fp16+fp16": 100}
 config["model"]["precision_policy"] = {
     "operators": {"attention.q1": {"forward": {"compute": "fp16", "accumulate": "fp16"}}}
@@ -359,7 +380,7 @@ from pathlib import Path
 from costmodel.prediction import predict
 from costmodel.report import summary
 
-config = json.loads(Path("examples/absolute.json").read_text())
+config = json.loads(Path("tests/fixtures/inputs/absolute.json").read_text())
 config["hardware"].update(device_id="demo", software_id="demo", condition_id="isolated")
 catalog = summary(predict(config, allow_static=True))["services"]
 key = next(k for k, row in catalog.items()
@@ -384,7 +405,7 @@ import json
 from pathlib import Path
 from costmodel.prediction import CostModel, predict, gain
 
-raw = json.loads(Path("examples/f5.json").read_text())
+raw = json.loads(Path("tests/fixtures/inputs/f5.json").read_text())
 raw["budget"] = {"candidates": 1}
 fixed = predict(raw, allow_static=True)
 search = CostModel().optimize(fixed.prepared, {"training": {}}, {"candidates": 1})
@@ -431,7 +452,7 @@ from pathlib import Path
 from costmodel.common.contracts import dumps, loads
 from costmodel.prediction import CostModel, predict
 
-raw = json.loads(Path("examples/f5.json").read_text())
+raw = json.loads(Path("tests/fixtures/inputs/f5.json").read_text())
 fixed = predict(raw, allow_static=True)
 model = CostModel()
 options = dict(training=raw.get("training", {}), streams=dict(locks=dict(counts={0: 1})))
@@ -481,7 +502,9 @@ PY
 
 ### 缓存与中断恢复
 
-模型库按图文件、文件变更时间、清单摘要和图索引缓存读取结果。一次搜索中，编译器在遇到实现分支时缓存布局、恢复需求、算子描述和通信生成结果，按配置、端口和依赖等输入复用。变更影响下游输入时会重新计算相应节点。编译缓存随编译器释放。
+YAML 先按[模型内容和选中签名](#生成-model-ir)查找进程内与磁盘缓存。读取持久化图时，`_read` 按图文件、文件变更时间、清单摘要和图索引复用读取结果。
+
+一次搜索中，编译器在遇到实现分支时缓存布局、恢复需求、算子描述和通信生成结果，按配置、端口和依赖等输入复用。变更影响下游输入时会重新计算相应节点。编译缓存随编译器释放。
 
 需跨进程恢复搜索时，可在支持 `fcntl` 的系统上用 `ResultStore` 保存进度。下例模拟领到一个候选后退出。再次打开同一数据库，程序重新分派未提交的候选，打印恢复后的步时 `7`（ns）。
 
@@ -494,7 +517,7 @@ from costmodel.prediction import predict
 from costmodel.search.search import SearchSession
 from costmodel.search.transactions import ResultStore
 
-raw = json.loads(Path("examples/f5.json").read_text())
+raw = json.loads(Path("tests/fixtures/inputs/f5.json").read_text())
 fixed = predict(raw, allow_static=True)
 
 def session():
@@ -558,11 +581,11 @@ PY
 多次更新共享同一执行计划。回放前会逐次核对逻辑行、路由槽与专家归属、更新状态和算子模板。即使专家总数相同，若行的去向改变，所需的消息或读者也可能变化。无法复用时返回 `PENDING(topology_change)`，位置为首次不匹配的 `(sequence, attempt)`。可用 `CostModel.compile` 按这两个索引查看各次更新的通信计划。
 
 ```bash
-COSTMODEL_MODEL_PATH="$PWD/tests/fixtures/models" python3 -B -m costmodel predict --input examples/f5.json --allow-static > f5-result.json
-COSTMODEL_MODEL_PATH="$PWD/tests/fixtures/models" python3 -B -m costmodel predict --input examples/f5.json --allow-static --without-services > f5-without-services.json
+COSTMODEL_MODEL_PATH="$PWD/tests/fixtures/models" python3 -B -m costmodel predict --input tests/fixtures/inputs/f5.json --allow-static > f5-result.json
+COSTMODEL_MODEL_PATH="$PWD/tests/fixtures/models" python3 -B -m costmodel predict --input tests/fixtures/inputs/f5.json --allow-static --without-services > f5-without-services.json
 ```
 
-第一条使用[单卡合成样例](examples/f5.json)，报告 `ESTIMATED`。两条命令都用 `--allow-static` 允许基于静态模型包做条件估算。省略该开关时，样例在绑定前返回 `PENDING`，原因是 `static`。第二条额外使用 `--without-services` 移除性能目录和校准条件。此时仍可查看工作量，但缺少服务时长，`step_ns` 和 `metrics` 均为 `null`。
+第一条使用[单卡合成样例](tests/fixtures/inputs/f5.json)，报告 `ESTIMATED`。两条命令都用 `--allow-static` 允许基于静态模型包做条件估算。省略该开关时，样例在绑定前返回 `PENDING`，原因是 `static`。第二条额外使用 `--without-services` 移除性能目录和校准条件。此时仍可查看工作量，但缺少服务时长，`step_ns` 和 `metrics` 均为 `null`。
 
 | 输入位置 | 换用自己的配置时要核对什么 |
 | --- | --- |
@@ -584,7 +607,7 @@ COSTMODEL_MODEL_PATH="$PWD/tests/fixtures/models" python3 -B -m costmodel predic
 
 算子别名可通过兼容族复用布局和实现规则。派生类需显式声明兼容族，显式配置的规则优先。算子版本、结构、能力或梯度定义有变动时，重新提取并封存模型包。
 
-接入时从训练工厂的模块与调用识别操作。新算子需有虚拟张量和自动微分支持，黑盒可用 `torch.library` 注册 Fake 和 Autograd。实现 `OpDef.work`，声明版本与 `traits`，通过 `default_registry()` 或 `ModelAnalyzer(registry)` 复用。独立实现和服务数据用于估算步时。未知语义或工作量按缺口处理。[算子接口](costmodel/model/operators/registry.py) · [复用测试](tests/test_operator_reuse.py)
+已有计算语义的变体优先用 [YAML 公共块](#扩展-attention-和-moe) 组合。新增 Model IR 算子时，用 `infer`、`work`、`vjp` 定义形状与别名、工作量和梯度，声明版本与切分能力，通过 `default_registry()` 或 `ModelAnalyzer(registry)` 复用。捕获 PyTorch 联合图时，特殊算子还需支持虚拟张量和自动微分，可用 `torch.library` 注册 Fake 和 Autograd。独立实现和服务数据用于估算步时。未知语义或工作量按缺口处理。[算子接口](costmodel/model/operators/registry.py) · [复用测试](tests/test_operator_reuse.py)
 
 ### 组合边界与融合
 
@@ -613,7 +636,7 @@ from pathlib import Path
 from costmodel.prediction import predict
 from costmodel.report import readable, summary
 
-raw = json.loads(Path("examples/f5.json").read_text(encoding="utf-8"))
+raw = json.loads(Path("tests/fixtures/inputs/f5.json").read_text(encoding="utf-8"))
 raw["task"]["constraints"] = {"reserve_bytes": 1 << 20}
 report = readable(summary(predict(raw, allow_static=True)))
 for key, row in report["evaluations"].items():
@@ -630,6 +653,41 @@ PY
 - `evaluations` 以选中计划的摘要为键，行内的 `schedule` 为调度摘要。样例的 `records[0].status` 为 `COMPLETE`，6 次更新共 42 ns，其中后 3 次计入 `metrics`，所以 `step_ns = 21 / 3 = 7`。JSON 中的分数字符串（如 `"9/350"`）保留精确值。
 - `capacity` 逐资源列出峰值、预算和修正。样例的设备峰值为 352 B。容量缺少校准修正，候选行仍为 `PENDING`，原因见 `missing_correction`。未提供独立测量记录时，`Q` 中的五项检查均为 `NOT_RUN`。可在 `missing` 和 `gaps` 中查原因。
 
+### 检查计划列和回放
+
+在源码目录运行下面的 F5 样例。`plan.base` 和 `plan` 是 Python 对象。`base` 与 `bound` 分别指向 C++ 的 `BaseRows` 和 `BoundRows`。这里直接检查扩展提供的列，日常读取报告用 `result.evaluation`。
+
+```bash
+COSTMODEL_MODEL_PATH="$PWD/tests/fixtures/models" python3 -B - <<'PY'
+import json
+from pathlib import Path
+from costmodel.prediction import CostModel, predict
+
+raw = json.loads(Path("tests/fixtures/inputs/f5.json").read_text())
+result = predict(raw, allow_static=True)
+plan = result.plan
+base, bound = plan.base.columns.handle, plan.native
+ranks = memoryview(base.column("rank"))
+lanes = memoryview(bound.column("lane"))
+assert ranks.readonly and lanes.readonly
+assert len(ranks) == len(lanes) == len(base) == len(bound)
+print(type(base).__name__, type(bound).__name__, len(base), ranks[0], lanes[0])
+
+record = result.evaluation.records[0]
+print(record.endpoints, result.evaluation.step_ns)
+assert CostModel().replay(result.prepared, plan.base, plan.schedule) == result.evaluation
+PY
+```
+
+本例有 19 行发射指令，首行在 0 号卡的 0 号流上。6 次更新在 7、14、21、28、35、42 ns 完成，稳态步时为 7 ns。`base.layout()` 和 `bound.layout()` 列出实际列名、长度和元素宽度。`bound.predecessors(i)` 返回第 `i` 行的前驱，`bound.submit(i)` 读取提交信息。释放视图后，所属列才能随最后一个引用回收。[跨语言数据结构](DESIGN.md#跨语言数据结构)
+
+| 想调整的内容 | 入口 |
+| --- | --- |
+| 提交顺序、流、优先级或等待 | 通过 [`streams.locks`](#调度预算与回放) 约束 `optimize`。已有完整锁时用 `replay` 重新校验、绑定和仿真 |
+| 切分、放置、重算或通信实现 | 给 `compile` 传入新训练配置，按新基础计划生成调度。也可修改请求后调用 `predict` |
+| 模型、负载、精度或硬件 | 修改相应的 YAML 或请求，重新调用 `predict`，让 `prepare` 重建任务 |
+| 需要更多事件细节 | 重新回放并选择记录方式，按下节查询或导出新记录 |
+
 ### 查询和保存仿真记录
 
 一次评价可能包含多条序列，每条序列有独立的 `RunRecord`。以下示例保存 F5 的第一条记录，按摘要校验并重新读取。目标路径必须尚未存在。将 `record` 换成 `result.evaluation` 可以保存该候选的完整评价。
@@ -642,7 +700,7 @@ from tempfile import TemporaryDirectory
 from costmodel.prediction import predict
 from costmodel.evaluation.archive import load_result, save_result
 
-raw = json.loads(Path("examples/f5.json").read_text())
+raw = json.loads(Path("tests/fixtures/inputs/f5.json").read_text())
 result = predict(raw, allow_static=True)
 record = result.evaluation.records[0]
 with TemporaryDirectory() as folder:
@@ -671,7 +729,7 @@ CLI 将可读报告写到标准输出，`--export` 将完整预测对象（包�
 
 ```bash
 work=$(mktemp -d)
-COSTMODEL_MODEL_PATH="$PWD/tests/fixtures/models" python3 -B -m costmodel predict --input examples/f5.json --allow-static \
+COSTMODEL_MODEL_PATH="$PWD/tests/fixtures/models" python3 -B -m costmodel predict --input tests/fixtures/inputs/f5.json --allow-static \
   --export "$work/prediction.json" > "$work/report.json"
 COSTMODEL_MODEL_PATH="$PWD/tests/fixtures/models" python3 -B - "$work" <<'PY'
 import json
@@ -681,7 +739,7 @@ from costmodel.prediction import CostModel
 from costmodel.common.contracts import dumps, loads
 
 folder = Path(sys.argv[1])
-raw = json.loads(Path("examples/f5.json").read_text())
+raw = json.loads(Path("tests/fixtures/inputs/f5.json").read_text())
 name = raw["task"].pop("model")
 bundle = CostModel().load(name, loss=raw["task"]["loss"])
 saved = loads((folder / "prediction.json").read_text())
@@ -721,6 +779,7 @@ CLI 退出码 0 表示生成了预测对象。先查看顶层 `status`，其中 
 | --- | --- |
 | Python 找不到 `costmodel` 或样例文件 | 核对虚拟环境、已安装的包和工作目录。本文的相对路径从 `tools/costmodel` 起算。 |
 | 找不到 `_lazyinfra_costmodel` 或原生符号 | 用当前环境执行 `python3 -c "import _lazyinfra_costmodel as m; print(m.__file__)"` 核对加载路径。在工具目录用同一解释器运行 `python3 -m pip install .` 重新构建并安装。 |
+| `F5` 返回 `missing_bundle` | 先确认当前目录有 `tests/fixtures/models/F5/v1/model.yaml`，再给命令加上 `COSTMODEL_MODEL_PATH="$PWD/tests/fixtures/models"`。仅安装 wheel 时使用自己的输入和模型库。 |
 | `INVALID_INPUT`、`missing_bundle` 或 `ambiguous_version` | 从 `error.reason`、`location`、`actual` 和 `required` 核对输入层级、模型版本、结构参数、损失和输入签名。 |
 | `REJECTED` | 当前配置或调度不满足实现约束。例如 `mesh_size` 需核对设备数和并行度，`legacy_schedule` 需迁移旧策略。 |
 | `digest_mismatch`、`version` 或 `shape_guard` | 核对图文件与清单摘要、算子版本、模型支持的符号形状范围。回放和续跑还需检查锁、日志及求解器版本。 |
@@ -732,7 +791,16 @@ CLI 退出码 0 表示生成了预测对象。先查看顶层 `status`，其中 
 
 ## 源码测试
 
-在 `tools/costmodel` 目录使用独立的开发环境。完整测试包含模型接入、原生内核和端到端预测，需安装两个可选依赖组。
+在 `tools/costmodel` 目录使用独立的开发环境。先用默认安装核对结构签名、磁盘缓存、F5 快照与锁回放。
+
+```bash
+python3 -B -m unittest -v \
+  tests.test_model_ir.ModelIRTests.test_signature_catalog \
+  tests.test_model_ir.ModelIRTests.test_disk_and_corrupt_cache \
+  tests.test_offline.OfflineTests.test_default_snapshot_and_locked_schedule
+```
+
+完整测试包含模型接入、原生内核和端到端预测，需安装两个可选依赖组。
 
 ```bash
 python3 -m pip install '.[capture,test]'

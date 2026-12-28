@@ -18,12 +18,12 @@ from costmodel.prediction import CostModel, predict
 from costmodel.report import summary
 from costmodel.simulation.simulator import Simulator
 from tests.test_counted import audit, bundle, workload
-from tests import ROOT, config
+from tests import INPUTS, config
 from tests.test_offline import SyntheticCase
 from tests.test_traffic import ProbeCase, emit, execute, bind_probe, isolated_measurement, machine, PROBE_HW, THEORY
 
 
-EXAMPLE = ROOT / "examples/absolute.json"
+ABSOLUTE_INPUT = INPUTS / "absolute.json"
 
 
 def estimate(raw, candidates=1, *, schedule=None):
@@ -207,7 +207,7 @@ class PredictionTests(SyntheticCase):
         self.train = self.raw["training"]
 
     def test_cli(self):
-        report = self.cli("--input", EXAMPLE)
+        report = self.cli("--input", ABSOLUTE_INPUT)
         self.assertFields(report, status="ESTIMATED", mode="theory")
         self.assertEqual(set(report["Q"].values()), {"NOT_RUN"})
         self.assertFalse(report["formal"])

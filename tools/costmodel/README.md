@@ -1,8 +1,8 @@
 # 训练 Cost Model
 
-Cost Model 在 CPU 上估算训练步时、吞吐和显存占用。日常使用从模型库读包，给出训练配置、负载和硬件即可。只有接入新结构时才需要 PyTorch。
+Cost Model 在 CPU 上估算训练步时、吞吐和显存占用。日常预测从模型库加载 YAML 或已发布的模型包，按训练配置、负载与硬件生成逐卡计划。Python 负责模型展开、切分、调度与评价，C++ 负责存储计划列、推进仿真时钟和记录事件。接入上游框架时用 PyTorch 提取结构。
 
-[使用说明](USAGE.md) · [架构与源码导读](DESIGN.md#从-f5-输入到预测报告) · [查询和保存仿真记录](USAGE.md#查询和保存仿真记录) · [源码测试](USAGE.md#源码测试)
+[使用说明](USAGE.md) · [架构与源码导读](DESIGN.md#从-f5-输入到预测报告) · [Python 与 C++ 的数据边界](DESIGN.md#跨语言数据结构) · [查看只读列](USAGE.md#检查计划列和回放) · [查询和保存仿真记录](USAGE.md#查询和保存仿真记录) · [源码测试](USAGE.md#源码测试)
 
 1. **接入模型**。从本地框架配置提取 `model.yaml`。公共算子展开前反向图，生成可复用的 `ModelBundle.v2`。正式库包含 [DeepSeek V4.1 Flash](models/DeepSeek-V4.1-Flash/v1/model.yaml)，可用全名 `DeepSeek-V4.1-Flash` 或兼容名 `flash` 读取。
 2. **编译和调度**。编译器按配置生成各卡的计算、通信和存储依赖。规划器先给出可执行的调度，再用 OR-Tools 在预算内搜索其他候选。
@@ -10,7 +10,7 @@ Cost Model 在 CPU 上估算训练步时、吞吐和显存占用。日常使用�
 
 ## 运行第一个预测
 
-从仓库根目录执行。项目要求 Python 3.12 及以上版本。默认安装包含 OR-Tools 9.15.6755，无需安装 Torch、训练框架或 GPU 驱动。
+从仓库根目录执行。项目要求 Python 3.12 及以上版本。默认安装包含 PyYAML 6.0.3 和 OR-Tools 9.15.6755，无需安装 Torch、训练框架或 GPU 驱动。
 
 从源码安装时需要支持 C++20 的编译器和 Python 开发头文件。macOS 使用 Xcode 命令行工具，Linux 还需要 OpenSSL 开发包。pip 在构建环境中安装 pybind11 和 Boost 头文件。使用预编译 wheel 时，选择与操作系统、CPU 架构和 Python 版本匹配的文件。
 
@@ -19,12 +19,12 @@ cd tools/costmodel
 python3.12 -m venv .venv
 source .venv/bin/activate
 python3 -m pip install .
-COSTMODEL_MODEL_PATH="$PWD/tests/fixtures/models" python3 -B -m costmodel predict --input examples/f5.json --allow-static > f5-result.json
+COSTMODEL_MODEL_PATH="$PWD/tests/fixtures/models" python3 -B -m costmodel predict --input tests/fixtures/inputs/f5.json --allow-static > f5-result.json
 ```
 
 这里用测试库的单层投影 F5 做快速检查。`COSTMODEL_MODEL_PATH` 只为这条命令指定额外模型库。命令将标准输出保存为 `f5-result.json`。进入工具目录后，`python3 -m costmodel` 优先使用当前源码和同级的 `models/`。安装的 `costmodel predict` 使用安装包内的模型库。下面的命令都在 `tools/costmodel` 目录执行。
 
-如需在同平台的其他环境复用构建结果，运行 `python3 -m pip wheel --no-deps --wheel-dir dist .`，将生成的 wheel 复制到目标机器，用目标解释器执行 `python3 -m pip install 路径/文件名.whl`。示例输入在仓库的 [examples](examples/) 目录，运行命令时传入实际文件路径。修改 C++ 源码或头文件后，重新构建并安装扩展，再启动新的 Python 进程。
+如需在同平台的其他环境复用构建结果，运行 `python3 -m pip wheel --no-deps --wheel-dir dist .`，将生成的 wheel 复制到目标机器，用目标解释器执行 `python3 -m pip install 路径/文件名.whl`。仓库中的[测试输入](tests/fixtures/inputs/)和[测试模型](tests/fixtures/models/)仅供源码回归使用。修改 C++ 源码或头文件后，重新构建并安装扩展，再启动新的 Python 进程。
 
 `evaluations` 用计划指纹作键。单次预测只返回所选计划的评价。读取步时和显存峰值时直接取这个值，无需手填指纹。
 
@@ -40,7 +40,7 @@ print(report["status"], plan["step_ns"], device["peak_B"], report["qualification
 PY
 ```
 
-预期输出为 `ESTIMATED 7 352 PENDING`。[F5 单卡示例](examples/f5.json) 把 2 个 token 从 3 维投影到 5 维。前向计算量为 2 × 2 × 3 × 5 = 60 FLOP。加上输入梯度和权重梯度，`work.effective_flops` 为 180。用示例的合成服务数据可核对以下结果。
+预期输出为 `ESTIMATED 7 352 PENDING`。[F5 单卡示例](tests/fixtures/inputs/f5.json) 把 2 个 token 从 3 维投影到 5 维。前向计算量为 2 × 2 × 3 × 5 = 60 FLOP。加上输入梯度和权重梯度，`work.effective_flops` 为 180。用示例的合成服务数据可核对以下结果。
 
 | 位置 | 预期值 | 含义 |
 | --- | --- | --- |
@@ -50,19 +50,19 @@ PY
 | 同一计划的 `capacity` 中设备 0 的 `peak_B` | 352 B | 设备显存峰值 |
 | 顶层 `formal`、`qualification` | `false`、`PENDING` | 合成服务与校正证据不足，结果仅供演示 |
 
-要复现服务数据缺失的情况，运行 `COSTMODEL_MODEL_PATH="$PWD/tests/fixtures/models" costmodel predict --input examples/f5.json --allow-static --without-services`。此时 `step_ns` 为 `null`，查看计划的 `reasons` 可找到 `uncovered`。排查缺口时还可检查报告的 `Q`、`missing` 和 `gaps`。[原生输入](USAGE.md#从训练配置估算步时与显存) · [复核与排错](USAGE.md#复核与排错)
+要复现服务数据缺失的情况，运行 `COSTMODEL_MODEL_PATH="$PWD/tests/fixtures/models" costmodel predict --input tests/fixtures/inputs/f5.json --allow-static --without-services`。此时 `step_ns` 为 `null`，查看计划的 `reasons` 可找到 `uncovered`。排查缺口时还可检查报告的 `Q`、`missing` 和 `gaps`。[原生输入](USAGE.md#从训练配置估算步时与显存) · [复核与排错](USAGE.md#复核与排错)
 
 ## 估算多卡训练
 
-以下两个示例用紧凑的训练配置描述 Flash 模型的一次更新。输入规模更大，执行时间比 F5 长。报告包含逐项服务明细，建议分别保存到文件。
+以下两份回归输入使用正式库中的 DeepSeek V4.1 Flash，均可直接运行。输入规模更大，执行时间比 F5 长。报告包含逐项服务明细，建议分别保存到文件。
 
 ```bash
-python3 -B -m costmodel predict --input examples/absolute.json --allow-static > absolute-result.json
-python3 -B -m costmodel predict --input examples/precision.json --allow-static > precision-result.json
+python3 -B -m costmodel predict --input tests/fixtures/inputs/absolute.json --allow-static > absolute-result.json
+python3 -B -m costmodel predict --input tests/fixtures/inputs/precision.json --allow-static > precision-result.json
 ```
 
-- [多卡示例](examples/absolute.json) 配置 256 张 H200，计算、显存和网络效率默认均为 90%。先看 `step_ms`、`effective_tokens_per_second_per_gpu` 和 `peak_memory_bytes`，再查 `stages` 中各卡的 `budget_bytes`。报告的 `limiting_resource` 给出决定步时下界的资源或依赖。若该字段为 `dependency`，表示依赖路径决定下界。显存预算按卡计算，设备容量用十进制 GB，预留量用 GiB，报告中的峰值和预算单位为 B。[单配置预测](USAGE.md#单配置预测)
-- [混合精度示例](examples/precision.json) 在 `precision_audit` 中列出分片形状、转换和缓存。按 `services` 核对各原语的资源需求和计时依据。[混合精度与逐算子审计](USAGE.md#混合精度与逐算子审计)
+- [多卡示例](tests/fixtures/inputs/absolute.json) 配置 256 张 H200，计算、显存和网络效率默认均为 90%。先看 `step_ms`、`effective_tokens_per_second_per_gpu` 和 `peak_memory_bytes`，再查 `stages` 中各卡的 `budget_bytes`。报告的 `limiting_resource` 给出决定步时下界的资源或依赖。若该字段为 `dependency`，表示依赖路径决定下界。显存预算按卡计算，设备容量用十进制 GB，预留量用 GiB，报告中的峰值和预算单位为 B。[单配置预测](USAGE.md#单配置预测)
+- [混合精度示例](tests/fixtures/inputs/precision.json) 在 `precision_audit` 中列出分片形状、转换和缓存。按 `services` 核对各原语的资源需求和计时依据。[混合精度与逐算子审计](USAGE.md#混合精度与逐算子审计)
 
 复核同一调度时，保存输入、模型版本和完整调度锁。需要核对单次仿真的事件与峰值时，保存运行记录或评价。计划跨进程继续搜索时，使用事务数据库保存候选和预算进度。[调度锁回放](USAGE.md#导出与复现) · [结果归档](USAGE.md#查询和保存仿真记录) · [搜索恢复](USAGE.md#缓存与中断恢复)
 

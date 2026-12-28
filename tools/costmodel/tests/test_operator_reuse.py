@@ -4,6 +4,7 @@ from pathlib import Path
 from importlib.util import find_spec
 from tempfile import TemporaryDirectory
 import json
+import os
 import subprocess
 import sys
 import unittest
@@ -16,6 +17,7 @@ from costmodel.model.graph import Extent, TensorSpec
 from costmodel.model.model import ModelAnalyzer, ModelBundle, publish
 from costmodel.model.operators import OpRegistry, default_registry
 from costmodel.prediction import CostModel, predict
+from tests import config
 from tests.test_traffic import f5, two_devices
 
 
@@ -309,7 +311,11 @@ class OperatorReuseTests(ModelCase):
         self.assertEqual(grads, [("kv", 2 * 2 * 5 + 4 * 2 * 3), ("compressed", 4 * 2 * 2)])
 
     def test_projection_and_flash_share_linear_definition(self):
-        flash = self.model.load("flash").graph
+        with patch.dict(os.environ):
+            os.environ.pop("COSTMODEL_MODEL_PATH", None)
+            flash = self.model.load("flash").graph
+            self.assertEqual(self.model.load("DeepSeek-V4.1-Flash").graph.fingerprint, flash.fingerprint)
+            self.assertEqual(self.model.load("F5").reason, "missing_bundle")
         width = 4 * flash.metadata["structure"]["hidden_size"]
         package = self.model.load(dict(kind="projection", width=width, layers=[dict(width=24)]))
         first, = [c for c in package.graph.calls if c.op == "Linear"]
@@ -1097,7 +1103,7 @@ class CaptureTests(ModelCase):
             def forward(self, x):
                 return (super().forward(x).sum(),)
 
-        task = json.loads((Path(__file__).parents[1] / "examples/row-block.json").read_text())
+        task = config("row-block")
         bundle = self.model.extract(Projection, loss="sum", tensors=[TensorSpec((8, 4), "FP32")])
         result = predict(task, bundle=bundle, allow_static=True)
         prepared = result.prepared
@@ -1347,7 +1353,6 @@ class CaptureTests(ModelCase):
         import torch
         from costmodel.model.model import row_axis
         from costmodel.prediction import counted_environment
-        from tests import config
 
         class Features(torch.nn.Linear):
             def __init__(self):
@@ -1383,7 +1388,6 @@ class CaptureTests(ModelCase):
 
     def test_dynamic_row_template_uses_sequence_length(self):
         import torch
-        from tests import config
 
         class Rect(torch.nn.Linear):
             shape_ranges = {"tokens": (2, 12)}

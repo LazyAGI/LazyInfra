@@ -18,7 +18,7 @@ description: 在 tools/costmodel 离线接入或升级逻辑训练模型，从 T
 1. 从本地配置和训练源码确认完整未切分的模型、损失、精度、路由和动态形状。选用 [框架适配器](../../../USAGE.md#生成-model-ir) 生成新版本 `<库>/<模型>/<版本>/model.yaml`。通过 `capture_ir` 返回的 `source_map` 和 `counts` 核对模块对应关系、重复层及例外。
 2. 对 `PENDING` 按首个模块路径查 PyTorch 实现和实际依赖。能复用的变体在 [公共块](../../../models/operators/) 补 `match`、`requires`、`config`，通过 `extends` 和 `replace` 更换核心算子。全新语义在 [公共注册表](../../../costmodel/model/operators/) 定义端口、形状、存储别名、工作量、反向与切分。将共享逻辑留在公共层，模型文件只描述模型事实。补齐后复捕。
 3. 用小输入独立核对参数量、前反向 FLOP、保存与重算、梯度归并、实际访存和通信。检查 Attention 的头宽、掩码和位置上限，MoE 的容量、空专家、逆槽和溢出。记录缺失的布局、内核和服务。静态覆盖显式启用 `allow_static=True`。涉及 ATen 状态、别名或特殊梯度时，可用下节联合图逐项查证。
-4. 在无 Torch 的独立进程指定 `COSTMODEL_MODEL_PATH`，复核冷编译与缓存命中的指纹，执行小规模预测和锁回放。正式模型放在 `models/`，样例放在 `tests/fixtures/models/`。Git 保存审核后的 YAML，展开图留在本地缓存。迁移存量模型时核对[原包签名和指纹](../../../tests/fixtures/model-fingerprints.tsv)。[验证用例](../../../tests/test_model_ir.py)
+4. 在无 Torch 的独立进程指定 `COSTMODEL_MODEL_PATH`，复核冷编译与缓存命中的指纹，执行小规模预测和锁回放。正式模型放在 `models/`，测试模型放在 `tests/fixtures/models/`，配套请求放在 `tests/fixtures/inputs/`。Git 保存审核后的 YAML，展开图留在本地缓存。迁移存量模型时核对[原包签名和指纹](../../../tests/fixtures/model-fingerprints.tsv)。[验证用例](../../../tests/test_model_ir.py)
 
 ## 复现一次接入
 
@@ -27,7 +27,7 @@ description: 在 tools/costmodel 离线接入或升级逻辑训练模型，从 T
 ```bash
 cd tools/costmodel
 demo_dir=$(mktemp -d)
-cp -R costmodel models examples tests native setup.py pyproject.toml "$demo_dir"
+cp -R costmodel models tests native setup.py pyproject.toml "$demo_dir"
 cd "$demo_dir"
 uv venv --python 3.12 .capture
 uv pip install --python .capture/bin/python '.[capture]'
@@ -73,10 +73,10 @@ Path("expected.txt").write_text(bundle.fingerprint)
 print(ops)
 PY
 .capture/bin/python -B intake.py
-.capture/bin/python -B -m unittest -v tests.test_operator_reuse
+.capture/bin/python -B -m unittest -v tests.test_operator_reuse.CaptureTests.test_joint_to_daily_prediction
 ```
 
-输出的节点应包含参数、输入、投影、求和、反向种子及 `LinearDW`、`LinearDX`。示例的 `publish` 在临时副本生成 `bundles/DemoProjection/v1/`。测试覆盖共享与冻结参数、别名、缓冲区更新、动态路由散回、形状越界和分片。64 层合成模型的工厂与核对方法见 [scale_bundle 和接入测试](../../../tests/test_operator_reuse.py)。
+输出的节点应包含参数、输入、投影、求和、反向种子及 `LinearDW`、`LinearDX`。示例的 `publish` 在临时副本生成 `bundles/DemoProjection/v1/`。这条单测验证发布、加载和预测。其他用例覆盖共享与冻结参数、别名、缓冲区更新、动态路由散回、形状越界和分片。64 层合成模型的工厂与核对方法见 [scale_bundle 和接入测试](../../../tests/test_operator_reuse.py)。
 
 多次调用同一投影时，逐条核对 `LinearDW` 和 `LinearDX` 的 `forward`、原始输入和共同的 `dy`。接入器保留展平前的 AOT 求导序号，结合矩阵乘的实际操作数确定来源。转置权重的各份梯度应与参数同形，贡献列表中的值须对应累加树的输入端口。共享同一转置视图时，接入器将转置分配到各项并抵消成对的转置。[多分支与共享转置回归](../../../tests/test_operator_reuse.py)
 
@@ -104,7 +104,7 @@ if isinstance(bundle, Failure):
     raise RuntimeError(bundle)
 assert bundle.fingerprint == Path("expected.txt").read_text()
 
-raw = json.loads(Path("examples/f5.json").read_text())
+raw = json.loads(Path("tests/fixtures/inputs/f5.json").read_text())
 del raw["task"]["model"]
 catalog = raw["catalogs"]
 for op in sorted({n.op for n in bundle.graph.calls if n.op.startswith("aten.")}):
