@@ -18,6 +18,7 @@ def precision_gap(prepared, base):
     qualification = prepared.snapshot.conditions.get("acceptance")
     version = prepared.keys.prediction
     authorized = prepared.task.get("allowed_conversions", ())
+    pending = None
     for rule in _rules(base, prepared.catalog):
         conversion = rule.get("conversion")
         if conversion is None:
@@ -30,7 +31,8 @@ def precision_gap(prepared, base):
         if (not family or evidence.get("source") != "measured" or
                 evidence.get("version") != version or evidence.get("status") != "PASS" or
                 evidence.get("conversion") != conversion):
-            return Failure("PENDING","precision_evidence",str(rule["id"]),required=family)
+            pending = pending or Failure("PENDING","precision_evidence",str(rule["id"]),required=family)
+    return pending
 
 
 def _rules(base, catalog):
@@ -75,8 +77,12 @@ def _memory(prepared, overrides):
         if limits.get(loc) is not None and entry["capacity"] != limits[loc]:
             raise InputError("capacity", str(loc), entry["capacity"], limits[loc])
         limits[loc] = entry["capacity"]
-        if entry.get("pinned") is not None:
-            limits[(*loc, "pinned")] = entry["pinned"]
+        pinned = entry.get("pinned")
+        maximum = limits.get((*loc, "pinned"))
+        if maximum is not None and (pinned is None or pinned > maximum):
+            raise InputError("pinned", str(loc), pinned, maximum)
+        if pinned is not None:
+            limits[(*loc, "pinned")] = pinned
         if "pools" in entry:
             entry["pools"] = {name: p if isinstance(p, PoolPolicy) else PoolPolicy(**p)
                               for name,p in entry["pools"].items()}

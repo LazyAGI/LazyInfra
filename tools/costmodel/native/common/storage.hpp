@@ -1,7 +1,9 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <memory_resource>
+#include <vector>
 
 #include "common/host_budget.hpp"
 
@@ -65,6 +67,30 @@ struct StorageAllocator {
 template<class T>
 using Storage = std::vector<T, StorageAllocator<T>>;
 
+// Before the next RSS sample, commit the unused range even on zero-backed pages.
+inline void touch_pages(void* data, Id bytes, Id first = 0, bool preserve = false) {
+    auto pages = static_cast<volatile std::byte*>(data);
+    auto touch = [&](Id i) { pages[i] = preserve ? pages[i] : std::byte{}; };
+    for (Id i = first; i < bytes; i += 4096) touch(i);
+    if (first < bytes) touch(bytes-1);
+}
+
+// Charge the replacement while the old vector is still resident. Preserve
+// constructed elements, which may contain nonzero state even before the move.
+template<class T>
+void make_room(std::vector<T>& items, Budget& budget, const char* point, Id extra = 1) {
+    if (extra <= items.capacity() - items.size()) return;
+    Id count = std::max(add(items.size(),extra), items.empty() ? Id{8} : add(items.size(),items.size()));
+    Id bytes = product(count, sizeof(T));
+    auto allocation = budget.allocate(point, bytes);
+    std::vector<T> replacement(count);
+    touch_pages(replacement.data(), bytes, 0, true);
+    std::move(items.begin(), items.end(), replacement.begin());
+    replacement.resize(items.size());
+    items.swap(replacement);
+    budget.allocated = add(budget.allocated, bytes);
+}
+
 // Pay for new chunks, not every timer and hash node that reuses a chunk.
 class SignalMemory final : public std::pmr::memory_resource {
     Budget& budget_;
@@ -83,9 +109,7 @@ class SignalMemory final : public std::pmr::memory_resource {
         Id charged = add(budget_.allocated, bytes);
         void* data = mapped ? columns::StorageAllocator<std::byte>{}.allocate(bytes)
                             : std::pmr::new_delete_resource()->allocate(bytes, alignment);
-        auto pages = static_cast<volatile std::byte*>(data);
-        for (Id i = 0; i < bytes; i += 4096) pages[i] = std::byte{};
-        if (bytes) pages[bytes-1] = std::byte{};
+        touch_pages(data, bytes);
         budget_.allocated = charged;
         return data;
     }

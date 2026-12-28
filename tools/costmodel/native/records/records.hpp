@@ -17,6 +17,14 @@ using columns::ValueBuilder;
 using std::string_view;
 using Pairs = std::vector<std::pair<Value, Value>>;
 using Fields = std::vector<std::pair<string_view, Value>>;
+using JournalCounts = std::array<Id, 11>;
+static_assert(Id(Kind::receive)+1 == JournalCounts{}.size());
+
+struct Length {
+    static constexpr Id envelope = canonical::prefix.size()+1;
+    Id size = 0;
+    void update(string_view piece) { size = add(size,piece.size()); }
+};
 
 bool less(Value a, Value b);  // contracts.sort_key
 Kind kind_of(string_view name);
@@ -63,7 +71,7 @@ public:
     void journal(Id now, Id row, Kind kind);
     void journal(Id now, const sim::Signal& signal, Kind kind);
     std::string journal_digest() const;
-    std::array<Id, 11> counts() const;
+    JournalCounts counts() const;
     // Only projected changes. Publish adds detail.signal to the signal table.
     // In summary mode execution-specific changes are suppressed.
     void event(Id now, Kind kind, Value execution, Value detail);

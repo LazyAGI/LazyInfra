@@ -79,7 +79,7 @@ struct Rig : Physics {
     Guard prefetch(const Request&) override { return checks; }
     void lookup(Task& task, const Admission& admission) override {
         if (!wave_lookup) return;
-        Id n = admission.placements.at(0).issued;
+        Id n = admission.placements.at(task.placement).issued;
         if (missing_tail && n != 4) throw Halt{"PENDING", "uncovered", task.row};
         task.steps = {{Part::launch, number(1)}, {Part::body, number(n)}, {Part::tail, number(1)}};
     }
@@ -145,11 +145,11 @@ struct Rig : Physics {
         if (data.admission) {
             log << ' ' << data.admission->status << ' ' << data.admission->reason;
             for (Id owner : data.admission->owners) log << " holder " << owner;
-            if (kind == Event::residency)
-                for (auto& placement : data.admission->placements) {
-                    placements[row].push_back(placement.issued);
-                    for (Id lane : placement.positions) log << " sm " << lane;
-                }
+            if (kind == Event::residency) {
+                const auto& placement = data.admission->placements.at(flights().at(row).task.placement);
+                placements[row].push_back(placement.issued);
+                for (Id lane : placement.positions) log << " sm " << lane;
+            }
         }
         if (data.message) {
             const auto& message = *data.message;
@@ -360,7 +360,6 @@ void storage() {
             rig.fetches[0] = {4, {5}};
             rig.timer(4, 1);
             rig.timer(5, 3);
-            rig.checks.devices = {0};
             rig.checks.staging_bytes = mode == 1 ? 7 : 8;
             if (mode == 2) rig.checks.limits[{0, 0}] = 7;
             Probe probe{{1}};
@@ -450,6 +449,17 @@ void resident() {
         rig.execute("uncovered");
         require(!rig.deps.published(0), "missing service before publish");
     });
+    auto interrupted = wave;
+    for (Id at : {0, 1, 7}) {
+        interrupted.pause = {9, at, 1, 2};
+        compare("pause-wave"+std::to_string(at), {interrupted}, [](Rig& rig) {
+            rig.wave_lookup = true;
+            rig.arbiter.device(0, device());
+            rig.execute();
+            require(rig.placements.at(0) == Ids{4, 4, 2} && rig.finish.at(0) == 18, "resume current wave");
+            require(rig.count[Event::saved] == 1 && rig.count[Event::resumed] == 1, "one pause per launch");
+        });
+    }
     wave.grid->threads = 33;
     compare("nonresident", {wave}, [](Rig& rig) {
         rig.arbiter.device(0, device());
@@ -462,6 +472,13 @@ void resident() {
         rig.arbiter.device(0, device());
         rig.execute();
         require(rig.start.at(1) == 4 && rig.finish.at(1) == 10, "SM holder");
+    });
+    a.grid->remaining = 1;
+    compare("shared-device", {a, b}, [](Rig& rig) {
+        rig.joint = {0, 1};
+        rig.arbiter.device(0, device());
+        rig.execute();
+        require(rig.placements.at(0) == Ids{1} && rig.placements.at(1) == Ids{3}, "joint grid order");
     });
     auto paused = operation(0, 9, 10), competing = operation(1, 3);
     paused.slots = competing.slots = {{0, 1}};
@@ -486,11 +503,11 @@ void resident() {
         task.pause = pause;
         compare("pause"+std::to_string(pause.at)+std::to_string(pause.save), {task}, [&](Rig& rig) {
             rig.pool(0, 8);
-            rig.capacity(0, number(10));
+            rig.capacity(0, number(5));
             rig.arbiter.capacity(0, 1);
             rig.execute();
             require(rig.count[Event::saved] == 1 && rig.count[Event::resumed] == 1, "switch");
-            require(rig.finish.at(0) == 9+pause.save+pause.restore, "saved progress");
+            require(rig.finish.at(0) == 18+pause.save+pause.restore, "saved progress");
             require(rig.count[Event::allocate] == 1 && rig.count[Event::release] == 1, "pause storage");
             require(rig.arbiter.stats.links == 2 && rig.arbiter.free(0) == 1, "reacquired slots");
             same(rig.work.at(0).consumed, 90);
@@ -643,4 +660,5 @@ int main() {
         std::cerr << error.what() << '\n';
         return 1;
     }
+    return 0;
 }

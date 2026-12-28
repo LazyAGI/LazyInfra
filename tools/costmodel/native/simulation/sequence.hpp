@@ -4,6 +4,7 @@
 #include <numeric>
 
 #include "records/projection_input.hpp"
+#include "records/record_values.hpp"
 
 namespace costmodel::sim {
 
@@ -21,7 +22,7 @@ struct Variant {
 // another slot, regardless of how many periods the sequence executes.
 struct Profile {
     Value fields, options, inputs, publications;
-    bool missing = false;
+    bool missing = false, cold = false, once = false;
     Id extra = 0, bind_error = NO_ID, request_error = NO_ID;
     Id host_error = NO_ID, publish_error = NO_ID;
     std::vector<SlotNeed> slots, shared;
@@ -70,9 +71,8 @@ struct Attempt {
 struct Window {
     Id period = 0, stable = 0, timed = 0, cap = 0;
     Exact spread;
-    Id end = 0, first = 0;
+    Id end = 0, first = 0, consecutive = 0;
     std::deque<Id> lengths;
-    std::deque<std::string> states;
     std::string selected;
     bool observe(Id number, Id now, std::string state);
 };
@@ -99,11 +99,15 @@ struct Less {
     bool operator()(Value a, Value b) const { return records::less(a, b); }
 };
 
+struct SymbolLess {
+    bool operator()(Value a, Value b) const { return records::compare(a, b, true) < 0; }
+};
+
 class Input final : public ProjectionInput {
     Budget& budget_;
     Builder names_;
     std::vector<Value> symbols_;
-    std::map<Value, Id, Less> ids_, external_ids_;
+    std::map<Value, Id, SymbolLess> ids_, external_ids_;
     std::vector<Value> externals_;
     std::map<Pair, Ids> groups_;
     std::set<Pair> joint_;
@@ -115,6 +119,7 @@ class Input final : public ProjectionInput {
     std::map<Id, Ids> acquisitions_;
     std::map<Id, std::vector<Ids>> streams_;
     std::map<Pair, Id> lanes_;
+    std::map<Pair, Pair> domains_;
     std::map<Id, Id> hosts_, threads_;
     std::set<Id> initial_;
     std::vector<Id> kinds_;
@@ -136,7 +141,7 @@ class Input final : public ProjectionInput {
     Value instruction(Builder& b, Id i) const;
     Value instance(Builder& b, Id row, Value key) const;
     Value bound(Builder& b, Id id, Value eid, Value attr) const;
-    Value output(Builder& b, Id i, Value descriptor, Value eid) const;
+    Value output(Builder& b, Id row, Value descriptor) const;
 
 public:
     ExecutionPlan plan;
@@ -162,7 +167,6 @@ public:
     std::pmr::unsynchronized_pool_resource launch_pool{SignalMemory::node_pool(), &launch_memory};
     std::pmr::unordered_map<Id, Launch> frontier{&launch_pool};
     std::vector<MemoryRequest> initial;
-    std::map<Id, std::set<Id>> skipped;
     std::map<Pair, Id> lane_tails;
     std::map<Id, Id> bridges;
     std::map<Id, std::vector<Ids>>& streams() { return streams_; }
@@ -170,6 +174,7 @@ public:
     explicit Input(Budget& budget) : budget_(budget), names_(budget) {}
     void index();
     Id n() const { return plan.rows->size(); }
+    Id storage_width() const { return formula_ ? n() : objects_.size(); }
     Id size() const { return meta.size; }
     const columns::BaseRows& base() const { return *plan.rows->base; }
     Id id(Id frame, Id i) const { return frame*n() + (inverse_.size() ? inverse_[i] : i); }
@@ -189,7 +194,6 @@ public:
         return signal >= default_signal_ && signal-default_signal_ < size()
                ? signal - default_signal_ : NO_ID;
     }
-    Id terminal(Id frame, Value signal) const;
     Id rank(Id row) const { return base().rank[index(row)]; }
     std::map<Id, Id> observation_devices() const;
     Id memory_domain() const { return device_; }
@@ -199,7 +203,6 @@ public:
     void launch(Id id, Launch&);
     void ports(Id id, Launch& launch);
     void attach(Launch&, Id tail);
-    const std::set<Id>& owners() const { return initial_; }
     Value symbol(Id id) const override { return symbols_.at(id); }
     Value port(Id id) const override { return names_.at(id); }
     std::span<const Port> registered_ports(Id row) const override { return frontier.at(row).ports; }
@@ -217,7 +220,8 @@ public:
     RowInfo row(Builder& b, Id id) const override { return read(b,id,RowPart::all); }
     RowInfo read(Builder&, Id id, RowPart part) const override;
     Value delivery(Builder&, Id port, Id token) const override;
-    UpdateInfo frame(Builder&, Id frame) const override;
+    Value published_terminal(Builder&, Id row, Id signal) const;
+    UpdateInfo frame(Builder&, Id frame, bool posts) const override;
 };
 
 struct Metrics {

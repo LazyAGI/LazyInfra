@@ -1,6 +1,7 @@
 """Immutable candidate evaluation, with provenance-gated ranking."""
 from collections import Counter, defaultdict
 from dataclasses import field
+from fractions import Fraction
 from functools import cached_property
 
 from ..common.contracts import Failure, FrozenRecord, digest, freeze, sort_key
@@ -37,6 +38,11 @@ class Reference(FrozenRecord):
     expert_rows: object = field(default_factory=dict)
 
     def check(self):
+        if not self.devices:
+            return Failure("INVALID_INPUT", "devices", "devices", actual=self.devices)
+        if self.peaks and (len(self.peaks) != self.devices or
+                           any(p is not None and (type(p) not in (int, Fraction) or p <= 0) for p in self.peaks)):
+            return Failure("INVALID_INPUT", "peaks", "peaks", actual=self.peaks)
         if type(self.reserve) is not int or self.reserve < 0:
             return Failure("INVALID_INPUT", "reserve", "reserve", actual=self.reserve, required="bytes >=0")
         if any(type(k) is not tuple or len(k) < 2 for k in (*self.budgets,*self.corrections)):
@@ -47,9 +53,10 @@ class Reference(FrozenRecord):
                                required=physical)
         ids = set()
         for seq in self.sequences:
-            if seq.index in ids or seq.prefix >= len(seq.updates) or (seq.prefix and not seq.pressure):
-                return Failure("INVALID_INPUT", "sequence", str(seq.index), actual=seq.prefix,
-                               required="unique id and valid pressure prefix")
+            if issue := seq.check():
+                return issue
+            if seq.index in ids:
+                return Failure("INVALID_INPUT", "sequence", str(seq.index), required="unique id")
             ids.add(seq.index)
             if seq.pressure and (not seq.drain or seq.cycles != 1):
                 return Failure("INVALID_INPUT", "pressure", str(seq.index), required="one drained sequence")
@@ -60,7 +67,7 @@ class Reference(FrozenRecord):
                 if v is not None and (type(v) is not int or v < 0):
                     return Failure("INVALID_INPUT", "bytes", str(k), actual=v, required="bytes >=0")
         try:
-            WindowTracker(**self.simulation)
+            WindowTracker(1, **self.simulation)
         except (TypeError, ValueError, ZeroDivisionError) as exc:
             return Failure("INVALID_INPUT", "simulation", "simulation", actual=str(exc))
 
@@ -99,7 +106,7 @@ class Evaluation(FrozenRecord):
 
     @property
     def formal(self):
-        return self.status == "FEASIBLE" and self.source != "synthetic"
+        return self.status == "FEASIBLE" and self.source == "measured"
 
     @cached_property
     def fingerprint(self):
@@ -129,25 +136,28 @@ class Evaluation(FrozenRecord):
 
 def _has_register(records):
     return any(r.changes.facts["counts"].get("register") if is_native(r)
-               else r.select("register") for r in records)
+               else any(c.kind == "register" for c in r.changes) for r in records)
 
 
 def classify(reasons):
     states = {f.status for f in reasons}
     priority = ("INVALID_INPUT", "REJECTED", "INCOMPLETE", "PENDING")
-    return next((status for status in priority if status in states), "FEASIBLE")
+    return next((status for status in priority if status in states), "INVALID_INPUT" if states else "FEASIBLE")
 
 
 def ordering(rows):
     """Order qualified (point_ns, choice_ordinals, interval_ns, item) tuples."""
     ordered = sorted(rows, key=lambda row: (row[0], sort_key(row[1])))
-    result = []
-    for i, (_, _, interval, item) in enumerate(ordered):
-        overlap = bool(interval) and any(
-            j != i and other and interval[0] <= other[1] and other[0] <= interval[1]
-            for j, (_, _, other, _) in enumerate(ordered))
-        result.append((item, overlap))
-    return tuple(result)
+    # In start order, only the furthest preceding end can extend the union.
+    spans = sorted((span[0], span[1], i) for i, (_, _, span, _) in enumerate(ordered) if span)
+    shared = set()
+    right = owner = None
+    for start, end, i in spans:
+        if right is not None and start <= right:
+            shared.update((owner, i))
+        if right is None or end > right:
+            right, owner = end, i
+    return tuple((item, i in shared) for i, (_, _, _, item) in enumerate(ordered))
 
 
 def work_snapshot(plan):
@@ -193,8 +203,8 @@ def _match(expected, records, key):
             return Failure("INVALID_INPUT", "record_sequence", str(r.sequence),
                            actual=r.sequence, required=tuple(expected))
         runs[r.sequence] = r
-        actual = r.plan, r.stats.get("sequence_key")
-        required = key, digest(expected[r.sequence])
+        actual = r.schema, r.plan, r.stats.get("sequence_key")
+        required = "D08.v1", key, digest(expected[r.sequence])
         if actual != required:
             return Failure("INVALID_INPUT", "record_version", str(r.sequence), actual=actual, required=required)
     return runs
@@ -203,20 +213,24 @@ def _match(expected, records, key):
 def _terminals(plan, record, seq):
     required = {(s.instruction,s.result,s.block,s.phase) for s in plan.terminals}
     if (record.stats.get("updates") != len(record.boundaries) or not record.boundaries or
-            len(record.boundaries) % len(seq.updates)):
+            len(record.boundaries) > seq.cycles * len(seq.updates) or len(record.boundaries) % len(seq.updates)):
         return Failure("PENDING","partial_cycle",str(seq.index))
     if seq.pressure and len(record.boundaries) != len(seq.updates):
         return Failure("PENDING","pressure_incomplete",str(seq.index))
+    previous = 0
     for n, point in enumerate(record.boundaries):
-        if (point.cycle,point.attempt) != divmod(n,len(seq.updates)):
+        if ((point.cycle,point.attempt) != divmod(n,len(seq.updates))
+                or not previous <= point.time_ns <= record.time_ns):
             return Failure("PENDING","partial_cycle",str(n))
+        previous = point.time_ns
         observed = {(s.instruction,s.result,s.block,s.phase) for s in point.terminals}
 
         if observed != required:
             return Failure("PENDING","missing_terminal",str(n),actual=len(observed),required=len(required))
         for s,t in point.terminals.items():
             e = s.execution
-            if (not e or e.config != record.plan or e.sequence != seq.index or
+            if (type(t) is not int or not 0 <= t <= point.time_ns or
+                    not e or e.config != record.plan or e.sequence != seq.index or
                     (e.cycle,e.attempt) != (point.cycle,point.attempt) or record.signals.get(s) != t):
                 return Failure("PENDING","terminal_version",str(n),actual=s)
 
@@ -235,17 +249,17 @@ def _qualification(plan, reference, source):
 class Evaluator:
     def evaluate(self, plan, records, reference, *, issue=None):
         records = tuple(records)
-        synthetic = (reference.source == "synthetic" or getattr(plan, "source", "synthetic") == "synthetic"
-                     or any(r.source == "synthetic" for r in records))
-        source = "synthetic" if synthetic else reference.source
+        sources = (reference.source, getattr(plan, "source", "synthetic"), *(r.source for r in records))
+        source = "synthetic" if "synthetic" in sources else reference.source
         failed = isinstance(plan, Failure)
         key = None if failed else plan.fingerprint
+        if not failed and any(s not in ("synthetic", "measured") for s in sources):
+            issue = issue or Failure("INVALID_INPUT", "source", "evaluation", actual=sources)
         sequences = {s.index: s for s in reference.sequences}
-        runs = issue or reference.check() or _match(sequences, records, key)
-        if failed or isinstance(runs, Failure):
-            reason = runs if isinstance(runs, Failure) else plan
-            return Evaluation(reason.status, (reason,), key, source, records, reference,
-                              reason.work, {}, {}, {}, None, {}, None)
+        runs = plan if failed else issue or reference.check() or _match(sequences, records, key)
+        if isinstance(runs, Failure):
+            return Evaluation(runs.status, (runs,), key, source, records, reference,
+                              runs.work, {}, {}, {}, None, {}, None)
         issues = list(reference.issues)
         partial = {r.sequence: _terminals(plan,r,sequences[r.sequence]) for r in records if not r.failure}
         capacity = assess_capacity(records, reference, complete=not any(partial.values()))
@@ -280,16 +294,22 @@ class Evaluator:
                          _sum_work(seq, "effective_flops", window.cycles)))
             parts = defaultdict(list)
             activity = None
-            if "exposure" not in r.stats and is_native(r):
+            summary = "exposure" in r.stats and not _has_register((r,))
+            if summary and (window.start_ns or window.end_ns != r.time_ns):
+                # A whole-run histogram cannot be clipped to a steady interval.
+                continue
+            if not summary and is_native(r):
                 activity = r.changes.handle.overlap(window.start_ns, window.end_ns)
-            elif "exposure" not in r.stats:
+            elif not summary:
                 for span in segments(plan, r):
                     parts[span.event.instruction.rank].append(span)
             for rank in plan.ranks:
-                if "exposure" in r.stats:
+                if summary:
                     tags = r.stats["exposure"].get(rank, {})
-                    crossed = sum(t for names,t in tags.items() if "comm" in names and "compute" in names)
-                    result = Exposure(tags, crossed, 0)
+                    counts = r.stats.get("exposure_overlap", {}).get(rank)
+                    if counts is None:
+                        counts = sum(t for names, t in tags.items() if "comm" in names and "compute" in names), 0
+                    result = Exposure(tags, *counts)
                 elif activity is not None:
                     result = Exposure(*activity.get(rank, ({}, 0, 0)))
                 else:
@@ -299,7 +319,8 @@ class Evaluator:
         exposures = {}
         if rows and len(rows) == sum(not seq.pressure for seq in sequences.values()):
             speed = metrics(rows, reference.devices, reference.peaks)
-            exposures = {rank:weighted_overlap(group) for rank,group in rank_exposures.items()}
+            exposures = {rank: weighted_overlap(group) for rank, group in rank_exposures.items()
+                         if len(group) == len(rows)}
         if not speed or not speed.step_ns:
             issues.append(Failure("PENDING", "missing_speed", "windows"))
         if any(c.reason == "raw_excess" for c in capacity.values()):

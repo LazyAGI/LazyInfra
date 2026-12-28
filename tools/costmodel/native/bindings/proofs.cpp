@@ -23,10 +23,13 @@ py::bytes proof_flags(const BaseRows& base) {
     for (Id p = 0; p < base.profiles(); ++p) {
         auto service = base.details->service(p);
         auto phase = service.get("phase").text();
-        bool runtime = enabled(service.get("expression")) || enabled(service.get("attrs").get("bitmap"));
+        auto attrs = service.get("attrs");
+        bool runtime = enabled(service.get("expression")) || enabled(attrs.get("expr")) || enabled(attrs.get("bitmap"));
         bool condition = enabled(service.get("schedule").get("condition"));
-        bool work = phase == "forward" || phase == "backward";
-        result[p] = runtime | (condition << 1) | ((phase == "initialize") << 2) | (work << 3);
+        bool initial = phase == "initialize" || enabled(attrs.get("runtime").get("once"))
+                       || enabled(attrs.get("semantic").get("cold_start_only"));
+        bool work = !initial && (phase == "forward" || phase == "backward");
+        result[p] = runtime | (condition << 1) | (initial << 2) | (work << 3);
     }
     return py::bytes(result);
 }

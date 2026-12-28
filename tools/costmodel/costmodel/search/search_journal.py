@@ -74,8 +74,13 @@ class Journal:
             yield
             return
         self.db.execute("BEGIN IMMEDIATE")
-        with self.db:
-            yield
+        prior = self.tx, self.refs
+        try:
+            with self.db:
+                yield
+        except BaseException:
+            self.tx, self.refs = prior
+            raise
 
     def put(self, value):
         return self.put_bytes(dumps(value).encode())
@@ -117,6 +122,7 @@ class Journal:
         refs = {name: self.put(value) for name, value in fields.items()}
         refs["frontier_stamp"] = self.frontier_stamp()
         delta = {name: key for name, key in refs.items() if key != self.refs.get(name)}
+        delta.update(dict.fromkeys(self.refs.keys() - refs.keys()))
         tx = self.tx + 1
         self.db.execute("INSERT INTO log VALUES(?,?,?,?,?)",
                         (tx, kind, dumps(note), dumps(delta), digest((tx, refs))))
@@ -169,7 +175,11 @@ class Journal:
         self.replayed = []
         for number, delta, seal in self.db.execute(
                 "SELECT tx, delta, seal FROM log ORDER BY tx"):
-            refs.update(loads(delta))
+            for name, key in loads(delta).items():
+                if key is None:
+                    del refs[name]
+                else:
+                    refs[name] = key
             check(number == tx + 1 and digest((number, refs)) == seal, "invalid committed transaction")
             if number == boundary:
                 check(refs == loads(raw), "invalid checkpoint")
@@ -218,6 +228,7 @@ class StoredFrontier(Frontier):
 
     def finish_seed(self):
         if self.seed:
+            check(self.db.in_transaction, "frontier mutation outside a transaction")
             self.seed = False
             for i, key in self.db.execute("SELECT id,key FROM frontier ORDER BY id"):
                 priority = self._priority(self.journal.get(key))

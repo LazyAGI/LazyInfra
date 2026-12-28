@@ -59,7 +59,7 @@ def template(base, key, *, cost=False):
 def physical_stages(base, detailed):
     if base.packed is not None:
         # Packed prototypes share the implicit (0, 0) stage when traced.
-        return dict.fromkeys(base.columns.rank, 0) if detailed else {}
+        return dict.fromkeys(base.ranks, 0) if detailed else {}
     if not isinstance(base.instructions, RowMap):
         return {t.id.rank: t.stage[0] for t in base.instructions.values() if t.stage}
     columns = base.columns

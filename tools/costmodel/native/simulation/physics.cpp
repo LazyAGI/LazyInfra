@@ -5,21 +5,20 @@ namespace costmodel::sim {
 void Messages::send(Id row, const Message& channel, Id posted) {
     if (channel.sender != row || posted != channel.receiver || sent_already(channel.key))
         throw Halt{"REJECTED", "match", channel.key};
-    if (channel.key >= state_.size()) {
-        Id count = std::max(add(channel.key, 1), columns::product(2, state_.size()));
-        budget_.check("message.state", count);
-        state_.resize(count);
-    }
+    Id next_payload = add(payload, channel.payload);
+    Id next_wire = add(wire, channel.wire);
+    if (channel.key >= state_.size()) state_.resize(add(channel.key, 1));
     pending_.emplace(channel.key, channel);
     state_[channel.key] = 1;
-    payload = add(payload, channel.payload);
-    wire = add(wire, channel.wire);
+    payload = next_payload;
+    wire = next_wire;
     ++sent;
 }
 
 const Message& Messages::pending(Id key) const {
-    if (!pending_.contains(key)) throw Halt{"REJECTED", "arrival", key};
-    return pending_.at(key);
+    auto it = pending_.find(key);
+    if (it == pending_.end()) throw Halt{"REJECTED", "arrival", key};
+    return it->second;
 }
 
 Message Messages::arrive(Id row, Id key) {
@@ -28,7 +27,6 @@ Message Messages::arrive(Id row, Id key) {
         throw Halt{"REJECTED", "arrival", key};
     Message result = it->second;
     pending_.erase(it);
-    state_[key] = 2;
     ++received;
     return result;
 }
@@ -75,13 +73,13 @@ Physics::Physics(Budget& budget, Id rows, bool intervals, bool full_rates,
                  const columns::Plan* plan, Id max_releases, bool retain_stale, bool strict)
     : budget_(budget), intervals_(intervals), clock(budget, retain_stale),
       deps(budget, rows, max_releases, plan), arbiter(budget, &pool_),
-      rates(budget, clock.math, full_rates, strict), messages(budget) {}
+      rates(budget, clock.math, full_rates, strict), messages(budget, &pool_) {}
 
 void Physics::capacity(Id resource, const Exact& amount) {
+    rates.capacity(resource, amount);
     auto& meter = work[resource];
     meter.flush(clock.math, clock.now);
     meter.capacity = amount;
-    rates.capacity(resource, amount);
 }
 
 void Physics::activity(const InFlight& flight, bool entering) {
@@ -95,8 +93,7 @@ void Physics::activity(const InFlight& flight, bool entering) {
 }
 
 void Physics::flush() {
-    for (auto& [row, flight] : flights_)
-        if (flight.active) settle(flight);
+    settle_active();
     for (auto& [rank, meter] : meters) meter.flush(clock.now);
     for (auto& [resource, meter] : work) meter.flush(clock.math, clock.now);
 }
@@ -121,13 +118,15 @@ void Physics::apply(Id signal, const Callback& callback) {
     }
 }
 
-void Physics::subscribe(Id signal, Callback callback) {
-    if (deps.published(signal)) apply(signal, callback);
-    else {
-        auto& queue = callbacks_[signal];
-        make_room(queue, budget_, "physics.release");
-        queue.push_back(callback);
+bool Physics::subscribe(Id signal, Callback callback) {
+    if (deps.published(signal)) {
+        apply(signal, callback);
+        return false;
     }
+    auto& queue = callbacks_[signal];
+    make_room(queue, budget_, "physics.release");
+    queue.push_back(callback);
+    return true;
 }
 
 void Physics::publish(Id signal) {
@@ -145,11 +144,12 @@ void Physics::track(const Reservation& reservation, std::span<const MemoryReques
     for (const auto& allocation : reservation.allocations) {
         const auto& block = *arbiter.memory.block(allocation);
         observe(Event::allocate, NO_ID, {.allocation = &allocation});
-        // Immediate callbacks can retire the allocation. Keep the registration
-        // order in a private copy when the first subscriber may be late.
-        auto accesses = block.accesses;
+        // Immediate release erases the current access and can retire the
+        // whole block on the last iteration. Only queued accesses stay put.
         auto capture = block.capture;
-        for (Id signal : accesses) subscribe(signal, {Action::access, allocation});
+        size_t index = 0;
+        for (size_t count = block.accesses.size(); count; --count)
+            if (subscribe(block.accesses[index], {Action::access, allocation})) ++index;
         if (capture != NO_ID) subscribe(capture, {Action::capture, allocation});
     }
 }
@@ -160,15 +160,17 @@ Admission Physics::guard(const Request& request, const Guard& checks) {
         trial.memory.limit(domain.first, domain.second, limit);
     auto result = trial.admit(request, clock.now);
     if (!result.started()) return result;
-    if (checks.staging_bytes != NO_ID) {
-        for (Id device : checks.devices) {
-            Id size = 0;
-            for (const auto& item : request.memory)
-                if (item.device == device) size = add(size, item.size);
-            for (const auto& aid : staged_) {
-                auto block = arbiter.memory.block(aid);
-                if (block && aid.device == device) size = add(size, block->size);
+    if (checks.staging_bytes != NO_ID && result.reservation) {
+        // Reservations are ordered by destination device, then domain and pool.
+        Id device = NO_ID, size = 0;
+        for (const auto& aid : result.reservation->allocations) {
+            if (device != aid.device) {
+                device = aid.device;
+                size = 0;
+                for (auto it = staged_.lower_bound({device}); it != staged_.end() && it->device == device; ++it)
+                    if (auto block = arbiter.memory.block(*it)) size = add(size, block->size);
             }
+            size = add(size, trial.memory.block(aid)->size);
             if (size > checks.staging_bytes) return {"FALLBACK", "staging_bytes"};
         }
     }
@@ -276,7 +278,11 @@ void Physics::prepare(Id row) {
         auto& candidate = requests_.emplace_back();
         candidate.retry = true;
         candidate.request = {row, task.slots};
-        if (task.grid) candidate.request.grids.push_back(*task.grid);
+        if (task.grid) {
+            auto& grid = candidate.request.grids.emplace_back(*task.grid);
+            // Restore the same number of blocks without repricing a partial wave.
+            if (!flight.paused.zero()) grid.remaining = grid.grid_peak = flight.issued;
+        }
         candidate.order = {task.key, deps.ready_ns(row), task.rank, task.member, task.priority};
         return;
     }
@@ -312,7 +318,10 @@ void Physics::prepare(Id row) {
         order.priority = std::min(order.priority, task.priority);
         if (peers.size() > 1) candidate.members.push_back(task.member);
         for (auto slot : task.slots) request.claim(slot.resource, slot.amount);
-        if (task.grid) request.grids.push_back(*task.grid);
+        if (task.grid) {
+            task.placement = request.grids.size();
+            request.grids.push_back(*task.grid);
+        }
         for (auto& item : task.memory) request.memory.push_back(std::move(item));
         task.memory.clear();
     }
@@ -345,7 +354,7 @@ bool Physics::admit() {
             deps.retry(request.key);
             continue;
         }
-        before_admit(request, candidate.retry && !flights_.at(request.key).next_wave);
+        before_admit(request, candidate.retry && !flights_.at(request.key).paused.zero());
         Admission decision;
         if (request.prefetch) decision = guard(request, prefetch(request));
         if (decision.started()) decision = arbiter.admit(request, clock.now);
@@ -359,6 +368,7 @@ bool Physics::admit() {
             block(request.key, std::move(decision));
             continue;
         } else {
+            waits_.erase(request.key);
             admitted(request, decision);
             hold(candidate, decision);
             start(candidate, decision);
@@ -372,12 +382,8 @@ void Physics::start(Candidate& candidate, const Admission& decision) {
     Id leader = candidate.request.key;
     if (candidate.retry) {
         auto& flight = flights_.at(leader);
-        if (flight.next_wave) stages(flight, decision);
-        else {
-            flight.switching = Part::restore;
-            begin(flight, clock.math.make(flight.task.pause->restore));
-            observe(Event::restore, leader);
-        }
+        if (flight.paused.zero()) stages(flight, decision);
+        else restore(flight);
         return;
     }
     Id joint = NO_ID;
@@ -387,12 +393,11 @@ void Physics::start(Candidate& candidate, const Admission& decision) {
     }
     for (auto& task : candidate.tasks) {
         Id row = task.row;
+        require(keys_.insert(task.key).second, "duplicate execution order");
         auto token = clock.open(row, task.key);
         auto& flight = flights_.emplace(row, InFlight{
-            std::move(task), token, clock.now, joint}).first->second;
+            std::move(task), token, leader, joint}).first->second;
         const auto& bound = flight.task;
-        if (bound.key != row)
-            require(keys_.emplace(bound.key, row).second, "duplicate execution order");
         before_start(row);
         if (bound.channel) {
             messages.send(row, *bound.channel, bound.posted);
@@ -411,11 +416,9 @@ void Physics::stages(InFlight& flight, const Admission& decision) {
     flight.next_wave = false;
     if (task.grid) {
         auto& grid = *task.grid;
-        const auto& positions = decision.placements;
-        auto it = std::ranges::find(positions, grid.device, &Placement::device);
-        require(it != positions.end(), "missing placement");
-        flight.next_wave = it->issued < grid.remaining;
-        if (flight.next_wave && (task.lease_until != NO_ID || positions.size() > 1))
+        flight.issued = decision.placements.at(task.placement).issued;
+        flight.next_wave = flight.issued < grid.remaining;
+        if (flight.next_wave && leases_.contains(flight.lease))
             throw Halt{"PENDING", "uncompiled_wave", task.row};
         observe(Event::residency, task.row, {.admission = &decision});
     }
@@ -432,12 +435,6 @@ void Physics::stages(InFlight& flight, const Admission& decision) {
         task.steps.insert(task.steps.begin(), Step{Part::wait, clock.math.make(task.wait)});
     if (!flight.next_wave && (task.record || task.barrier))
         task.steps.push_back({Part::record, clock.math.make(task.record)});
-    if (flight.next_wave) {
-        auto& grid = *task.grid;
-        Id issued = decision.placements.front().issued;
-        grid.first = add(grid.first, issued);
-        grid.remaining -= issued;
-    }
     if (first) observe(Event::start, task.row, {.admission = &decision});
     flight.index = 0;
     phase(flight);
@@ -448,7 +445,7 @@ void Physics::phase(InFlight& flight) {
         auto& task = peer.task;
         begin(peer, task.steps.at(peer.index).duration);
         observe(Event::phase, task.row);
-        if (peer.part() == Part::body && task.pause) arm_pause(task);
+        if (peer.part() == Part::body && task.pause && !task.pause->armed) arm_pause(task);
     };
     if (flight.group != NO_ID && (flight.part() == Part::body || flight.part() == Part::record)) {
         auto& joint = groups_.at(flight.group);
@@ -487,8 +484,9 @@ void Physics::end(InFlight& flight) {
     flight.demands.clear();
 }
 
-void Physics::arm_pause(const Task& task) {
-    const auto& plan = *task.pause;
+void Physics::arm_pause(Task& task) {
+    auto& plan = *task.pause;
+    plan.armed = true;
     if (!plan.at) {
         pause(task.row);
         return;
@@ -503,19 +501,22 @@ void Physics::pause(Id row) {
     auto& flight = flights_.at(row);
     if (!flight.active || flight.part() != Part::body || flight.switching ||
         (flight.task.grid && flight.task.grid->grid_peak != NO_ID)) return;
-    if (!pause_due(flight)) return;
     settle(flight);
     auto left = clock.progress(flight.token).remaining;
     auto& plan = *flight.task.pause;
-    const auto& step = flight.task.steps.at(flight.index);
-    if (left.zero() || clock.math.compare(clock.math.sub(step.duration, left),
-                                         clock.math.make(plan.at))) return;
+    if (left.zero()) return;
     rates.leave(flight.task.key);
     end(flight);
     flight.paused = left;
     flight.switching = Part::save;
     begin(flight, clock.math.make(plan.save));
     observe(Event::pause, row);
+}
+
+void Physics::restore(InFlight& flight) {
+    flight.switching = Part::restore;
+    begin(flight, clock.math.make(flight.task.pause->restore));
+    observe(Event::restore, flight.task.row);
 }
 
 void Physics::timer(Id signal, Id due) {
@@ -580,24 +581,31 @@ bool Physics::instant() {
     return true;
 }
 
+void Physics::settle_active() {
+    ordered_.clear();
+    for (const auto& [row, flight] : flights_) {
+        if (!flight.active || clock.progress(flight.token).origin == clock.now) continue;
+        make_room(ordered_, budget_, "physics.intervals");
+        ordered_.push_back(row);
+    }
+    std::sort(ordered_.begin(), ordered_.end(), [&](Id a, Id b) { return earlier(a, b); });
+    for (Id row : ordered_) settle(flights_.at(row));
+}
+
+void Physics::signal(Id id) {
+    make_room(signals_, budget_, "physics.signals");
+    signals_.push_back(id);
+}
+
 void Physics::advance(std::span<const Notice> notices) {
     finished_.clear();
     signals_.clear();
     timers_.clear();
-    if (intervals_) {
-        ordered_.clear();
-        for (const auto& [row, flight] : flights_) {
-            if (!flight.active) continue;
-            make_room(ordered_, budget_, "physics.intervals");
-            ordered_.push_back(row);
-        }
-        std::sort(ordered_.begin(), ordered_.end(), [&](Id a, Id b) { return earlier(a, b); });
-        for (Id row : ordered_) settle(flights_.at(row));
-    }
+    if (intervals_) settle_active();
     for (const auto& notice : notices) {
         if (notice.stage) {
             timers_.insert(pending_timers_.extract(notice.execution));
-            signals_.push_back(notice.execution);
+            signal(notice.execution);
             clock.close(notice.token);
         } else {
             auto& flight = flights_.at(notice.execution);
@@ -623,14 +631,11 @@ void Physics::complete() {
             returned(row);
         }
         if (flight.switching || flight.next_wave) continue;
-        for (Id signal : task.outputs) {
-            make_room(signals_, budget_, "physics.signals");
-            signals_.push_back(signal);
-        }
-        if (task.channel && task.channel->safe != NO_ID) signals_.push_back(task.channel->safe);
+        for (Id id : task.outputs) signal(id);
+        if (task.channel && task.channel->safe != NO_ID) signal(task.channel->safe);
         if (task.receive != NO_ID) {
             Id readable = messages.pending(task.receive).readable;
-            if (readable != NO_ID) signals_.push_back(readable);
+            if (readable != NO_ID) signal(readable);
         }
     }
     deps.publish(clock.now, signals_, [&](Id signal) { publish(signal); });
@@ -656,8 +661,9 @@ void Physics::next(InFlight& flight) {
     Id row = task.row;
     if (flight.switching == Part::save) {
         flight.switching.reset();
-        deps.retry(row);
         observe(Event::saved, row);
+        if (leases_.contains(flight.lease)) restore(flight);
+        else deps.retry(row);
     } else if (flight.switching == Part::restore) {
         flight.switching.reset();
         begin(flight, flight.paused);
@@ -666,6 +672,9 @@ void Physics::next(InFlight& flight) {
     } else if (++flight.index < task.steps.size()) {
         phase(flight);
     } else if (flight.next_wave) {
+        auto& grid = *task.grid;
+        grid.first = add(grid.first, flight.issued);
+        grid.remaining -= flight.issued;
         deps.retry(row);
     } else {
         if (task.receive != NO_ID) {
@@ -674,9 +683,8 @@ void Physics::next(InFlight& flight) {
         }
         observe(Event::finish, row);
         ++finishes;
-        waits_.erase(row);
         fallback_.erase(row);
-        if (task.key != row) keys_.erase(task.key);
+        keys_.erase(task.key);
         clock.close(flight.token);
         deps.retire(row);
         flights_.erase(row);

@@ -7,6 +7,7 @@ from unittest.mock import patch
 from costmodel.common.contracts import Failure, dumps, loads
 from costmodel.model.operators import OpRegistry, default_registry
 from costmodel.model.operators.linear import LinearOp
+from costmodel.model.precision import PrecisionCompiler
 from costmodel.prediction import CostModel, predict
 from costmodel.planning.symbol_precision import LocalPolicy
 from tests.test_offline import SyntheticCase
@@ -43,6 +44,22 @@ def unique(plan, *operations):
 
 
 class NativePrecisionTests(SyntheticCase):
+    def test_cast_cache_only_reuses_committed_values(self):
+        compiler = PrecisionCompiler({"default": {"forward": {"reuse_inputs": True}}})
+        x = dict(id="x", dtype="fp32", shape=(2, 2))
+
+        def compile_x(**extra):
+            return compiler.compile("op", "forward", dict(x=x, **extra), (2, 2), 8)["audit"]["inputs"]["x"]
+
+        with self.assertRaises(ValueError):
+            compile_x(bad=dict(x, dtype="bad"))
+        self.assertFalse(compile_x()["reused"])
+        self.assertTrue(compile_x()["reused"])
+        x["strides"] = (1, 2)
+        self.assertFalse(compile_x()["reused"])
+        compiler.convert("write", "forward", x, "bf16", output_id="x")
+        self.assertFalse(compile_x()["reused"])
+
     def test_standalone_qdq_reuses_symbolic_operand_ledger(self):
         rule = dict(inputs=dict(x=dict(FP4, materialize_qdq=True, transpose_copy=True)))
         plan = compile_plan(example(forward=rule))

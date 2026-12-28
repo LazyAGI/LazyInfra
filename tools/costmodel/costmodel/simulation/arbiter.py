@@ -1,7 +1,7 @@
 """Discrete launch and admission records for service preparation and replay."""
 from dataclasses import field
 
-from ..common.contracts import Failure, FrozenRecord
+from ..common.contracts import Failure, FrozenRecord, check, uint64
 
 
 class Member(FrozenRecord):
@@ -22,10 +22,18 @@ class Launch(FrozenRecord):
     cooperative: bool = False
     sm_count: object = None
 
+    def __post_init__(self):
+        super().__post_init__()
+        check(type(self.cooperative) is bool, "invalid cooperative")
+        check(all(uint64(n) and n for n in self.calibrated), "invalid waves")
+        for name in ("sm_count", "grid_peak"):
+            value = getattr(self, name)
+            check(value is None or type(value) is int and 0 < value < 2**64-1, f"invalid {name}")
+
     def candidates(self):
         if self.residency.failure:
             return self.residency.failure
-        if not self.remaining:
+        if not self.remaining or not self.residency.wave_capacity:
             return Failure("REJECTED", "empty_launch", str(self.device))
         full = min(self.remaining, self.residency.wave_capacity)
         if self.cooperative and self.remaining > full:

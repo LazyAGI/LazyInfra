@@ -64,7 +64,8 @@ inline Id resident_bytes() {
         unsigned long pages;
         bool ok = std::fscanf(file, "%*u%lu", &pages) == 1;
         std::fclose(file);
-        if (ok) return product(pages, sysconf(_SC_PAGESIZE));
+        long page = sysconf(_SC_PAGESIZE);
+        if (ok && page > 0) return product(pages, page);
     }
 #else
     rusage info{};
@@ -112,7 +113,9 @@ struct Host {
     // current process's mappings. Charge unknown pages on query failure.
     Id missing() const {
         if (windows.empty()) return 0;
-        const Id page = sysconf(_SC_PAGESIZE);
+        const long page_size = sysconf(_SC_PAGESIZE);
+        if (page_size <= 0) return mapped;
+        const Id page = page_size;
         Id touched = 0;
 #ifdef __linux__
         std::unique_ptr<FILE, decltype(&fclose)> file(std::fopen("/proc/self/pagemap", "rb"), fclose);
@@ -120,7 +123,7 @@ struct Host {
 #endif
         for (auto [start, size] : windows) {
             auto address = start;
-            while (size) {
+            while (size >= page) {
                 Id n = std::min<Id>(256, size / page);
 #ifdef __APPLE__
                 int flags[256];
@@ -157,6 +160,7 @@ class Promise {
     Budget options_;
     Id bytes_;
     std::thread::id owner_;
+    bool closing_ = false;
 public:
     Promise(const char* point, Id amount, Budget options)
         : options_(options), bytes_(amount) {
@@ -165,23 +169,32 @@ public:
         host().promises.insert(this);
     }
     Promise(const Promise&) = delete;
-    ~Promise() { close(); }
-
-    void close() {
+    ~Promise() {
         std::lock_guard lock(host().gate);
         host().promises.erase(this);
     }
+    void close() {
+        std::lock_guard lock(host().gate);
+        // A controller may revoke a lease while its worker is still running.
+        if (owner_ == std::thread::id{}) host().promises.erase(this);
+        else closing_ = true;
+    }
     void enter() {
         std::lock_guard lock(host().gate);
+        if (!host().promises.contains(this)) throw std::logic_error("closed reservation");
         if (owner_ != std::thread::id{}) throw std::logic_error("reservation already in use");
         owner_ = std::this_thread::get_id();
     }
     void leave() {
         std::lock_guard lock(host().gate);
+        if (owner_ != std::this_thread::get_id()) throw std::logic_error("reservation owner");
         owner_ = {};
+        if (closing_) host().promises.erase(this);
     }
     void shrink(Id bytes) {
         std::lock_guard lock(host().gate);
+        if (owner_ != std::thread::id{} && owner_ != std::this_thread::get_id())
+            throw std::logic_error("reservation owner");
         bytes_ = std::min(bytes_, bytes);
     }
     friend struct Host;
@@ -212,9 +225,9 @@ inline Id Host::demand(Budget& options, Id growth, bool exact, Sample* sample) c
 }
 
 inline void Budget::check(const char* point, Id growth, bool exact) {
-    if (limit == NO_ID) return;
     auto& state = host();
     std::lock_guard lock(state.gate);
+    if (limit == NO_ID && state.promises.empty()) return;
     Budget options = *this;
     Id total = state.demand(options, growth, exact);
     if (total >= options.limit && !state.caches.empty()) {
@@ -231,7 +244,6 @@ inline void Budget::check(const char* point, Id growth, bool exact) {
 }
 
 inline std::unique_lock<std::recursive_mutex> Budget::allocate(const char* point, Id growth) {
-    if (limit == NO_ID) return {};
     std::unique_lock lock(host().gate);
     check(point, growth);
     return lock;

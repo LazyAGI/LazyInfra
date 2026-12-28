@@ -6,7 +6,8 @@ from functools import cache
 from itertools import chain
 from math import isqrt
 
-from ..common.contracts import Failure, Incompatible, FrozenRecord, freeze, sort_key, validate
+from ..common.contracts import (Failure, Incompatible, FrozenRecord, freeze, sort_key, validate,
+                                validate_fields, value_key)
 from ..common.units import ratio
 
 
@@ -22,13 +23,14 @@ def factors(n):
 def finite(values):
     """Integer ranges are inclusive. Catalog order is significant."""
     if isinstance(values, Mapping):
+        validate_fields(values, "range", ("start", "stop", "step"))
         start, stop, step = (values[k] for k in ("start", "stop", "step"))
-        validate(type(step) is int and step > 0, "step", "range", step, "positive integer")
+        validate(all(type(n) is int for n in (start, stop, step)) and step > 0, "range", "domain", values)
         values = range(start, stop+1, step)
     if isinstance(values, (set,frozenset)):
         values = sorted(values,key=sort_key)
-    validate(not isinstance(values, str), "domain", "values", values, "finite array")
-    return tuple(dict.fromkeys(freeze(v) for v in values))
+    validate(not isinstance(values, (str, bytes, bytearray)), "domain", "values", values, "finite array")
+    return tuple({value_key(v): v for v in map(freeze, values)}.values())
 
 
 class Column(FrozenRecord):
@@ -43,8 +45,11 @@ class Column(FrozenRecord):
         return self.values if self.allowed is None else self.allowed
 
     def choose(self, value):
-        validate(value in self.options, "conflict", str(self.key), value, self.options)
-        return Choice(self.family, self.key, value, self.values.index(value))
+        key = value_key(value)
+        ordinal = next((i for i, v in enumerate(self.values) if value_key(v) == key), None)
+        validate(ordinal is not None and (self.allowed is None or key in map(value_key, self.allowed)),
+                 "conflict", str(self.key), value, self.options)
+        return Choice(self.family, self.key, value, ordinal)
 
 
 class Choice(FrozenRecord):
@@ -75,8 +80,7 @@ def preferred(key, options, hints):
     for fields, hint, blockers in (
             (("T", "U"), "fast_domain", ("small_matrix", "reduction_tail", "kv_replication")),
             (("D",), "batch_spare", ("few_microbatches", "bubbles", "gradient_tail")),
-            (("P",), "balanced_stages", ("shared_crossings", "few_microbatches", "stage_imbalance")),
-            (("E",), "expert_skew", ())):
+            (("P",), "balanced_stages", ("shared_crossings", "few_microbatches", "stage_imbalance"))):
         if key in fields and hints.get(hint) and not any(hints.get(k) for k in blockers):
             return (options[0], *reversed(options[1:]))
     return options
@@ -90,14 +94,17 @@ class DecisionTable:
             for key, values in limits.get("domains", {}).items():
                 allowed = finite(values)
                 if key in self.domains:
-                    allowed = tuple(v for v in self.domains[key] if v in allowed)
+                    keys = set(map(value_key, allowed))
+                    allowed = tuple(v for v in self.domains[key] if value_key(v) in keys)
                 self.domains[key] = allowed
             for key, value in limits.get("locks", {}).items():
                 value = freeze(value)
-                validate(self.locks.get(key, value) == value, "conflict", str(key), value, self.locks.get(key))
+                if key in self.locks:
+                    validate(value_key(self.locks[key]) == value_key(value), "conflict", str(key), value, self.locks[key])
                 self.locks[key] = value
+        self._domain_keys = {k: set(map(value_key, values)) for k, values in self.domains.items()}
         for key, allowed in self.domains.items():
-            validate(allowed and (key not in self.locks or self.locks[key] in allowed),
+            validate(allowed and (key not in self.locks or self.permits(key, self.locks[key])),
                      "conflict", str(key), self.locks.get(key), allowed)
         self.hints = freeze({k:v for limits in restrictions
                              for k,v in limits.get("hints",{}).items()})
@@ -108,7 +115,9 @@ class DecisionTable:
         return self.domains.get(key, locked)
 
     def permits(self, key, value):
-        return self.locks.get(key, value) == value and (key not in self.domains or value in self.domains[key])
+        if key in self.locks and value_key(self.locks[key]) != value_key(value):
+            return False
+        return key not in self._domain_keys or value_key(value) in self._domain_keys[key]
 
     def column(self, family, key, values, *, scores=()):
         values = finite(values)
@@ -116,7 +125,7 @@ class DecisionTable:
         if not allowed:
             raise Incompatible("empty_domain", key, self.locks.get(key), values)
         col = Column(family, key, values, preferred(key, allowed, self.hints), scores)
-        self.columns[col] = col
+        self.columns[col] = None
         return col
 
     def pick(self, family, key, values, *, scores=()):
@@ -144,7 +153,9 @@ def average_traffic(sequences):
 def member_order(size, groups):
     priority = sorted(groups, key=lambda g: (-sum(groups[g].values()), sort_key(g)))
     members = (rank for g in priority for rank in sorted(set(chain.from_iterable(groups[g]))))
-    return tuple(dict.fromkeys(chain(members, range(size))))
+    order = tuple(dict.fromkeys(chain(members, range(size))))
+    validate(len(order) == size and all(type(i) is int for i in order), "rank", "traffic", order)
+    return order
 
 
 class Placement:

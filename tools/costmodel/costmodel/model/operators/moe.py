@@ -2,7 +2,7 @@
 from math import prod
 
 from ..graph import Extent, MathWork, ReplayRule, TensorSpec
-from .common import OpSchema, Port, derived, discrete, require, result
+from .common import OpSchema, Port, concrete, derived, discrete, require, result
 from .registry import OpDef
 
 
@@ -65,6 +65,7 @@ class SoftmaxRouterOp(RouterOp):
 
 
 class DispatchOp(OpDef):
+    check_bound = True
     traits = dict(route_port="expert_input")
     signature = OpSchema((Port("x"), discrete("ids"), discrete("counts")),
                          (Port("y"), discrete("offsets"), discrete("inverse")),
@@ -74,10 +75,12 @@ class DispatchOp(OpDef):
         x, ids, counts = specs["x"], specs["ids"], specs["counts"]
         m, h = x.shape
         rows = attrs.get("rows", ())
+        require(len(ids.shape) == 2 and ids.shape[0] == m and len(counts.shape) == 1
+                and 0 < ids.shape[1] <= counts.shape[0], "Dispatch.ids")
         size = self.slots(ids, attrs)
-        if not isinstance(rows, Extent):
-            require(counts.shape == (len(rows),) and ids.shape[0] == m and sum(rows) == size <= prod(ids.shape) and
-                    all(type(n) is int and 0 <= n <= m for n in rows), "Dispatch.counts")
+        if concrete(rows, m):
+            require(counts.shape == (len(rows),) and all(type(n) is int and 0 <= n <= m for n in rows)
+                    and sum(rows) == size <= prod(ids.shape), "Dispatch.counts")
         return result({"y": derived((size, h), x), "offsets": TensorSpec((counts.shape[0]+1,), "int64", False),
                        "inverse": TensorSpec((size, 3), "int32", False)}, rows=rows, size=size, h=h, m=m)
 
@@ -113,11 +116,21 @@ class CombineOp(OpDef):
     signature = OpSchema((Port("x"), Port("gates"), discrete("inverse")), (Port("y"),),
                          {"axis": "int", "accumulate": "str"})
 
+    compact = False
+
     def infer(self, specs, attrs):
-        x, g = specs["x"], specs["gates"]
-        m, k = g.shape
-        require(x.shape[0] == m*k and specs["inverse"].shape == (m*k, 3), "Combine.inverse")
-        return result({"y": derived((m, x.shape[1]), x, g)}, m=m, k=k, h=x.shape[1])
+        x, gates = specs["x"], specs["gates"]
+        require(len(x.shape) == len(gates.shape) == 2, "Combine.x")
+        m, k = gates.shape
+        slots, h = x.shape
+        require(k and specs["inverse"].shape == (slots, 3), "Combine.inverse")
+        dims = dict(m=m, k=k, h=h)
+        if self.compact:
+            require(not concrete(slots, m) or slots <= m*k, "CompactCombine.slots")
+            dims["slots"] = slots
+        else:
+            require(slots == m*k, "Combine.slots")
+        return result({"y": derived((m, h), x, gates)}, **dims)
 
     def work(self, domain, attrs):
         m, k, h = (domain[i] for i in ("m", "k", "h"))
@@ -140,12 +153,8 @@ class CombineOp(OpDef):
 
 class CompactCombineOp(CombineOp):
     """Scatter-add weighted expert rows back to their original positions, including empty tokens."""
-    def infer(self, specs, attrs):
-        x, gates = specs["x"], specs["gates"]
-        m, k = gates.shape
-        slots, h = x.shape
-        require(specs["inverse"].shape == (slots, 3), "CompactCombine.inverse")
-        return result({"y": derived((m, h), x, gates)}, m=m, k=k, h=h, slots=slots)
+    check_bound = True
+    compact = True
 
     def work(self, domain, attrs):
         size = domain["slots"] * domain["h"]

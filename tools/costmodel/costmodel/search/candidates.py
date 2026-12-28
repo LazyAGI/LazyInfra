@@ -1,13 +1,12 @@
 """Outer training search. A generator yields one active decision at a time."""
 from collections import Counter, defaultdict
 from collections.abc import Mapping
-from dataclasses import replace
 from functools import partial
 
 from ..common.contracts import Failure, Incompatible, InputError, digest, freeze, require, sort_key, validate
 from ..planning.communication import CommunicationPlanner
 from ..planning.compiler import PlanCompiler
-from ..planning.mesh import Mesh
+from ..planning.mesh import Mesh, _permutation
 from ..planning.patterns import table as row_pattern
 from ..planning.schedule import Device, STREAM_KEYS
 from .decisions import DecisionTable, Placement, average_traffic, factors
@@ -34,7 +33,10 @@ def ordinary(table, n, batch, p, max_tp, waves=()):
     wave = yield from pick("dynamic", (None, *waves))
     if wave:
         # Dynamic quotas replace D*b*M; D*C still defines the parameter mesh.
-        return dict(T=t, SP=sp, C=size, D=1, b=1, M=len(wave["waves"]), **wave)
+        dynamic = dict(T=t, SP=sp, C=size, D=1, b=1, M=len(wave["waves"]), **wave)
+        for key in ("C", "D", "b", "M"):
+            require(table.permits(key, dynamic[key]), "conflict", key, dynamic[key])
+        return dynamic
     c = yield from pick("C", (i for i in factors(size) if not batch % (size//i)))
     d = yield from pick("D", (size//c,))
     b = yield from pick("b", factors(batch//d))
@@ -104,11 +106,8 @@ def bind_tables(config, specs):
         conf = config["tables"][name]
         require(conf.get("row_bytes") and conf.get("sync", "sparse") in ("dense", "sparse"),
                 "missing_implementation", name, pending=True)
-        team = tuple(rank for rank in mesh.physical if mesh.coordinates[rank][0]==conf["stage"])
-        refs = tuple((mesh.physical[rank],row,reference)
-                     for rank,row,reference in spec["references"])
-        require(all(rank in team for rank, _, _ in refs), "table_owner", name)
-        patterns.append(row_pattern(replace(mesh,physical=team),name,refs,
+        refs = ((mesh.physical[rank],row,reference) for rank,row,reference in spec["references"])
+        patterns.append(row_pattern(mesh,name,refs,
                                     frozen=spec.get("frozen",False),dense=conf.get("sync")=="dense",
                                     prefix=(config.get("attempt",0),spec.get("wave",0),name)))
     return dict(config,patterns=patterns)
@@ -317,6 +316,15 @@ class CandidateSpace:
         names = {"virtual", "SP", "dynamic", "N", "G", "policy", "keep_shared", *checks, *self.communication, *self.storage}
         fixed = {k: v for k, v in self.defaults.items() if k in names}
         self.table = table = DecisionTable(self.prepared.snapshot.constraints, self.limits, dict(locks=fixed))
+        mappings = self.limits.get("mappings")
+        for mapping in mappings or ():
+            _permutation(mapping, self.n, "mapping", "mappings")
+        if "mapping" in self.defaults:
+            mapping = self.defaults["mapping"]
+            _permutation(mapping, self.n, "mapping", "fixed")
+            validate(mappings is None or mapping in mappings, "conflict", "mapping", mapping)
+            mappings = (mapping,)
+        self.mappings = mappings
         decisions = dict.fromkeys((*table.locks, *table.domains))
         for key in decisions:
             validate(not isinstance(key, str) or key in names, "unknown", "decision", key, sorted(names))
@@ -334,12 +342,17 @@ class CandidateSpace:
                 pass
             fixed.setdefault("SP",False)
             fixed.setdefault("virtual",1)
+            mapping = fixed.get("mapping", tuple(range(self.n)))
+            validate(mappings is None or mapping in mappings, "conflict", "mapping", mapping)
+            for i, rank in enumerate(mapping):
+                validate(table.permits(("device", i), rank), "conflict", "mapping", mapping)
             for key in sorted(decisions.keys() & fixed.keys(), key=sort_key):
                 validate(table.permits(key, fixed[key]), "conflict", str(key), fixed[key],
                          table.locks.get(key, table.domains.get(key)))
         for key,value in (("G",self.batch),("N",self.n)):
-            for source in (self.limits.get("training",{}), self.defaults, table.locks):
-                validate(source.get(key, value) == value, "conflict", key, source.get(key), value)
+            actual = self.limits.get("training", {}).get(key, value)
+            validate(type(actual) is int and actual == value and table.permits(key, value),
+                     "conflict", key, table.restricted(key) or actual, value)
 
         if "training" not in self.limits and not self.waves and not self._any_mesh():
             raise InputError("conflict","mesh",dict(table.locks),
@@ -383,6 +396,11 @@ class CandidateSpace:
         p = yield from table.pick("device","P",(i for i in factors(n) if i<=layers))
         v = yield from table.pick("device","virtual",range(1,layers//p+1))
         legal = tuple(i for i in range(1,layers) if i not in self.limits.get("forbidden_cuts",()))
+        if "cuts" in self.defaults:
+            selected = self.defaults["cuts"]
+            require(len(selected) == p*v - 1 and all(type(i) is int and i in legal for i in selected)
+                    and tuple(sorted(set(selected))) == selected, "conflict", "cuts", selected)
+            legal = selected
         borders = yield from cuts(table, p*v, legal)
         cfg = dict(self.defaults, N=n, G=batch, layers=layers, P=p, virtual=v, cuts=borders,
                    domains=self.domains)
@@ -414,7 +432,8 @@ class CandidateSpace:
         cfg.update((yield from parameters(table, cfg, routed, width, unequal)))
         if specs:
             cfg["tables"] = yield from table_choices(table,n//p,specs)
-        if n == 1 and "mappings" not in self.limits:
+        if n == 1 and self.mappings is None:
+            require(table.permits(("device", 0), 0), "conflict", "mapping", 0)
             return bind_tables(cfg,specs)
         key = digest(cfg)
         if key not in self._placement:
@@ -425,7 +444,7 @@ class CandidateSpace:
             self._placement[key] = Placement(n, flows, self.prepared.machine)
         groups = [(range(i, i + size), self.domains) for size in (cfg["T"], cfg.get("U", 1))
                   if size > 1 for i in range(0, n, size)]
-        cfg["mapping"] = yield from place(table, self._placement[key], groups, self.limits.get("mappings"))
+        cfg["mapping"] = yield from place(table, self._placement[key], groups, self.mappings)
         return bind_tables(cfg,specs)
 
     def generate(self):
@@ -456,5 +475,5 @@ class CandidateSpace:
                     cfg["schedule"] = dict(cfg.get("schedule", {}), **{key: value})
                 else:
                     cfg[key] = value
-            elif table.restricted(key) is not None and (family == "storage" or key not in self.defaults):
+            elif table.restricted(key) is not None and key not in self.defaults:
                 raise Incompatible("missing_implementation", key, pending=True)

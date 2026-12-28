@@ -7,6 +7,7 @@ from ..common.contracts import Failure, FrozenRecord, check, freeze
 from ..common.units import ratio
 from ..hardware.performance import lower_bound, primitive_duration
 from ..planning.columns import native
+from ..planning.ir import DirectMessages
 from ..planning.projection import Items, row_ids
 
 # Shared with native/bindings/proofs.cpp. Conditions affect capacities differently
@@ -148,7 +149,7 @@ def _cuts(base):
 def _fixed_requirements(base, machine, updates):
     """Use mandatory serial-stage quantities only. Dynamic/optional work stays zero."""
     if base.packed:
-        if any(t.cost.expression or t.attrs.get("bitmap") or
+        if any(t.cost.expression or t.attrs.get("expr") or t.attrs.get("bitmap") or
                t.attrs.get("schedule",{}).get("condition") for t in base.instructions.values()):
             return ()
     else:
@@ -177,9 +178,10 @@ def _fixed_requirements(base, machine, updates):
         for kind, amount in amounts.items():
             label = "HBM" if kind == "HBM" else "compute"
             demands.append(Demand(label, (rank, kind), amount * updates, (peaks.get(kind),)))
-    for message in base.messages.values():
-        if message.route:
-            traffic.update(message.route.totals)
+    if not isinstance(base.messages, DirectMessages):
+        for message in base.messages.values():
+            if message.route:
+                traffic.update(message.route.totals)
     demands.extend(Demand("egress", key, n * updates, (machine.capacities.get(key),)) for key, n in traffic.items())
     return tuple(demands)
 
@@ -207,7 +209,8 @@ def stream_loops(plan, machine, updates):
                 rows = row_ids(c, instructions)
                 for i in rows:
                     p = c.profile[i]
-                    if flags[p] & _DYNAMIC or program.conditions and c.keys[i] in program.conditions:
+                    if flags[p] & (_DYNAMIC | _INITIALIZE | _CONDITIONAL) or (
+                            program.conditions and c.keys[i] in program.conditions):
                         continue
                     if p not in floors:
                         peaks_for_row = peaks if flags[p] & _TRAINING else {}

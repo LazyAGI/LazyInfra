@@ -13,6 +13,28 @@ from tests.test_traffic import PROBE_HW, THEORY, bind_probe, emit, machine
 
 
 class OrdinaryReplayTests(TestCase):
+    def test_tied_timer_and_slot_names(self):
+        graph = DependencyBuilder()
+        emit(graph, "wait", 0, 1, timers=((65,),), host_slot=(65,))
+        plan = bind_probe(graph)
+        sim = Simulator(slots={b"A": 0, (65,): 1})
+        sequence = dict(updates=[dict(timers={b"A": 2, (65,): 4})], cycles=2)
+        for detail in (False, True):
+            run = sim.run(plan, sequence, recording=dict(detail=detail))
+            self.assertEqual((run.status, run.endpoints), ("COMPLETE", (5, 10)))
+            self.assertEqual(dict(run.signals), {k: t for b in run.boundaries for k, t in b.terminals.items()})
+
+    def test_exclusive_grid_and_invalid_replay_share_a_batch(self):
+        graph = DependencyBuilder()
+        grid = dict(blocks=4, sm=2, threads=32, registers=0, exclusive_sm=True)
+        key = emit(graph, "job", 0, 5, discrete=grid)
+        bad_wait = dict(bindings={key: {"wait": (1,)}})
+        sequences = (dict(cycles=0), dict(updates=({"overflow": "false"},)), dict(updates=(bad_wait,)), None)
+        *invalid, valid = Simulator(machine=machine()).run_many(bind_probe(graph), sequences)
+        self.assertEqual([r.status for r in invalid], ["INVALID_INPUT"] * 3)
+        self.assertEqual([e.detail["ctas"] for e in valid.select("residency")], [2, 2])
+        self.assertEqual(valid.time_ns, 10)
+
     def test_collective_identity_uses_a_composite_serial(self):
         graph = DependencyBuilder()
         for occurrence in range(2):

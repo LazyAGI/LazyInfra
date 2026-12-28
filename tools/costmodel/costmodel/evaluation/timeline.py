@@ -161,9 +161,12 @@ class Timeline:
         self._plan = plan
         self.evaluation = evaluation
         self.records = {r.sequence:r for r in evaluation.records}
+        if len(self.records) != len(evaluation.records) or any(r.plan != evaluation.plan for r in self.records.values()):
+            raise ValueError("duplicate or foreign timeline record")
         self.paths = {}
         self.tracks = {}
         self.events = {}
+        expert, exits = {}, Counter()
         for index, record in self.records.items():
             w = evaluation.windows.get(index)
             bounds = (w.start_ns,w.end_ns) if isinstance(w, Window) else ()
@@ -199,9 +202,18 @@ class Timeline:
                         active.remove(eid)
                 else:
                     histories[eid].append(row)
+                    if row.kind == "transfer":
+                        msg = row.detail["message"]
+                        if _traffic(msg, evaluation.reference.nodes) == "inter":
+                            exits[msg.key.source] += msg.wire
+                    elif row.kind == "bind":
+                        cost = row.detail["bound_cost"]
+                        if cost and isinstance(cost.valid.dims.get("rows"), tuple):
+                            rank = eid.instruction.rank
+                            expert[rank] = max(expert.get(rank, 0), max(cost.valid.dims["rows"], default=0))
             for eid in active:
                 complete(eid)
-        self.ranks = self._select()
+        self.ranks = self._select(expert, exits)
 
     @cached_property
     def plan(self):
@@ -226,10 +238,10 @@ class Timeline:
                     signals={r:prog.records for r,prog in self.plan.ranks.items()},
                     replay=tuple(k for k in self.templates if k.purpose=="replay"))
 
-    def _select(self):
+    def _select(self, expert, exits):
         ref = self.evaluation.reference
         physical = physical_stages(self._plan.base, bool(self.events))
-        slow, peak, expert, exits = {}, {}, {}, Counter()
+        slow, peak = {}, {}
         for steps in self.evaluation.steps.values():
             for step in steps:
                 for r in step.last:
@@ -238,15 +250,6 @@ class Timeline:
             for (device,domain), stats in record.peaks.items():
                 if domain == "device":
                     peak[device] = max(peak.get(device,0),stats["total"])
-            for c in projected(record, transfer=("message",)):
-                msg = c.detail["message"]
-                if _traffic(msg,ref.nodes) == "inter":
-                    exits[msg.key.source] += msg.wire
-            for c in projected(record, bind=("bound_cost",)):
-                cost = c.detail["bound_cost"]
-                if cost and isinstance(cost.valid.dims.get("rows"), tuple):
-                    rank = c.instance.instruction.rank
-                    expert[rank] = max(expert.get(rank,0), max(cost.valid.dims["rows"], default=0))
         for key, counts in ref.expert_rows.items():
             rank = key[-1] if isinstance(key,tuple) else key
             expert[rank] = max(expert.get(rank,0),max(counts,default=0))
@@ -315,6 +318,8 @@ class Timeline:
 
     def export(self, views=None, max_bytes=None):
         """Return self-contained Chrome JSON shards and links back to the full journal."""
+        if max_bytes is not None and (type(max_bytes) is not int or max_bytes <= 0):
+            raise ValueError("shard budget must be a positive integer")
         if views is None:
             views = [self.crop(i) for i in self.records]
         groups = defaultdict(list)
@@ -327,18 +332,19 @@ class Timeline:
         parts, index = [], []
         prefix, suffix = '{"traceEvents":[', ']}'
         for key, spans in sorted(groups.items()):
-            links = {}
-            for s in spans:
-                for related in s.related:
-                    e = getattr(related,"execution",related)
-                    if hasattr(e,"instruction") and hasattr(e,"cycle"):
-                        links[digest(e)] = (e.sequence,e.cycle,e.attempt,e.instruction.rank)
             def emit(rows):
+                links = {}
+                for span, _ in rows:
+                    for related in span.related:
+                        e = getattr(related, "execution", related)
+                        if hasattr(e, "instruction") and hasattr(e, "cycle"):
+                            links[digest(e)] = (e.sequence, e.cycle, e.attempt, e.instruction.rank)
                 text = prefix + ",".join(t for _,t in rows) + suffix
+                data = text.encode()
                 index.append(dict(key=key,part=len(parts),start_ns=min(s.start_ns for s,_ in rows),
                                   end_ns=max(s.end_ns for s,_ in rows),links=links,
                                   events=tuple(dict.fromkeys(digest(s.instance) for s,_ in rows)),
-                                  bytes=len(text.encode()),sha256=sha256(text.encode()).hexdigest()))
+                                  bytes=len(data),sha256=sha256(data).hexdigest()))
                 parts.append(text)
             batch = []
             size = len(prefix)+len(suffix)

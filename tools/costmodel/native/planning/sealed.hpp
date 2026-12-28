@@ -44,6 +44,16 @@ public:
             require(details->services.size() == sizes_.size(), "service coverage");
             require(!details->instructions.size() || details->instructions.size() == size(),
                     "instruction coverage");
+            if (details->instructions.size()) {
+                // Named execution uses these keys as an inverse permutation.
+                require(graph.keys().size() == size(), "instruction order");
+                Dense seen(b, size(), 1);
+                for (Id i = 0; i < size(); ++i) {
+                    Id pos = graph.keys()[i];
+                    require(pos < size() && !seen[pos], "instruction order");
+                    seen.set(pos, 1);
+                }
+            }
         }
         b.check("base.seal");
         budget = b;
@@ -63,7 +73,10 @@ public:
     Id block(Id i) const { return block_[i]; }
     Id profiles() const { return sizes_.size(); }
     Value root(std::string_view name) const { return details ? details->root(name) : Value{}; }
-    Value service(Id i) const { return details ? details->service(profile(i)) : Value{}; }
+    Value service(Id i) const {
+        Id index = profile(i);
+        return details ? details->service(index) : Value{};
+    }
     Value field(Id i, std::string_view name) const {
         if (details && details->instructions.size()) return details->instruction(i).get(name);
         return service(i).get(name);
@@ -109,6 +122,10 @@ class BoundRows {
     Value default_issue_;
     Dense offsets_, hosts_, issuers_, submit_, levels_, owners_, level_starts_;
 
+    void check_row(Id i) const {
+        if (i >= size()) throw std::out_of_range("bound row");
+    }
+
 public:
     std::shared_ptr<const BaseRows> base;
     Plan plan;
@@ -140,16 +157,34 @@ public:
             }
         } else require(!levels_.size(), "missing priority offsets");
         require(!owners_.size() || owners_.size() == plan.ranks(), "rank owners");
+        if (issuers_.size() || owners_.size()) {
+            require(!issuers_.size() || !owners_.size(), "ambiguous issuer");
+            auto names = allocate<Id>(b, plan.queues(), "issuer.order");
+            Id used = 0;
+            for (Id t = 0; t < plan.queues(); ++t) {
+                auto queue = plan.queue(t);
+                if (!queue.size()) continue;
+                Id owner = issuer(queue[0]);
+                for (Id i : queue) require(issuer(i) == owner, "mixed queue issuers");
+                names[used++] = owner;
+            }
+            names.resize(used);
+            std::ranges::sort(names);
+            require(std::adjacent_find(names.begin(), names.end()) == names.end(), "split issuer");
+        }
         if (offsets_.size()) {
             require(offsets_.size() == size()+1 && offsets_[0] == 0 &&
                     offsets_[size()] == hosts_.size(), "host offsets");
-            for (Id i = 0; i < size(); ++i) require(offsets_[i] <= offsets_[i+1], "host order");
-            require(!hosts_.size() || hosts_.view().maximum() < size(), "host parent");
+            for (Id i = 0; i < size(); ++i) {
+                require(offsets_[i] <= offsets_[i+1] && offsets_[i+1] <= hosts_.size(), "host order");
+                for (Id parent : host(i)) require(parent < size() && parent != i, "host parent");
+            }
         } else require(!hosts_.size(), "missing host offsets");
         if (!submit_.size()) default_issue_ = root("hardware").get("device").get("host_issue_ns");
         b.check("bind.extensions");
     }
     Slice host(Id i) const {
+        check_row(i);
         return offsets_.size() ? Slice{&hosts_, offsets_[i], offsets_[i+1]} : Slice{};
     }
     Value root(std::string_view name) const {
@@ -162,10 +197,12 @@ public:
     }
     Id stream(Id i) const { return plan.lane(i); }
     int64_t priority(Id i) const {
+        check_row(i);
         if (!levels_.size()) return 0;
         return std::bit_cast<int64_t>(levels_[level_starts_[plan.rank(i)] + stream(i)]);
     }
     Id submit(Id i) const {
+        check_row(i);
         if (submit_.size()) return submit_[i];
         return default_issue_ ? default_issue_.number() : 0;
     }

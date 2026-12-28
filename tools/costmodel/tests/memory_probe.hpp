@@ -24,7 +24,7 @@ struct PoolNames final : ProjectionInput {
     Value services(Id) const override { throw std::logic_error("no services"); }
     Value error(Builder&, Id, Id) const override { throw std::logic_error("no error table"); }
     RowInfo row(Builder&, Id) const override { throw std::logic_error("no instructions"); }
-    UpdateInfo frame(Builder&, Id) const override { throw std::logic_error("no updates"); }
+    UpdateInfo frame(Builder&, Id, bool) const override { throw std::logic_error("no updates"); }
 };
 
 struct PoolProbe {

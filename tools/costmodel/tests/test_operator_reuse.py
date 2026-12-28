@@ -61,6 +61,22 @@ class ModelCase(unittest.TestCase):
 
 
 class OperatorReuseTests(ModelCase):
+    def test_format_sizes_and_task_limits(self):
+        from costmodel.common.encoding import align, byte_size
+
+        for unit in (True, 1.5):
+            with self.assertRaises(ValueError):
+                align(5, unit)
+        for fmt in (dict(index=-1), dict(bits=1.5), dict(pad="false"), dict(group=True)):
+            with self.assertRaises(ValueError):
+                byte_size((2, 3), "BF16", fmt)
+        self.assertEqual(byte_size((2, 0), "BF16"), 0)
+        for limits in (dict(events=2**64), dict(event=1)):
+            self.assertEqual(self.prepare("F5", conditions=dict(limits=limits)).status, "INVALID_INPUT")
+        self.assertEqual(self.prepare("F5", conditions=dict(step=dict(time_ns=1))).reason, "training_time")
+        self.env["catalogs"]["kernels"][0]["op"] = ["Linear", True]
+        self.assertEqual(self.prepare("F5").reason, "op_key")
+
     def test_library_signatures_keep_d01_types(self):
         original = self.model.load("F5")
         projection = dict(kind="projection", layers=[dict(width=5, transpose=True)])
@@ -408,6 +424,25 @@ def routed_bundle():
 
 @unittest.skipUnless(find_spec("torch"), "optional offline intake")
 class CaptureTests(ModelCase):
+    def test_shared_partition_role_and_dtype(self):
+        import torch
+        from costmodel.planning.layout import row_layouts
+
+        class Shared(torch.nn.Linear):
+            def __init__(self):
+                super().__init__(2, 2, bias=False, dtype=torch.float64)
+                self.weight.requires_grad_(False)
+                self.partitions = [dict(layer=0, route=None, projections=[dict(owner="weight", role="shared")])]
+
+            def forward(self, x):
+                return (super().forward(super().forward(x)).sum(),)
+
+        bundle = self.model.extract(Shared, tensors=[TensorSpec((3, 2), "FP64")], loss="sum")
+        self.assertEqual(bundle.graph.parameters["weight"].dtype, "FP64")
+        layout = row_layouts(bundle.graph, 1)
+        self.assertEqual([layout[n.id.index]["service"] for n in bundle.graph.calls
+                          if n.traits.get("partition")], ["shared"] * 4)
+
     def _projection_loss(self, loss, *, d=1, c=1, waves=1, dx=True):
         import torch
 

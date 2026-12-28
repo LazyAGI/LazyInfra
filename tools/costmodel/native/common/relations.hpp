@@ -86,6 +86,7 @@ class Graph {
         for (Id j = 0; j < rows.size; ++j) {
             Id row = rows[j];
             require(row < size() && (!j || rows[j-1] < row), "logical row");
+            require(cursor < items.size, "logical span");
             logical_start_.set(row, cursor+1);
             Id count = items[cursor++];
             require(count && count <= items.size - cursor, "logical span");
@@ -156,7 +157,7 @@ public:
                         "CSR read prefix");
                 for (Id j = first; j < last; ++j) {
                     Id source = parents[j];
-                    require(source < size(), "parent row");
+                    require(source < size() && source != row, "parent row");
                     if (seen[source] == row + 1) {
                         // An ordered operand can read the same backing twice.
                         // Keep every access and publish the completion only once.

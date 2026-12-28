@@ -5,6 +5,7 @@ from functools import cached_property
 from math import prod
 from operator import attrgetter
 import re
+from types import MappingProxyType
 from typing import Optional
 from ..common.contracts import FrozenRecord, InputError, NodeId, ValueId, count, freeze, readiness, record_digest, validate
 
@@ -27,6 +28,9 @@ class Extent(FrozenRecord):
     def __sub__(self, other):
         return Extent("sub", (self, other))
 
+    def __rsub__(self, other):
+        return Extent("sub", (other, self))
+
 
 def predecessors(size):
     return Extent("predecessors", (size,)) if isinstance(size, Extent) else max(0, size - 1)
@@ -45,7 +49,8 @@ class ParameterRef(FrozenRecord):
         super().__post_init__()
         for size in self.shape:
             count(size)
-        validate(self.name and self.dtype and type(self.frozen) is bool, "parameter", self.name)
+        validate(isinstance(self.name, str) and self.name and self.dtype and type(self.frozen) is bool
+                 and (self.shared is None or isinstance(self.shared, str) and self.shared), "parameter", self.name)
 
 
 class ScalarRef(FrozenRecord):
@@ -117,17 +122,29 @@ class PortKey(FrozenRecord):
 class InputPack(FrozenRecord):
     entries: tuple
 
+    def __post_init__(self):
+        super().__post_init__()
+        if len(self.entries) > 1:
+            validate(len({k for k, _ in self.entries}) == len(self.entries), "duplicate_port", "pack")
+
+    @cached_property
+    def _index(self):
+        return MappingProxyType(dict(self.entries))
+
     def __getitem__(self, key):
-        return dict(self.entries)[PortKey(key) if isinstance(key, str) else key]
+        return self._index[PortKey(key) if isinstance(key, str) else key]
 
     def items(self):
         return iter(self.entries)
+
+    def specs(self):
+        return InputPack(tuple((k, v.spec if v else None) for k, v in self.entries))
 
     def parameters(self):
         return tuple(v for _,v in self.entries if hasattr(v,"spec") and v.spec.parameter)
 
     def get(self, key, default=None):
-        return dict(self.entries).get(PortKey(key) if isinstance(key, str) else key, default)
+        return self._index.get(PortKey(key) if isinstance(key, str) else key, default)
 
 
 @dataclass(frozen=True)

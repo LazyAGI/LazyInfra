@@ -39,13 +39,12 @@ def apply(b, module, op, inputs, attrs, role=None, precision=None):
     attrs = freeze(attrs)
     for key, value in attrs.items():
         validate(_typed(value, schema.attrs.get(key)), "attribute", f"{op}.{key}", value)
-    specs = InputPack(tuple((k, v.spec if v else None) for k, v in entries))
-    outputs, domain, aliases = definition.infer(specs, attrs)
+    pack = InputPack(entries)
+    outputs, domain, aliases = definition.infer(pack.specs(), attrs)
     validate(tuple(outputs) == tuple(p.name for p in schema.outputs), "output_ports", op)
     for port in schema.outputs:
         validate(port.differentiable or not outputs[port.name].differentiable, "output_type", f"{op}.{port.name}")
-    pack = InputPack(entries)
-    result = b.append(op, pack, attrs, outputs, domain, definition.work(domain, attrs),
+    result = b.append(op, pack, attrs, outputs, domain, definition.template_work(domain, attrs),
                       version=definition.version, traits=definition.traits, module=module)
     node = b.calls[-1]
     if hasattr(definition, "replay_rule"):
@@ -77,10 +76,11 @@ class GradContext:
         return self.call.outputs[key]
 
     def grad(self, key, op, inputs, work, attrs=None, domain=None, **traits):
-        grad = self.builder.append(op, inputs, attrs or {}, {"grad": self.spec(key).gradient()},
+        spec = self.spec(key)
+        grad = self.builder.append(op, inputs, attrs or {}, {"grad": spec.gradient()},
                                    domain or self.call.domain, work, forward=self.call.id,
                                    traits=traits, module=self.call.module)["grad"]
-        phase = traits.get("direction", "dw" if self.spec(key).parameter else "dx")
+        phase = traits.get("direction", "dw" if spec.parameter else "dx")
         self.builder.metadata.setdefault("precision_gradients", {})[grad.value_id.node] = phase
         return grad
 

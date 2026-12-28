@@ -2,7 +2,7 @@
 from collections.abc import Mapping
 
 from ...common.contracts import FrozenRecord, validate
-from ..graph import TensorSpec, MathWork, WorkDomain
+from ..graph import Extent, TensorSpec, MathWork, WorkDomain
 
 
 class Port(FrozenRecord):
@@ -17,6 +17,12 @@ class OpSchema(FrozenRecord):
     outputs: tuple
     attrs: Mapping
 
+    def __post_init__(self):
+        super().__post_init__()
+        for ports in (self.inputs, self.outputs):
+            names = tuple(p.name for p in ports)
+            validate(len(set(names)) == len(names), "duplicate_port", "operator", names)
+
 
 def discrete(name, *, optional=False):
     return Port(name, differentiable=False, optional=optional)
@@ -24,6 +30,10 @@ def discrete(name, *, optional=False):
 
 def require(test, location, actual=None, expected=None, reason="shape"):
     validate(test, reason, location, actual, expected)
+
+
+def concrete(*dims):
+    return not any(isinstance(dim, Extent) for dim in dims)
 
 
 def result(outputs, aliases=None, **dims):

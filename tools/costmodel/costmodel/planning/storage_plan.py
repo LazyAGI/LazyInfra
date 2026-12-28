@@ -126,21 +126,25 @@ def _view_interval(shape, strides, offset, width, capacity):
 
 def transactions(shape, strides, offset, width, line):
     """Exact line runs for affine physical addresses, including zero-stride dimensions."""
-    require(line > 0 and len(shape)==len(strides), "stride", (shape,strides))
+    require(type(line) is int and line > 0 and type(width) is int and width > 0 and
+            len(shape) == len(strides) and all(type(v) is int and v >= 0 for v in (*shape, *strides, offset)),
+            "stride", (shape, strides, offset, width, line))
     if prod(shape)==0:
         return ()
-    axes = [(size,step) for size,step in zip(shape,strides) if step and size > 1]
+    axes = sorted(((step, n) for n, step in zip(shape, strides) if step and n > 1), reverse=True)
     span = 1
-    while axes and axes[-1][1] == span:
-        span *= axes.pop()[0]
+    while axes and axes[-1][0] == span:
+        span *= axes.pop()[1]
+    if not axes:
+        return tuple(range(offset * width // line, ((offset + span) * width - 1) // line + 1))
     touched = set()
-    for coord in product(*(range(n) for n,_ in axes)):
-        start = offset + sum(i*stride for i,(_,stride) in zip(coord,axes))
+    for coord in product(*(range(n) for _, n in axes)):
+        start = offset + sum(i*stride for i,(stride,_) in zip(coord,axes))
         touched.update(range(start*width//line, ((start+span)*width-1)//line+1))
     return tuple(sorted(touched))
 
 
-def alias_edges(accesses):
+def alias_edges(accesses, states=()):
     """Input order is a legal generation order. A write closes overlapping previous uses."""
     history = defaultdict(list)
     edges = []
@@ -149,11 +153,17 @@ def alias_edges(accesses):
             if item.interval[0] == item.interval[1]:
                 continue
             if item.mode == "write":
+                c, d = item.interval
+                pending = []
                 for prior, other in history[item.storage]:
-                    a,b = other.interval
-                    c,d = item.interval
+                    a, b = other.interval
                     if prior != instruction and a < d and c < b:
                         edges.append((prior,instruction,item.storage))
+                    # State writes can be conditional (initialization or skipped
+                    # updates). Only transient storage has an unconditional writer.
+                    if item.storage in states or a < c or d < b:
+                        pending.append((prior, other))
+                history[item.storage] = pending
             history[item.storage].append((instruction,item))
     return tuple(dict.fromkeys(edges))
 
@@ -254,7 +264,7 @@ class StoragePlanner:
             uses = tuple(dict.fromkeys(self.uses[sid]))
             require(item.persistent or uses,"unreferenced",sid)
             self.objects[sid] = replace(item,release=uses)
-        aliases = (*self.initial_edges, *alias_edges(self.accesses))
+        aliases = (*self.initial_edges, *alias_edges(self.accesses, set(self.states.values())))
         return StoragePlan.indexed(self.objects, self.bindings, self.accesses, aliases, self.states)
 
     def _new(self,rank,domain,category,n,first,persistent=False,name=None,dtype=None,expression=None):
@@ -374,7 +384,10 @@ class StoragePlanner:
                 count = spec.get("count",1)
                 default = logical if view or sliced else self.access_bytes.get(sid, item.size)
                 requested = 0 if control else spec.get("bytes",default)*count
-                observed = spec.get("actual") if spec.get("scope") and spec.get("verified") else None
+                verified = spec.get("verified", False)
+                observed = spec.get("actual") if spec.get("scope") and verified else None
+                require(type(verified) is bool and (observed is None or type(observed) is int and observed >= 0),
+                        "access", (key, port), observed)
                 if mode == "write" and control and (t.attrs["traits"].get("state_source")
                                                     or sid in self.frozen_initial):
                     continue  # An immutable alias exposes the previous slot without writing it.

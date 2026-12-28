@@ -1,20 +1,20 @@
 """Read-only public D08 projections. The C++ result owns all pages and indexes."""
-from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from functools import cached_property
 from weakref import ref
 
-from ..common.contracts import Failure, FrozenMap, SnapshotView, dumps
+from ..common.contracts import Failure, FrozenMap, TupleView
 from ..planning.columns import MemoryLimit, _budget, holding, native
+from .result_pages import restore_terminals
 from .run_record import RunRecord
 
 
-def _read(operation, *args):
+def _read(operation, *args, **kwargs):
     try:
         if _budget.get():
             with holding("D08.read", 0):
-                return operation(*args)
-        return operation(*args)
+                return operation(*args, **kwargs)
+        return operation(*args, **kwargs)
     except MemoryError as exc:
         raise MemoryLimit(Failure("INCOMPLETE", "host_memory", str(exc))) from exc
 
@@ -34,32 +34,23 @@ class _Index(FrozenMap):
             yield _read(self._handle.key, self._signal, i)
 
     def __getitem__(self, key):
-        return _read(self._handle.get, self._signal, key)
+        hash(key)  # Unhashable inputs must not be serialized as valid tuple keys.
+        try:
+            return _read(self._handle.get, self._signal, key)
+        except TypeError as exc:
+            raise KeyError(key) from exc
 
     def _rows(self):
         return self.items()
 
 
 @dataclass(frozen=True, eq=False)
-class Changes(Sequence, SnapshotView):
+class Changes(TupleView):
     handle: object
     boundaries: tuple
 
     def __len__(self):
         return len(self.handle)
-
-    def __eq__(self, other):
-        return (isinstance(other, Sequence) and len(self) == len(other)
-                and all(a == b for a, b in zip(self, other)))
-
-    def __hash__(self):
-        return hash(self.snapshot())
-
-    def __reduce__(self):
-        return tuple, (self.snapshot(),)
-
-    def snapshot(self):
-        return tuple(self)
 
     @cached_property
     def _terminals(self):
@@ -70,17 +61,8 @@ class Changes(Sequence, SnapshotView):
         if isinstance(indices, range):
             return tuple(self[i] for i in indices)
         event = _read(self.handle.at, indices)
-        # Preserve the original terminal/execution alias even across page cuts.
-        if event.kind == "publish":
-            signal = event.detail["signal"]
-            target = self._terminals.get(signal)
-            if (hasattr(target, "execution") and dumps(target) == dumps(signal)
-                    and dumps(event.instance) == dumps(target.execution)):
-                return replace(event, instance=target.execution, detail=dict(event.detail, signal=target))
-        elif event.kind == "update" and "terminals" in event.detail:
-            terminals = tuple(self._terminals.get(s, s) for s in event.detail["terminals"])
-            if dumps(terminals) == dumps(event.detail["terminals"]):
-                return replace(event, detail=dict(event.detail, terminals=terminals))
+        if event.kind in ("publish", "update"):
+            return restore_terminals(event, self._terminals)
         return event
 
     def select(self, kind, instance):
@@ -132,10 +114,7 @@ def run_record(handle):
 
 
 def restore(blocks, *, mapped=True):
-    try:
-        return run_record(native.open_result(blocks, mapped=mapped, **_budget.get()))
-    except MemoryError as exc:
-        raise MemoryLimit(Failure("INCOMPLETE", "host_memory", str(exc))) from exc
+    return run_record(_read(native.open_result, blocks, mapped=mapped, **_budget.get()))
 
 
 def evaluation_digest(evaluation, *, summary, fd=-1):
@@ -146,8 +125,5 @@ def evaluation_digest(evaluation, *, summary, fd=-1):
     envelope = replace(evaluation, records=(), schedule=None, work=None)
     lock = evaluation.schedule
     parts = None if summary or lock is None else _parts(lock, BLOCK)
-    try:
-        return native.evaluation_digest(envelope, handles, summary, parts, _parts(evaluation.work, BLOCK), fd,
-                                        **budget_options(bool(lock and lock.ordinary)))
-    except MemoryError as exc:
-        raise MemoryLimit(Failure("INCOMPLETE", "host_memory", str(exc))) from exc
+    return _read(native.evaluation_digest, envelope, handles, summary, parts,
+                 _parts(evaluation.work, BLOCK), fd, **budget_options(bool(lock and lock.ordinary)))

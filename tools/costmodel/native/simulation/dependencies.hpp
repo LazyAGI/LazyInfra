@@ -82,15 +82,16 @@ class Dependencies {
         retry(row);
         return {index, generation};
     }
-    void accept(State& entry, Port port) {
+    bool accept(State& entry, Port port) {
         ++stats.ports;
         if (published(port.signal)) {
             ++stats.immediate;
             make_room(immediate, budget_, "dependencies.immediate");
             immediate.push_back({entry.row, port.id, port.signal});
-        } else {
-            ++entry.missing;
+            return true;
         }
+        ++entry.missing;
+        return false;
     }
     void deliver(State& entry, Id port, Id signal) {
         require(entry.missing > 0, "duplicate port delivery");
@@ -211,8 +212,7 @@ public:
         auto token = activate(row);
         auto& entry = states_[token.slot];
         for (Port port : ports) {
-            accept(entry, port);
-            if (!port.indexed && !published(port.signal)) {
+            if (!accept(entry, port) && !port.indexed) {
                 auto& links = subscribers_[port.signal];
                 make_room(links, budget_, "dependencies.links");
                 links.push_back({token, sort_key, port.id});

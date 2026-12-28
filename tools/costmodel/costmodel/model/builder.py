@@ -29,16 +29,15 @@ class GraphBuilder:
         name = ref.shared or ref.name
         owner = replace(ref, name=name, shared=None)
         current = self.weights.get(name)
-        if self.names.setdefault(ref.name, name) != name or (current and current.spec.parameter != owner):
+        if (self.names.get(ref.name, name) != name or self.names.get(name, name) != name
+                or current and current.spec.parameter != owner):
             raise InputError("parameter_conflict", ref.name, ref, current)
-        if current:
-            return current
-        version = self.metadata.get("version", 0)
-        spec = TensorSpec(owner.shape, owner.dtype, not owner.frozen, parameter=owner, version=version)
-        inputs = {}
-        if self.initialize:
-            inputs["state"] = self.initialize(self, owner, version)
-        self.weights[name] = self.source(name, spec, "Parameter", inputs, module)
+        if not current:
+            version = self.metadata.get("version", 0)
+            spec = TensorSpec(owner.shape, owner.dtype, not owner.frozen, parameter=owner, version=version)
+            inputs = {"state": self.initialize(self, owner, version)} if self.initialize else {}
+            self.weights[name] = self.source(name, spec, "Parameter", inputs, module)
+        self.names[ref.name] = self.names[name] = name
         return self.weights[name]
 
     @property
@@ -49,13 +48,15 @@ class GraphBuilder:
         """Record an expanded region. Config ports may refer to [node index, output name]."""
         groups = self.metadata.setdefault("compositions", {})
         validate(isinstance(path, str) and path and path not in groups, "composition_path", path)
+        nodes = tuple(nodes)
+        validate(nodes and all(type(i) is int and 0 <= i < len(self.calls) and
+                               self.calls[i].phase == "forward" for i in nodes), "composition_nodes", path)
         members = set(nodes)
-        validate(members and all(type(i) is int and 0 <= i < len(self.calls) and
-                                 self.calls[i].phase == "forward" for i in members), "composition_nodes", path)
 
         def ports(named):
             values = {}
             for key, ref in named.items():
+                validate(str(key) not in values, "duplicate_port", path, key)
                 if isinstance(ref, (tuple, list)):
                     ref = self.refs[ValueId(NodeId(ref[0]), *ref[1:])]
                 values[str(key)] = self._check(ref, f"{path}.{key}")

@@ -2,7 +2,7 @@
 from operator import attrgetter
 from typing import Optional
 
-from ..common.contracts import AllocationId, FrozenRecord, check, count
+from ..common.contracts import AllocationId, FrozenRecord, check, uint64
 
 
 class PoolPolicy(FrozenRecord):
@@ -19,7 +19,11 @@ class PoolPolicy(FrozenRecord):
 
     def __post_init__(self):
         super().__post_init__()
-        check(min(self.align, self.split, self.growth, self.minimum), "pool units must be positive")
+        check(all(uint64(n) and n for n in (self.align, self.split, self.growth, self.minimum)),
+              "pool units must be positive uint64 values")
+        check(self.quota is None or uint64(self.quota), "invalid pool quota")
+        flags = self.blocking, self.return_empty, self.transferable, self.pinned, self.ideal
+        check(all(type(flag) is bool for flag in flags), "pool flags must be boolean")
 
 
 class MemoryRequest(FrozenRecord):
@@ -96,13 +100,15 @@ class PoolConfig:
 
     def __init__(self, capacity, device=0, domain="device", pools=None, fixed=0, pinned=None,
                  fixed_pinned=0):
-        self.capacity = count(capacity, "physical")
-        self.device = count(device, "device")
+        check(all(uint64(n) for n in (capacity, device, fixed, fixed_pinned)), "invalid pool dimensions")
+        check(pinned is None or uint64(pinned), "invalid pinned quota")
+        self.capacity = capacity
+        self.device = device
         self.domain = domain
         self.pools = dict(pools or {"default": PoolPolicy()})
-        self.fixed = count(fixed, "outside fixed")
-        self.pinned = count(pinned, "pinned") if pinned is not None else None
-        self.fixed_pinned = count(fixed_pinned, "fixed pinned")
+        self.fixed = fixed
+        self.pinned = pinned
+        self.fixed_pinned = fixed_pinned
         check(self.fixed_pinned <= self.fixed <= self.capacity, "fixed allocations exceed capacity")
         if self.fixed_pinned or any(p.pinned for p in self.pools.values()):
             check(self.pinned is not None and self.fixed_pinned <= self.pinned, "pinned quota missing or exhausted")

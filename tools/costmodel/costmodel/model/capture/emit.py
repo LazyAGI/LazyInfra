@@ -1,7 +1,15 @@
 """Shared D02 emission for live AOTAutograd and portable captured operations."""
 from math import prod
 
+from ...common.contracts import validate
 from ..graph import Contribution, Extent, MathWork, PortKey, ReplayRule, TensorSpec, WorkDomain
+from ..operators.linear import linear_gradient
+
+
+def saved_tensors(builder):
+    saved = {ref.value_id for call in builder.calls if call.phase == "backward"
+             for _, ref in call.inputs.items() if ref and builder.calls[ref.value_id.node.index].phase == "forward"}
+    return tuple(sorted(saved, key=lambda v: (v.node.index, v.port)))
 
 
 def project(builder, op, x, weight, name, transpose, layer, origin=None, dy=None, other=None):
@@ -14,19 +22,15 @@ def project(builder, op, x, weight, name, transpose, layer, origin=None, dy=None
     if op == "Linear":
         inputs = dict(x=x, w=weight, bias=None)
         traits = definition.traits
-        dim, port, axes = (m, k, n), "y", ("row", "column")
+        domain = WorkDomain(dict(m=m, k=k, n=n))
+        port, axes = "y", ("row", "column")
         shape = (m, n)
     else:
         dx = op == "LinearDX"
         inputs = {"dy": dy, "w" if dx else "x": other}
-        dim = (m, n, k) if dx else (k, m, n)
+        domain, traits = linear_gradient(m, k, n, dx, ("Linear", definition.version))
         shape = (m, k) if dx else weight.spec.shape
         port, axes = "grad", ()
-        traits = dict(matrix=True, projection="x" if dx else "w", work_key=("Linear", 1),
-                      direction="dx" if dx else "dw", partial="column" if dx else None,
-                      partition=(dict(axis="m", inputs=("dy",)) if dx else
-                                 dict(axis="k", inputs=("dy", "x"), reduce=True)))
-    domain = WorkDomain(dict(zip("mkn", dim)))
     out = TensorSpec(shape, weight.spec.dtype, op == "Linear", axes)
     value = builder.append(op, inputs, attrs, {port: out}, domain, definition.work(domain, attrs),
                            forward=origin, traits=traits, module=name.rpartition(".")[0] or "root")[port]
@@ -50,12 +54,14 @@ def aten(b, inputs, outputs, attrs, alias, routing, annotation, sizes, restore=(
         attrs["layer"] = layer
         traits.update(route_port=role, router=role == "expert_input")
         dims_work["e"], dims_work["k"] = routing["layers"][layer]
-    for layer in routing.get("layers", {}):
+    if layers := routing.get("layers"):
+        accepted = {Extent(f"accepted.{layer}"): layer for layer in layers}
         specs = {k: ref.spec for k, ref in inputs.items()} | outputs
-        ports = tuple(k for k, t in specs.items() if len(t.shape) > 1
-                      and t.shape[0] == Extent(f"accepted.{layer}"))
+        ports = tuple(k for k, t in specs.items() if len(t.shape) > 1 and t.shape[0] in accepted)
         if ports:
-            attrs["layer"] = layer
+            layer = accepted[specs[ports[0]].shape[0]]
+            validate(attrs.setdefault("layer", layer) == layer
+                     and all(accepted[specs[k].shape[0]] == layer for k in ports), "routing", target)
             traits["expert_ports"] = ports
             dims_work.update(rows=Extent(f"route.{layer}"), width=prod(specs[ports[0]].shape[1:]))
     if target == "aten.bmm.default":

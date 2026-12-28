@@ -6,8 +6,8 @@ from fractions import Fraction
 from itertools import chain
 from statistics import median
 
-from ..common.contracts import (Failure, Incompatible, InputError, FrozenRecord, count, digest, freeze,
-                                validate, validate_count, check)
+from ..common.contracts import (Failure, Incompatible, InputError, FrozenRecord, count, digest, dumps, freeze,
+                                validate, validate_count, check, uint64)
 from ..common.units import ratio
 from .hardware import service_status
 from .specification import hardware as specification, traffic, _observations, fields, positive
@@ -25,31 +25,60 @@ def lower_bound(serial, peaks):
 
 
 def primitive_duration(totals, rates, *, estimate=False):
-    validate(all(k in rates and ratio(rates[k]) > 0 for k in totals), "invalid_work", "primitive", totals, rates)
-    validate(estimate or all(v >= 0 for v in totals.values()), "invalid_work", "primitive", totals, rates)
-    return max((v / ratio(rates[k]) for k, v in totals.items() if v > 0), default=0)
+    duration = 0
+    for key, amount in totals.items():
+        rate = ratio(rates.get(key, 0))
+        if type(amount) is float:
+            amount = ratio(amount)
+        validate(type(amount) in (int, Fraction) and rate > 0 and (estimate or amount >= 0),
+                 "invalid_work", "primitive", totals, rates)
+        duration = max(duration, amount / rate)
+    return duration
+
+
+def theoretical_step(stage):
+    totals, rates = stage["totals"], stage.get("effective", {})
+    duration = primitive_duration(totals, rates)
+    launch, tail = stage.get("launch_ns", 0), getattr(stage.get("hop"), "latency", 0)
+    validate(launch >= 0 and tail >= 0 and
+             all(ratio(rates[k]) <= ratio(stage["peaks"][k]) for k in totals if totals[k]),
+             "invalid_work", "primitive", totals, rates)
+    return launch, duration, tail
 
 
 def cache_state(lines, ordered, bins):
     """Pre-launch cache classification. 'ordered' is a snapshot of one visible partition."""
     if lines is None or ordered is None:
         return None
-    visible = set(ordered)
-    share = Fraction(sum(k in visible for k in lines), len(lines)) if lines else Fraction(0)
+    if (isinstance(lines, range) and isinstance(ordered, range)
+            and lines.start == ordered.start == 0 and lines.step == ordered.step == 1):
+        hits = min(len(lines), len(ordered))
+    else:
+        visible = set(ordered)
+        hits = sum(k in visible for k in lines)
+    share = Fraction(hits, len(lines)) if lines else Fraction(0)
     labels = [label for lo, hi, label in bins if ratio(lo) <= share < ratio(hi)
               or share == ratio(hi) == 1 and ratio(lo) <= share]
     return labels[0] if len(labels) == 1 else None
 
 
 def reserve_engines(rank, declarations, slots):
-    """Named engines bind locally, explicit counters include peer resources."""
-    for field in ("engines", "control", "nic", "reduction"):
-        for spec in declarations:
+    """Sum explicit counts and distinct local engines per stage, then take the serial peak."""
+    peak = Counter()
+    for spec in declarations:
+        demand = Counter()
+        local = {}
+        for field in ("engines", "control", "nic", "reduction"):
             resource = spec.get(field)
             if isinstance(resource, str):
-                slots[rank, resource] = 1
+                local[rank, resource] = 1
             elif resource is not None:
-                slots.update(resource)
+                if isinstance(resource, Mapping):
+                    check(all(map(uint64, resource.values())), "invalid engine count")
+                demand.update(resource)
+        demand.update(local)
+        peak |= demand
+    slots.update(peak)
 
 
 def transfer_resources(key, discrete, totals, wire="wire"):
@@ -95,20 +124,22 @@ class ServiceProfile(FrozenRecord):
 def weighted_rates(demands, capacity, weights, caps):
     """Exact progressive filling. All unfrozen participants advance at x[i] / weight[i] = height."""
     require(len(weights) == len(caps) == len(demands), "participants")
+    weights, caps = tuple(map(ratio, weights)), tuple(map(ratio, caps))
     unit = all(v == 1 for v in (*weights, *caps))
     require(unit or all(w > 0 for w in weights) and all(0 <= c <= 1 for c in caps), "limits")
     consumers = defaultdict(dict)
     for i, row in enumerate(demands):
         for key, amount in row.items():
             require(key in capacity, "capacity")
+            amount = ratio(amount)
+            require(amount >= 0, "demand")
             if amount:
                 consumers[key][i] = amount
     # A resource fitting every cap can never constrain a filling step.
     result = list(caps)
     residual, slope, height = {}, {}, {}
     for key, row in consumers.items():
-        value = capacity[key]
-        limit = value if isinstance(value, (int, Fraction)) else ratio(value)
+        limit = ratio(capacity[key])
         peak = sum(row.values()) if unit else sum(v * caps[i] for i, v in row.items())
         if peak > limit:
             residual[key] = Fraction(limit)
@@ -127,10 +158,10 @@ def weighted_rates(demands, capacity, weights, caps):
         for i in capped or users:
             if not capped:
                 result[i] = level if unit else level * weights[i]
-            for link, amount in demands[i].items():
-                if not amount or link not in height:
+            for link in demands[i]:
+                if link not in height or i not in consumers[link]:
                     continue
-                del consumers[link][i]
+                amount = consumers[link].pop(i)
                 residual[link] -= amount * result[i]
                 slope[link] -= amount if unit else amount * weights[i]
                 if not slope[link] or unit and residual[link] >= slope[link]:
@@ -149,9 +180,21 @@ class Combination(FrozenRecord):
     status = property(service_status)
 
 
+def combo_members(spec):
+    points, priorities, channels = (spec.get(k, ()) for k in ("points", "priorities", "channels"))
+    load = spec.get("load", ())
+    if not (all(isinstance(v, (list, tuple)) for v in (points, priorities, channels, load))
+            and 2 <= len(points) == len(priorities) == len(channels) and spec.get("domain") is not None
+            and len(load) == 2 and all(type(v) in (int, float, Fraction) for v in load) and load[0] < load[1]
+            and all(type(p) is int and -2**63 <= p < 2**63 for p in priorities)
+            and all(uint64(c) and c for c in channels)):
+        return ()
+    return tuple(zip(points, priorities, channels))
+
+
 def _calibrate_combo(spec, bases):
     n = len(bases)
-    require(spec.get("independent") and len(spec["checks"]) == n and n > 1, "checks")
+    require(spec.get("independent") is True and len(spec["checks"]) == n and n > 1, "checks")
     require(len({c["id"] for c in spec["checks"]}) == n, "checks")
     windows = spec["windows"]
     width = ratio(spec["window_ns"])
@@ -266,15 +309,18 @@ class PerformanceModel(FrozenRecord):
     fingerprint = property(digest)
 
     def _candidates(self, key, disabled):
-        exact = [k for k, p in self.points.items() if p.get("key") == key and k in self.measured]
+        encoded = dumps(key)
+        exact = [k for k, p in self.points.items()
+                 if k in self.measured and p.get("key") == key and dumps(p["key"]) == encoded]
         if len(exact) == 1:
             yield self.measured[exact[0]]
         elif exact:
             disabled.update({k: "point_conflict" for k in exact})
         fits = []
-        if key.get("kind") == "transfer":
+        if self.fits and key.get("kind") == "transfer":
+            scope = without_axis(key, "size")
             for k, spec in self.fits.items():
-                if k in disabled or without_axis(spec["key"], "size") != without_axis(key, "size"):
+                if k in disabled or without_axis(spec["key"], "size") != scope:
                     continue
                 lo, hi = spec["interval"]
                 if lo <= key["size"] < hi:
@@ -282,7 +328,7 @@ class PerformanceModel(FrozenRecord):
                 else:
                     disabled[k] = "range"
         interps = [spec for k, spec in self.interpolation.items()
-                   if k not in disabled and spec["key"] == key]
+                   if k not in disabled and spec["key"] == key and dumps(spec["key"]) == encoded]
         for method, records in (("fit", fits), ("interpolation", interps)):
             if len(records) > 1:
                 reason = "fit_overlap" if method == "fit" else "axis_conflict"
@@ -312,7 +358,6 @@ class PerformanceModel(FrozenRecord):
         discrete = stage.get("discrete", {})
         workspace = count(stage.get("workspace", 0), "workspace")
         disabled = dict(self.disabled)
-        location = stage.get("location", digest(key))
 
         reason = "uncovered"
         try:
@@ -337,6 +382,7 @@ class PerformanceModel(FrozenRecord):
                     disabled[basis.id] = str(error)
         except (ValueError, TypeError, ArithmeticError, KeyError) as error:
             reason = _reason(error)
+        location = stage.get("location", digest(key))
         failure = Failure("PENDING", reason, location, work=work, lower=lower, causes=tuple(disabled.items()))
         return ServiceProfile(key, self.version, self.source, lower, discrete, workspace,
                               failure=failure, disabled=disabled)
@@ -346,6 +392,7 @@ class PerformanceModel(FrozenRecord):
         lower = primitive_duration(totals, peaks)
         identifier = digest(key)
         sample = (self.isolated or {}).get(identifier) if self.mode != "theory" else None
+        launch = latency = 0
         if sample:
             point = dict(key=key, version=self.version, groups=sample["groups_ns"],
                          meta=dict(sample, independent=True))
@@ -358,12 +405,10 @@ class PerformanceModel(FrozenRecord):
             return ServiceProfile(key, self.version, "strict", lower, stage["discrete"], 0,
                                   failure=Failure("PENDING", "uncovered", identifier, work=totals))
         else:
-            body = primitive_duration(totals, stage.get("effective", {}))
+            launch, body, latency = theoretical_step(stage)
         source = "isolated" if sample else "theory"
-        latency = 0 if sample else getattr(stage.get("hop"), "latency", 0)
-        launch = 0 if sample else stage.get("launch_ns", 0)
         basis = Basis(identifier, source, (0, launch, latency), body, totals, 0, (), {})
-        rates = {k: v/body for k, v in totals.items() if v}
+        rates = {k: ratio(v)/body for k, v in totals.items() if v}
         return ServiceProfile(key, self.version, source, lower, stage["discrete"], 0, basis, rates)
 
     def concurrent(self, profiles, domain, priorities, channels, load):
@@ -375,17 +420,17 @@ class PerformanceModel(FrozenRecord):
             participants = tuple(zip(ids, priorities, channels))
             matched = []
             for s in self.combinations.values():
-                if s["domain"] != domain or not s["load"][0] <= load < s["load"][1]:
+                signature = combo_members(s)
+                if not signature or s["domain"] != domain or not s["load"][0] <= load < s["load"][1]:
                     continue
-                signature = tuple(zip(s["points"], s["priorities"], s["channels"]))
-                if len(signature) == len(s["points"]) and Counter(signature) == Counter(participants):
+                if Counter(signature) == Counter(participants):
                     matched.append((s, signature))
             require(len(matched) == 1, "uncovered_combo")
             spec, signature = matched[0]
             key = spec["id"]
             require(key not in self.disabled, self.disabled.get(key))
             require(all(p.version == self.version and p.basis == self.measured.get(k)
-                        and p.key == self.points[k]["key"] for p, k in zip(profiles, ids)), "uncovered_combo")
+                        and dumps(p.key) == dumps(self.points[k]["key"]) for p, k in zip(profiles, ids)), "uncovered_combo")
             correction = _calibrate_combo(spec, [self.measured[k] for k in spec["points"]])
             slots = defaultdict(deque)
             for i, member in enumerate(signature):
@@ -406,7 +451,7 @@ def _peaks(device, training):
     compute.update({k: ratio(v) * 1000 for k, v in device.get("dense_tflops", {}).items()})
     occupancy = min(training["world_size"], device["gpus_per_node"])
     links = dict(nvlink=device["nvlink_GBps"], pcie=device["pcie_GBps"],
-                 nic=min(device["nic_gbps"], ratio(device["node_nic_gbps"])/occupancy)/8)
+                 nic=min(ratio(device["nic_gbps"]), ratio(device["node_nic_gbps"])/occupancy)/8)
     return compute, links
 
 
@@ -494,7 +539,7 @@ def theoretical_environment(raw, training):
         peaks, rates = _peaks(device, training)
         peaks["BF16"] = peaks["bf16"]
         links = {f"{link}.{direction}": rate for link, rate in rates.items() for direction in ("tx", "rx")}
-        memory, bandwidth = int(device["memory_gb"] * 10**9), device["hbm_GBps"]
+        memory, bandwidth = int(ratio(device["memory_gb"]) * 10**9), device["hbm_GBps"]
         node_size, host_rate, sms = device["gpus_per_node"], device["pcie_GBps"], device["sm_count"]
         dma = device.get("dma", DMA.copy())
         sm_limits = dict(limits, blocks=32, threads=2048, warps=64)
@@ -668,7 +713,7 @@ def stages(device, operations, training, hardware, phase="body", *, participants
                        topology=(width, hw["gpus_per_node"], cp))
             if len(members)>1:
                 key.update(participants=members)
-            destination = op.get("destination", device)
+            destination = op.get("destination", op.get("target_pp_rank", device))
             duplex = op["collective"] not in ("p2p", "Send") or (
                 op["domain"] == "cp" and "destination" not in op and cp > 2)
             engine = op.get("direction", "").upper() if op["domain"] == "host" else "transfer"

@@ -3,16 +3,11 @@ from collections import Counter
 from dataclasses import replace
 from math import ceil
 
-from ..common.contracts import Failure, freeze
+from ..common.contracts import Failure, check, freeze
 from ..hardware.performance import reserve_engines
 from .arbiter import Launch
 from .event_kernel import Stage
 from .run_record import StopRun
-
-
-def _select_resource(name, capacities, device):
-    local = str(device) + "." + str(name)
-    return local if local in capacities else name
 
 
 class Resources:
@@ -20,6 +15,17 @@ class Resources:
         self.machine = machine
         self.capacity = capacity
         self.binder = binder
+
+    def resource(self, name, device):
+        local = f"{device}.{name}"
+        return local if local in self.capacity else name
+
+    def rates(self, rates, device):
+        mapped = Counter()
+        for key, value in (rates or {}).items():
+            if value:
+                mapped[self.resource(key, device)] += value
+        return mapped
 
     def resources(self, state, slots):
         options = state.options
@@ -48,19 +54,17 @@ class Resources:
             uid = tuple(machine.devices)[rank]
         spec = machine.devices[uid]
         sms = grid.get("sm", spec["sm_count"])
-        if not isinstance(sms, int) or not 0 < sms <= spec["sm_count"]:
+        if type(sms) is not int or not 0 < sms <= spec["sm_count"]:
             raise StopRun(Failure("REJECTED", "sm", str(state.key), actual=sms))
+        check(type(grid.get("exclusive_sm", False)) is bool, "invalid exclusive_sm")
         blocks = grid["blocks"]
         placement = machine.occupancy(uid, dict(grid, static=grid.get("shared", grid.get("static", 0))), blocks)
         if grid.get("exclusive_sm") and not placement.failure:
             # An exclusive CTA reserves the entire SM, wherever the arbiter finds it.
             placement = replace(placement, usage=spec["sm_limits"], per_sm=1)
-            limit = None
-        else:
-            limit = sms
         placement = replace(placement, wave_capacity=placement.per_sm * sms)
         return Launch(uid, placement, 0, blocks, grid.get("waves", ()), grid.get("grid_peak"),
-                      grid.get("cooperative", "lease_until" in options), limit)
+                      grid.get("cooperative", "lease_until" in options), sms)
 
     def demand(self, state):
         slots = Counter(state.options.get("slots", {}))
@@ -70,14 +74,14 @@ class Resources:
             slots["compute", state.key.rank] += amount
         return freeze(slots), grid
 
-    def host_cost(self, template, options, isolated):
+    def host_cost(self, bound, options, isolated):
         # Native dispatch accounts for wait and record costs separately.
         lookup = dict(options.get("lookup", {}), isolated=isolated)
         cache = options.get("cache")
         if cache and cache["accesses"]:
             lookup = {}
         cost = 0
-        for stage in template.stages:
+        for stage in bound.stages:
             if "totals" in stage or stage.get("packet"):
                 continue
             profile = self.binder.performance.lookup(stage, lookup)
@@ -99,9 +103,7 @@ class Resources:
                     yield "launch", Stage(launch)
                 mapped = profile
                 if "totals" not in spec:
-                    rates = {_select_resource(k, self.capacity, profile.key["device"]): v
-                             for k,v in (profile.rates or {}).items() if v}
-                    mapped = replace(profile, rates=rates)
+                    mapped = replace(profile, rates=self.rates(profile.rates, profile.key["device"]))
                 yield "body", Stage(profile.body, profile=mapped, domain=options.get("domain"),
                                     packet=bool(spec.get("packet")),
                                     channels=profile.key.get("channels", 1))

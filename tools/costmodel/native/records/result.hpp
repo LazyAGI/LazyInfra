@@ -61,7 +61,10 @@ public:
     std::vector<Id> select(Kind kind, std::optional<Id> index) const;
     std::map<Id,Exposure> overlap(Id start, Id end) const;
     std::vector<Id> timeline(Id start, Id end, std::optional<Id> rank) const;
-    Block page(Id i) const { return Block(store_->get(i+1), i+1); }
+    Block page(Id i) const {
+        if (i>=store_->pages()) throw std::out_of_range("D08 page");
+        return Block(store_->get(i+1), i+1);
+    }
     Ref owner(const Block& page, Id i) const {
         Id code = page[Column::instance][i];
         return code ? instance(code-1) : Ref{};

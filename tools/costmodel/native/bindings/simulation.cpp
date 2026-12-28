@@ -30,10 +30,6 @@ void record_actions(py::dict options, const ClockStats& stats, const ActionProfi
                                   "estimate"_a=counter(actions.estimate));
 }
 
-void record_actions(py::dict options, const Clock& clock) {
-    record_actions(options, clock.stats, clock.actions);
-}
-
 namespace {
 
 using Tuple = py::tuple;
@@ -62,7 +58,7 @@ class Importer {
         return {static_cast<Part>(v[0].cast<Id>()), number(1),
                 Service{demands(v[2]), number(3), number(4), number(5), v[6].cast<Id>(), v[7].cast<Id>(),
                         {v[8].cast<Id>(), v[9].cast<int64_t>(), v[10].cast<Id>()},
-                        v[11].cast<bool>(), NO_ID, number(12)}};
+                        v[11].cast<bool>(), v.size() > 13 ? v[13].cast<Id>() : NO_ID, number(12)}};
     }
     void read_profile(Profile& p, py::dict d) {
         p.extra = get(d, "extra", 0);
@@ -121,7 +117,7 @@ class Importer {
             auto& pool = hw.pools.emplace_back(Pool{device, domain, v[2].cast<Id>(), v[3].cast<Id>(),
                          v[4].cast<Id>(), v[5].cast<Id>(), v[7].cast<Id>()});
             for (auto policy : v[6]) {
-                auto p = py::cast<Ids>(policy);
+                auto p = py::cast<std::array<Id,11>>(policy);
                 pool.policies.emplace(p[0], PoolPolicy{
                     p[1], p[2], p[3], p[4], p[5], bool(p[6]), bool(p[7]), bool(p[8]), bool(p[9]), bool(p[10])});
             }
@@ -129,7 +125,7 @@ class Importer {
         for (auto item : data["initial_cache"]) {
             auto v = py::cast<Tuple>(item);
             auto& partition = hw.cache[v[0].cast<Id>()];
-            for (auto line : v[1].cast<std::vector<Ids>>())
+            for (auto line : v[1].cast<std::vector<std::array<Id,8>>>())
                 partition.push_back({{line[0], line[1], line[2], line[3], line[4], line[5]}, line[6], line[7]});
         }
     }
@@ -141,6 +137,7 @@ public:
         auto& seq = run.sequence;
         auto& meta = run.meta;
         run.plan.rows = data["rows"].cast<std::shared_ptr<columns::BoundRows>>();
+        require(bool(run.plan.rows), "missing bound rows");
         run.profiling = stats["profile"].cast<bool>();
         run.observation = stats["observe"].cast<std::string>();
         run.full_rates = stats["full_rates"].cast<bool>();
@@ -181,6 +178,9 @@ public:
             auto v = data["window"].cast<Tuple>();
             run.window = Window{v[0].cast<Id>(),v[1].cast<Id>(),v[2].cast<Id>(),v[3].cast<Id>(),
                                 read_exact(math,v[4])};
+            const auto& w = run.window;
+            require(w.period && w.stable && w.timed && w.cap && math.compare(w.spread,{}) >= 0,
+                    "invalid steady window");
         }
         read_hardware(data);
         columns::ValueBuilder fields(budget);
@@ -271,7 +271,11 @@ py::object replay(py::dict data, py::object stop_at, py::dict stats) {
             return elapsed > seconds || rss_exceeded(baseline,bytes);
         };
     }
-    Importer importer(input, budget, data, stats);
+    try {
+        Importer importer(input, budget, data, stats);
+    } catch (const py::cast_error& exc) {
+        return contracts().attr("Failure")("INVALID_INPUT","simulation","native input","actual"_a=exc.what());
+    }
     Stop custom;
     Id callbacks = 0;
     Wall::duration stop_time{};
@@ -344,6 +348,10 @@ py::tuple simulate(py::list batch, py::dict stats) {
             if (py::isinstance<py::dict>(item[0]))
                 results[i] = replay(item[0].cast<py::dict>(), item[1], options);
             else results[i] = item[0];
+        } catch (const std::invalid_argument& exc) {
+            results[i] = contracts().attr("Failure")("INVALID_INPUT","simulation","native input","actual"_a=exc.what());
+        } catch (const std::overflow_error& exc) {
+            results[i] = contracts().attr("Failure")("INVALID_INPUT","simulation","numeric range","actual"_a=exc.what());
         } catch (const std::ios_base::failure& exc) {
             results[i] = contracts().attr("Failure")("INCOMPLETE","storage","simulation.observe",
                                                      "actual"_a=exc.what());

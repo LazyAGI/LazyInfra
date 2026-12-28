@@ -4,6 +4,8 @@ from functools import partial
 import torch
 from transformers import AutoConfig, AutoModelForCausalLM
 
+from ...common.contracts import validate
+
 
 class Decoder(torch.nn.Module):
     def __init__(self, config, name=None, version="v1", *, model=None):
@@ -16,6 +18,8 @@ class Decoder(torch.nn.Module):
 
     def configuration(self):
         c = self.config
+        rotary = getattr(c, "partial_rotary_factor", 1)
+        validate(rotary == 1, "missing_semantics", "partial_rotary_factor", rotary, 1)
         params = dict(hidden_size=c.hidden_size, vocab_size=c.vocab_size, layers=c.num_hidden_layers,
                       heads=c.num_attention_heads)
         if getattr(c, "num_key_value_heads", None) not in (None, c.num_attention_heads):

@@ -1,15 +1,16 @@
 """One synchronous native entry per verified plan and batch of independent sequences."""
+from collections.abc import Mapping
 from dataclasses import replace
 import os
 from time import perf_counter_ns
 
 import _lazyinfra_costmodel as native
 
-from ..common.contracts import Failure, Fields, digest
+from ..common.contracts import Failure, Fields, digest, uint64, validate_fields
 from ..planning.columns import MemoryLimit, budget_options, holding
 from ..planning.executable import PlanVerifier
 from .services import Services, ERRORS, failure
-from .run_record import Change, RunRecord, StopRun
+from .run_record import Change, ReplaySequence, RunRecord, StopRun
 from . import simulator as runtime
 
 
@@ -21,13 +22,18 @@ def failed(simulator, plan, sequence, failure):
     if not simulator.machine or getattr(simulator.performance, "source", "synthetic") == "synthetic":
         source = "synthetic"
     event = Change(0, 0, "failure", None, Fields(dict(failure=failure, waiting={})))
-    stats = dict(events=0, resident=0, host_bytes=0 if sequence.limits.host_bytes is not None else None,
+    tracked = getattr(sequence.limits, "host_bytes", None) is not None
+    stats = dict(events=0, resident=0, host_bytes=0 if tracked else None,
                  sequence_key=digest(sequence), host={}, updates=0, limits=sequence.limits)
     return RunRecord(fingerprint, sequence.index, source, (event,), {}, (), {}, {}, stats, 0, failure)
 
 
 def prepare(simulator, plan, sequence, stop_at, recording):
     packed = plan.base.packed is not None
+    if stop_at is not None and not callable(stop_at):
+        raise TypeError("stop_at must be callable")
+    if problem := sequence.check():
+        return problem
     bindings = any(update.get("bindings") for update in sequence.updates)
     config = plan.fingerprint
     if not plan.terminals:
@@ -36,20 +42,22 @@ def prepare(simulator, plan, sequence, stop_at, recording):
     frames = sequence.cycles * len(sequence.updates)
     options = native.run_options(packed, simulator.compact, bindings, frames,
                                  sequence.drain, theory, budget_options(not packed))
-    # A complete log may span many more events than there are plan rows.
-    if options["detail"] and frames * len(plan.base.columns.rank) >= 256:
-        options["destination"] = "mapped"
     if recording is not None:
-        if not recording.keys() <= {"detail", "journal", "destination"}:
-            raise ValueError("unknown recording option")
-        options.update(recording)
+        validate_fields(recording, "recording", optional=("detail", "journal", "destination"), flags=("detail",))
         # The legacy row-only journal cannot identify outputs across frames.
         if options["window"]:
             options.update(window=False, empty_boundary=False, summary=False, journal="extended")
+        options.update(recording)
+        if (options["journal"] not in ("none", "legacy", "extended")
+                or options["destination"] not in ("memory", "mapped")):
+            raise ValueError("invalid journal mode or destination")
         if options["journal"] == "legacy" and not options["empty_boundary"]:
             raise ValueError("legacy journal needs the original single-frame row order")
         if not options["detail"] and options["journal"] == "none":
             options["journal"] = "extended"
+    # A complete log may span many more events than there are plan rows.
+    if options["detail"] and frames * len(plan.base.columns.rank) >= 256:
+        options["destination"] = (recording or {}).get("destination", "mapped")
     with holding("simulation.prepare", 4096 * min(256, len(plan.base.columns.rank)), ordinary=not packed):
         return Services(simulator, plan, sequence).compile(stop_at, config, options)
 
@@ -88,10 +96,10 @@ def simulate(simulator, plan, sequences, stop_at, started, *, recording=None):
     checked = PlanVerifier().checkExecutable(plan)
     if not isinstance(checked, Failure):
         plan = checked
-    stops = stop_at if isinstance(stop_at, tuple) else (stop_at,) * len(sequences)
+    stops = tuple(stop_at) if isinstance(stop_at, (tuple, list)) else (stop_at,) * len(sequences)
     batch = []
     metrics = dict(calls=0, sequences=len(sequences), jobs=[])
-    for sequence, stop in zip(sequences, stops, strict=True):
+    for i, (raw, stop) in enumerate(zip(sequences, stops, strict=True)):
         options = dict(profile=os.getenv("COSTMODEL_PROFILE") == "1",
                        full_rates=os.getenv("COSTMODEL_FULL_RATES") == "1",
                        observe=os.getenv("COSTMODEL_OBSERVE", ""), callbacks=0,
@@ -100,15 +108,19 @@ def simulate(simulator, plan, sequences, stop_at, started, *, recording=None):
             options["observe"] += f".{len(batch)}"
         budget = _SequenceBudget() if simulator.compact else None
         prepared = checked
-        if not isinstance(checked, Failure):
-            try:
-                prepared = prepare(simulator, plan, sequence, stop, recording)
+        try:
+            sequences[i] = simulator._sequence(raw)
+            if not isinstance(checked, Failure):
+                prepared = prepare(simulator, plan, sequences[i], stop, recording)
                 if budget and not isinstance(prepared, Failure):
                     prepared["sequence_budget"] = budget.prepared(len(sequences) > 1)
-            except ERRORS as exc:
-                prepared = failure(exc)
-            except MemoryError:
-                prepared = Failure("INCOMPLETE", "host_memory", "SimulationRun")
+        except ERRORS as exc:
+            prepared = failure(exc)
+        except MemoryError:
+            prepared = Failure("INCOMPLETE", "host_memory", "SimulationRun")
+        if not isinstance(sequences[i], ReplaySequence):
+            index = raw.get("index") if isinstance(raw, Mapping) else None
+            sequences[i] = ReplaySequence(index=index if uint64(index) else i)
         batch.append((prepared, stop, options))
         metrics["jobs"].append(options)
     prepared_ns = perf_counter_ns() - started

@@ -36,12 +36,14 @@ def failed_resource(failure):
 def assess_capacity(records, reference, *, complete=True):
     """A resource key is (id,domain) optionally extended by 'pinned' or 'pool',name."""
     expected = {s.index for s in reference.sequences}
-    complete = complete and expected == {r.sequence for r in records if not r.failure}
+    seen = set()
     resources = dict(reference.budgets)
     failed = {}
     peaks = {}
     observed = {}
     for r in records:
+        complete = complete and not r.failure and r.sequence not in seen
+        seen.add(r.sequence)
         refused = failed_resource(r.failure)
         if refused:
             resources.setdefault(refused, None)
@@ -82,18 +84,18 @@ def assess_capacity(records, reference, *, complete=True):
         correction = corrections.get(key)
         corrected = peak + correction if peak is not None and correction is not None else None
         failure = None
-        if key in reference.unknown_timing:
-            status, reason = "PENDING", "unknown_timing"
-        elif key in failed:
+        if key in failed:
             sequence, failure = failed[key]
             status, reason = "REJECTED", failure.reason
+        elif key in reference.unknown_timing:
+            status, reason = "PENDING", "unknown_timing"
         elif budget is None:
             status, reason = "PENDING", "missing_budget"
         elif peak is not None and peak > budget:
             status, reason = "REJECTED", "raw_excess"
         elif peak is None or observed.get(key) != expected:
             status, reason = "PENDING", "missing_peak"
-        elif not complete:
+        elif not complete or seen != expected:
             status, reason = "PENDING", "partial_trace"
         elif correction is None:
             status, reason = "PENDING", "missing_correction"

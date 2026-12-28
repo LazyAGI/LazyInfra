@@ -18,6 +18,15 @@ enum class Tag : uint8_t {
 
 class Values;
 
+inline Id parse_integer(std::string_view data, const char* error) {
+    require(!data.empty(), error);
+    Id result;
+    auto end = data.data()+data.size();
+    auto status = std::from_chars(data.data(), end, result);
+    require(status.ec == std::errc{} && status.ptr == end, error);
+    return result;
+}
+
 struct Value {
     const Values* store = nullptr;
     Id id = NO_ID;
@@ -33,12 +42,7 @@ struct Value {
     std::span<const Id> draft_children() const;
     Id number() const {
         require(tag() == Tag::integer, "expected integer");
-        auto data = text();
-        Id result;
-        auto end = data.data() + data.size();
-        auto status = std::from_chars(data.data(), end, result);
-        require(status.ec == std::errc{} && status.ptr == end, "integer range");
-        return result;
+        return parse_integer(text(), "integer range");
     }
     friend bool operator==(Value, Value) = default;
 };
@@ -141,10 +145,7 @@ class ValueBuilder {
         data.reserve(capacity);
         auto count = data.size();
         data.resize(capacity);
-        auto raw = reinterpret_cast<volatile std::byte*>(data.data());
-        for (Id i = product(count, sizeof(T)); i < bytes; i += 4096)
-            raw[i] = std::byte{};
-        raw[bytes-1] = std::byte{};
+        touch_pages(data.data(), bytes, product(count, sizeof(T)));
         data.resize(count);
     }
 
@@ -156,6 +157,14 @@ public:
     }
     Budget& budget() const { return budget_; }
     Value at(Id i) const { return values_->at(i); }
+
+    std::vector<Id> child_buffer(Id count) {
+        // Small lists use the current page. Admit larger tables before reserve.
+        if (count > 4096) budget_.check("values.children", product(count, sizeof(Id)));
+        std::vector<Id> children;
+        children.reserve(count);
+        return children;
+    }
 
     Value insert(Tag tag, std::string_view text = {}, std::span<const Id> children = {}) {
         require(bool(values_->draft_), "closed value draft");
@@ -183,7 +192,11 @@ public:
         // A caller may be copying text from a value in this same draft.
         std::string stable;
         auto length = add(d.bytes.size(), text.size());
-        if (length > d.bytes.capacity()) {
+        auto base = reinterpret_cast<const char*>(d.bytes.data());
+        std::less<const char*> less;
+        if (!d.bytes.empty() && !text.empty() &&
+                !less(text.data(), base) && less(text.data(), base + d.bytes.size())) {
+            auto allocation = budget_.allocate("values.copy", text.size());
             stable.assign(text);
             text = stable;
         }
@@ -213,7 +226,9 @@ public:
         auto d = std::move(values_->draft_);
         d->index.reset();
         values_->tags_ = Dense(budget_, Input(std::as_bytes(std::span(d->tags)), 1));
-        values_->bytes_ = Dense(budget_, Input(d->bytes, 1));
+        Input bytes(d->bytes, 1);
+        bytes.transfer = &d->bytes;
+        values_->bytes_ = Dense(budget_, bytes);
         values_->offsets_ = Dense(budget_, Input(d->offsets));
         values_->starts_ = Dense(budget_, Input(d->starts));
         values_->children_ = Dense(budget_, Input(d->children));

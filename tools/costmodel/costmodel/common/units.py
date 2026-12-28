@@ -14,4 +14,7 @@ def ratio(x):
     if (type(x) is Fraction and type(x.numerator) is int and type(x.denominator) is int
             and x.numerator.bit_length() <= 2048 and x.denominator.bit_length() <= 2048):
         return x
-    return Fraction(str(x))
+    try:
+        return Fraction(str(x))
+    except ZeroDivisionError as error:
+        raise ValueError("zero denominator") from error

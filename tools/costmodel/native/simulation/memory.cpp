@@ -162,6 +162,7 @@ struct Domain {
     void holders(Reservation& result, MemoryStats& stats) const {
         for (auto& [generation, block] : blocks) {
             ++stats.holder_visits;
+            if (!block.size) continue;
             const auto& id = block.allocation;
             if (result.reason == "quota" || result.reason == "fragmentation") {
                 if (id.pool != result.location[2] || block.outside) continue;
@@ -245,7 +246,9 @@ struct Transaction {
     std::pmr::vector<Undo> changes;
     Reservation result;
     MemoryStats& stats;
-    explicit Transaction(Arena* space, MemoryStats& stats) : changes(space), stats(stats) {}
+    Budget& budget;
+    Transaction(Arena* space, MemoryStats& stats, Budget& budget)
+        : changes(space), stats(stats), budget(budget) {}
 
     void abort() {
         while (!changes.empty()) {
@@ -262,6 +265,7 @@ struct Transaction {
         auto give_back = [&](Id name, Pool& pool) {
             if (!pool.policy.return_empty) return;
             for (auto it = pool.segments.begin(); it != pool.segments.end() && !pressure.empty();) {
+                if (pressure == "quota" && name != request.pool) break;
                 auto [segment, size] = *it++;
                 if (!pool.sizes.contains({size, segment, 0})) continue;
                 auto& undo = changes.emplace_back(domain, pool);
@@ -270,6 +274,7 @@ struct Transaction {
                 domain.now.reserved -= size;
                 pool.reserved -= size;
                 if (pool.policy.pinned) domain.now.pinned -= size;
+                make_room(result.returns, budget, "memory.returns");
                 result.returns.push_back({request.device, request.domain, name, segment});
                 ++stats.evictions;
                 pressure = domain.pressure(target, request.outside, growth);
@@ -277,7 +282,7 @@ struct Transaction {
         };
         give_back(request.pool, target);
         for (auto& [name, pool] : domain.pools) {
-            if (pressure.empty()) break;
+            if (pressure.empty() || pressure == "quota") break;
             if (name != request.pool && pool.policy.transferable) give_back(name, pool);
         }
         return pressure;
@@ -297,7 +302,9 @@ struct Transaction {
         Id size = managed ? aligned(request.size, policy.align) : request.size;
         auto hole = managed && size ? pool.best(size, stats) : std::nullopt;
         Id growth = size;
-        if (!hole && size) {
+        if (hole || !size) {
+            if (domain.now.total() > domain.capacity) return "physical";
+        } else {
             if (managed) growth = aligned(std::max(size, policy.minimum), policy.growth);
             auto reason = grow(domain, pool, request, growth);
             if (!reason.empty()) {
@@ -423,7 +430,7 @@ void Memory::limit(Id device, Id domain, Id capacity) {
 Reservation Memory::reserve_group(std::span<const MemoryRequest> requests, bool prefetch, Id time_ns,
                                   std::function<void()> commit_slots) {
     auto& state = *state_;
-    Transaction trial(&state.arena, state.stats);
+    Transaction trial(&state.arena, state.stats, state.budget);
     auto& result = trial.result;
     std::pmr::vector<const MemoryRequest*> ordered(&state.arena);
     ordered.reserve(requests.size());
@@ -462,12 +469,17 @@ Reservation Memory::reserve_group(std::span<const MemoryRequest> requests, bool 
         // Report tentative occupancy, but only committed blocks can hold up a retry.
         auto actual = std::make_shared<MemorySnapshot>(snapshot(request->device, request->domain, time_ns));
         if (state.versions) {
-            for (const auto& block : actual->blocks) result.holders.push_back(block.allocation);
+            make_room(result.holders, state.budget, "memory.holders", actual->blocks.size());
+            for (const auto& block : actual->blocks)
+                if (block.size) result.holders.push_back(block.allocation);
             for (size_t i = 0; i < result.allocations.size(); ++i) {
                 const auto& id = result.allocations[i];
-                if (id.device == request->device)
-                    state.versions->describe_block(*actual, ordered[i]->storage, id);
-                if (id.device == request->device && !ordered[i]->owner) actual->delayed.push_back(id);
+                if (id.device != request->device || id.domain != request->domain) continue;
+                state.versions->describe_block(*actual, ordered[i]->storage, id);
+                if (!ordered[i]->owner) {
+                    make_room(actual->delayed, state.budget, "memory.delayed");
+                    actual->delayed.push_back(id);
+                }
             }
         }
         result.actual = std::move(actual);
@@ -482,14 +494,18 @@ Reservation Memory::reserve_group(std::span<const MemoryRequest> requests, bool 
     result.status = "START";
     if (commit_slots) commit_slots();
     trial.changes.clear();
-    std::optional<Location> previous;
-    for (auto& id : result.allocations) {
-        Location key{id.device, id.domain};
-        if (key == previous) continue;
-        previous = key;
-        state.domains.at(key).record(time_ns);
-        if (state.observer) state.notify(snapshot(id.device, id.domain, time_ns));
-    }
+    // Commit all peaks before invoking an observer that can stop the run.
+    auto each_domain = [&](auto visit) {
+        std::optional<Location> previous;
+        for (const auto& id : result.allocations) {
+            Location key{id.device, id.domain};
+            if (key != previous) visit(key);
+            previous = key;
+        }
+    };
+    each_domain([&](Location key) { state.domains.at(key).record(time_ns); });
+    if (state.observer)
+        each_domain([&](Location key) { state.notify(snapshot(key.first, key.second, time_ns)); });
     return std::move(result);
 }
 
@@ -544,6 +560,7 @@ bool Memory::release(const Allocation& id, Id time_ns, Id access, Id capture) {
     if (!free) {
         if (access != NO_ID) accesses.erase(it);
         else if (capture != NO_ID) block->capture = NO_ID;
+        else if (!block->owner) return false;
         else block->owner = false;
     } else {
         domain.recycle(id, block->size, block->requested, block->outside);
@@ -605,7 +622,6 @@ MemorySnapshot Memory::snapshot(Id device, Id domain, Id time_ns) const {
     snap.pools.reserve(target.pools.size());
     snap.segments.reserve(segments);
     snap.blocks.reserve(target.blocks.size());
-    snap.delayed.reserve(target.blocks.size());
     for (auto& [id, pool] : target.pools) {
         Id maximum = pool.sizes.empty() ? 0 : (*pool.sizes.rbegin())[0];
         snap.pools.push_back({id, pool.reserved, pool.reserved - pool.in_use, pool.in_use, maximum});
@@ -629,6 +645,7 @@ MemorySnapshot Memory::snapshot(Id device, Id domain, Id time_ns) const {
     if (state_->versions) state_->versions->describe_live(snap);
     std::ranges::sort(snap.segments, {}, &SegmentSnapshot::segment);
     std::ranges::sort(snap.blocks, {}, &Block::allocation);
+    make_room(snap.delayed, state_->budget, "memory.delayed", snap.blocks.size());
     for (auto& block : snap.blocks)
         if (!block.owner) snap.delayed.push_back(block.allocation);
     return snap;

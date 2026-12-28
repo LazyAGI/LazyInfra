@@ -69,14 +69,13 @@ def capacity(prepared, plan):
     binding = 56 * rows + 16 * len(plan.schedule.gates) + 4 * BLOCK
     simulation = prepared.snapshot.conditions["simulation"]
     cycles = 1 if simulation.get("mode") == "drain" else simulation.get("cycle_cap", 30)
-    attempts = sum(len(s.updates) for s in prepared.workload.sequences)
-    frames = max(1, cycles * attempts)
+    frames = sum(len(s.updates) * (1 if s.pressure else cycles) for s in prepared.workload.sequences)
     if base.packed:
         execution = 20 * rows + 4096 * len(base.packed.profiles) + 131072 * ranks
         execution += _frontier(prepared, plan, rows)
     else:
         execution = 8192 * rows + 131072 * ranks
-    execution += (frames - 1) * rows * 128
+    execution += max(0, frames - 1) * rows * 128
     output = 8 * BLOCK + 65536 * ranks + frames * (1024 + 64 * len(plan.terminals))
     return Capacity(binding, execution, output, base.packed is None)
 

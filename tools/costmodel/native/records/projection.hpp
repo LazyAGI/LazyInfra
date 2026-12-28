@@ -25,7 +25,7 @@ public:
     void emit(Id, Text, Id, const MemorySnapshot&, const Ids&);
     void emit(Id, Text, Id, const Block&);
     void emit(Id, Text, Id, const Allocation&);
-    void emit(Id, Text, Id, const std::vector<Line>&, const std::vector<Line>&, Id);
+    void emit(Id, Text, Id, const Launch&, const std::vector<Line>&);
     void emit(Id, Text, Id, const Placement&);
     void emit(Id, Text, Id, const Admission&);
     void emit(Id, Text, Id, const Admission&, const Ids&);

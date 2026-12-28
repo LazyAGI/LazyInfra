@@ -177,6 +177,21 @@ class GraphBudgetTests(TestCase):
                 raise RuntimeError("aborted")
         self.assertEqual(native._host_usage()["promises"], before)
 
+    def test_reservation_ownership_and_limit(self):
+        limit = native._host_usage()["rss"] + (64 << 20)
+        with memory_budget(limit):
+            token = promise("reserve", 1024)
+        self.addCleanup(token.close)
+        with token, ThreadPoolExecutor(1) as pool:
+            with self.assertRaises(RuntimeError):
+                pool.submit(token.__exit__, None, None, None).result()
+            with self.assertRaises(RuntimeError):
+                pool.submit(token.shrink, 0).result()
+            pool.submit(token.close).result()
+            self.assertEqual(native.admit("grow", 128 << 20, limit=2**64-1).actual, limit)
+        with self.assertRaises(RuntimeError):
+            token.__enter__()
+
     def test_cached_and_pinned_windows(self):
         from tests.test_native_records import sample
 

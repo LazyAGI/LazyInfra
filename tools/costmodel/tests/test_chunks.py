@@ -254,13 +254,16 @@ class ChunkTests(unittest.TestCase):
         expected = [k.block for stream in lock.streams.values() for k in stream if k.purpose=='block']
         self.assertEqual(sorted(issued),[0,1])
         self.assertEqual(issued,expected)
-        for choice, channels, grid, packets, wire in (('tiny', 1, (1, 1), 40, 146),
-                                                     ('large', 2, (3, 2), 25, 131)):
+        for choice, channels, grid, packets in (('tiny', 1, (1, 1), 32), ('large', 2, (3, 2), 20)):
             result = pipeline(choice=choice)
             record, = result.evaluation.records
             self.assertEqual(record.status, 'COMPLETE', record.failure)
             messages = result.plan.messages
-            self.assertEqual((len(messages), sum(m.wire for m in messages.values())), (packets, wire))
+            ports = {c.request.attributes.get('port') for c in result.plan.base.exchanges.calls}
+            self.assertFalse(ports & {'labels', 'weights', 'upstream'})
+            # Activations and dX, two parameter gradients, norm/overflow and two ready signals.
+            payload = 2 * 12 + 18 + 30 + 10 + 2 + 2
+            self.assertEqual((len(messages), sum(m.wire for m in messages.values())), (packets, payload + packets))
             self.assertEqual({k.channel for k in messages}, set(range(channels)))
             self.assertEqual({(e.detail['ctas'], e.detail['sms']) for e in record.select('residency')}, {grid})
-            self.assertEqual((len(record.select('lease')), len(record.select('release_lease'))), (11, 11))
+            self.assertEqual((len(record.select('lease')), len(record.select('release_lease'))), (8, 8))

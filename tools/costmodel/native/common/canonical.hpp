@@ -306,20 +306,25 @@ void write_quote(Sink& out, string_view text) {
     out.update("\"");
 }
 
-inline std::string base64(string_view input) {
+template<class Sink>
+void write_base64(Sink& out, string_view input) {
     constexpr char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::string result;
-    result.reserve(columns::product(columns::add(input.size(), 2)/3, 4));
+    std::array<char, 1024> block;
+    size_t used = 0;
     for (size_t i = 0; i < input.size(); i += 3) {
         unsigned bits = static_cast<unsigned char>(input[i]) << 16;
         if (i+1 < input.size()) bits |= static_cast<unsigned char>(input[i+1]) << 8;
         if (i+2 < input.size()) bits |= static_cast<unsigned char>(input[i+2]);
-        result.push_back(alphabet[bits >> 18]);
-        result.push_back(alphabet[(bits >> 12) & 63]);
-        result.push_back(i+1 < input.size() ? alphabet[(bits >> 6) & 63] : '=');
-        result.push_back(i+2 < input.size() ? alphabet[bits & 63] : '=');
+        block[used++] = alphabet[bits >> 18];
+        block[used++] = alphabet[(bits >> 12) & 63];
+        block[used++] = i+1 < input.size() ? alphabet[(bits >> 6) & 63] : '=';
+        block[used++] = i+2 < input.size() ? alphabet[bits & 63] : '=';
+        if (used == block.size()) {
+            out.update({block.data(), used});
+            used = 0;
+        }
     }
-    return result;
+    if (used) out.update({block.data(), used});
 }
 
 constexpr string_view prefix = "[\"D01.v1\",";
@@ -340,7 +345,7 @@ void write(Sink& out, const V& value, References refs = {}, bool intern = true) 
         case Tag::text: write_quote(out, value.text()); return;
         case Tag::bytes:
             out.update("[\"bytes\",\"");
-            out.update(base64(value.text()));
+            write_base64(out, value.text());
             out.update("\"]");
             return;
         case Tag::rational:

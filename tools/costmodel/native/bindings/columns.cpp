@@ -43,20 +43,24 @@ py::object checked(F run) {
     }
 }
 
+Fields inputs(const py::dict& data) {
+    Fields fields;
+    for (auto item : data) {
+        const auto& col = py::cast<const Column&>(item.second);
+        fields.emplace(py::cast<std::string>(item.first), Input(col.bytes(), col.width()));
+    }
+    return fields;
+}
+
 template<class Rows, class... Args>
 py::object seal(py::dict data, Budget budget, Args... args) {
     return checked([&] {
         budget.check("columns.input", sizeof(Rows));
         // Hold each owner separately: the Python dictionary itself may be
         // cleared by another thread during construction.
-        std::vector<py::object> owners;
-        Fields fields;
-        for (auto item : data) {
-            auto key = py::cast<std::string>(item.first);
-            const auto& col = py::cast<const Column&>(item.second);
-            owners.emplace_back(py::reinterpret_borrow<py::object>(item.second));
-            fields.emplace(std::move(key), Input(col.bytes(), col.width()));
-        }
+        auto owners = py::reinterpret_steal<py::dict>(PyDict_Copy(data.ptr()));
+        if (!owners) throw py::error_already_set();
+        auto fields = inputs(owners);
         std::shared_ptr<Rows> rows;
         {
             py::gil_scoped_release release;
@@ -107,6 +111,7 @@ py::bytes legacy(const BaseRows& rows, std::string_view name, Id start, Id stop,
     }
     if (name == "ends") {
         require(stop <= rows.size()+1, "ends range");
+        if (start == stop) return py::bytes("");
         if (prefix == NO_ID) {
             prefix = 0;
             for (Id i = 0; i < start; ++i) prefix = add(prefix, graph.reader_count()[i]);
@@ -116,14 +121,9 @@ py::bytes legacy(const BaseRows& rows, std::string_view name, Id start, Id stop,
             return prefix;
         });
     }
-    if (name == "offset" || name == "parents") {
-        auto& values = find_column(rows, name);
-        require(stop <= values.size(), "edge range");
-        return encode<uint32_t>(budget, stop-start, [&](Id j) { return values[start+j]; });
-    }
-    require(stop <= rows.size(), "base range");
     using Getter = Id (BaseRows::*)(Id) const;
     auto field = [&](auto type, Getter get) {
+        require(stop <= rows.size(), "base range");
         return encode<decltype(type)>(budget, stop-start, [&](Id j) { return (rows.*get)(start+j); });
     };
     if (name == "slots") return field(Id{}, &BaseRows::slots);
@@ -138,7 +138,8 @@ py::bytes legacy(const BaseRows& rows, std::string_view name, Id start, Id stop,
 }
 
 py::bytes dispatch(const BoundRows& rows, std::string_view name, Id start, Id stop) {
-    require(start <= stop && stop <= rows.size(), "schedule range");
+    require(start <= stop, "chunk order");
+    if (name == "tail" || name == "recorded") require(stop <= rows.size(), "schedule range");
     auto& plan = rows.plan;
     if (name == "tail") return encode<uint32_t>(rows.budget, stop-start, [&](Id j) {
         Id value = plan.prev(start+j);
@@ -241,8 +242,8 @@ void bind_columns(py::module_& module) {
                 if (value.tag() == Tag::null) return attr.is_none();
                 return read_value(value).equal(attr);
             };
-            return matches("stage") && matches("layer") && matches("operation") &&
-                   matches("block") && matches("purpose");
+            return matches("rank") && matches("call") && matches("stage") && matches("layer") &&
+                   matches("operation") && matches("block") && matches("purpose");
         })
         .def("key_wire", [](const BaseRows& base, const std::vector<Id>& indices) {
             canonical::Text out;
@@ -309,12 +310,8 @@ void bind_columns(py::module_& module) {
                          std::shared_ptr<Annotations> details) {
             return checked([&] {
                 Budget budget{limit, pending, reserve};
-                Fields inputs;
-                for (auto pair : profiles) {
-                    const auto& column = py::cast<const Column&>(pair.second);
-                    inputs.emplace(py::cast<std::string>(pair.first), Input(column.bytes(), column.width()));
-                }
-                return py::cast(draft.seal(budget, inputs, details));
+                auto fields = inputs(profiles);
+                return py::cast(draft.seal(budget, fields, details));
             });
         }, "profiles"_a, "limit"_a=default_limit, "reserve"_a=default_reserve, "pending"_a=0,
            "details"_a=nullptr);

@@ -7,6 +7,7 @@ from .registry import OpDef
 
 
 class LossOp(OpDef):
+    check_bound = True
     traits = dict(supervised=True, input_dims=("m", "n"))
     signature = OpSchema((Port("x"), discrete("labels"), discrete("weights")), (Port("loss"),),
                          {"kind": "str"})
@@ -16,6 +17,7 @@ class LossOp(OpDef):
                 reason="missing_semantics")
         x = specs["x"]
         m, n = x.shape
+        require(n or attrs.get("kind") != "cross_entropy", "Loss.x")
         require(specs["weights"].shape == specs["labels"].shape == (m,), "Loss.weights")
         return result({"loss": derived((), x, dtype="FP32")}, m=m, n=n)
 

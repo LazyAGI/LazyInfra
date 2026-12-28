@@ -5,14 +5,43 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
-from costmodel.common.contracts import Failure
+from costmodel.common.contracts import Failure, Incompatible
+from costmodel.model.graph import WorkDomain
 from costmodel.planning.archive import save_schedule
 from costmodel.planning.columns import COLUMN_BYTES, MemoryLimit, memory_budget, native
+from costmodel.planning.lowering import CostExpr
+from costmodel.planning.mesh import Index, Mesh, split_positions
 from costmodel.prediction import CostModel
 from costmodel.search import transactions
 from costmodel.search.search import SearchSession
 from costmodel.search.transactions import ResultStore
 from tests.test_traffic import f5
+
+
+class PartitionTests(TestCase):
+    def test_wave_capacity_and_competing_lengths(self):
+        groups = [dict(members=[0, 1], quota=1), dict(members=[2], quota=1, max_length=1)]
+        visible = [dict(length=1, work=dict(F=4)), dict(length=2, work=dict(F=2, H=0))]
+        cfg = dict(C=3, G=2, waves=[groups], peaks=[[{}, dict(F=2), dict(F=2)]], visible=visible)
+        mesh = Mesh.build(cfg)
+        self.assertEqual([(s.samples, s.durations) for s in mesh.slots], [((1,), (1,)), ((0,), (2,))])
+        self.assertIs(mesh.slot(1, 0), mesh.slots[0])
+        for layout in (mesh, Mesh.build(dict(M=2))):
+            for wave in (-1, False, layout.dims["M"]):
+                with self.assertRaisesRegex(Incompatible, "bounds"):
+                    layout.slot(0, wave)
+        groups[0]["max_length"] = 1
+        with self.assertRaisesRegex(Incompatible, "no_slot"):
+            Mesh.build(cfg)
+
+    def test_local_indices_and_expert_rows(self):
+        self.assertTrue(Index.full(7).covers(split_positions(8, 3, 0, "interleaved")))
+        self.assertEqual(tuple(split_positions(5, 2, 0, "stagger", -1)), (4, 0, 1))
+        expr = CostExpr("GroupedMatmul", WorkDomain(dict(rows=(3, 2), k=2, n=3)), emission=dict(tile=4))
+        cost = expr.evaluate()
+        self.assertEqual((cost.effective.flops, cost.executed.flops), (60, 96))
+        with self.assertRaisesRegex(Incompatible, "shape"):
+            replace(expr, emission=dict(dims=dict(rows=(2, 3)))).evaluate()
 
 
 class IndependentSchedules(TestCase):

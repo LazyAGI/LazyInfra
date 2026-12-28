@@ -8,7 +8,7 @@ from array import array
 from graphlib import CycleError, TopologicalSorter
 from heapq import heappush, heappop
 
-from ..common.contracts import Incompatible, FrozenRecord, digest, freeze, require
+from ..common.contracts import Incompatible, FrozenRecord, InstructionId, digest, freeze, require, uint64
 from .exchange import ordered as topology, prepare_graph, ready
 from .pipeline import fetches
 from .columns import admit
@@ -67,7 +67,8 @@ class Device(FrozenRecord):
 
     @classmethod
     def from_machine(cls, machine, rank):
-        require(machine is not None and rank < len(machine.devices),"capabilities",rank,pending=True)
+        require(machine is not None and uint64(rank) and rank < len(machine.devices),
+                "capabilities", rank, pending=True)
         device = _device(machine, rank)
         info = device["capabilities"]
         keys = ("streams", "priorities", "queue_depth", "record_ns", "wait_ns", "scope")
@@ -76,6 +77,7 @@ class Device(FrozenRecord):
         specs = []
         streams = info["streams"]
         for engine, count in streams.items() if isinstance(streams, Mapping) else ((k, 1) for k in streams):
+            require(type(count) is int and 0 <= count <= 256 - len(specs), "capabilities", (rank, engine), count)
             kinds = KINDS if engine in ("compute", "generic") else (engine,)
             allowed = info.get("stream_kinds", {}).get(engine, kinds)
             priority = info.get("stream_priorities", {}).get(engine, info["priorities"])
@@ -139,7 +141,7 @@ class Schedule(FrozenRecord):
         """A packed queue names instructions by ordinal, even when ranks share a thread."""
         owners = {}
         for thread, row in self.queues.items():
-            require(type(thread) is int and thread >= 0 and row, "thread", "queue", thread)
+            require(uint64(thread) and row, "thread", "queue", thread)
             if ranks is None:
                 if isinstance(row, bytes):
                     continue
@@ -163,13 +165,15 @@ class Schedule(FrozenRecord):
     @cached_property
     def gate_parents(self):
         parents = defaultdict(list)
-        for a,b in self.gates:
+        for a, b in self.gates:
+            require(type(a) is int and type(b) is int, "gate", "schedule", (a, b))
             parents[b].append(a)
         return freeze(parents)
 
     @property
     def placement(self):
-        return freeze({k: lane for lane, seq in self.streams.items() for k in seq})
+        return freeze({k: lane for lane, seq in self.streams.items()
+                       for k in (memoryview(seq).cast("I") if isinstance(seq, bytes) else seq)})
 
     @cached_property
     def fingerprint(self):
@@ -187,8 +191,7 @@ def _threads(value):
 
 
 def _valid(threads):
-    return (threads and all(type(t) is int and t >= 0 for t in threads)
-            and len(set(threads)) == len(threads))
+    return threads and all(map(uint64, threads)) and len(set(threads)) == len(threads)
 
 
 def _stream_tags(table):
@@ -198,7 +201,15 @@ def _stream_tags(table):
 
 
 def _levels(levels):
-    return isinstance(levels, tuple) and levels and all(type(p) is int for p in levels)
+    return isinstance(levels, tuple) and levels and all(type(p) is int and -2**63 <= p < 2**63 for p in levels)
+
+
+def _edges(name, edges):
+    require(isinstance(edges, (tuple, list)), "lock", name)
+    for pair in edges:
+        require(isinstance(pair, (tuple, list)) and len(pair) == 2 and
+                all(type(k) in (int, InstructionId) for k in pair), "lock", name, pair)
+        yield tuple(pair)
 
 
 def canonical_policy(policy):
@@ -216,10 +227,14 @@ def canonical_policy(policy):
 
 def constrain(required, extra, name="schedule", *, machine=None):
     """Extend a policy without replacing any declared decision."""
+    # Equal non-integer keys would lose their type on merge or deduplication.
+    if name in ("order", "submit"):
+        return tuple(dict.fromkeys((*_edges(name, required), *_edges(name, extra))))
     if isinstance(required, Mapping) and isinstance(extra, Mapping):
         if name == "priority":
-            # Check before merging: equal non-integer keys would lose their type.
             require(_stream_tags(extra), "priority", "lock")
+        if name in ("counts", "placement", "queues"):
+            require(all(type(k) in (int, InstructionId) for k in extra), "lock", name)
         result = dict(required)
         for key, value in extra.items():
             if key not in required:
@@ -237,8 +252,6 @@ def constrain(required, extra, name="schedule", *, machine=None):
             else:
                 result[key] = constrain(required[key], value, key, machine=machine)
         return result
-    if name in ("order", "submit"):
-        return tuple(dict.fromkeys((*required, *extra)))
     require(type(required) is type(extra) and required == extra, "lock", name, extra, required)
     return required
 
@@ -246,6 +259,27 @@ def constrain(required, extra, name="schedule", *, machine=None):
 def cross_stream(c,i,lanes,gates):
     return (p for p in dict.fromkeys((*c.deps(i),*gates.get(i,())))
             if c.rank[p]!=c.rank[i] or lanes[p]!=lanes[i])
+
+
+def _units(families):
+    """Collapse transitive same-stream locks without copying each prefix of a chain."""
+    parent = {}
+
+    def root(i):
+        parent.setdefault(i, i)
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for items in families:
+        head = root(items[0])
+        for i in items[1:]:
+            parent[root(i)] = head
+    units = defaultdict(list)
+    for i in sorted(parent):
+        units[root(i)].append(i)
+    return [tuple(items) for items in units.values()]
 
 
 class DispatchGraph:
@@ -282,6 +316,9 @@ class Domain:
         combined = constrain(base.training.get("schedule", {}), freeze(policy), machine=machine)
         self.policy = policy = freeze(canonical_policy(combined))
         require(set(policy) <= STREAM_KEYS, "unknown", "streams")
+        require(type(policy.get("fixed_submit", False)) is bool, "fixed_submit", "schedule")
+        staging = policy.get("staging_bytes")
+        require(staging is None or uint64(staging), "staging_bytes", "schedule", staging)
 
         self.columns = c = base.columns
         self.ids = range(len(c.rank))
@@ -290,16 +327,18 @@ class Domain:
         threads = policy.get("threads", {})
         require(isinstance(threads, Mapping) and all(type(r) is int and r in devices for r in threads),
                 "thread", "rank", threads)
-        require(set(devices) == set(base.ranks), "capabilities", "rank")
+        require(all(map(uint64, devices)) and devices.keys() == base.ranks.keys(), "capabilities", "rank")
         locks = policy.get("locks", {})
-        require(set(locks) <= {"counts", "placement", "priority", "order", "submit", "queues"}, "lock", "unknown")
+        require(isinstance(locks, Mapping) and
+                locks.keys() <= {"counts", "placement", "priority", "order", "submit", "queues"}, "lock", "unknown")
+        for name in ("counts", "placement", "queues"):
+            require(isinstance(locks.get(name, {}), Mapping), "thread" if name == "queues" else "lock", name)
         pins = locks.get("queues", {})
-        require(isinstance(pins, Mapping), "thread", "queues", pins)
         self.issuers = {}
         chosen = dict(locked or {})
         for key, thread in pins.items():
             i = self.ordinal(key)
-            require(type(thread) is int and thread >= 0 and self.issuers.setdefault(i, thread) == thread,
+            require(uint64(thread) and self.issuers.setdefault(i, thread) == thread,
                     "thread", key, thread)
             rank = c.rank[i]
             if not isinstance(devices[rank], HostDevice):
@@ -324,7 +363,7 @@ class Domain:
             require(thread in self.queues[c.rank[i]], "thread", i, thread)
         self.threads = {r: options[0] for r, options in self.queues.items()}
         self.performance = None
-        require("delay_dw" not in policy and policy.get("pipeline", base.training.get("pipeline", "free")) == "free",
+        require("delay_dw" not in policy and all(p.get("pipeline", "free") == "free" for p in (base.training, policy)),
                 "legacy_schedule", "schedule", required="remove named policy or supply locks.order/submit")
         self.counts = locks.get("counts", {})
         self.priority = locks.get("priority", {})
@@ -334,8 +373,9 @@ class Domain:
         for key, lane in locks.get("placement", {}).items():
             require(type(lane) is int and self.placement.setdefault(self.ordinal(key), lane) == lane, "lock", key, lane)
         for rank, dev in devices.items():
-            require(type(rank) is int and dev.depth > 0 and 0 < len(dev.streams) <= 256,
-                    "capabilities", rank)
+            costs = dev.record_ns, dev.wait_ns, dev.host_record_ns, dev.host_wait_ns
+            require(type(rank) is int and uint64(dev.depth) and dev.depth and all(map(uint64, costs))
+                    and 0 < len(dev.streams) <= 256, "capabilities", rank)
             require(all(_levels(s.priorities) for s in dev.streams), "priority", rank)
         for r, count in self.counts.items():
             require(type(r) is int and type(count) is int and r in devices and 0 <= count <= len(devices[r].streams),
@@ -367,7 +407,7 @@ class Domain:
         if self.instructions:
             self._metadata(families, groups)
         for name in ("order", "submit"):
-            for a, b in locks.get(name, ()):
+            for a, b in _edges(name, locks.get(name, ())):
                 i, j = self.ordinal(a), self.ordinal(b)
                 r, t = c.rank[i], c.rank[j]
                 if name == "order":
@@ -385,12 +425,12 @@ class Domain:
         for members in groups.values():
             require(self.group.keys().isdisjoint(members), "atomic", members[0])
             self.group.update(dict.fromkeys(members, tuple(members)))
-        for items in families.values():
-            family = tuple(sorted({j for i in items for j in self.by_id.get(i, (i,))}))
+        units = _units(families.values())
+        for family in units:
             self.by_id.update(dict.fromkeys(family, family))
         self.occupancy = set(self.counts) | {rank for rank, _ in self.priority}
         self.pending = Counter(c.rank) if self.occupancy else {}
-        units = set(self.by_id.values()) | {(i,) for i in self.placement.keys()-self.by_id.keys()}
+        units.extend((i,) for i in self.placement.keys() - self.by_id.keys())
         for unit in sorted(units):
             self._restrict(unit)
             if self.occupancy:
@@ -616,7 +656,7 @@ class Domain:
         """Read the full host certificate independently of its generation heuristic."""
         owners = {}
         for thread, row in schedule.queues.items():
-            require(type(thread) is int and row, "thread", "queue", thread)
+            require(uint64(thread) and row, "thread", "queue", thread)
             seq = map(self.index.__getitem__, row) if self.index else memoryview(row).cast("I")
             for i in seq:
                 require(i in self.ids and i not in owners, "coverage", "queues", i)
@@ -674,17 +714,18 @@ class Domain:
         require(len(priorities) == sum(map(len, occupied.values())), "priority", "coverage")
         for rank in self.devices:
             used = occupied[rank]
-            require(self.counts.get(rank, len(used)) == len(used) and self.pinned[rank] <= used, "lock", rank,
+            require(self.counts.get(rank, len(used)) == len(used) and used.issuperset(self.pinned.get(rank, ())), "lock", rank,
                     tuple(sorted(used)), self.counts.get(rank))
-        for unit in set(self.by_id.values()):
-            require(len({lanes[i] for i in unit}) == 1, "stream", unit)
+        for i, unit in self.by_id.items():
+            require(lanes[i] == lanes[unit[0]], "stream", unit)
 
     def check(self, schedule):
         """Check the host certificate. Stream FIFO and waits form a separate DAG."""
         ids, order, lanes = self.ids, schedule.indices, schedule.lanes
         require(len(ids) == len(order) == len(lanes), "coverage", "dispatch")
         permitted = self.optional | set(self.release_gates(order)) if self.leases else self.optional
-        require(set(schedule.gates) <= permitted, "gate", "schedule", schedule.gates)
+        require(all((a, b) in permitted for b, row in schedule.gate_parents.items() for a in row),
+                "gate", "schedule", schedule.gates)
         done = bytearray(len(ids))
         for n, i in enumerate(order):
             require(i in ids and not done[i], "coverage", i)
@@ -897,10 +938,8 @@ class Domain:
         c = self.columns
         ends = array("Q", [0]) * len(self.ids)
         available, active, assigned = defaultdict(int), defaultdict(set), {}
+        levels = {}
         pending = self.pending.copy()
-        # Host projection can reassign lanes. Reserve outstanding priority
-        # lanes here only when testing a common-order alternative.
-        occupancy = self.counts if reuse is None else self.occupancy
         order = array("I")
 
         for head in heads:
@@ -912,11 +951,14 @@ class Domain:
                     sync = sum(c.rank[p] != rank or chosen[p] != lane for p in parents)
                     start = max(earliest, available[rank, lane])
                     return max(0, release - start), start, sync, lane
-                options = self.choices(i)
+                options = choices = self.choices(i)
+                if levels:
+                    options = [v for v in choices if (rank, v) not in levels
+                               or not levels[rank, v].isdisjoint(choices[v])]
                 unit = self.by_id.get(i)
-                if unit in assigned:
-                    options = (assigned[unit],)
-                elif rank in occupancy:
+                if unit and unit[0] in assigned:
+                    options = (assigned[unit[0]],)
+                elif rank in self.occupancy:
                     used = active[rank]
                     pending[rank] -= 1
 
@@ -929,10 +971,12 @@ class Domain:
                     options = [lane for lane in options if fits(lane)]
                 if not options:
                     require(relax, "lock", "initial", i)
-                    options = self.choices(i)
+                    options = choices
                 _, start, _, lane = min(map(prefer, options))
                 if unit:
-                    assigned[unit] = lane
+                    assigned[unit[0]] = lane
+                if i in self.allowed and len(choices[lane]) < len(self.devices[rank].streams[lane].priorities):
+                    levels.setdefault((rank, lane), set(choices[lane])).intersection_update(choices[lane])
                 active[rank].add(lane)
                 available[rank, lane] = ends[i] = start + self.duration(i)
                 order.append(i)

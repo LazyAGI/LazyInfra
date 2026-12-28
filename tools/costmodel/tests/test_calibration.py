@@ -1,8 +1,9 @@
 """Synthetic service observations with exact, fitted and interpolated costs."""
+from collections import Counter
 from fractions import Fraction
 
 from costmodel.hardware.calibration import line
-from costmodel.hardware.performance import PerformanceModel
+from costmodel.hardware.performance import PerformanceModel, reserve_engines, weighted_rates
 from tests import FieldChecks
 
 
@@ -40,6 +41,33 @@ class CalibrationTests(FieldChecks):
     def test_repeated_sizes_have_equal_weight(self):
         # The two observations at size 1 contribute their mean, 3, once.
         self.assertEqual(line([(1, 1), (1, 5), (2, 6), (3, 7)]), (2, Fraction(4, 3)))
+
+    def test_residual_capacity_keeps_exact_demands(self):
+        limits = dict(a=Fraction(1, 2), b=Fraction(3, 4))
+        for amount in (0.1, "0.1", Fraction(1, 10)):
+            rates = weighted_rates([dict(a=1, b=amount), dict(b=1)], limits, (1, 1), (1, 1))
+            self.assertEqual(rates, (Fraction(1, 2), Fraction(7, 10)))
+
+    def test_engine_counts_within_and_across_stages(self):
+        key = (0, "tx")
+        for engines, control in (({key: 2}, "tx"), ("tx", {key: 2})):
+            stage = dict(engines=engines, control=control, nic="tx")
+            slots = Counter()
+            reserve_engines(0, [stage, dict(engines={key: 2})], slots)
+            self.assertEqual(slots, {key: 3})
+        for invalid in (-1, True, 0.5):
+            with self.assertRaises(ValueError):
+                reserve_engines(0, [dict(engines={key: invalid})], Counter())
+
+    def test_typed_measurement_and_lookup(self):
+        left, right = self.points
+        right["meta"] = dict(right["meta"], independent="false")
+        model = PerformanceModel.build(dict(version="v1", points=self.points))
+        self.assertEqual(model.disabled["right"], "metadata")
+        key = dict(left["key"], kernel_version=True)
+        stage = dict(self.stage, key=key, essential=[{"wire": 50}])
+        self.assertEqual(model.lookup(stage).status, "PENDING")
+        self.assertEqual(model.lookup(dict(stage, key=left["key"])).duration, 6)
 
     def test_fit_and_exact_point_precedence(self):
         model = PerformanceModel.build(dict(version="v1", points=self.points, fits=[self.fit]))

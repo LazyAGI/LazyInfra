@@ -55,6 +55,7 @@ void lifecycle() {
     check(memory.block(aid)->accesses == std::vector<Id>{5, 7, 9}, "unique release tokens");
     expect<std::invalid_argument>([&] { group(memory, {first}); });
     check(!memory.release(aid, 1) && changes.back().delayed == std::vector{aid}, "delayed");
+    check(!memory.release(aid, 1) && changes.size() == 2, "duplicate owner release");
     check(!memory.cancel(aid, 2, 5) && !memory.cancel(aid, 2, 7), "alias cancellation");
     check(changes.size() == 2, "partial cancellation published a snapshot");
     check(!memory.cancel(aid, 2, 7), "unread cancellation");
@@ -177,6 +178,9 @@ void rollback() {
     memory.release(held[0], 1);
     memory.release(held[1], 1);
     auto before = memory.snapshot(0, 0);
+    Memory limited = memory;
+    limited.limit(0, 0, 16);
+    check(group(limited, {bytes(4)}).reason == "physical", "reserved hole bypassed limit");
     auto remote = bytes(2);
     remote.device = 1;
     std::array requests{remote, bytes(3, 2), bytes(16, 1)};

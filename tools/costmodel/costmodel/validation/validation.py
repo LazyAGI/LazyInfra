@@ -1,5 +1,7 @@
 """Read-only checks on reference fragments and independent observations."""
 from bisect import bisect_right
+from collections import Counter
+from collections.abc import Mapping
 from fractions import Fraction
 from math import ceil
 from statistics import median
@@ -75,12 +77,21 @@ def _compare(left, right, where, tolerance, same_path, allowed):
     try:
         x, y = ratio(left), ratio(right)
     except (ValueError, ArithmeticError):
-        if str(left) != str(right) or str(left) not in allowed:
+        token = str(left).lower()
+        if (str(left) != str(right) or str(left) not in allowed or
+                (token[1:] if token.startswith(("+", "-")) else token) not in ("inf", "infinity", "nan")):
             yield Issue(where, "nonfinite", str(left), str(right), "FAIL")
         return
     if tolerance is None and same_path:
         return
-    atol, rtol = map(ratio, tolerance or (0, 0))
+    try:
+        if tolerance is None:
+            tolerance = (0, 0)
+        check(isinstance(tolerance, (list, tuple)), "tolerance pair")
+        atol, rtol = map(ratio, tolerance)
+    except (TypeError, ValueError):
+        yield Issue(where, "invalid_tolerance")
+        return
     bound = atol + rtol * abs(x)
     if min(atol, rtol) < 0:
         yield Issue(where, "invalid_tolerance")
@@ -107,12 +118,15 @@ def semantics(fragment):
         previous = step if valid else None
         issues.extend(_difference(x, y, (index,), INTEGER, failure=True))
         for key in FLOATING:
-            delta = next(_compare(x.get(key), y.get(key), (index, key),
-                                  fragment.get("tolerance", {}).get(key),
-                                  fragment.get("path_proofs", {}).get(key),
-                                  fragment.get("allowed_nonfinite", {}).get(key, ())), None)
-            if delta:
-                issues.append(delta)
+            gaps = _compare(x.get(key), y.get(key), (index, key),
+                            fragment.get("tolerance", {}).get(key),
+                            fragment.get("path_proofs", {}).get(key),
+                            fragment.get("allowed_nonfinite", {}).get(key, ()))
+            first = next(gaps, None)
+            if first:
+                if first.status != "FAIL":
+                    first = next((gap for gap in gaps if gap.status == "FAIL"), first)
+                issues.append(first)
     return tuple(issues)
 
 
@@ -139,6 +153,7 @@ def exact_load(predicted, observed):
 
 def _check_window(rows, spec, where):
     cells = [[] for _ in rows]
+    sizes = []
     for metric in STATISTICS:
         values = [ratio(r[metric]) for r in rows]
         intervals = spec["intervals"][metric]
@@ -151,6 +166,7 @@ def _check_window(rows, spec, where):
         limits = spec["bins"][metric]
         bounds = list(map(ratio, limits))
         check(len(bounds) >= 2 and bounds == sorted(set(bounds)), "invalid partition")
+        sizes.append(len(bounds) - 1)
         # Only interior boundaries split the range. The final bin includes its upper limit.
         for cell, value in zip(cells, values):
             if bounds[0] <= value <= bounds[-1]:
@@ -159,18 +175,22 @@ def _check_window(rows, spec, where):
                 yield Issue((*where, metric), "out_of_bins", limits, value)
                 cell.append(None)
     check(spec["joint"], "missing joint bins")
+    counts = Counter(map(tuple, cells))
     for joint in spec["joint"]:
-        observed = Fraction(cells.count(list(joint["cell"])), len(cells))
+        cell = tuple(joint["cell"])
+        check(len(cell) == len(sizes) and all(type(k) is int and 0 <= k < n for k, n in zip(cell, sizes)),
+              "invalid joint cell")
+        observed = Fraction(counts[cell], len(cells))
         lo, hi = map(ratio, joint["interval"])
         if not lo <= observed <= hi:
-            yield Issue((*where, "joint", tuple(joint["cell"])), "joint", (lo, hi), observed)
+            yield Issue((*where, "joint", cell), "joint", (lo, hi), observed)
 
 
 def statistical_load(spec):
     issues = []
     try:
         width = spec["width"]
-        if not spec["layout"] or spec["layout"] != spec["measured_layout"] or width < 1:
+        if type(width) is not int or width < 1 or not spec["layout"] or spec["layout"] != spec["measured_layout"]:
             raise ValueError("layout or window")
         baseline = None
         for side in ("predicted", "actual"):
@@ -180,7 +200,8 @@ def statistical_load(spec):
             baseline = by_key.keys()
             for layer in sorted({k[0] for k in by_key}):
                 cycles = sorted(i for k, i in by_key if k == layer)
-                if len(cycles) < width or cycles[-1] - cycles[0] + 1 != len(cycles):
+                if (len(cycles) < width or any(type(c) is not int or c < 0 for c in cycles)
+                        or cycles[-1] - cycles[0] + 1 != len(cycles)):
                     raise ValueError("nonconsecutive windows")
                 for start in cycles[:len(cycles)-width+1]:
                     rows = [by_key[layer, i] for i in range(start, start+width)]
@@ -234,7 +255,11 @@ def observe(spec, row, resources, *, stress=False):
     values, peaks = [], {}
     failure = row.get("failure")
     if failure:
-        issues.check(failure.get("request") and failure.get("snapshot") and failure.get("at") is not None,
+        request = failure.get("request")
+        size = request.get("size") if isinstance(request, Mapping) else request
+        at = failure.get("at")
+        issues.check(type(size) is int and size > 0 and failure.get("snapshot")
+                     and at is not None and ratio(at) >= 0,
                      ("failure",), "first_allocation")
     if not stress or not failure:
         exit_code = row.get("exit")
@@ -251,7 +276,8 @@ def observe(spec, row, resources, *, stress=False):
         used = set()
         for i, run in enumerate(repeats):
             tokens = {run.get(k) for k in ("id", "timing", "trace")}
-            issues.check(run.get("independent") and None not in tokens and len(tokens) == 3 and tokens.isdisjoint(used),
+            issues.check(run.get("independent") is True and not tokens.intersection((None, ""))
+                         and len(tokens) == 3 and tokens.isdisjoint(used),
                          (i,), "independence")
             used.update(tokens)
             issues.check(sorted(run.get("initial", ())) == sorted(spec["sequences"]), (i,), "initial")

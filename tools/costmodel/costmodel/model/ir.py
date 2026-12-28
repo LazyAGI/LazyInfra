@@ -1,4 +1,5 @@
 """ModelIR.v1 source and typed signature. Loading a signature never builds a graph."""
+from copy import deepcopy
 from functools import lru_cache
 from itertools import product
 from math import isfinite
@@ -6,9 +7,10 @@ from pathlib import Path
 
 import yaml
 
-from ..common.contracts import InputError, digest, dumps, freeze, validate, validate_fields
+from ..common.contracts import InputError, digest, dumps, freeze, validate, validate_count, validate_fields
 from .graph import Extent, TensorSpec
-from .model import BUILTINS
+from .model import BUILTINS, validate_bundle_name
+from .routing import route_shape
 
 
 class _Fields(dict):
@@ -50,22 +52,57 @@ def check_fields(obj, required, optional=()):
 
 
 def defaults(ir):
-    return ir.get("defaults", {"kind": ir["model"]})
+    return ir.get("defaults", {"kind": ir.get("bundle_name", ir["model"])})
+
+
+def configuration(ir):
+    return {**ir.get("config", {}), **ir.get("defaults", {}), **ir.get("bindings", ir.get("bind", {}))}
+
+
+def model_structure(ir):
+    """Expose the same bound dimensions to workload construction and graph metadata."""
+    cfg = configuration(ir)
+    result = {key: cfg[key] for key in ir.get("config", {})}
+    for name, source in ir.get("sources", {}).items():
+        if "when" not in source:
+            result[name + "_sources"] = source["at"]
+    return result
 
 
 def shape(dims):
     return tuple(Extent(d[1:]) if isinstance(d, str) and d.startswith("$") else d for d in dims)
 
 
+_SYMBOLS = {"tokens": ">=1", "supervised": "0..tokens"}
+
+
+def _guards(ir, cfg):
+    symbols = ir.get("symbols", _SYMBOLS)
+    validate(isinstance(symbols, dict), "shape_guard", "symbols")
+    for name, limits in symbols.items():
+        if isinstance(limits, str):
+            validate(limits == _SYMBOLS.get(name), "shape_guard", name, limits)
+        else:
+            lo, hi = limits
+            validate_count(lo, name)
+            if hi is not None:
+                validate_count(hi, name, lo)
+    if "max_seq_len" in cfg:
+        maximum = validate_count(cfg["max_seq_len"], "max_seq_len", 1)
+        lo, hi = symbols.get("length", (1, None))
+        lo, hi = max(lo, 1), maximum if hi is None else min(hi, maximum)
+        validate(lo <= hi, "shape_guard", "length", (lo, hi))
+        return dict(symbols, length=(lo, hi))
+    return symbols
+
+
 def signature(ir):
-    result = dict(model=defaults(ir), loss=ir["loss"],
-                  symbols=ir.get("symbols", {"tokens": ">=1", "supervised": "0..tokens"}))
-    if "max_seq_len" in ir.get("config", {}):
-        result["symbols"] = dict(result["symbols"], length=(1, ir["config"]["max_seq_len"]))
+    cfg = configuration(ir)
+    result = dict(model=defaults(ir), loss=ir["loss"], symbols=_guards(ir, cfg))
     if "routing" in ir:
-        cfg = ir["config"]
         count = cfg["layers"] if "layers" in cfg else cfg["num_hidden_layers"]
-        layers = {i: (cfg["experts"], cfg["choices"]) for i in range(count)}
+        dimensions = route_shape((cfg["experts"], cfg["choices"]), "routing")
+        layers = dict.fromkeys(range(validate_count(count, "layers", 1)), dimensions)
         result["routing"] = dict(ir["routing"], layers=layers)
     if "inputs" in ir:
         result["inputs"] = tuple(TensorSpec(**dict(spec, shape=shape(spec["shape"]))) for spec in ir["inputs"])
@@ -74,9 +111,10 @@ def signature(ir):
 
 @lru_cache(32)
 def _yaml(path, text):
-    loader = _Loader(text)
-    loader.name = str(path)
+    loader = None
     try:
+        loader = _Loader(text)
+        loader.name = str(path)
         value = loader.get_single_data()
         _check(value)
         validate(isinstance(value, dict), "structure", str(path))
@@ -84,7 +122,8 @@ def _yaml(path, text):
     except (yaml.YAMLError, RecursionError) as exc:
         raise InputError("structure", str(path), str(exc)) from exc
     finally:
-        loader.dispose()
+        if loader is not None:
+            loader.dispose()
 
 
 def _catalog(library):
@@ -141,16 +180,30 @@ def _blocks(files):
 
 
 def public_blocks(library=BUILTINS):
-    return _blocks(_catalog(library))
+    return deepcopy(_blocks(_catalog(library)))
 
 
 def parse(text, path):
+    """Return an editable source without exposing the loader's cached objects."""
+    return deepcopy(_manifest(path, text))
+
+
+def _manifest(path, text, alias=None):
+    if alias is not None:
+        try:
+            if _yaml(path, text).get("bundle_name") != alias:
+                return None
+        except (ValueError, TypeError):
+            # A malformed document cannot declare an alias. Direct lookup reports it.
+            return None
     return _parse(path, text, _catalog(path.parent.parent.parent))
 
 
 def _variants(ir):
     """Enumerate only signatures. Bind the selected one before graph construction."""
     axes, cases = ir.get("matrix", []), ir.get("variants", [])
+    validate(isinstance(axes, list) and isinstance(cases, list)
+             and all(isinstance(axis, list) and axis for axis in axes), "variants", "model.yaml")
     for options in product(*axes) if axes or not cases else ():
         yield options
     for case in cases:
@@ -160,12 +213,17 @@ def _variants(ir):
 def _select(ir, options):
     if not options and "bind" not in ir:
         return ir
-    model, bindings = dict(defaults(ir)), dict(ir.get("bind", {}))
+    model, bindings = {}, {}
     for option in options:
         check_fields(option, "model", "bind")
-        model.update(option["model"])
-        bindings.update(option.get("bind", {}))
-    selected = dict(ir, defaults=model, bindings=bindings)
+        for field, target in (("model", model), ("bind", bindings)):
+            values = option.get(field, {})
+            validate(isinstance(values, dict), "variants", field)
+            for key in target.keys() & values.keys():
+                validate(dumps(target[key]) == dumps(values[key]), "conflict", f"{field}.{key}")
+            target.update(values)
+    model = {**defaults(ir), **model}
+    selected = dict(ir, defaults=model, bindings={**ir.get("bind", {}), **bindings})
     if "source_version" in model and "evidence" in ir:
         selected["evidence"] = dict(ir["evidence"], source_version=model["source_version"])
     return selected
@@ -188,6 +246,7 @@ def _parse(path, data, files):
         elif "evidence" in ir:
             check_fields(ir["evidence"], "source source_version capture")
         name = ir.get("bundle_name", ir["model"])
+        validate_bundle_name(name, ir["version"])
         variants = []
         for options in _variants(ir):
             selected = _select(ir, options)

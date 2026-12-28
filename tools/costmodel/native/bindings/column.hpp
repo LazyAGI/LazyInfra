@@ -11,14 +11,16 @@
 
 namespace costmodel {
 
+inline py::buffer_info readonly_buffer(columns::Input span) {
+    auto format = span.width == 1 ? "B" : span.width == 2 ? "H" : span.width == 4 ? "I" : "Q";
+    return py::buffer_info(const_cast<std::byte*>(span.data), span.width, format, 1,
+                           {py::ssize_t(span.size)}, {py::ssize_t(span.width)}, true);
+}
+
 struct ReadOnly {
     std::shared_ptr<const void> owner;
     columns::Input span;
-    py::buffer_info buffer() const {
-        auto format = span.width == 1 ? "B" : span.width == 2 ? "H" : span.width == 4 ? "I" : "Q";
-        return py::buffer_info(const_cast<std::byte*>(span.data), span.width, format, 1,
-                               {py::ssize_t(span.size)}, {py::ssize_t(span.width)}, true);
-    }
+    py::buffer_info buffer() const { return readonly_buffer(span); }
 };
 
 struct ColumnStats {

@@ -1,6 +1,6 @@
 """Immutable records, exact units and content keys shared by the offline stages."""
 from base64 import b64decode, b64encode
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, fields, is_dataclass
 from fractions import Fraction
 from functools import cache, lru_cache
@@ -16,10 +16,21 @@ from .units import ratio
 SCHEMA = "D01.v1"
 
 
+def uint64(value):
+    return type(value) is int and 0 <= value < 1 << 64
+
+
 def count(value, name="count"):
     if type(value) is not int or value < 0:
         raise ValueError(f"{name} must be a nonnegative integer, got {value!r}")
     return value
+
+
+def unique_object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return result
 
 
 def validate_fields(data, label, required=(), optional=(), *, flags=()):
@@ -138,7 +149,7 @@ def freeze(value):
         return tuple(map(freeze, value))
     if kind is FrozenMap:
         return FrozenMap(value)
-    if isinstance(value, float) and math.isfinite(value) or is_dataclass(value) and value.__dataclass_params__.frozen:
+    if isinstance(value, float) and math.isfinite(value):
         return value
     raise TypeError(f"unsupported mutable or non-finite value {type(value).__name__}")
 
@@ -206,6 +217,22 @@ class SnapshotView:
         raise NotImplementedError
 
 
+class TupleView(Sequence, SnapshotView):
+    """Compare lazily and detach as a tuple for snapshots and worker processes."""
+    def __eq__(self, other):
+        return (isinstance(other, Sequence) and len(self) == len(other)
+                and all(a == b for a, b in zip(self, other)))
+
+    def __hash__(self):
+        return hash(self.snapshot())
+
+    def __reduce__(self):
+        return tuple, (self.snapshot(),)
+
+    def snapshot(self):
+        return tuple(self)
+
+
 def _encode(value, references=None, intern=True):
     if isinstance(value, SnapshotView):
         value = value.snapshot()
@@ -234,27 +261,51 @@ def _encode(value, references=None, intern=True):
 
 
 def _decode(value):
+    if isinstance(value, bytes):
+        # A streamed ["bytes", "..."] can also be a map entry or two strings.
+        return b64encode(value).decode("ascii")
     if not isinstance(value, list):
+        if isinstance(value, dict) or isinstance(value, float) and not math.isfinite(value):
+            raise ValueError("invalid snapshot scalar")
         return value
-    tag = value[0]
+    tag = value[0] if value else None
+    if len(value) != (3 if tag in ("record", "rational") else 2):
+        raise ValueError("invalid snapshot tag length")
+    data = value[-1]
     if tag == "bytes":
-        raw = b64decode(value[1], validate=True)
+        if isinstance(data, bytes):
+            return data
+        check(isinstance(data, str), "invalid snapshot bytes")
+        raw = b64decode(data, validate=True)
         if _encode(raw) != value:
             raise ValueError("noncanonical bytes")
         return raw
     if tag == "rational":
+        check(type(value[1]) is int and type(data) is int and data > 0, "invalid snapshot fraction")
         return Fraction(value[1], value[2])
+    check(isinstance(data, list), "invalid snapshot rows")
     if tag == "list":
-        return tuple(map(_decode, value[1]))
-    if tag == "map":
-        return FrozenMap({_decode(k): _decode(v) for k, v in value[1]})
-    if tag == "record":
-        return _RECORDS[value[1]](**{k: _decode(v) for k, v in value[2]})
+        return tuple(map(_decode, data))
+    if tag in ("map", "record"):
+        result = {}
+        for pair in data:
+            check(isinstance(pair, list) and len(pair) == 2, "invalid snapshot entry")
+            key = _decode(pair[0]) if tag == "map" else pair[0]
+            check(key not in result, "duplicate snapshot key")
+            result[key] = _decode(pair[1])
+        return FrozenMap(result) if tag == "map" else _RECORDS[value[1]](**result)
     raise ValueError(f"unknown snapshot tag {tag!r}")
 
 
 def dumps(value):
     return _json(_encode(value))
+
+
+def value_key(value):
+    """Match declared values by D01 type, including components of composite choices."""
+    if type(value) in (int, str, bool, type(None)):
+        return type(value), value
+    return dumps(value)
 
 
 def _compact_json(value):
@@ -323,8 +374,10 @@ def journal_digest(changes, shared):
     return tuple(pages)
 
 
-def loads(text):
-    schema, data = json.loads(text)
+def loads(text, *, parse_constant=None):
+    record = json.loads(text, parse_constant=parse_constant)
+    check(isinstance(record, list) and len(record) == 2, "invalid snapshot envelope")
+    schema, data = record
     if schema != SCHEMA:
         raise ValueError(f"unknown record schema {schema}")
     return _decode(data)
@@ -576,11 +629,13 @@ class Snapshot(FrozenRecord):
                         raise InputError("batch", f"workload.sequences[{s}].updates[{t}].packs",
                                          len(update.packs), self.task["global_batch"])
         conditions = dict(self.conditions)
-        limits = {"events": None, "resident": None, "host_bytes": None, "time_ns": None,
-                  **conditions.get("limits", {})}
+        limits = dict.fromkeys(("events", "resident", "host_bytes", "time_ns"))
+        supplied = conditions.get("limits", {})
+        validate_fields(supplied, "conditions.limits", optional=limits)
+        limits.update(supplied)
         for name, value in limits.items():
             if value is not None:
-                validate_count(value, "conditions.limits." + name, required="nonnegative integer")
+                validate(uint64(value), "range", "conditions.limits." + name, value, "unsigned 64-bit integer")
         conditions["limits"] = limits
         conditions["simulation"] = {"stable_cycles": 3, "timed_cycles": 3, "cycle_cap": 30,
                                     "spread": Fraction(1, 100), **conditions.get("simulation", {})}

@@ -3,7 +3,7 @@ import math
 from collections import Counter
 
 from ..model.precision import ACCUMULATORS, BITS
-from ..common.contracts import check, validate_fields as fields
+from ..common.contracts import check, uint64, validate_fields as fields
 from ..common.units import ratio
 from collections.abc import Mapping
 
@@ -20,8 +20,8 @@ DEVICES = {
 
 
 def positive(value, label, *, integer=False, maximum=None):
-    if (type(value) not in (int, float) or not math.isfinite(value) or value <= 0
-            or integer and type(value) is not int or maximum is not None and value > maximum):
+    if (type(value) not in (int, float) or value <= 0 or type(value) is float and not math.isfinite(value)
+            or integer and not uint64(value) or maximum is not None and value > maximum):
         raise ValueError(f"invalid {label}: {value!r}")
     return value
 
@@ -37,6 +37,7 @@ def hardware(data):
     if gpu != "H200":
         optional.add("fp4_tflops")
     fields(data, "hardware", ("gpu", *required), optional | defaults.keys(), flags=("shared_hbm",))
+    check(data.get("shared_hbm", True), "shared_hbm=false requires separate read/write resources in MachineSpec")
     positive(data.get("host_queues", 1), "hardware.host_queues", integer=True)
     host = data.get("host_service", {})
     if "host_service" in data:
@@ -91,24 +92,31 @@ def _observations(table, device):
 
 def traffic(comm, rank, width, node, cp=1, *, members=()):
     """Per-rank outgoing bytes. Equal incoming bytes use the other direction."""
-    amount, size = ratio(comm["bytes"]), comm["group_size"]
+    amount = ratio(comm["bytes"])
+    check(amount >= 0, "negative traffic")
+    size = positive(comm["group_size"], "group_size", integer=True)
+    positive(node, "gpus_per_node", integer=True)
     kind = comm["collective"]
     if kind in ("p2p", "Send"):
         if comm["domain"] == "host":
             return {"pcie": amount}
         if comm["domain"] == "cp" and "destination" not in comm:
-            cp = comm.get("cp_size", cp)
+            cp = positive(comm.get("cp_size", cp), "cp_size", integer=True)
             return {"nvlink" if node % cp == 0 else "nic": amount}
         other = comm["destination"] if "destination" in comm else comm["target_pp_rank"]
         if rank == other:
             return {}
+        positive(width, "width", integer=True)
         first, last = sorted((rank, other))
         # All corresponding rank pairs must fit for an exclusively local transfer.
         local = first * width // node == ((last + 1) * width - 1) // node
         return {"nvlink" if local else "nic": amount}
+    if members:
+        check(len(members) == len(set(members)) == size and rank in members and all(map(uint64, members)),
+              "invalid collective members")
     if size == 1:
         return {}
-    stride = comm["stride"]
+    stride = positive(comm["stride"], "stride", integer=True)
     # Contiguous, equally populated islands. Use a flat inter-node ring for
     # irregular alignments instead of assuming a fractional GPU per island.
     local = 1

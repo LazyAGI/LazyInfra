@@ -5,7 +5,7 @@ from fractions import Fraction
 import json
 from pathlib import Path
 
-from ..common.contracts import FrozenRecord, check, digest, freeze, sort_key
+from ..common.contracts import FrozenRecord, check, digest, freeze, sort_key, unique_object
 from ..common.units import NS_PER_MS
 from ..evaluation.evaluation import _has_register
 from ..planning.columns import holding, native
@@ -246,7 +246,7 @@ class Qualification(FrozenRecord):
 
     @property
     def status(self):
-        if "FAIL" in self.states.values():
+        if "FAIL" in self.states.values() or verdict(self.issues) == "FAIL":
             return "FAIL"
         return "PASS" if all(self.states.get(q)=="PASS" for q in QUERIES) and not self.issues else "PENDING"
 
@@ -267,7 +267,7 @@ class Qualification(FrozenRecord):
 
 def _read(directory, name):
     with (directory / (name + ".json")).open(encoding="utf-8") as f:
-        return json.load(f, parse_float=str)
+        return json.load(f, parse_float=str, object_pairs_hook=unique_object)
 
 
 def read_records(directory, scope, local=None):
@@ -309,12 +309,16 @@ def attach(prepared, domain, qualification, key, plan, resource_ids):
     candidate = study["candidates"][key]
     scope = qualification.scope
     version = prepared.keys.prediction
+    report = qualification.report
     valid = (qualification.status == "PASS" and qualification.seal == domain.fingerprint
-             and qualification.report is not None and qualification.report.source == "measured"
+             and report is not None and report.source == "measured" and report.status == "PASS"
+             and report.seal == qualification.seal and key in report.ranking
              and study.get("source") == prepared.snapshot.source == plan.source == "measured"
              and candidate["source"]=="measured" and candidate["version"]==version
              and candidate["plan"]==plan.fingerprint and key in domain.ranking
              and scope.get("task")==prepared.keys.comparison and scope.get("calibration")==prepared.performance.version
+             and scope.get("hardware") == prepared.machine.version
+             and scope.get("implementation") == prepared.catalog.version
              and not scope_issues(study["scope"], scope))
     check(valid, "unqualified prediction")
     estimate = domain.estimates[candidate["group"]]

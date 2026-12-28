@@ -3,6 +3,7 @@
 #include <system_error>
 #include <unistd.h>
 #include "records/result.hpp"
+#include "bindings/column.hpp"
 #include "bindings/value_io.hpp"
 
 namespace costmodel {
@@ -45,14 +46,6 @@ Archive import_archive(py::iterable blocks, Id limit, Id pending, Id reserve) {
     return {store,validated.fingerprint()};
 }
 
-py::buffer_info view(const Buffer& data) {
-    auto column = data.column;
-    const char* format = column.width==1 ? "B" : column.width==2 ? "H" :
-                         column.width==4 ? "I" : "Q";
-    return py::buffer_info(const_cast<std::byte*>(column.data),column.width,format,1,
-                           {py::ssize_t(column.size)},{py::ssize_t(column.width)},true);
-}
-
 Handle reopen(py::iterable blocks, bool mapped, Id limit, Id pending, Id reserve) {
     Budget budget{limit,pending,reserve};
     budget.check("D08.open");
@@ -88,7 +81,7 @@ py::object read_event(const Result& result, Id index) {
     Id i=index%page_size;
     auto key = result.owner(p,i);
     auto type = contracts().attr("_RECORDS")["costmodel.run_record.Change"];
-    return type(p[Column::time_ns][i],index,names[p[Column::kind][i]],
+    return type(p[records::Column::time_ns][i],index,names[p[records::Column::kind][i]],
                 key ? read_value(key) : py::none(),read_value(p.detail(i)));
 }
 
@@ -267,7 +260,8 @@ void bind_records(py::module_& module) {
     module.def("archive_result",&seal,"result"_a,"limit"_a,"pending"_a,"reserve"_a,
                py::call_guard<py::gil_scoped_release>());
     module.def("import_archive",&import_archive,"blocks"_a,"limit"_a,"pending"_a,"reserve"_a);
-    py::class_<Buffer>(module,"ResultBuffer",py::buffer_protocol()).def_buffer(&view);
+    py::class_<Buffer>(module,"ResultBuffer",py::buffer_protocol())
+        .def_buffer([](const Buffer& data) { return readonly_buffer(data.column); });
     auto read = [context=py::object(module.attr("_memory_budget"))](const Result& r, Id n) {
         auto limits = context.attr("get")().cast<py::dict>();
         if (!limits.size()) return r.store().get(n);
@@ -372,6 +366,7 @@ void bind_records(py::module_& module) {
                "pending"_a=0,"reserve"_a=8'388'608);
     module.def("evaluation_digest",[](py::object envelope, std::vector<Handle> records, bool summary,
                                      py::object schedule, py::object work, int fd, Id limit, Id pending, Id reserve) {
+        for (const auto& record : records) require(bool(record),"D09 missing result");
         Budget budget{limit,pending,reserve};
         budget.check("D09.write");
         ValueBuilder builder(budget);

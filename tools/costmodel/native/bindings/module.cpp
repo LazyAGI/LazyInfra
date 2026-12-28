@@ -5,6 +5,7 @@
 #include <string_view>
 
 #include "bindings/column.hpp"
+#include "records/result_blocks.hpp"
 
 namespace costmodel {
 namespace {
@@ -67,7 +68,8 @@ void validate(const Py_buffer& view, py::ssize_t offset, py::ssize_t count) {
 py::object immutable_owner(py::buffer source) {
     auto root = source.ptr();
     if (PyMemoryView_Check(root)) root = PyMemoryView_GET_BASE(root);
-    if (root && (PyBytes_CheckExact(root) || py::isinstance<Column>(root)))
+    if (root && (PyBytes_CheckExact(root) || py::isinstance<Column>(root)
+                 || py::isinstance<ReadOnly>(root) || py::isinstance<records::Buffer>(root)))
         return py::reinterpret_borrow<py::object>(root);
     return {};
 }
@@ -122,15 +124,7 @@ Column::~Column() {
 }
 
 py::buffer_info Column::view() const {
-    const char* format;
-    switch (width_) {
-        case 1: format = "B"; break;
-        case 2: format = "H"; break;
-        case 4: format = "I"; break;
-        default: format = "Q";
-    }
-    return py::buffer_info(const_cast<std::byte*>(bytes_.data()), width_, format, 1,
-                           {py::ssize_t(bytes_.size() / width_)}, {py::ssize_t(width_)}, true);
+    return readonly_buffer({bytes_, unsigned(width_)});
 }
 
 void bind_assessment(py::module_& module);

@@ -58,6 +58,52 @@ def materialize(extra=0, staging=10**12):
 
 
 class HostQueueTests(ProbeCase):
+    def test_priority_occupancy_and_wide_levels(self):
+        raw = f5()
+        caps = raw["hardware"]["devices"][0]["capabilities"]
+        caps["streams"] = dict(compute=5)
+        raw["budget"] = dict(solves=0, candidates=1)
+        locked = dict(schedule=dict(locks=dict(priority={(0, 4): 0})))
+        first = predict(dict(raw, training=locked), allow_static=True)
+        self.assertIn((0, 4), first.plan.schedule.priorities)
+
+        high = 2**62
+        caps.update(priorities=[0, high], streams=dict(compute=2))
+        for kernel, level in zip(raw["catalogs"]["kernels"], (0, high)):
+            kernel["schedule"] = dict(priorities=[level])
+        for solves in (0, 2):
+            raw["budget"] = dict(solves=solves, candidates=2)
+            result = predict(raw, allow_static=True)
+            self.assertEqual(set(result.plan.schedule.priorities.values()), {0, high})
+            self.assertEqual(result.coverage["solves"], solves)
+
+    def test_malformed_schedule_and_device_fields(self):
+        raw = dict(f5(), budget=dict(candidates=1))
+        raw["training"] = dict(pipeline="1f1b", schedule=dict(pipeline="free"))
+        self.assertEqual(predict(raw, allow_static=True).reason, "legacy_schedule")
+        for policy in (dict(staging_bytes=-1), dict(fixed_submit="false"), dict(locks=dict(placement=[])),
+                       dict(locks=dict(order=[(0, 1, 2)]))):
+            raw["training"] = dict(schedule=policy)
+            self.assertEqual(predict(raw, allow_static=True).status, "REJECTED")
+        raw.pop("training")
+        device = raw["hardware"]["devices"][0]
+        caps = device["capabilities"]
+        for fields in (dict(streams=dict(compute=-1, generic=1)), dict(priorities=[2**63]),
+                       dict(queue_depth=2**64), dict(record_ns=2**64)):
+            device["capabilities"] = dict(caps, **fields)
+            self.assertEqual(predict(raw, allow_static=True).status, "REJECTED")
+
+    def test_lock_merge_keeps_ordinal_types(self):
+        raw = f5()
+        model = CostModel()
+        prepared = model.prepare(raw["task"], raw["hardware"], raw["catalogs"])
+        for name in ("placement", "queues", "order", "submit"):
+            def policy(key):
+                value = {key: 0} if name in ("placement", "queues") else [(key, 1)]
+                return dict(locks={name: value})
+            options = dict(training=dict(schedule=policy(0)), streams=policy(False))
+            self.assertIsNone(model.optimize(prepared, options, dict(candidates=1)).best_key)
+
     def test_priority_certificate_and_partial_locks(self):
         model = CostModel()
         raw = f5()
@@ -180,6 +226,16 @@ class HostQueueTests(ProbeCase):
         a, b = domain.columns.keys
         reverse = replace(lock, streams={(0, 0):(b, a)})
         self.assertEqual(binder.bind(domain.base, reverse).reason, "lock")
+
+    def test_window_beyond_oversized_group(self):
+        for i in range(4):
+            attrs = dict(schedule=dict(atomic="group")) if i < 3 else {}
+            self.builder._add(0, str(i), "original", ("forward", 0, (0, 0)), "control", attrs=attrs)
+        plan = bind_probe(self.builder)
+        domain = SchedulePlanner(devices=plan.schedule.devices).domain(plan.base)
+        with patch("costmodel.planning.cp_sat.WINDOW", 1):
+            _, info = propose(domain, domain.initial(), [], 1, focus=(0,))
+        self.assertEqual(info["nodes"], (3,))
 
     def test_joint_members_submit_on_shared_issuers(self):
         attrs = dict(group=(0, 1), serial=0, runtime=dict(joint=True), schedule=dict(submit_ns=3))
@@ -318,6 +374,19 @@ class HostQueueTests(ProbeCase):
 
 
 class SubmissionTests(ProbeCase):
+    def test_pause_and_cancel_settle_elapsed_work(self):
+        emit(self.builder, "work", 0, 9, demands={"bus": 10},
+             pause=dict(at=3, save=1, restore=2))
+        plan = bind_probe(self.builder)
+        for compact in (False, True):
+            simulator = Simulator(compact=compact, capacity={"bus": 10})
+            record = simulator.run(plan)
+            self.assertEqual((record.status, record.time_ns), ("COMPLETE", 12))
+            self.assertEqual(record.stats["resource_utilization"]["bus"], 3 / 4)
+            cancelled = simulator.run(plan, dict(cancel_ns=2))
+            self.assertEqual(cancelled.failure.reason, "cancelled")
+            self.assertEqual(cancelled.stats["resource_utilization"]["bus"], 1)
+
     def test_resident_bytes_precede_an_unrelated_launch(self):
         reader = emit(self.builder, "read", 0, 3)
         anchor = emit(self.builder, "late", 1, 1, after=(reader,))
@@ -325,6 +394,13 @@ class SubmissionTests(ProbeCase):
         objects = {weight: StorageObject(weight, "weight", 7, anchor, (reader,), True),
                    output: StorageObject(output, "workspace", 5, reader, (reader,))}
         plan, domain = self.domain(objects=objects, states={(0, "w", "weight"): weight})
+        base = loads(dumps(plan.base))
+        self.assertEqual(replace(base, ranks={False: base.ranks[0]}).verified.reason, "rank")
+        for uses in ((), (anchor,), (reader, reader)):
+            changed = dict(objects)
+            changed[output] = replace(objects[output], release=uses)
+            storage = replace(base.storage, objects=changed)
+            self.assertEqual(replace(base, storage=storage).verified.reason, "storage")
         hw = machine(1)
         size = next(iter(hw.devices.values()))["memory"]
         for budget, outcome in ((11, "INFEASIBLE"), (12, "OPTIMAL")):
@@ -482,6 +558,10 @@ class SubmissionTests(ProbeCase):
         gate = self.builder._add(0, "gate", "original", ("forward", 0, (0, 0)), "control", attrs=attrs)
         follower = emit(self.builder, "follower", 1, 1)
         plan = bind_probe(self.builder, queue=(source, gate, follower), depths=(1,))
+        device = replace(plan.schedule.devices[0], streams=(StreamSpec(),) * 4)
+        policy = dict(locks=dict(priority={(0, 3): 0}))
+        initial = SchedulePlanner(devices={0: device}, policy=policy).initial(plan.base)
+        self.assertIn((0, 3), StreamBinder().bind(plan.base, initial).schedule.priorities)
         queue = (gate, source, follower)
         binder = StreamBinder()
         for schema in ("Schedule.v2", "D06.v1"):
@@ -829,8 +909,9 @@ class SubmissionTests(ProbeCase):
             executable = StreamBinder().bind(plan.base, lock)
             self.assertEqual(len(executable.ranks[0].waits), waits)
             self.assertEqual(Simulator().run(executable).time_ns, ns)
-        invalid = replace(gated, gates=((target, source),))
-        self.assertEqual(StreamBinder().bind(plan.base, invalid).reason, "gate")
+        for edge in ((target, source), (False, True)):
+            invalid = replace(gated, gates=(edge,))
+            self.assertEqual(StreamBinder().bind(plan.base, invalid).reason, "gate")
         kernels = f5()
         kernels["catalogs"]["kernels"][0]["schedule"] = dict(unit=("W", 0, 0))
         self.assertEqual(predict(kernels, allow_static=True).reason, "legacy_schedule")
@@ -846,6 +927,11 @@ class SubmissionTests(ProbeCase):
                            resources=list(peaks), peaks=peaks)
             raw["catalogs"]["exchanges"].append(dict(id=direction, version=1, kinds=[direction], service=service))
         direct = predict(raw, allow_static=True)
+        fetch, = direct.plan.ranks[0].fetches
+        for policy in (dict(movement="demnad"), dict(readers={0: [fetch.command, fetch.reader]}),
+                       dict(fetches={fetch.command: dict(switch="False")})):
+            lock = replace(direct.plan.schedule, policy=policy)
+            self.assertEqual(StreamBinder().bind(direct.plan.base, lock).status, "REJECTED")
         model = CostModel()
         options = dict(training=raw["training"], streams=dict(movement="auto"))
         single = model.optimize(direct.prepared, options, dict(candidates=1))

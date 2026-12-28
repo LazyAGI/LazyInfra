@@ -56,8 +56,7 @@ class ValueWriter {
             entry = records_.emplace(type.ptr(), std::move(spec)).first;
         }
         auto& spec = entry->second;
-        std::vector<Id> children;
-        children.reserve(2*spec.fields.size());
+        auto children = builder_.child_buffer(2*spec.fields.size());
         for (auto& [id, key] : spec.fields) {
             children.push_back(id);
             children.push_back(write(obj.attr(key)).id);
@@ -68,27 +67,25 @@ class ValueWriter {
     Value convert(py::handle obj) {
         auto ptr = obj.ptr();
         if (PyUnicode_Check(ptr)) return builder_.insert(Tag::text, text(obj));
-        if (PyLong_Check(ptr)) {
-            auto number = py::str(obj);
-            return builder_.insert(Tag::integer, text(number));
-        }
-        if (PyFloat_Check(ptr)) {
-            columns::require(std::isfinite(PyFloat_AS_DOUBLE(ptr)), "nonfinite number");
-            auto number = py::repr(obj);
-            return builder_.insert(Tag::floating, text(number));
+        if (PyLong_Check(ptr) || PyFloat_Check(ptr)) {
+            bool integer = PyLong_Check(ptr);
+            if (!integer) columns::require(std::isfinite(PyFloat_AS_DOUBLE(ptr)), "nonfinite number");
+            // json encodes the numeric value, ignoring subclass display overrides.
+            auto repr = integer ? PyLong_Type.tp_repr : PyFloat_Type.tp_repr;
+            auto number = py::reinterpret_steal<py::str>(repr(ptr));
+            if (!number) throw py::error_already_set();
+            return builder_.insert(integer ? Tag::integer : Tag::floating, text(number));
         }
         if (PyBytes_Check(ptr))
             return builder_.insert(Tag::bytes, {PyBytes_AS_STRING(ptr), size_t(PyBytes_GET_SIZE(ptr))});
         if (PyTuple_Check(ptr) || PyList_Check(ptr)) {
-            std::vector<Id> children;
-            children.reserve(py::len(obj));
+            auto children = builder_.child_buffer(py::len(obj));
             for (auto element : obj) children.push_back(write(element).id);
             return builder_.insert(Tag::tuple, {}, children);
         }
         if (py::isinstance(obj, projection_)) return write(obj.attr(attribute_name("snapshot"))());
         if (py::isinstance(obj, frozen_)) {
-            std::vector<Id> children;
-            children.reserve(columns::product(2, py::len(obj)));
+            auto children = builder_.child_buffer(columns::product(2, py::len(obj)));
             for (auto pair : obj.attr(attribute_name("_rows"))()) {
                 auto row = py::reinterpret_borrow<py::tuple>(pair);
                 children.push_back(write(row[0]).id);

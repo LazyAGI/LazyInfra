@@ -42,7 +42,7 @@ def _step(location, operation, *args):
         return operation(*args)
     except Incompatible:
         raise
-    except (KeyError, IndexError, TypeError, ValueError) as exc:
+    except (LookupError, TypeError, ValueError, AttributeError) as exc:
         raise Incompatible("schema", location, str(exc)) from exc
 
 
@@ -83,6 +83,7 @@ class PlanCompiler:
 
     def preview(self,graph,branch):
         try:
+            require(isinstance(branch, Mapping), "schema", "training")
             with holding("graph.preview", 2048 * len(graph.calls), ordinary="row_block" not in branch):
                 result = self._preview(graph, freeze(branch))
             if isinstance(result, PlanPreview) and result.decisions and self._partitions is None:
@@ -95,7 +96,7 @@ class PlanCompiler:
             return result
         except (Incompatible, InputError) as exc:
             return replace(exc.failure,work=graph.work)
-        except (KeyError,IndexError,TypeError,ValueError) as exc:
+        except (LookupError, TypeError, ValueError, AttributeError) as exc:
             return Failure("REJECTED","schema","preview",work=graph.work,actual=str(exc))
 
     def _partition(self, graph, training, supplied):
@@ -110,6 +111,8 @@ class PlanCompiler:
         return replace(result, mesh=replace(result.mesh, config={**result.mesh.config, **later}))
 
     def _preview(self,graph,branch):
+        for field in ("layouts", "implementations", "algorithms", "locked", "policy"):
+            require(isinstance(branch.get(field, {}), Mapping), "schema", field)
         if self.prepared:
             self.prepared.device_count(branch)
         visited = set()
@@ -119,7 +122,6 @@ class PlanCompiler:
             state = digest(branch)
             require(state not in visited,"conflict","compiler",tuple(history),state)
             visited.add(state)
-            decisions = []
             if sharded is None:
                 inputs = self.prepared.layouts(graph,branch) if self.prepared else (branch,{})
                 try:
@@ -128,30 +130,34 @@ class PlanCompiler:
                     if exc.failure.reason != "unbound" or exc.failure.location != "layouts":
                         raise
                     decisions = [_pending(n.id.index,options,"layouts",n) for n,options in exc.failure.required]
-                    return PlanPreview(branch,decisions,history)
+                    return PlanPreview(branch, decisions, history, source=graph.metadata.get("source", "synthetic"))
                 if isinstance(sharded,Failure):
                     return sharded
             implementations = branch.get("implementations",{})
+            choices = {}
             for key,local in sharded.calls.items():
                 if selection(implementations,local.node,local.rank) is None:
                     opts = local.kernels(self.catalog)
                     item = _pending((key[0],key[2]),opts,"implementations",local.node)
-                    if item and item not in decisions:
-                        decisions.append(item)
-            if decisions:
-                return PlanPreview(branch,decisions,history,sharded=sharded)
+                    if item:
+                        choices[item] = None
+            if choices:
+                return PlanPreview(branch, tuple(choices), history,
+                                   sharded=sharded, source=sharded.source)
             reads = _step("kernels", self.kernel.requirements, sharded, implementations)
             policies = branch.get("policies",())
+            policy = branch.get("policy",{})
+            require(isinstance(policies, tuple) and all(isinstance(p, Mapping) for p in policies), "schema", "policy")
             if policies and "policy" not in branch:
                 return PlanPreview(branch,(Decision("policy","policy",policies,"read_sets"),),
-                                   history,sharded=sharded)
-            policy = branch.get("policy",{})
+                                   history,sharded=sharded,source=sharded.source)
             require(not policies or policy in policies,"incompatible","policy")
             if branch.get("recompute") == "full" and "row_block" in sharded.mesh.config:
                 policy = dict(policy, mode="group",size=len(sharded.mesh.stages),entire_groups=True)
             recovery = _step("remat", recover, sharded, reads, policy)
             requests = self.communication.requests(recovery)
             algorithms = branch.get("algorithms",{})
+            decisions = []
             selected = {}
             for req in requests:
                 try:
@@ -166,18 +172,22 @@ class PlanCompiler:
             for spec,(field,phase) in product(requirements,phases):
                 required = spec.get("requires",{}).get(field,{})
                 active = branch.get(field,{})
-                if all(active.get(k)==v for k,v in required.items()):
+                changes = {k:v for k,v in required.items() if active.get(k) != v}
+                if not changes:
                     continue
-                require(not set(required).intersection(branch.get("locked",{}).get(field,())),
+                require(changes.keys().isdisjoint(branch.get("locked",{}).get(field,())),
                         "conflict",field,required)
                 history.append((phase,state,spec["id"],required))
                 branch = freeze({**branch,field:{**active,**required}})
                 if phase=="partition":
                     sharded = None
+                else:
+                    mesh = sharded.mesh
+                    sharded = replace(sharded, mesh=replace(mesh, config={**mesh.config, field: branch[field]}))
                 break
             else:
                 if decisions:
-                    return PlanPreview(branch,decisions,history,recovery,sharded=sharded)
+                    return PlanPreview(branch,decisions,history,recovery,sharded=sharded,source=sharded.source)
                 exchanges = self.communication.number(requests,self.catalog,algorithms,
                                                       sharded.mesh.migrations,sharded.source,selected)
                 return PlanPreview(branch,(),history,recovery,exchanges,sharded,sharded.source)
@@ -208,8 +218,10 @@ class CostModel(Preparation):
         if isinstance(registry,Failure):
             return registry
         graph = prepared.graph
+        if not isinstance(training, Mapping):
+            return Failure("REJECTED","schema","training",work=prepared.work)
         try:
             graph = graph.at(training.get("sequence",0),training.get("attempt",0))
-        except KeyError:
+        except (KeyError, TypeError):
             return Failure("REJECTED","attempt","compile",work=prepared.work)
         return PlanCompiler(prepared,registry=registry).lower(graph,training)

@@ -7,11 +7,13 @@ from collections.abc import Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
+from itertools import islice
+from operator import index
 from weakref import WeakValueDictionary
 
 import _lazyinfra_costmodel as native
 
-from ..common.contracts import Failure, FrozenMap, Incompatible, InputError, SnapshotView, require
+from ..common.contracts import Failure, FrozenMap, Incompatible, InputError, TupleView, require, uint64
 
 
 COLUMN_BYTES = 1_024_000_000
@@ -24,6 +26,8 @@ _verified = WeakValueDictionary()
 
 @contextmanager
 def memory_budget(limit=COLUMN_BYTES, *, reserve=RESERVE_BYTES, pending=0):
+    if not all(map(uint64, (limit, reserve, pending))):
+        raise ValueError("memory budget requires unsigned 64-bit byte counts")
     token = _budget.set(dict(limit=limit, reserve=reserve, pending=pending))
     try:
         yield
@@ -65,9 +69,14 @@ def budget_options(ordinary):
 _collecting = False
 
 
-def _retry_admission(result, point, growth, options, retain):
+def _admit(point, growth, options, *, retain=False):
     """Collect once only for an unreserved, default-budget RSS refusal."""
     global _collecting
+    if retain:
+        options = dict(options, retain=True)
+    result = native.admit(point, growth, **options)
+    if not isinstance(result, Failure):
+        return result
     limit = options["limit"]
     if (_budget.get() or _collecting or sys.exception() is not None or sys.is_finalizing()
             or not gc.isenabled() or threading.current_thread() is not threading.main_thread()):
@@ -88,34 +97,24 @@ def _retry_admission(result, point, growth, options, retain):
         native._collect_garbage()
         if _budget.get():
             raise MemoryLimit(result)
-        if retain:
-            options = dict(options, retain=True)
         return checked(native.admit(point, growth, **options))
     finally:
         _collecting = False
 
 
 def admit(point, growth=0, *, ordinary=False):
-    options = budget_options(ordinary)
-    result = native.admit(point, growth, **options)
-    if isinstance(result, Failure):
-        return _retry_admission(result, point, growth, options, False)
-    return result
+    return _admit(point, growth, budget_options(ordinary))
 
 
 def promise(point, growth, *, ordinary=False):
-    options = budget_options(ordinary)
-    result = native.admit(point, growth, retain=True, **options)
-    if isinstance(result, Failure):
-        return _retry_admission(result, point, growth, options, True)
-    return result
+    return _admit(point, growth, budget_options(ordinary), retain=True)
 
 
 @contextmanager
 def holding(point, growth, *, ordinary=False):
     """Reserve a bounded phase across GIL releases, including failed attempts."""
     options = budget_options(ordinary)
-    token = promise(point, growth, ordinary=ordinary)
+    token = _admit(point, growth, options, retain=True)
     try:
         with token, memory_budget(**options):
             yield
@@ -125,7 +124,10 @@ def holding(point, growth, *, ordinary=False):
 
 def column(data, code):
     if not isinstance(data, bytes):
-        data = data.tobytes() if isinstance(data, array) else array(code, data).tobytes()
+        # Signed tail sentinels and hardware priorities retain their wire bits.
+        if not isinstance(data, array) or data.itemsize != array(code).itemsize:
+            data = array(code, data)
+        data = data.tobytes()
     values = memoryview(data).cast(code)
     return native.Column(values, len(values))
 
@@ -159,6 +161,7 @@ class Projection(Sequence):
 WIRE = dict.fromkeys(("rank", "demand", "parents", "offset", "profile", "peer", "layer", "wave",
                       "block", "node", "reads", "persistent", "ends", "uses"), "I")
 WIRE.update(duration="Q", released="Q", allowed="Q", slots="Q", group="i")
+CHUNK_ROWS = 32768
 
 
 class PackedData(FrozenMap):
@@ -177,16 +180,30 @@ class PackedData(FrozenMap):
     def _rows(self):
         return self.items()
 
+    def _size(self, name):
+        if name in ("parents", "offset"):
+            return len(view(self.handle, name))
+        return len(self.handle) + (name == "ends")
+
     def __getitem__(self, name):
-        return WIRE[name], b"".join(self.chunks(name))
+        code = WIRE[name]
+        rows = self._size(name)
+        count = sum(view(self.handle, "read_count")) if name == "uses" else rows
+        # Joining several blocks holds the parts and the result simultaneously.
+        size = count * array(code).itemsize
+        with holding("column.export", size * (2 if rows > CHUNK_ROWS else 1)):
+            return code, b"".join(self.chunks(name))
 
     def chunks(self, name):
         rows = self.handle
-        size = len(view(rows, name)) if name in ("parents", "offset") else len(rows) + (name == "ends")
+        size = self._size(name)
         prefix = 0
-        for first in range(0, size, 32768):
-            last = min(size, first + 32768)
-            block = checked(rows.chunk(name, first, last, prefix))
+        for first in range(0, size, CHUNK_ROWS):
+            last = min(size, first + CHUNK_ROWS)
+            # The native handle retains its original budget. Apply the caller's
+            # current limit too, and release the promise before yielding.
+            with holding("column.export", 0):
+                block = checked(rows.chunk(name, first, last, prefix))
             if name == "ends" and last < size:
                 prefix = memoryview(block).cast("I")[-1] + view(rows, "read_count")[last-1]
             yield block
@@ -199,6 +216,16 @@ class PackedData(FrozenMap):
                 state.update(block)
             result[name] = code, state.hexdigest()
         return result
+
+
+def _profile_fields(profiles, estimates):
+    durations, demands = array("Q"), array("I")
+    for ns, sm in estimates:
+        durations.append(ns)
+        demands.append(sm)
+    require(len(durations) == len(profiles), "profile", "coverage")
+    return dict(profile_size=column((p["size"] for p in profiles), "Q"),
+                profile_duration=column(durations, "Q"), profile_demand=column(demands, "I"))
 
 
 class RowBatch:
@@ -228,18 +255,29 @@ class RowBatch:
     def append(self, rank, dest, profile, persistent, layer, wave, block, node, reads, after):
         if len(self.rows) >= self.batch_size:
             self.flush()
-        self.profile.append(profile)
-        self.layer.append(layer)
-        self.node.append(node)
-        self.users.append(0)
-        self.rows.extend((rank, dest, profile, persistent, layer, wave, block, node,
-                          len(reads), len(reads)+len(after)))
-        self.parents.extend(reads)
-        self.parents.extend(after)
+        count, start, offset = len(self.profile), len(self.rows), len(self.parents)
+        if reads and max(reads) >= count:
+            raise IndexError("read source")
+        try:
+            self.rows.extend((rank, dest, profile, persistent, layer, wave, block, node,
+                              len(reads), len(reads)+len(after)))
+            self.parents.extend(reads)
+            self.parents.extend(after)
+            self.profile.append(profile)
+            self.layer.append(layer)
+            self.node.append(node)
+            self.users.append(0)
+        except Exception:
+            del self.rows[start:], self.parents[offset:]
+            for values in (self.profile, self.layer, self.node, self.users):
+                del values[count:]
+            raise
         for source in reads:
             self.users[source] = 1
 
     def flush(self):
+        if not self.rows:
+            return
         with holding("graph.flush", 4 * (len(self.rows) + len(self.parents))):
             checked(self.draft.extend(self.rows.tobytes(), self.parents.tobytes(), **_budget.get()))
         self.rows = array("I")
@@ -247,15 +285,13 @@ class RowBatch:
         self.batch_size = self._batch_capacity()
 
     def seal(self, profiles, estimates, roots=None):
-        self.flush()
-        del self.profile, self.layer, self.node, self.users
-        admit("graph.seal", 32 * len(profiles))
-        fields = dict(profile_size=column((p["size"] for p in profiles), "Q"),
-                      profile_duration=column((duration for duration, _ in estimates), "Q"),
-                      profile_demand=column((sm for _, sm in estimates), "I"))
         from .extension import annotations
-        return PackedData(checked(self.draft.seal(fields, details=annotations(roots or {}, profiles),
-                                                   **budget_options(False))))
+        self.flush()
+        admit("graph.seal", 32 * len(profiles))
+        fields = _profile_fields(profiles, estimates)
+        details = annotations(roots or {}, profiles)
+        del self.profile, self.layer, self.node, self.users
+        return PackedData(checked(self.draft.seal(fields, details=details, **budget_options(False))))
 
 
 def seal_legacy(c, profiles, roots):
@@ -271,9 +307,7 @@ def seal_legacy(c, profiles, roots):
               ("rank", "peer", "profile", "persistent", "layer", "wave", "block", "node",
                "offset", "parents", "reads", "group")}
     fields.update(ordered_ports=column(b"", "B"), allowed=column(c.allowed.tobytes(), "Q"),
-                  profile_size=column((p["size"] for p in profiles), "Q"),
-                  profile_duration=column((t for t, _ in estimates), "Q"),
-                  profile_demand=column((d for _, d in estimates), "I"))
+                  released=column(c.released.tobytes(), "Q"), **_profile_fields(profiles, estimates))
     from .extension import annotations
     return checked(native.seal_base(fields, details=annotations(roots, profiles), **budget_options(False)))
 
@@ -303,15 +337,16 @@ def bind_columns(base, schedule, lanes, tail, context=None):
     if context:
         from .binding import launch_columns
         domain, *tables = context
-        extra, details = launch_columns(domain, schedule, lanes, tail, *tables)
+        extra, details = launch_columns(domain, schedule, tail, *tables)
         fields.update(extra)
     from .projection import NamedRows
     handle = c.handle.packed.columns.handle if type(c.handle) is NamedRows else c.handle
     return checked(native.bind_view(handle, fields, details=details, **budget_options(ordinary)))
 
 @dataclass(frozen=True, eq=False)
-class Ordinals(Sequence, SnapshotView):
+class Ordinals(TupleView):
     """A queue span, a linked FIFO or a filtered set of synchronization commands."""
+    __hash__ = None
     rows: object
     head: int = -1
     count: int = 0
@@ -327,7 +362,10 @@ class Ordinals(Sequence, SnapshotView):
 
     def _stream(self):
         i = self.head
+        end = len(self.rows)
         for _ in range(self.count):
+            if not 0 <= i < end:
+                raise IndexError("broken stream")
             yield i
             i = self.rows[i]-1
 
@@ -339,19 +377,16 @@ class Ordinals(Sequence, SnapshotView):
     def __getitem__(self, key):
         if self.head == -1 and self.mask is None:
             return tuple(self.rows[key]) if isinstance(key, slice) else self.rows[key]
-        if isinstance(key, slice) or key < 0:
-            return tuple(self)[key]
+        if isinstance(key, slice):
+            if key.step is not None and not 0 < index(key.step) <= sys.maxsize:
+                return tuple(iter(self))[key]
+            relative = any(bound is not None and index(bound) < 0 for bound in (key.start, key.stop))
+            size = len(self) if relative else sys.maxsize
+            return tuple(islice(self, *key.indices(size)))
+        key = index(key)
+        if key < 0:
+            key += len(self)
         for pos, row in enumerate(self):
             if pos == key:
                 return row
         raise IndexError(key)
-
-    def __eq__(self, other):
-        return (isinstance(other, Sequence) and len(self) == len(other) and
-                all(a == b for a, b in zip(self, other)))
-
-    def snapshot(self):
-        return tuple(self)
-
-    def __reduce__(self):
-        return tuple, (self.snapshot(),)

@@ -35,9 +35,10 @@ def _transpose(matrix):
 
 def window_exchange(documents, owners, width, row_bytes, prefix=(0, 0)):
     """Maximal contiguous runs need a single backward halo each. Never cross a document."""
+    require(all(type(n) is int and n > 0 for n in (width, row_bytes)), "window", prefix)
     rows = defaultdict(set)
     for start, stop in documents:
-        require(width > 0 and start < stop, "window", (start, stop))
+        require(type(start) is type(stop) is int and 0 <= start < stop <= len(owners), "window", (start, stop))
         for i in range(start, stop):
             dst = owners[i]
             if i != start and dst == owners[i-1]:
@@ -57,52 +58,65 @@ def window_exchange(documents, owners, width, row_bytes, prefix=(0, 0)):
 def table(mesh, name, references, frozen=False, dense=False, prefix=(0,0)):
     conf = mesh.config["tables"][name]
     size = conf["row_bytes"]
+    width = conf.get("id_bytes", 4)
+    team = tuple(r for r in mesh.physical if (name, r) in mesh.tables)
+    references = tuple(references)
+    require(all((name, r) in mesh.tables for r, _, _ in references), "table_owner", name)
     merged = mesh.lookup_requests(name, references)
     ids, reply, spread = Counter(), Counter(), Counter()
     gradients = defaultdict(list)
     union = defaultdict(set)
     for (src, owner, row), refs in merged.items():
-        ids[src,owner] += conf.get("id_bytes",4)
+        ids[src,owner] += width
         reply[owner,src] += size
         for dst in mesh.groups[src,"TP"]:
             if src != dst:
                 spread[src,dst] += size
-        group = mesh.table_replicas(name, owner, row)
-        union[group].add(row)
-        gradients[row].extend(refs)
-    seq = _Sequence(mesh.physical, prefix)
+        if not frozen:
+            group = mesh.table_replicas(name, owner, row)
+            union[group].add((owner, row))
+            gradients[row].extend(refs)
+    seq = _Sequence(team, prefix)
     seq.step("row_ids",ids,"AllToAll")
     seq.step("rows",reply)
     seq.step("distribute",spread)
     stages = [("expand",key,tuple(v)) for key,v in merged.items()]
     if not frozen:
         seq.step("row_grad",_transpose(reply),reduction="sum")
-        for group, rows in union.items():
+        sizes = {}
+        if dense and union and conf.get("row_map") is not None:
+            # A remapped shard can share different rows with different replica groups.
+            sizes = Counter(mesh.table_replicas(name, team[0], row) for row in range(conf["rows"]))
+        for group, entries in union.items():
             if len(group) == 1:
                 continue
-            size_sync = size*(mesh.table_rows(name,group[0]).valid if dense else len(rows))
-            if not dense:
-                width = conf.get("id_bytes",4)
-                messages = Counter((owner,dst) for _,owner,row in merged if owner in group and row in rows
-                                   for dst in group if dst!=owner)
-                seq.step("row_union",{k:n*width for k,n in messages.items()},"AllToAll")
-            seq.step("row_sync",mode="AllReduce",members=group,size=size_sync,rows=tuple(sorted(rows)),missing="zero")
-    stats = {"weights":{r:mesh.table_rows(name,r).extent*size for r in mesh.physical},
-             "gradients":{} if frozen else gradients}
+            rows = tuple(sorted({row for _, row in entries}))
+            if dense:
+                count = sizes[group] if sizes else mesh.table_rows(name, group[0]).valid
+            else:
+                count = len(rows)
+                owners = Counter(owner for owner, _ in entries)
+                messages = {(src, dst): n * width for src, n in owners.items() for dst in group if src != dst}
+                seq.step("row_union", messages, "AllToAll", members=group)
+            seq.step("row_sync", mode="AllReduce", members=group, size=size*count, rows=rows, missing="zero")
+    stats = {"weights":{r:mesh.table_rows(name,r).extent*size for r in team}, "gradients":gradients}
     return Pattern(seq.requests, merged, stages, stats)
 
 
 def dispatch(members, slots, row_bytes, mode="direct", weighted="source",
              fanout=False, domains=(), gate_bytes=4, prefix=(0,0)):
     """One ordered (position, slot, sender, expert, owner) entry per logical route."""
+    members = tuple(members)
+    team = set(members)
     require(weighted in ("source","destination"), "gate", weighted)
-    require(type(fanout) is bool and all(type(n) is int and n > 0 for n in (row_bytes, gate_bytes)),
+    require(len(team) == len(members) > 0 and type(fanout) is bool
+            and all(type(n) is int and n > 0 for n in (row_bytes, gate_bytes)),
             "dispatch_layout", prefix)
     if mode == "hierarchical":
         require(Counter(r for group in domains for r in group) == Counter(members), "dispatch_layout", prefix)
     seq = _Sequence(members, prefix)
     triples, matrix, counts, distinct = Counter(), Counter(), Counter(), Counter()
-    inverses = {}
+    inverses, senders = {}, {}
     by_expert = Counter()
     by_replica = Counter()
     by_target = Counter()
@@ -111,7 +125,8 @@ def dispatch(members, slots, row_bytes, mode="direct", weighted="source",
     domain = {r: tuple(g) for g in domains for r in g}
     for pos, slot, src, expert, dst in slots:
         require((pos,slot) not in inverses, "duplicate_gradient", (pos,slot))
-        require(src in members and dst in members, "dispatch", (src,dst))
+        require(src in team and dst in team, "dispatch", (src,dst))
+        require(senders.setdefault(pos, src) == src, "dispatch_layout", pos)
         inverses[pos,slot] = (src,dst,expert,by_replica[dst,expert])
         by_replica[dst,expert] += 1
         by_expert[expert] += 1
@@ -131,7 +146,7 @@ def dispatch(members, slots, row_bytes, mode="direct", weighted="source",
             if first or not fanout:
                 relay[gateway,dst] += row_bytes
     if mode == "collect":
-        unique = Counter(src for pos,src in {(pos,src) for (pos,_),(src,*_) in inverses.items()})
+        unique = Counter(senders.values())
         totals = Counter(src for src,_,_,_ in inverses.values())
         data = tuple(unique[src]*row_bytes for src in members)
         parts = tuple(n+totals[src]*(4+gate_bytes) for src,n in zip(members,data))

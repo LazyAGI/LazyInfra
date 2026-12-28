@@ -10,8 +10,8 @@ from struct import Struct
 from tempfile import TemporaryFile
 from weakref import finalize
 
-from ..common.contracts import Failure, SnapshotView, _decode, dumps
-from ..planning.columns import MemoryLimit, admit, native
+from ..common.contracts import Failure, TupleView, _decode, dumps
+from ..planning.columns import MemoryLimit, _budget, admit, native
 
 PAGE = 256
 _HEADER = Struct("<QQQ32s")
@@ -38,7 +38,7 @@ class PageWriter(Sequence):
             raise TypeError("sealed D08 journal")
         if len(self.tail) == PAGE:
             self._emit()
-        self.tail.append(event)
+        self.tail.append(event if isinstance(event, bytes) else bytes(memoryview(event)))
         self.count += 1
 
     def _emit(self):
@@ -85,6 +85,8 @@ class PageWriter(Sequence):
     def _read(self, number):
         cached = self.cache
         if cached is not None and cached[0] == number:
+            if _budget.get():
+                admit("result.read")
             return cached[1:]
         offset, expected = self.directory[number]
         _, rows, size, checksum = _HEADER.unpack(expected)
@@ -100,7 +102,9 @@ class PageWriter(Sequence):
         return body, offsets
 
     def raw(self, index):
-        number, slot = divmod(index, PAGE)
+        if not self.sealed:
+            raise TypeError("unsealed D08 journal")
+        number, slot = divmod(range(self.count)[index], PAGE)
         self.metrics["locations"] += 1
         data, offsets = self._read(number)
         return data[offsets[slot]:offsets[slot+1]]
@@ -108,26 +112,28 @@ class PageWriter(Sequence):
     def __getitem__(self, index):
         if isinstance(index, slice):
             return tuple(self[i] for i in range(*index.indices(self.count)))
-        index = range(self.count)[index]
         raw = self.raw(index)
         self.metrics["decoded_bytes"] += len(raw)
-        event = _decode(json.loads(raw.tobytes()))
-        # Numeric equality alone can conflate differently encoded aliases.
-        if event.kind == "publish":
-            signal = event.detail["signal"]
-            target = self.terminals.get(signal)
-            if (target is not None and hasattr(target, "execution")
-                    and dumps(target) == dumps(signal) and dumps(event.instance) == dumps(target.execution)):
-                event = replace(event, instance=target.execution, detail=dict(event.detail, signal=target))
-        elif event.kind == "update" and "terminals" in event.detail:
-            names = tuple(self.terminals.get(s, s) for s in event.detail["terminals"])
-            if dumps(names) == dumps(event.detail["terminals"]):
-                event = replace(event, detail=dict(event.detail, terminals=names))
-        return event
+        return restore_terminals(_decode(json.loads(raw.tobytes())), self.terminals)
+
+
+def restore_terminals(event, terminals):
+    """Reconnect cross-page aliases only if both D01 encodings agree."""
+    if event.kind == "publish":
+        signal = event.detail["signal"]
+        target = terminals.get(signal)
+        if (hasattr(target, "execution") and dumps(target) == dumps(signal)
+                and dumps(event.instance) == dumps(target.execution)):
+            return replace(event, instance=target.execution, detail=dict(event.detail, signal=target))
+    elif event.kind == "update" and "terminals" in event.detail:
+        names = tuple(terminals.get(s, s) for s in event.detail["terminals"])
+        if dumps(names) == dumps(event.detail["terminals"]):
+            return replace(event, detail=dict(event.detail, terminals=names))
+    return event
 
 
 @dataclass(frozen=True, eq=False)
-class Changes(Sequence, SnapshotView):
+class Changes(TupleView):
     _pages: PageWriter
 
     def __len__(self):
@@ -136,22 +142,9 @@ class Changes(Sequence, SnapshotView):
     def __getitem__(self, key):
         return self._pages[key]
 
-    def __eq__(self, other):
-        return (isinstance(other, Sequence) and len(self) == len(other)
-                and all(a == b for a, b in zip(self, other)))
-
-    def __hash__(self):
-        return hash(self.snapshot())
-
-    def __reduce__(self):
-        return tuple, (self.snapshot(),)
-
-    def snapshot(self):
-        return tuple(self)
-
     def view(self, index):
         """Native read-only view retaining the immutable page independently of this run."""
-        raw = self._pages.raw(range(len(self))[index])
+        raw = self._pages.raw(index)
         return memoryview(native.Column(raw, len(raw)))
 
     def wire_parts(self):

@@ -4,10 +4,9 @@ from dataclasses import replace
 from hashlib import sha256
 import json
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 
 from ..common.contracts import Failure, _record_key, check
-from ..planning.archive import _block_size, _read, _save, signature
+from ..planning.archive import _block_size, _publish, _read, _save, signature
 from ..planning.columns import MemoryLimit, _budget, admit, budget_options, memory_budget
 from ..simulation.result_pages import PageWriter
 from ..simulation.native_records import evaluation_digest
@@ -22,26 +21,21 @@ def save_result(path, value):
     records = (value,) if single else value.records
     if not all(map(is_native, records)):
         return _save(path, value)
-    path = Path(path)
     handle = records[0].changes.handle if records else None
     ordinary = not single and bool(value.schedule and value.schedule.ordinary)
-    options = getattr(handle, "host_budget", budget_options(ordinary))
+    options = handle.host_budget if handle is not None else budget_options(ordinary)
     if _budget.get():
         requested = budget_options(ordinary)
         options = dict(requested, limit=min(options["limit"], requested["limit"]))
     with memory_budget(**options):
         _block_size("archive.write", 3, ordinary=ordinary)
-        with NamedTemporaryFile(dir=path.parent, delete_on_close=False) as stream:
+        with _publish(path) as stream:
             if single:
                 try:
-                    key = handle.signature(stream.fileno(), **options)
+                    return handle.signature(stream.fileno(), **options)
                 except MemoryError as exc:
                     raise MemoryLimit(Failure("INCOMPLETE", "host_memory", str(exc))) from exc
-            else:
-                key = evaluation_digest(value, summary=False, fd=stream.fileno())
-            stream.close()
-            path.hardlink_to(stream.name)
-    return key
+            return evaluation_digest(value, summary=False, fd=stream.fileno())
 
 
 class _Metadata:
@@ -98,7 +92,7 @@ class _Metadata:
                         row, end = parser.raw_decode(pending, cursor)
                     except json.JSONDecodeError:
                         break
-                    check(row[:2] == ["record", event_key], "incorrect D08 event")
+                    check(isinstance(row, list) and row[:2] == ["record", event_key], "incorrect D08 event")
                     writer.append(pending[cursor:end].encode())
                     cursor = end
             pending = pending[cursor:]

@@ -1,4 +1,5 @@
 #include <numeric>
+#include "records/record_values.hpp"
 #include "records/result.hpp"
 
 namespace costmodel::records {
@@ -7,18 +8,12 @@ namespace {
 using Digest = canonical::Sha256;
 using Ids = std::vector<Id>;
 
-struct Length {
-    Id size = 0;
-    void update(string_view piece) { size = add(size,piece.size()); }
-};
-
 struct Meter {
-    static constexpr Id envelope = canonical::prefix.size()+1;
     static constexpr Id list = sizeof("[\"list\",[]]")-1;
-    Length trace, index{envelope+sizeof("[\"map\",[]]")-1}, checkpoints{envelope+list};
+    Length trace, index{Length::envelope+sizeof("[\"map\",[]]")-1}, checkpoints{Length::envelope+list};
 
     void event(Id now, Id ordinal, Kind kind, Value key, Value detail, Id uses, Id keys) {
-        trace.size = add(trace.size,envelope);
+        trace.size = add(trace.size,Length::envelope);
         change(trace,now,ordinal,kind,key,detail);
         if (!key) return;
         if (uses==1) {
@@ -54,7 +49,7 @@ struct Statistics {
         ++counts[Id(kind)];
         if (kind==Kind::update) {
             auto n = detail.get("number");
-            if (n) outcomes[n.number()] = detail.get("overflow").text()=="true";
+            if (n) outcomes[n.number()] = flag(detail.get("overflow"));
         } else if (kind==Kind::start) {
             auto location = std::array{key.get("cycle").number(), key.get("attempt").number(),
                                        key.get("instruction").get("rank").number()};
@@ -119,7 +114,7 @@ constexpr string_view list_end = "]]]";
 
 std::vector<Value> signal_hashes(Builder& b, Value signals) {
     std::vector<Value> pages;
-    canonical::Text data;
+    Digest data;
     for (Id i=0; i<signals.size(); ++i) {
         if (i%page_size) data.update(",");
         else data.update(list_start);
@@ -130,10 +125,8 @@ std::vector<Value> signal_hashes(Builder& b, Value signals) {
         data.update("]]");
         if ((i+1)%page_size == 0 || i+1==signals.size()) {
             data.update(list_end);
-            Digest hash;
-            hash.update(data.data);
-            pages.push_back(b.text(hash.hex()));
-            data.data.clear();
+            pages.push_back(b.text(data.hex()));
+            data = Digest{};
         }
     }
     return pages;
@@ -158,7 +151,7 @@ struct Writer::State {
     std::vector<Value> boundaries, change_hashes;
     std::string block_hashes;
     Digest journal, page_digest;
-    std::array<Id,11> counters{};
+    JournalCounts counters{};
     canonical::Text scratch;
     std::optional<canonical::ReferenceCache> references;
     bool allow_references=true;
@@ -168,9 +161,16 @@ struct Writer::State {
     State(Budget& b, sim::Recording recording)
         : budget(b), mode(recording),
           store(std::make_shared<Store>(b,recording.destination==sim::Destination::mapped)),
-          root(b), tail(std::in_place,b) {
+          root(b) {
         rows.reserve(page_size);
         if (mode.journal==sim::JournalMode::extended) journal.update("R43.journal.v2");
+    }
+
+    Builder& draft() { return tail ? *tail : tail.emplace(budget); }
+
+    void signal(Value key, Id time) {
+        columns::make_room(signals,budget,"D08.signals");
+        signals.emplace_back(root.copy(key),root.integer(time));
     }
 
     void flush() {
@@ -200,7 +200,7 @@ struct Writer::State {
         block_hashes.append(bytes.data()+bytes.size()-32,32);
         store->append(number,std::move(bytes));
         rows.clear();
-        tail.emplace(budget);
+        tail.reset();
     }
 
     void append(Id now, Kind kind, Value execution, Value detail) {
@@ -216,18 +216,21 @@ struct Writer::State {
             key = root.copy(execution);
             auto [it,inserted] = ids.try_emplace(key.id,keys.size());
             if (inserted) {
+                columns::make_room(index,budget,"D08.index");
+                columns::make_room(keys,budget,"D08.keys");
                 index.emplace_back();
                 keys.push_back(key.id);
             }
             index_id = it->second;
-            index[*index_id].push_back(count);
+            auto& group = index[*index_id];
+            if (group.size()>=4096) columns::make_room(group,budget,"D08.positions");
+            group.push_back(count);
         }
-        if (kind==Kind::publish)
-            signals.emplace_back(root.copy(detail.get("signal")),root.integer(now));
+        if (kind==Kind::publish) signal(detail.get("signal"),now);
         if (meter) meter->event(now,count,kind,key,detail,index_id ? index[*index_id].size() : 0,keys.size());
         stats.observe(root,count,now,kind,key,detail);
         auto& table = details[Id(kind)];
-        auto payload = tail->copy(detail);
+        auto payload = draft().copy(detail);
         rows.push_back({now,count,index_id,{kind,table.size()}});
         table.push_back(payload.id);
         page_digest.update(rows.size()>1 ? "," : list_start);
@@ -257,6 +260,7 @@ struct Writer::State {
         for (auto name : {"plan","sequence","source","peaks","stats","time_ns","failure"})
             info.emplace_back(root.text(name),root.copy(meta.get(name)));
         flush();
+        decltype(ids){}.swap(ids);
         auto published = root.map(std::move(signals));
         info.emplace_back(root.text("signals"),published);
         info.emplace_back(root.text("boundaries"),root.tuple(boundaries));
@@ -269,6 +273,7 @@ struct Writer::State {
                 tags.push_back(it==activity.end() ? root.null() : it->second);
             }
         }
+        decltype(activity){}.swap(activity);
         auto facts = root.fields({
             {"activity",root.tuple(tags)},
             {"observations",stats.seal(root,record)}, {"detail",root.boolean(mode.detail)},
@@ -277,14 +282,16 @@ struct Writer::State {
         Ids roots{record.id,facts.id};
         Ids order(keys.size()), starts{0};
         std::iota(order.begin(),order.end(),0);
-        std::ranges::sort(order,[&](Id i, Id j) { return less(root.at(keys[i]),root.at(keys[j])); });
+        std::ranges::sort(order,[&](Id i, Id j) {
+            int c = compare(root.at(keys[i]),root.at(keys[j]));
+            return c ? c<0 : i<j;
+        });
         for (auto& group : index) starts.push_back(add(starts.back(),group.size()));
         Dense positions(budget,starts.back(),count);
         Id n=0;
-        for (auto& group : index) {
+        for (auto& group : index)
             for (auto ordinal : group) positions.set(n++,ordinal);
-            Ids{}.swap(group);
-        }
+        decltype(index){}.swap(index);
         Layout columns;
         auto values = root.seal();
         dictionary(columns,*values);
@@ -303,7 +310,7 @@ struct Writer::State {
 
 Writer::Writer(Budget& budget, sim::Recording mode) : state_(std::make_unique<State>(budget,mode)) {}
 Writer::~Writer() = default;
-Builder& Writer::draft() { return *state_->tail; }
+Builder& Writer::draft() { return state_->draft(); }
 Id Writer::size() const { return state_->count; }
 
 void Writer::measure() {
@@ -326,20 +333,19 @@ void Writer::activity(Value execution, Value body_tags) {
     for (Id i=0; i<body_tags.size(); ++i)
         require(body_tags.item(i).tag()==Tag::text, "D08 activity label");
     auto& b = state_->root;
-    auto [it,inserted] = state_->activity.try_emplace(b.copy(execution).id,b.copy(body_tags));
-    require(inserted || it->second==b.copy(body_tags), "D08 activity mismatch");
+    auto tags = b.copy(body_tags);
+    auto [it,inserted] = state_->activity.try_emplace(b.copy(execution).id,tags);
+    require(inserted || it->second==tags, "D08 activity mismatch");
 }
 
-void Writer::signal(Value key, Id time) {
-    auto& b = state_->root;
-    state_->signals.emplace_back(b.copy(key),b.integer(time));
-}
+void Writer::signal(Value key, Id time) { state_->signal(key,time); }
 
 void Writer::boundary(Value data) {
     if (auto& meter=state_->meter) {
         if (!state_->boundaries.empty()) meter->checkpoints.update(",");
         canonical::write(meter->checkpoints,data);
     }
+    columns::make_room(state_->boundaries,state_->budget,"D08.boundaries");
     state_->boundaries.push_back(state_->root.copy(data));
 }
 
@@ -369,7 +375,7 @@ void Writer::journal(Id now, const sim::Signal& signal, Kind kind) {
 }
 
 std::string Writer::journal_digest() const { return state_->journal.hex(); }
-std::array<Id,11> Writer::counts() const { return state_->counters; }
+JournalCounts Writer::counts() const { return state_->counters; }
 Handle Writer::finish(Value meta) {
     auto result = state_->finish(meta);
     state_.reset();

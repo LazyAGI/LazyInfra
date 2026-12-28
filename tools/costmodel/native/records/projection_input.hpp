@@ -107,7 +107,7 @@ struct ProjectionInput {
     virtual RowInfo row(Builder&, Id row) const = 0;
     virtual RowInfo read(Builder& b, Id id, RowPart) const { return row(b,id); }
     virtual Value delivery(Builder& b, Id, Id token) const { return signal(b,token); }
-    virtual UpdateInfo frame(Builder&, Id frame) const = 0;
+    virtual UpdateInfo frame(Builder&, Id frame, bool posts = false) const = 0;
 };
 
 struct Totals {

@@ -6,7 +6,7 @@ from math import comb, prod
 from ..common.contracts import InputError, check, count, require, validate, validate_fields as fields
 from ..common.encoding import byte_size
 from .operators.optimizer import norm_work
-from .precision import BITS, PrecisionCompiler, layout, validate_policy
+from .precision import BITS, PrecisionCompiler, conversion_cost, layout, validate_policy, workspace_peak
 
 
 def _ceil(n, d):
@@ -30,7 +30,7 @@ def _compute(compiler, values, node, role, phase, policy, ep, meta, caps, reduct
         if not hasattr(ref, "spec"):
             continue
         if ref.spec.dtype.lower() not in BITS:
-            extra += prod(ref.spec.shape) * (8 if ref.spec.dtype == "int64" else 4)
+            extra += byte_size(ref.spec.shape, ref.spec.dtype)
         else:
             port = {"weights": "w", "keys": "k", "compressed": "global_kv"}.get(key.name, str(key))
             inputs[port] = _tensor(ref, values, ep)
@@ -75,6 +75,14 @@ def _compute(compiler, values, node, role, phase, policy, ep, meta, caps, reduct
             shape = (shape[0] // ep, *shape[1:])
         elif len(shape) == 2 and shape[0] == rows:
             shape = (padded, shape[1])
+    if caps["view"] and not node.attrs.get("strides"):
+        port, source = next(iter(inputs.items()))
+        result = compiler.convert(role, phase, dict(source, shape=shape), source.get("encoding", source["dtype"]),
+                                  output_id=output.value_id)
+        audit = result["audit"]
+        audit.update(bytes=0, flops=0, inputs={port: audit["inputs"]["value"]})
+        values[output.value_id] = result["output"]
+        return dict(result, spans=[], alias=True)
     if caps["scan"]:
         cost = 2*domain["scanned"]*domain["d"]
     if policy["attention_padding"] and caps["sparse"] and domain["pairs"]:
@@ -86,9 +94,6 @@ def _compute(compiler, values, node, role, phase, policy, ep, meta, caps, reduct
         extra += layout(inputs["x"]["shape"], inputs["x"]["dtype"])["bytes"]
     dtype = policy["gradient_dtype"] if phase == "dw" else "bf16"
     compute = policy["precision"] if matrix else "fp32"
-    alias = caps["view"] and not node.attrs.get("strides")
-    if alias:
-        dtype = next(iter(inputs.values()))["dtype"]
     if caps["score"]:
         compute = policy["router_precision"]
     if caps["head"]:
@@ -100,11 +105,25 @@ def _compute(compiler, values, node, role, phase, policy, ep, meta, caps, reduct
     if caps["score"] or caps["ce"] or (caps["combine"] and policy["moe_output_in_fp32"]):
         dtype = "fp32"
     defaults = dict(compute=compute, output=dtype, native_inputs=not matrix and compute != "bf16")
-    result = compiler.compile(role, phase, inputs, shape, cost, defaults=defaults, matrix=matrix,
-                              output_id=output.value_id, extra_bytes=extra)
+    auxiliary = {aux.value_id: byte_size(aux.spec.shape, aux.spec.dtype)
+                 for _, aux in node.outputs.entries[1:] if hasattr(aux, "spec")}
+    floating = output.spec.dtype.lower() in BITS
+    fixed_bytes = 0 if floating else byte_size(shape, output.spec.dtype)
+    # Integer indices bypass the floating epilogue, including its default quantization.
+    result = compiler.compile(role, phase, inputs, shape if floating else (0,), cost, defaults=defaults,
+                              matrix=matrix, op_shape=shape, output_id=output.value_id,
+                              extra_bytes=extra + fixed_bytes + sum(auxiliary.values()),
+                              override=None if floating else {"output": "bf16"})
+    if not floating:
+        dtype = output.spec.dtype
+        result["output"].update(shape=shape, dtype=dtype, encoding={"format": dtype})
+        result["audit"]["output_shape"] = list(shape)
+        for record in (result["audit"], result["ops"][result["compute_index"]]):
+            record.update(output=dtype, output_encoding={"format": dtype})
+    if auxiliary:
+        result["auxiliary"] = auxiliary
     if shared_reads:
         result["shared_reads"] = shared_reads
-    values[output.value_id] = result["output"]
     result["input_reads"] = defaultdict(list)
     result["weight_reads"] = defaultdict(list)
     for _, value in node.inputs.items():
@@ -121,11 +140,9 @@ def _compute(compiler, values, node, role, phase, policy, ep, meta, caps, reduct
                 result["weight_reads"]["expert" if category == "routed" else "dense"].append(reader)
         else:
             result["input_reads"][ref.value_id].append(reader)
-    if alias:
-        result.update(ops=[], spans=[], alias=True)
-        result["audit"]["bytes"] = 0
-    if phase == "dw" and result["output"]["dtype"] != policy["gradient_dtype"]:
-        correction = compiler.convert(role + ".dw.accumulate", phase, result["output"], policy["gradient_dtype"])
+    if floating and phase == "dw" and result["output"]["dtype"] != policy["gradient_dtype"]:
+        correction = compiler.convert(role + ".dw.accumulate", phase, result["output"], policy["gradient_dtype"],
+                                      output_id=output.value_id)
         initial = layout(shape, result["output"]["dtype"], result["output"]["encoding"])["bytes"]
         start = result["write_index"]
         for op in correction["ops"]:
@@ -134,14 +151,11 @@ def _compute(compiler, values, node, role, phase, policy, ep, meta, caps, reduct
             result["ops"].append(op)
         result["write_index"] = start
         result["accumulation"] = correction["audit"]
-    if not alias:
-        stored = result["output"]
-        result["material_bytes"] = (layout(stored["shape"], stored["dtype"], stored["encoding"])["bytes"]
-                                    if output.spec.dtype.lower() in BITS else byte_size(shape, output.spec.dtype))
-        # Auxiliary results (statistics, indices) have their own last readers.
-        for _, aux in node.outputs.entries[1:]:
-            if hasattr(aux, "spec"):
-                result.setdefault("auxiliary", {})[aux.value_id] = byte_size(aux.spec.shape, aux.spec.dtype)
+        result["output"] = correction["output"]
+        result["workspace_bytes"] = workspace_peak(result["spans"])
+    values[output.value_id] = stored = result["output"]
+    result["material_bytes"] = (layout(shape, stored["dtype"], stored["encoding"])["bytes"]
+                                if floating else fixed_bytes)
     return result
 
 
@@ -171,11 +185,16 @@ def _matrix(compiler, role, shape, iterations, shards):
         inputs = dict(x=dict(shape=(matrices, m, k), dtype="fp32"), w=dict(shape=(matrices, k, n), dtype="fp32"))
         result = compiler.compile(role + ".muon." + name, "optimizer", inputs, (matrices, m, n),
                                   2*m*k*n*matrices, matrix=True)
+        main = result["ops"][result["compute_index"]]
         for op in result["ops"]:
-            for key in ("bytes", "flops"):
-                op[key] = _ceil(op[key]*iterations, shards)
+            op["bytes"] = _ceil(op["bytes"]*iterations, shards)
+            if "instructions" in op:
+                op["instructions"] = {key: _ceil(n*iterations, shards) for key, n in op["instructions"].items()}
+                op["flops"] = sum(op["instructions"].values())
+            else:
+                op["flops"] = _ceil(op["flops"]*iterations, shards)
         result["audit"].update(iterations=iterations, owner_count=shards,
-                               flops=sum(op["flops"] for op in result["ops"] if "conversion" not in op))
+                               bytes=main["bytes"], flops=main["flops"], **conversion_cost(result["ops"]))
         yield result
 
 
@@ -205,6 +224,10 @@ def place(builder, task, template, counts):
     calls = []
     grad_width = BITS[policy["gradient_dtype"]]//8
 
+    def retained_phase(layer, group):
+        if depth - policy["keep_" + group + "_layers"] <= layer < depth:
+            return "setup" if group == "dense" and policy["dense_across"] else "forward"
+
     def assign(key, layer, phase, role, replay=False):
         region = min(max(0, layer), depth - 1) // chunk
         placements[key] = dict(layer=layer, pp=region % train["pp"], vpp=region // train["pp"],
@@ -232,6 +255,9 @@ def place(builder, task, template, counts):
     def packet(key, name, domain, kind, shape, group, codec, stride=1, timing="after", metadata=0,
                source="bf16", cached=False, collect=None, material=None, **attrs):
         phase = placements[key]["phase"]
+        if group <= 1:
+            calls.append((name, phase, ()))
+            return
         piece = (_ceil(shape[0], group), *shape[1:])
         if collect is not None:
             material = values[collect]
@@ -247,7 +273,7 @@ def place(builder, task, template, counts):
         calls.append((name, phase, result["audit"]["inputs"]))
         record = precision.setdefault(key, dict(ops=[]))
         record.setdefault("messages", []).append(result["audit"])
-        if not cached and group > 1:
+        if not cached:
             record.setdefault("packets", {})[len(transfers[key])] = result["audit"]["inputs"]
         if collect is not None and result["wire_bytes"]:
             index = len(transfers[key])
@@ -297,11 +323,11 @@ def place(builder, task, template, counts):
                 owners[ref.name] = role, caps["visual"]
                 group = {"routed": "expert", "engram": "engram"}.get(ref.category, "dense")
                 buckets[layer, group].append(ref)
-                if group != "engram":
-                    default = policy["expert_weight_comm" if group == "expert" else "weight_comm"]
+                if group != "engram" and policy["expert_fsdp" if group == "expert" else "fsdp"] > 1:
+                    retained = retained_phase(layer, group)
                     for target, direction in ((values, "forward"), (replay_values, "backward")):
-                        rule = compiler.resolve(group + ".weights", direction, dict(output="bf16", communication=default))
-                        target[value.value_id] = dict(_tensor(value, {}, ep), dtype=rule["output"]["format"])
+                        spec = compiler.resolve(group + ".weights", retained or direction, dict(output="bf16"))["output"]
+                        target[value.value_id] = dict(_tensor(value, {}, ep), dtype=spec["format"], encoding=spec)
         mem = storage[layer]
         source = values if node.phase == "forward" else replay_values
         if cp > 1 and node.phase == "forward" and caps["sparse"] and (bank := node.inputs.get("compressed")):
@@ -397,10 +423,15 @@ def place(builder, task, template, counts):
             mem["replay_bytes" if replay else "activation_bytes"] += size
 
     for first, second in pairs.values():
-        _join(precision[first], precision[second])
-        precision[second]["fused_into"] = first
-        if "recompute" in precision[first]:
-            _join(precision[first]["recompute"], precision[second]["recompute"])
+        site = placements[first]
+        mem = storage[site["layer"]]
+        left, right = precision[first], precision[second]
+        key = site["phase"] + "_workspace_bytes"
+        mem[key] = max(mem[key], _join(left, right))
+        if "recompute" in left:
+            peak = _join(left["recompute"], right["recompute"])
+            mem["backward_workspace_bytes"] = max(mem["backward_workspace_bytes"], peak)
+        precision[second] = dict(ops=[], fused_into=first)
     updates = {node.inputs["weight"].spec.parameter.name: node.id for node in builder.calls
                if node.phase == "update" and node.inputs.get("weight")}
 
@@ -462,7 +493,7 @@ def place(builder, task, template, counts):
             producer = builder.calls[aggregates[name].index].inputs["gradient"].value_id.node
             precision[producer].pop("material_bytes", None)
             slices.append((producer, elements * grad_width))
-            owned[placements[forward]["pp"]] += (unique if sparse else elements) * stride
+            owned[placements[forward]["pp"]] += min(elements, unique * shards) if sparse else elements * stride
             if sparse:
                 local = unique
             assign(key, layer, "optimizer", role)
@@ -546,9 +577,10 @@ def place(builder, task, template, counts):
         domain = "edp" if expert else "dp"
         codec = policy["expert_weight_comm" if expert else "weight_comm"]
         gradient = policy["expert_gradient_comm" if expert else "gradient_comm"]
-        retained = depth - policy["keep_" + group + "_layers"] <= layer < depth
+        phase = retained_phase(layer, group)
+        retained = phase is not None
         if shards > 1 and active:
-            if retained and not expert and policy["dense_across"]:
+            if phase == "setup":
                 forward = initial[refs[0].name]
                 assign(forward, layer, "setup", group + ".weights")
             width = structure["intermediate"] if expert else 1
@@ -631,13 +663,11 @@ def place(builder, task, template, counts):
         width = structure["index_width"]
         latent = template.metadata["index_projection"] == "latent"
         key_width = width if latent else width*structure["index_heads"]
-        key_dtype = compiler.resolve("index.k", "forward", dict(output="bf16"))["output"]["format"]
-        key_bytes = layout((groups,key_width),key_dtype)["bytes"]
-        for name, source, size, consumer, port in (
-                ("kv", kv, 2*groups*structure["head_width"], forward, "compressed"),
-                ("index", index, 4*rows*structure["topk"], forward, "index"),
-                ("index.keys", kv if latent else index, key_bytes, attention.get((layer,"forward",True)), "keys"),
-                ("candidate", candidate, 4*rows*structure["blocks"], attention.get((candidate,"forward",True)), "candidates")):
+        for name, source, consumer, port in (
+                ("kv", kv, forward, "compressed"),
+                ("index", index, forward, "index"),
+                ("index.keys", kv if latent else index, attention.get((layer,"forward",True)), "keys"),
+                ("candidate", candidate, attention.get((candidate,"forward",True)), "candidates")):
             if source is None or (name == "index.keys" and layer != index):
                 continue
             origin = attention[source, "forward", False]
@@ -654,15 +684,14 @@ def place(builder, task, template, counts):
             if name == "index.keys" and cp > 1:
                 packet(attention[layer,"forward",True], name, "cp", "all_gather", (groups, key_width),
                        cp, "bf16", timing="before", collect=value)
-            if src != dst and size:
+            amount = (precision[value.node]["material_bytes"] if value.node in placements
+                      else byte_size(payload.spec.shape, payload.spec.dtype))
+            if src != dst and amount:
                 stride = abs(src-dst)*ranks
-                amount = _ceil(size, cp) if name in ("kv", "index.keys") else size
                 # Keep the source value's identity across layers. The transfer
                 # anchor may be a different operation from the tensor writer.
                 if value.node not in placements:
-                    require(builder.calls[value.node.index].phase == "source" and
-                            placements[consumer]["pp"] == src and
-                            byte_size(payload.spec.shape, payload.spec.dtype) == amount,
+                    require(builder.calls[value.node.index].phase == "source" and placements[consumer]["pp"] == src,
                             "missing_payload", value, pending=True)
                     precision[consumer].setdefault("staged_inputs", {})[value] = amount
                 precision[origin].setdefault("payloads", {})[len(transfers[origin])] = (value,)
@@ -675,7 +704,8 @@ def place(builder, task, template, counts):
                                   if hasattr(v, "value_id") and v.value_id.node in placements
                                   and placements[v.value_id.node]["pp"] == dst)
                     precision[backward].setdefault("payloads", {})[len(transfers[backward])] = terms
-                    move(backward, "kv.grad", "pp", "p2p", amount, 2, stride, source=dst, destination=src,
+                    grad_size = sum(precision[term.node]["material_bytes"] for term in terms)
+                    move(backward, "kv.grad", "pp", "p2p", grad_size, 2, stride, source=dst, destination=src,
                          target_pp_rank=src, target_layer=source)
     # Resolve every consumer against the materialized value on this rank.
     # Only the producer's own region can use a recomputed local copy.
@@ -733,18 +763,41 @@ def _accumulate(role, elements, dtype):
 def _join(first, second):
     """Two homogeneous projections share a single packed physical launch."""
     left, right = first["audit"], second["audit"]
+    a, b = first["compute_index"], second["compute_index"]
+    op, other = first["ops"][a], second["ops"][b]
+    check(all(left[k] == right[k] for k in ("compute","output_encoding","accumulate","output_shape"))
+          and op["inputs"] == other["inputs"] and op["output_encoding"] == other["output_encoding"],
+          "incompatible paired projection formats")
+    # Both conversion chains survive. Only the two matrix operations share a leaf.
+    ops = first["ops"][:a] + second["ops"][:b] + [op] + first["ops"][a+1:] + second["ops"][b+1:]
+    positions = {id(item): i for i, item in enumerate(ops)}
+    positions[id(other)] = a + b
+    spans, reads, slots, inputs = [], {}, {}, {}
+    input_reads, weight_reads = defaultdict(list), defaultdict(list)
+    for part, prefix in ((first, ""), (second, right["name"] + ".")):
+        index = [positions[id(item)] for item in part["ops"]]
+        spans.extend((kind, size, index[i], index[j]) for kind, size, i, j in part["spans"])
+        reads.update((prefix + port, index[i]) for port, i in part["reads"].items())
+        slots.update((prefix + port, slot) for port, slot in part["slots"].items())
+        inputs.update((prefix + port, trace) for port, trace in part["audit"]["inputs"].items())
+        for target, field in ((input_reads, "input_reads"), (weight_reads, "weight_reads")):
+            for key, readers in part[field].items():
+                target[key].extend(index[i] for i in readers)
+    first.update(ops=ops, compute_index=a+b, write_index=max(i for i, item in enumerate(ops) if not item.get("fused")),
+                 spans=spans, reads=reads, slots=slots, input_reads=input_reads, weight_reads=weight_reads)
     if "material_bytes" in second:
         first["material_bytes"] += second["material_bytes"]
-    check(all(left[k] == right[k] for k in ("compute","output","accumulate","output_shape")),
-          "incompatible paired projection formats")
-    op, = (item for item in first["ops"] if "conversion" not in item)
-    other, = (item for item in second["ops"] if "conversion" not in item)
+    first["workspace_bytes"] = left["workspace_bytes"] = workspace_peak(spans)
+    for key in ("cache_bytes", "weight_cache_bytes"):
+        first[key] += second[key]
+        left[key] = first[key]
     left["name"] = op["name"] = "expert.gate_up"
-    op["shape"] = (*op["shape"][:-1], 2 * op["shape"][-1])
+    left["output_shape"] = op["shape"] = (*op["shape"][:-1], 2 * op["shape"][-1])
+    left.update(inputs=inputs, **conversion_cost(ops))
     for key in ("flops", "bytes"):
         op[key] += other[key]
         left[key] = op[key]
-    second["ops"].remove(other)
+    return first["workspace_bytes"]
 
 
 def bind_regions(graph, task, catalog):

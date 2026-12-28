@@ -132,11 +132,15 @@ def _pack(raw, length, path):
         validate(start >= previous, "overlap", loc, pair, f"start >= {previous}")
         previous = stop
         documents.append((start, stop))
-    covered = tuple(i for start, end in documents for i in range(start, end))
-    valid = tuple(raw.get("valid", covered))
+    if "valid" in raw:
+        valid = tuple(raw["valid"])
+        validate(all(type(i) is int for i in valid) and all(x < y for x, y in pairwise(valid))
+                 and sum(bisect_left(valid, stop) - bisect_left(valid, start)
+                         for start, stop in documents) == len(valid),
+                 "position_order", path + ".valid", valid, "unique ordered document indices")
+    else:
+        valid = tuple(i for start, end in documents for i in range(start, end))
     valid_set = set(valid)
-    validate(all(type(i) is int for i in valid) and tuple(sorted(valid_set)) == valid and valid_set.issubset(covered),
-             "position_order", path + ".valid", valid, "unique ordered document indices")
     labels = []
     seen = set()
     for i, item in enumerate(raw.get("labels", ())):
@@ -254,7 +258,7 @@ class WorkloadBuilder:
                     spec = overrides.get(key, load.get("routing"))
                     if joint is not None:
                         spec = {"mode": "joint", "rows": joint[key]}
-                    if spec and "mean" in spec and gap is None:
+                    if isinstance(spec, Mapping) and "mean" in spec and (gap is None or gap.location == "sparse"):
                         gap = Failure("PENDING", "mean_only", "routing",
                                       work={"tokens": tokens},
                                       actual=spec["mean"], required="exact choices or distribution")
@@ -482,14 +486,14 @@ def packed_task(raw, structure=None, declaration=None, *, bundle=None):
         validate(required==normalized.keys(), "missing_route", path, sorted(required-normalized.keys()))
         if required:
             train["route_blocks"] = normalized
-        optimizer = train["optimizer"]
+        optimizer = train.get("optimizer")
         fields(optimizer, "training.optimizer", ("type","lr"), ("weight_decay","momentum"))
         for key in ("lr","weight_decay","momentum"):
             if key in optimizer and not (type(optimizer[key]) in (int,float) and optimizer[key] == 0):
                 positive(optimizer[key], "training.optimizer." + key)
         fields(overrides, "model", ())
         task.update(model=declaration, precision=bundle.structure["inputs"][0].dtype,
-                    optimizer=train["optimizer"], loss=bundle.structure["loss"])
+                    optimizer=optimizer, loss=bundle.structure["loss"])
     else:
         if declaration is None:
             from .model import ModelAnalyzer
@@ -610,6 +614,10 @@ def packed_counts(shape, workload, training, template, options):
     result.update(patches=local.get("patches", sum(patches)), merged=local.get(
         "merged_rows", sum(patches)//spec["downsample"]**2),
         vision_pairs=local.get("attention_pairs", sum(p*p for p in patches)))
+    _check(max(result["merged"], result["vision_total_rows"]) <= rows * cp,
+           "merged image tokens exceed the packed microbatch")
+    _check(not local or cp > 1 or result["merged"] == result["vision_total_rows"],
+           "vision_total_rows must equal local merged_rows for CP1")
 
     def per_rank(total):
         return (batch * total + cp - 1) // cp

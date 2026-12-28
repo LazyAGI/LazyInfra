@@ -48,15 +48,6 @@ Store::~Store() {
     columns::host().caches.erase(&cached_.owner);
 }
 
-void Store::grow() {
-    if (entries_.size() < entries_.capacity()) return;
-    auto used = entries_.size();
-    auto size = product(used, 2);
-    auto allocation = budget_.allocate("D08.directory", product(size,sizeof(Entry)));
-    entries_.resize(size);
-    entries_.resize(used);
-}
-
 void Store::append(Id number, BlockBytes data) {
     require(number == entries_.size() || (!number && !entries_[0].length), "D08 block order");
     if (stream_) {
@@ -66,7 +57,7 @@ void Store::append(Id number, BlockBytes data) {
     auto bytes = std::make_shared<const BlockBytes>(std::move(data));
     Entry entry{{bytes,{bytes->data(),bytes->size()}},written_,bytes->size()};
     if (number) {
-        grow();
+        columns::make_room(entries_,budget_,"D08.directory");
         entries_.push_back(std::move(entry));
     } else entries_[0] = std::move(entry);
     written_ = add(written_,bytes->size());
@@ -75,7 +66,7 @@ void Store::append(Id number, BlockBytes data) {
 void Store::append_chunk(Id number, string_view data) {
     require(stream_ && !data.empty(), "D08 empty chunk");
     if (number == entries_.size()) {
-        grow();
+        columns::make_room(entries_,budget_,"D08.directory");
         entries_.push_back(Entry{{},written_,0});
     }
     auto& entry = entries_.at(number);
@@ -97,13 +88,17 @@ void Store::append_chunk(Id number, string_view data) {
 // Share only the sealed, unlinked file. The mapping window, its budget and
 // any outstanding borrowers belong to one reader, never to the archive.
 std::shared_ptr<Store> Store::reader(Budget budget) const {
+    auto bytes = product(entries_.size(),sizeof(Entry));
+    auto allocation = budget.allocate("D08.archive",bytes);
     auto output = std::make_shared<Store>(budget,!stream_);
     if (stream_) {
-        auto allocation = budget.allocate("D08.archive",product(entries_.size(),sizeof(Entry)));
         output->stream_ = stream_;
         output->entries_ = entries_;
         output->written_ = written_;
     } else {
+        output->entries_.resize(entries_.size());
+        columns::touch_pages(output->entries_.data(),bytes,0,true);
+        allocation.unlock();
         for (Id i=0; i<entries_.size(); ++i)
             output->append_chunk(i,entries_[i].memory.data);
     }
@@ -237,7 +232,10 @@ struct Fragments {
         child=Dense(budget,Input(children));
         data=Dense(budget,Input(fragments));
         start=Dense(budget,Input(offsets));
-        if (child.bytes()+data.bytes()+start.bytes()+descriptor_size>=previous) return;
+        if (child.bytes()+data.bytes()+start.bytes()+descriptor_size>=previous) {
+            *this = {};
+            return;
+        }
         tag=Dense(budget,Input(types));
         layout[Column::tag]=tag.view();
         layout[Column::start]=start.view();

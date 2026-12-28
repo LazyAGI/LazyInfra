@@ -54,8 +54,7 @@ class Executor final : public Physics, private IdealVersions, private PortIndex 
     Id oldest = 0, count = 0, peak = 0;
     Id admitting = NO_ID, checkpoint_at = 0;
     bool advancing = false, stopped = false;
-    const bool detail, account, compressed;
-    std::map<Id, std::pair<Progress, Demands>> paused_prices;
+    const bool detail, account;
     std::optional<Admission> pending_reservation;
     std::vector<std::pair<Notice, Exact>> estimates;
     const Id resident_limit, events_limit, time_limit;
@@ -221,6 +220,7 @@ class Executor final : public Physics, private IdealVersions, private PortIndex 
         }
         for (Id row : frame.skipped) {
             deps.publish(clock.now,state(row).task.outputs);
+            for (Id signal : deps.fresh) observe(Event::publish, signal, {});
             input.frontier.erase(row);
         }
         checkpoint("update", f);
@@ -480,6 +480,7 @@ public:
             auto& [frame, trim] = user_timers.at(key);
             if (!trim.empty())
                 emit("trim", key, arbiter.memory.trim(trim[0], trim[1], trim[2], clock.now));
+            if (frame < oldest) deps.forget(key);
             user_timers.erase(key);
         }
     }
@@ -598,33 +599,30 @@ public:
         throw End{};
     }
 
-    bool resolved(Id row) {
+    bool resolved(Id row, Ids* missing = nullptr) {
         const auto& launch = state(row);
-        if (launch.profile->missing) return false;
+        bool valid = !launch.profile->missing;
         auto checked = launch.profile->inputs;
         for (Id j = 0; j < checked.size(); ++j) {
             auto expression = checked.item(j);
             Id producer = input.id(launch.frame,expression.item(0).number());
             auto value = scalars.find({producer,expression.item(1).id});
-            if (value == scalars.end()) return false;
-            if (value->second != expression.item(2))
+            if (value == scalars.end()) {
+                if (!missing) return false;
+                missing->push_back(producer);
+                valid = false;
+            } else if (valid && value->second != expression.item(2))
                 binding_error(row,"rebinding",value->second,expression.item(2));
         }
-        return launch.task.receive == NO_ID || launch.task.channel ||
-               messages.sent_already(launch.task.receive);
+        return valid && (launch.task.receive == NO_ID || launch.task.channel ||
+                         messages.sent_already(launch.task.receive));
     }
 
     bool bind(Id row) override {
         auto& launch = state(row);
         if (launch.bound) return true;
-        if (!resolved(row)) {
-            auto inputs = launch.profile->inputs;
-            Ids missing;
-            for (Id j = 0; j < inputs.size(); ++j) {
-                auto expression = inputs.item(j);
-                Id producer = input.id(launch.frame,expression.item(0).number());
-                if (!scalars.contains({producer,expression.item(1).id})) missing.push_back(producer);
-            }
+        Ids missing;
+        if (!resolved(row, &missing)) {
             if (!missing.empty()) edge(row) = std::move(missing);
             return false;
         }
@@ -675,13 +673,14 @@ public:
         auto& service = *launch.profile;
         check(service.publish_error,row);
         auto publications = service.publications;
+        if (!publications.size()) return;
+        auto forwarded = service.fields.get("forwarded");
         for (Id j = 0; j < publications.size(); ++j) {
             auto symbol = publications.key(j);
             auto value = publications.item(j);
             Id signal = launch.task.outputs.front();
             if (input.publication(signal) != row || !deps.published(signal))
                 binding_error(row,"unpublished",symbol,input.signal(writer.draft(),signal));
-            auto forwarded = service.fields.get("forwarded");
             for (Id k = 0; k < forwarded.size(); ++k) {
                 if (forwarded.key(k) != symbol) continue;
                 Id source = input.id(launch.frame,forwarded.item(k).number());
@@ -696,6 +695,7 @@ public:
     }
 
     std::map<std::tuple<Id,Id,Id>,Id> owners;
+    Id next_owner = 0;
     void configure(Request& request, std::span<const Task> tasks) override {
         if (tasks.size() > 1 && !state(request.key).profile->shared.empty()) {
             auto needs = std::exchange(request.slots, state(request.key).profile->shared);
@@ -719,7 +719,6 @@ public:
         if (peers.empty()) peers = {&row, 1};
         for (Id peer : peers) {
             auto& job = state(peer);
-            checks.devices.push_back(job.task.rank);
             for (auto& stream : input.streams()[job.task.rank]) {
                 for (Id i : stream) {
                     Id candidate = input.id(job.frame,i);
@@ -742,7 +741,7 @@ public:
                         if (task.grid) probe.request.grids.push_back(*task.grid);
                         for (auto& req : task.memory) probe.request.memory.push_back(std::move(req));
                         for (Id p : state(id).parents)
-                            if (state(p).task.lease_until == NO_ID) probe.release.push_back(p);
+                            if (!complete(p) && state(p).task.lease_until == NO_ID) probe.release.push_back(p);
                     }
                     break;
                 }
@@ -782,10 +781,7 @@ public:
     void lookup(Task& task, const Admission& decision) override {
         auto& job = state(task.row);
         Id hits = 0, size = 0;
-        if (task.grid) {
-            auto it = std::ranges::find(decision.placements, task.grid->device, &Placement::device);
-            size = it->positions.size();
-        }
+        if (task.grid) size = decision.placements.at(task.placement).positions.size();
         if (job.cache) {
             job.lines.clear();
             auto& partition = cache[job.cache->partition];
@@ -803,7 +799,7 @@ public:
                              line.version, line.offset, std::ranges::count(partition, line));
                 }
             }
-            emit("cache", task.row, job.lines, partition, hits);
+            emit("cache", task.row, job, partition);
         }
         auto it = job.profile->variants.find({size, hits});
         if (it == job.profile->variants.end()) it = job.profile->variants.find({0, hits});
@@ -820,7 +816,9 @@ public:
                 auto attr = base.field(input.index(task.row),"attrs");
                 auto packet = attr.get("index");
                 auto token = std::tuple{job.frame,task.rank,packet ? packet.id : NO_ID};
-                step.service.owner = owners.try_emplace(token,owners.size()).first->second;
+                auto [it, inserted] = owners.try_emplace(token, next_owner);
+                if (inserted) ++next_owner;
+                step.service.owner = it->second;
             }
         }
     }
@@ -868,6 +866,7 @@ public:
         input.frontier.erase(row);
     }
     void admitted(const Request& request, const Admission& result) override {
+        state(request.key).device_blocked = false;
         if (!input.meta.empty_boundary || account) claims[request.key] = {result.placements,request.memory};
         if (!log) return;
         const auto& task = state(request.key).task;
@@ -889,10 +888,10 @@ public:
         case Event::ready:
             if (!input.static_edges && input.meta.recording.journal != JournalMode::none) {
                 Id best = NO_ID, latest = 0;
-                for (Id i : plan.predecessors(input.index(row))) {
-                    Id parent = input.id(input.frame_of(row), i);
-                    if (!deps.published(input.completion(parent))) continue;
-                    Id time = deps.finish(input.completion(parent));
+                for (const auto& port : state(row).ports) {
+                    Id parent = input.producer(port.signal);
+                    if (parent == NO_ID || !deps.published(port.signal)) continue;
+                    Id time = deps.finish(port.signal);
                     if (best == NO_ID || time > latest) {
                         best = parent;
                         latest = time;
@@ -938,6 +937,7 @@ public:
             break;
         case Event::release_lease:
             leases.erase(row);
+            claims.erase(row);
             emit("release_lease", row);
             break;
         case Event::transfer:
@@ -947,14 +947,13 @@ public:
             break;
         case Event::residency: {
             auto& task = flights().at(row).task;
-            auto it = std::ranges::find(data.admission->placements, task.grid->device, &Placement::device);
-            auto& used = used_lanes[it->device];
-            if (!task.grid->exclusive) used.insert(it->positions.begin(),it->positions.end());
-            emit("residency", row, *it);
+            const auto& placement = data.admission->placements.at(task.placement);
+            auto& used = used_lanes[placement.device];
+            if (!task.grid->exclusive) used.insert(placement.positions.begin(), placement.positions.end());
+            emit("residency", row, placement);
             break;
         }
         case Event::start:
-            state(row).device_blocked = false;
             if (log) log.line(clock.now,"start",row);
             if (input.meta.recording.journal != JournalMode::none) {
                 auto frame = input.sequence.frame(input.frame_of(row));
@@ -986,7 +985,7 @@ public:
                     emit("estimate",row,*due,rate.speed);
                 }
             }
-            if (step.part == Part::body && flight.task.pause && flight.task.pause->at)
+            if (step.part == Part::body && flight.task.pause && !flight.task.pause->armed && flight.task.pause->at)
                 signal_timers[flight.task.pause->signal] = add(clock.now, flight.task.pause->at);
             break;
         }
@@ -995,24 +994,7 @@ public:
             break;
         case Event::saved: emit("saved", row); break;
         case Event::restore: emit("restore", row); break;
-        case Event::resumed:
-            emit("resumed", row);
-            // A saved stage keeps its previous price until restore. The full
-            // journal has no interval sink at this repricing boundary, so the
-            // settlement reaches the diagnostic stream before the D08 error.
-            if (auto saved = paused_prices.find(row); saved != paused_prices.end()) {
-                const auto& [price, demands] = saved->second;
-                if (price.origin != clock.now) {
-                    auto elapsed = clock.math.make(clock.now - price.origin);
-                    auto work = clock.math.mul(price.speed, elapsed);
-                    if (clock.math.compare(work, price.remaining) > 0) work = price.remaining;
-                    Interval part{price.origin, clock.now, price.speed, work, clock.math.sub(price.remaining, work)};
-                    if (log) log.interval(row, part, demands);
-                    halt("price", row);
-                }
-                paused_prices.erase(saved);
-            }
-            break;
+        case Event::resumed: emit("resumed", row); break;
         case Event::receive:
             if (log) log.line(clock.now,"receive",row,input.rank(row),base.peer(input.index(row)),
                               data.message->payload,data.message->wire);
@@ -1028,13 +1010,8 @@ public:
                 journal(Kind::publish,producer,row);
                 if (detail || account) emit("publish",producer,row);
                 if (!detail) {
-                    auto& terms = frames[input.frame_of(producer)].terminals;
-                    auto term = std::ranges::find(terms,row);
-                    if (term != terms.end()) {
-                        auto& b = writer.draft();
-                        auto update = input.frame(b,input.frame_of(producer));
-                        writer.signal(update.terminals.item(term-terms.begin()),clock.now);
-                    }
+                    auto terminal = input.published_terminal(writer.draft(),producer,row);
+                    if (terminal) writer.signal(terminal,clock.now);
                 }
             }
             break;
@@ -1053,8 +1030,6 @@ public:
         case Event::interval: {
             auto& flight = flights().at(row);
             auto& part = *data.interval;
-            if (!compressed && flight.task.pause && flight.part() == Part::body && !part.remaining.zero())
-                paused_prices[row] = {Progress{part.end, part.remaining, part.speed}, flight.demands};
             if (log) log.interval(row, part, flight.demands);
             emit("interval", row, static_cast<Id>(flight.part()), part.start, part.end, part.speed,
                  part.consumed, part.remaining, flight.demands);
@@ -1072,10 +1047,6 @@ public:
         estimates.clear();
     }
 
-    bool pause_due(const InFlight& flight) override {
-        // Lazy settlement charges a timer only at a declared progress boundary.
-        return !compressed || clock.progress(flight.token).origin == clock.now;
-    }
     void before_advance(Id due) override {
         if (due > time_limit) halt("time", NO_ID, due);
         checkpoint("advance", due);
@@ -1194,9 +1165,8 @@ public:
         }
         return out;
     }
-    void path(const Attempt& frame) {
+    void path(Id terminal) {
         if (input.meta.recording.journal == JournalMode::none) return;
-        auto terminal = *std::ranges::max_element(frame.terminals,{},[&](Id signal){ return deps.finish(signal); });
         Id row = input.publication(terminal);
         totals.path.clear();
         while (row != NO_ID) {
@@ -1209,15 +1179,14 @@ public:
         auto& frame = frames[count-1];
         if (!frame.done && terminal()) {
             estimate();
-            Id time = 0;
             Ids times;
-            for (Id signal : frame.terminals) {
-                times.push_back(deps.finish(signal));
-                time = std::max(time,times.back());
-            }
+            times.reserve(frame.terminals.size());
+            for (Id signal : frame.terminals) times.push_back(deps.finish(signal));
+            auto latest = std::ranges::max_element(times);
+            Id time = *latest;
             frame.done = true;
             if (log) log.line(clock.now,"boundary");
-            path(frame);
+            path(frame.terminals[latest - times.begin()]);
             auto point = projection.boundary(clock.now,count-1,time,times,snapshot());
             auto& window = input.window;
             if (window.period) {
@@ -1237,6 +1206,14 @@ public:
             auto& old = frames[oldest++];
             input.retire(oldest-1,deps,tails);
             scalars.erase(scalars.begin(),scalars.lower_bound({oldest*input.n(),0}));
+            owners.erase(owners.begin(), owners.lower_bound({oldest, 0, 0}));
+            // Persistent storage keeps its frame-zero key for the entire run.
+            Id width = input.storage_width();
+            auto end = storage.lower_bound(columns::product(oldest, width));
+            for (auto it = storage.lower_bound((oldest-1)*width); it != end;) {
+                if (oldest == 1 && persistent.contains(it->first)) ++it;
+                else it = storage.erase(it);
+            }
             for (auto& timer : old.timers) if (!user_timers.contains(timer.signal)) deps.forget(timer.signal);
             old = {};
         }
@@ -1290,29 +1267,12 @@ public:
         totals.resident = peak;
         totals.tags = input.tags;
         for (const auto& [key,used] : used_lanes) totals.sm[key] = arbiter.sm_time(key,clock.now);
+        // Settle only the work performed up to cancellation or the last boundary.
+        flush();
         totals.exposure = std::move(meters);
-        // Keep settled work intact. The original stage-total convention
-        // includes outstanding service only in the public utilization.
-        for (auto& [id,usage] : work)
-            if (clock.now && !usage.consumed.zero()) totals.utilization[id] = usage.consumed;
-        if (clock.now && input.stage_totals) {
-            for (auto& [row,flight] : flights()) {
-                if (!flight.active) continue;
-                auto left = clock.progress(flight.token).remaining;
-                auto& step = flight.task.steps.at(flight.index);
-                for (auto& demand : step.service.demands) {
-                    auto amount = clock.math.mul(demand.amount,left);
-                    if (amount.zero()) continue;
-                    auto& used = totals.utilization[demand.resource];
-                    used = clock.math.add(used,amount);
-                }
-            }
-        }
-        for (auto& [id,value] : totals.utilization) {
-            auto& usage = work.at(id);
-            usage.flush(clock.math,clock.now);
-            value = clock.math.div(value,usage.available);
-        }
+        for (const auto& [id, usage] : work)
+            if (!usage.consumed.zero())
+                totals.utilization[id] = clock.math.div(usage.consumed, usage.available);
         while (!gaps.empty()) {
             totals.waits.push_back(gaps.top());
             gaps.pop();
@@ -1328,10 +1288,9 @@ public:
                   !in.stage_totals,in.hardware.strict),
           budget(b),input(in),plan(in.plan.rows->plan),base(in.base()),
           writer(b,in.meta.recording),projection(b,writer,in),
-          log(in.observation,plan.ranks()),callback(std::move(stop)),
+          log(in.observation),callback(std::move(stop)),
           frames(in.sequence.size()),cache(in.hardware.cache),limits(in.hardware.limits),
           detail(in.meta.recording.detail),account(in.sequence.limits.host_bytes.has_value()),
-          compressed(in.sequence.compressed),
           resident_limit(in.sequence.limits.resident.value_or(NO_ID)),
           events_limit(in.sequence.limits.events.value_or(NO_ID)),
           time_limit(in.sequence.limits.time_ns.value_or(NO_ID)) {

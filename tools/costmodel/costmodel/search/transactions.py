@@ -8,7 +8,6 @@ from uuid import uuid4
 from weakref import ref
 
 from ..common.contracts import Failure, FrozenRecord, check, count, digest, freeze, validate
-from ..evaluation.replay import CandidateRunner
 from ..planning.archive import BLOCK
 from ..planning.columns import MemoryLimit, holding
 from .admission import InFlight, capacity, reserve
@@ -116,6 +115,7 @@ class ResultStore(AbstractContextManager):
         # Earlier journals recorded the committed outcomes but no pre-settle
         # frontier. Retain their withdrawal semantics for those tickets only.
         state.setdefault("legacy_settled", state["settled"])
+        state.setdefault("elapsed_ns", 0)
         for name, factory in self._persisted.items():
             setattr(self, name, factory(state[name]) if callable(factory) else state[name])
         self._check_prefix(state)
@@ -450,24 +450,19 @@ class ResultStore(AbstractContextManager):
             note.extend(self._lost(self._leases(), "cancelled"))
 
     def _check_evaluation(self, lease, evaluation):
-        job = self.session.active[lease.key]
-        check(self.session.matches(job.plan, evaluation), "foreign evaluation")
-        runner = CandidateRunner(self.session.prepared, job.plan)
-        timed = runner.timed_reference(job.plan)
-        # Evaluation may return before window expansion on a deterministic failure.
-        check(evaluation.reference == timed or not evaluation.records and evaluation.reference == runner.reference,
-              "foreign evaluation")
+        check(self.session.matches(self.session.plans[lease.key], evaluation), "foreign evaluation")
 
     def commit(self, lease, evaluation, *, _prior_summary=None):
         """Buffer an early answer. Each terminal update gets its own ordered commit."""
-        summary = evaluation.fingerprint
         ticket = self.tickets.get(lease.key)
         if ticket is None or ticket.lease != lease or ticket.state not in ("RUNNING", "DONE"):
             return "STALE"
+        summary = evaluation.fingerprint
         previous = self.buffer.get(lease.key)
         expected = ticket.summary if previous is None else previous[0]
         if expected is not None:
             if summary != expected:
+                self._check_evaluation(lease, evaluation)
                 return self._conflict(lease, expected, summary)
             # A previous SQL write may have rolled back while its result
             # was still buffered. Retry that settlement in the same owner.
@@ -476,11 +471,11 @@ class ResultStore(AbstractContextManager):
                 if lease.key in self.settled:
                     return "COMMITTED"
             return "DUPLICATE"
+        self._check_evaluation(lease, evaluation)
         now = self.clock()
         if now >= lease.expires_ns:
             self._expire_at(now)
             return "STALE"
-        self._check_evaluation(lease, evaluation)
         if item := self.reservations.get(lease):
             item.token.shrink(item.output)
         self.buffer[lease.key] = (summary, evaluation, _prior_summary)
@@ -535,9 +530,18 @@ class ResultStore(AbstractContextManager):
             if ticket.state == "DONE" and not withdraw:
                 # Later proposals may have used this cost. Invalidate their
                 # generations and resume at the exact pre-settlement frontier.
-                conflicts = self.conflicts
+                # User withdrawals and pauses are independent of the disputed score.
+                conflicts, invalidations = self.conflicts, self.invalidations
+                revoked = self.session.revoked
+                start, paused = self.wall_start, self.paused_at
                 self._load(self.journal.dispute(key))
                 self.conflicts.update(conflicts)
+                self.invalidations = invalidations
+                self.wall_start, self.paused_at = start, paused
+                if paused is not None:
+                    self.session.cancel()
+                self.session.revoked.update(revoked)
+                self.session.revoke(revoked.intersection(self.session.outcomes))
                 self.buffer = {k: v for k, v in self.buffer.items() if k in self.session.active}
                 for pending in self._leases():
                     if pending.key not in self.buffer:
@@ -612,41 +616,32 @@ class ResultStore(AbstractContextManager):
     def _dispatch(self, batch, pool):
         # The controller owns all screening, transactions and feedback. Drop
         # futures after consumption and release the whole wave before rebuilding.
-        jobs = {}
-        reservations = []
-        for lease in batch:
-            job = self.session.active[lease.key]
-            evaluation = rescreen(self.session.prepared, job, self.previous)
-            if evaluation is not None:
-                source = self.previous.evaluations[lease.key].summary
-                self.commit(lease, evaluation, _prior_summary=source)
-                continue
-            jobs[lease] = job
+        jobs, work = {}, {}
         try:
+            for lease in batch:
+                job = self.session.active[lease.key]
+                evaluation = rescreen(self.session.prepared, job, self.previous)
+                if evaluation is None:
+                    jobs[lease] = job
+                else:
+                    source = self.previous.evaluations[lease.key].summary
+                    self.commit(lease, evaluation, _prior_summary=source)
             with ExitStack() as batch_scope:
                 for lease in jobs:
                     batch_scope.enter_context(self.reservations[lease].token)
+                reservations = []
                 for job in jobs.values():
                     reservations.append(capacity(self.session.prepared, job.plan))
                     reserve("parallel.dispatch", reservations)
-        except MemoryLimit:
-            self._defer()
-            raise
-        if len(jobs) == 1:
-            lease, job = jobs.popitem()
-            try:
+            if len(jobs) == 1:
+                lease, job = jobs.popitem()
                 self._evaluate(lease, self.session.evaluate, job)
-            except MemoryLimit:
-                self._defer()
-                raise
-            return
-        work = {}
-        try:
+                return
             for lease, job in jobs.items():
                 task = pool.submit(copy_context().run, job.evaluate, self.session.prepared)
                 work[task] = lease
             for future in as_completed(work):
-                self._evaluate(work.pop(future), future.result, errors=Exception)
+                self._evaluate(work.pop(future), future.result)
         except BaseException:
             for future in work:
                 future.cancel()
@@ -661,7 +656,7 @@ class ResultStore(AbstractContextManager):
                     self.tickets[lease.key] = Ticket(lease, "RETRY")
                     note.append(lease)
 
-    def _evaluate(self, lease, evaluate, *args, errors=OSError):
+    def _evaluate(self, lease, evaluate, *args):
         try:
             evaluation = evaluate(*args)
             for record in evaluation.records:
@@ -669,7 +664,7 @@ class ResultStore(AbstractContextManager):
                     raise MemoryLimit(record.failure)
         except MemoryLimit:
             raise
-        except errors as exc:
+        except OSError as exc:
             self.fail(lease, type(exc).__name__)
         else:
             self.commit(lease, evaluation)

@@ -16,13 +16,15 @@ from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
 from torch.fx.experimental.symbolic_shapes import DimDynamic, ShapeEnv
 from torch.utils.flop_counter import FlopCounterMode
 
-from ..common.contracts import InputError, digest, validate
+from ..common.contracts import Incompatible, InputError, digest, require, validate
 from .builder import GraphBuilder
-from .capture.emit import aten, project
+from .capture.emit import aten, project, saved_tensors
 from .graph import Contribution, Extent, ParameterRef, PortKey, TensorSpec
-from .model import ModelBundle, _bind, adjoint_readers, input_rows, validate_storage
+from .model import ModelBundle, _bind, adjoint_readers, input_rows, validate_bundle_name, validate_storage
 
 _capture_lock = RLock()  # Torch's tracing hooks and the real-execution guards are process-wide.
+_DTYPES = {torch.float16: "FP16", torch.bfloat16: "BF16", torch.float32: "FP32", torch.float64: "FP64"}
+_TORCH_DTYPES = {name: dtype for dtype, name in _DTYPES.items()}
 
 
 def _source(factory, module):
@@ -307,6 +309,8 @@ def _import(module, args, joint, sig, registry, symbols, ranges, guards):
     routing = getattr(module, "routing", {})
     annotations = dict(routing.get("ports", {}))
     layers = {p["owner"]: layer["layer"] for layer in partitions for p in layer["projections"]}
+    require(len(layers) == sum(len(layer["projections"]) for layer in partitions),
+            "route", "partitions", required="one binding per weight")
     b = GraphBuilder(registry)
     refs, calls, storage, tensors = {}, {}, {}, {}
     parameters = dict(module.named_parameters())
@@ -330,7 +334,7 @@ def _import(module, args, joint, sig, registry, symbols, ranges, guards):
 
     def spec(t, differentiable=False):
         validate(isinstance(t, FakeTensor) and t.device.type == "cpu", "non_fake", "capture")
-        dtype = {torch.float32: "FP32", torch.bfloat16: "BF16", torch.float16: "FP16"}.get(t.dtype)
+        dtype = _DTYPES.get(t.dtype)
         return TensorSpec(dims(t.shape), dtype or str(t.dtype).split(".")[-1], differentiable)
 
     for node in nodes.values():
@@ -469,8 +473,6 @@ def _import(module, args, joint, sig, registry, symbols, ranges, guards):
         b.gradients[refs[nodes[arg]].value_id] = refs[nodes[name]]
     for name, weight in b.weights.items():
         validate(weight.spec.parameter.frozen or weight.value_id in b.gradients, "missing_gradient", name)
-    saved = {ref.value_id for call in b.calls if call.phase == "backward"
-             for _, ref in call.inputs.items() if ref and b.calls[ref.value_id.node.index].phase == "forward"}
     validate(mutations.keys() >= set(sig.buffers_to_mutate.values()), "mutation", "capture", sig.buffers_to_mutate)
     for name in sig.buffers_to_mutate.values():
         writes = history[name]
@@ -478,7 +480,7 @@ def _import(module, args, joint, sig, registry, symbols, ranges, guards):
                  "mutation", f"buffers.{name}", required="mapped final write")
         mutations[name]["history"] = tuple(writes)
     b.metadata.update(objective=refs[loss].value_id, tensors=tensors, buffers=buffers, mutations=mutations,
-                      saved=tuple(sorted(saved, key=lambda v: (v.node.index, v.port))),
+                      saved=saved_tensors(b),
                       shared_storage=tuple(v for v in owners.values() if len(v) > 1))
     if mutations and (sources := dict(_adjoint_sources(b, calls, forward))):
         b.metadata["adjoint_sources"] = sources
@@ -486,6 +488,8 @@ def _import(module, args, joint, sig, registry, symbols, ranges, guards):
         ids = defaultdict(dict)
         for node, (op, _, owner, _, _) in products.items():
             ids[owner][{"Linear":"forward", "LinearDX":"dx", "LinearDW":"dw"}[op]] = calls[node].index
+        for owner in layers:
+            require("forward" in ids[owner], "route", "partitions", owner, "forward projection")
         groups = []
         for layer in partitions:
             route = layer["route"]
@@ -517,8 +521,8 @@ def capture(factory, tensors, loss, registry):
         return dynamic[size.name]
 
     def argument(t):
-        dtype = {"FP16": "float16", "BF16": "bfloat16", "FP32": "float32"}.get(t.dtype, t.dtype)
-        return torch.empty(tuple(map(extent, t.shape)), device="cpu", dtype=getattr(torch, dtype),
+        dtype = _TORCH_DTYPES.get(t.dtype) or getattr(torch, t.dtype)
+        return torch.empty(tuple(map(extent, t.shape)), device="cpu", dtype=dtype,
                            requires_grad=t.differentiable)
     try:
         with _capture_lock, FakeTensorMode(allow_fallback_kernels=False, shape_env=env), torch.enable_grad(), \
@@ -540,6 +544,7 @@ def capture(factory, tensors, loss, registry):
                 raise InputError("unproven_guard", "capture", str(env.guards[0]))
         name = getattr(module, "model_name", type(module).__name__)
         version = getattr(module, "model_version", "v1")
+        validate_bundle_name(name, version)
         source = _source(factory, module)
         for i, _, role, size in input_rows(tensors):
             if type(size) is int:
@@ -552,6 +557,8 @@ def capture(factory, tensors, loss, registry):
         coverage = dict(mode="training", source_version=source, capture=str(torch.__version__),
                         inputs=sig.user_inputs, owners=sig.inputs_to_parameters)
         return ModelBundle.seal(name, version, graph, structure, coverage, registry)
+    except Incompatible as error:
+        return error.failure
     except (RuntimeError, KeyError, OSError, AssertionError, OverflowError) as error:
         location = getattr(factory, "__name__", type(factory).__name__)
         raise InputError("missing_semantics", f"capture.{location}", str(error)) from error

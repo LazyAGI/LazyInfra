@@ -5,14 +5,17 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from costmodel.common.contracts import digest, dumps, loads
-from costmodel.evaluation.evaluation import Evaluator, is_native, summary_digest
+from costmodel.evaluation.evaluation import Evaluator, Reference, is_native, summary_digest
 from costmodel.evaluation.facts import EventLower
 from costmodel.planning.cp_sat import feedback, feedback_inputs
+from costmodel.planning.ir import DependencyBuilder
 from costmodel.planning.projection import RowMap
 from costmodel.prediction import CostModel
 from costmodel.search.search import SearchSession
 from costmodel.simulation.native_records import Changes
-from tests.test_traffic import f5
+from costmodel.simulation.run_record import ReplaySequence
+from costmodel.simulation.simulator import Simulator
+from tests.test_traffic import bind_probe, emit, f5
 
 
 def forbid(*args, **kwargs):
@@ -45,6 +48,25 @@ class AssessmentTests(TestCase):
             summary = mixed.summary
         self.assertEqual(full, digest(mixed))
         self.assertEqual(summary, summary_digest(mixed, [r.fingerprint for r in mixed.records]))
+
+    def test_fused_activity_in_timed_window(self):
+        builder = DependencyBuilder()
+        emit(builder, "fused", 0, 5, activity=("compute", "comm"))
+        plan = bind_probe(builder)
+        for detail in (True, False):
+            for mode, cycles in (("steady", 6), ("drain", 1)):
+                sequence = ReplaySequence(cycles=cycles)
+                reference = Reference((sequence,), 1, simulation={"mode": mode})
+                record = Simulator().run(plan, sequence, recording=dict(detail=detail, journal="extended"))
+                for item in (record, loads(dumps(record))):
+                    result = Evaluator().evaluate(plan, (item,), reference)
+                    self.assertEqual(result.step_ns, 5)
+                    if not detail and mode == "steady":
+                        self.assertFalse(result.overlap)
+                    else:
+                        activity = result.overlap[0]
+                        self.assertEqual((activity.overlap_ns, activity.fused_ns), (0, result.metrics.duration_ns))
+                        self.assertEqual(activity.uncovered_ns, result.metrics.duration_ns)
 
     def test_native_scoring_and_feedback(self):
         with (patch.object(Changes, "__getitem__", forbid), patch.object(Changes, "select", forbid),

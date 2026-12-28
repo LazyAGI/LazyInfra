@@ -45,6 +45,8 @@ class PlanDraft {
             }
             return values_.insert(Tag::tuple, {}, children);
         }
+        if (py::isinstance(obj, contracts().attr(attribute_name("SnapshotView"))))
+            return table(obj.attr(attribute_name("snapshot"))());
         if (py::hasattr(obj, attribute_name("__dataclass_fields__"))) {
             auto type = py::type::of(obj);
             std::vector<Id> children;

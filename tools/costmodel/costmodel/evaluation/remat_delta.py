@@ -17,6 +17,8 @@ def footprint(timeline, sequence, rank=None):
         raise ValueError("requires a completed replay")
     events = [info for eid,info in timeline.events.items() if eid.sequence == sequence and
               (rank is None or eid.instruction.rank == rank)]
+    if not events:
+        raise ValueError("requires a detailed replay for the selected rank")
     executed = sum(row["executed"] for row in events)
     sent = sum(sum(row["sends"].values()) for row in events)
     backward = {k for k,t in timeline.templates.items() if semantic(t).startswith(("backward", "recompute"))}

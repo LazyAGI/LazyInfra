@@ -9,12 +9,8 @@ Buffer allocate(Budget& budget, Id count, const char* point = "column.allocate")
     Id bytes = product(count, sizeof(T));
     auto allocation = budget.allocate(point, std::is_same_v<Buffer, Storage<T>> ? storage_bytes(bytes) : bytes);
     Buffer data(count);
-    // Even a zero-filled allocation may be backed by a shared zero page.
-    // Commit one byte per page before the next resident-memory sample.
     static_assert(std::is_integral_v<T> || std::is_same_v<T, std::byte>);
-    auto pages = reinterpret_cast<volatile std::byte*>(data.data());
-    for (Id i = 0; i < bytes; i += 4096) pages[i] = std::byte{};
-    if (bytes) pages[bytes-1] = std::byte{};
+    touch_pages(data.data(), bytes);
     budget.allocated = add(budget.allocated, bytes);
     return data;
 }

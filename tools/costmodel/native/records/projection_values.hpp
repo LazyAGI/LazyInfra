@@ -15,13 +15,8 @@ using Text = std::string_view;
 constexpr std::array<Text,7> parts{"wait","launch","body","tail","record","save","restore"};
 constexpr std::array<Text,5> usage{"threads","warps","registers","shared","blocks"};
 
-inline bool present(Value value) { return value && value.tag() != Tag::null; }
-
-inline Value lookup(Value table, Value key) {
-    for (Id i=0; i<table.size(); ++i)
-        if (!records::compare(table.key(i),key)) return table.item(i);
-    return {};
-}
+using records::lookup;
+using records::present;
 
 inline Map entries(Value table) {
     Map result;
@@ -108,6 +103,9 @@ struct Encode {
         return b.tuple(values);
     }
     Value ids(std::span<const Id> values) const { return tuple(values,[&](Id v){ return b.integer(v); }); }
+    Value members(Id row, const Ids& group) const {
+        return group.empty() ? b.tuple({eid(row)}) : tuple(group,[&](Id peer){ return eid(peer); });
+    }
     Value slots(const Slots& values, bool symbols=true) const {
         Map items;
         for (auto [key,count] : values)
@@ -389,8 +387,8 @@ struct Encode {
             auto index = rank.number();
             auto counters = [&](const auto& items) {
                 Map group;
-                for (auto [key,count] : items)
-                    if (key.first==index) group.emplace_back(sym(key.second),b.integer(count));
+                for (auto it=items.lower_bound({index,0}); it!=items.end() && it->first.first==index; ++it)
+                    group.emplace_back(sym(it->first.second),b.integer(it->second));
                 return b.map(std::move(group));
             };
             auto position = frame.positions.contains(index) ? frame.positions.at(index) : 0;

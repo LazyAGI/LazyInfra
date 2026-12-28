@@ -3,22 +3,25 @@ from math import prod
 
 from ...common.contracts import InputError
 from ..graph import MathWork
-from .common import OpSchema, Port, derived, discrete, require, result
+from .common import OpSchema, Port, concrete, derived, discrete, require, result
 from .registry import OpDef
 
 
 class EmbeddingOp(OpDef):
+    check_bound = True
     signature = OpSchema((Port("table"), discrete("ids")), (Port("y"),),
                          {"indices": "tuple", "repeats": "count"})
 
     def infer(self, specs, attrs):
         table, ids = specs["table"], specs["ids"]
+        require(ids.dtype in ("int32", "int64"), "Embedding.ids", ids.dtype, reason="dtype")
         total, width = table.shape
         refs = prod(ids.shape)
         rows = attrs.get("indices")
         if rows is not None:
-            require(len(rows) == refs and all(type(i) is int and 0 <= i < total for i in rows),
-                    "Embedding.ids", len(rows), refs)
+            require(not concrete(refs) or len(rows) == refs, "Embedding.ids", len(rows), refs)
+            require(all(type(i) is int and i >= 0 for i in rows)
+                    and (not concrete(total) or max(rows, default=-1) < total), "Embedding.ids")
         return result({"y": derived((refs, width), table)}, refs=refs, width=width,
                       unique=len(set(rows)) if rows is not None else None, table_rows=total)
 

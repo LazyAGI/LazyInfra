@@ -31,9 +31,13 @@ void Arbiter::capacity(Id resource, Id count) {
 void Arbiter::device(Id id, const Device& spec) {
     if (!spec.count || !spec.warp_width || !spec.register_unit || !spec.shared_unit)
         throw std::invalid_argument("invalid SM units");
-    budget_.check("arbiter.device", product(spec.count, sizeof(Usage)));
-    if (!devices_.emplace(id, Machine{spec, {}, std::vector<Usage>(spec.count)}).second)
+    auto bytes = product(spec.count, sizeof(Usage));
+    auto guard = budget_.allocate("arbiter.device", bytes);
+    std::vector<Usage> lanes(spec.count);
+    columns::touch_pages(lanes.data(), bytes);
+    if (!devices_.emplace(id, Machine{spec, {}, std::move(lanes)}).second)
         throw std::invalid_argument("duplicate device");
+    budget_.allocated = add(budget_.allocated, bytes);
 }
 
 Id Arbiter::sm_time(Id id, Id now) const {
@@ -136,7 +140,7 @@ bool Arbiter::place(Admission& result, const Grid& grid, std::vector<Usage>* sta
         usage = spec.sm_limits;
         per_sm = 1;
     }
-    Id full = std::min(grid.remaining, product(per_sm, count));
+    Id full = per_sm > grid.remaining / count ? grid.remaining : per_sm * count;
     if (grid.cooperative && grid.remaining > full)
         return result.fail("REJECTED", "cooperative", resource, grid.remaining, full);
     Id peak = grid.grid_peak;
@@ -162,7 +166,7 @@ bool Arbiter::place(Admission& result, const Grid& grid, std::vector<Usage>* sta
     for (Id i = 0; i < count; ++i) {
         ++stats.placement_scans;
         available_[i] = quota(spec.sm_limits, lanes[i], usage);
-        total = add(total, available_[i]);
+        total += std::min(available_[i], full-total);
     }
     Id size = peak == NO_ID ? full : peak;
     if (size > total) {
@@ -210,24 +214,21 @@ bool Arbiter::attempt(Admission& result, const Request& request, Id now) {
             return result.fail("REJECTED", "unplaceable", resource, amount, counter.limit);
         if (amount > counter.free) return blocked(result, resource);
     }
-    std::map<Id, std::vector<Usage>> staged;
-    for (const auto& grid : request.grids)
-        if (!place(result, grid, request.grids.size() > 1 ? &staged[grid.device] : nullptr)) return false;
+    struct Staged { Id count = 0; std::vector<Usage> lanes; };
+    std::map<Id, Staged> staged;
+    if (request.grids.size() > 1)
+        for (const auto& grid : request.grids) ++staged[grid.device].count;
+    for (const auto& grid : request.grids) {
+        auto* local = staged.empty() ? nullptr : &staged.at(grid.device);
+        if (!place(result, grid, local && local->count > 1 ? &local->lanes : nullptr)) return false;
+    }
 
     // All placement checks precede allocation. A failed memory transaction
     // discards just the staged lanes. There is no transient SM peak.
     const Id count = add(request.slots.size(), request.grids.size());
     Id required = add(stats.links-stats.unlinks, count);
-    if (required > links_.capacity()) {
-        Id capacity = std::max(required, product(2, links_.capacity()));
-        auto bytes = product(capacity, sizeof(Link));
-        budget_.check("arbiter.members", bytes);
-        std::vector<Link> links(capacity);
-        std::copy(links_.begin(), links_.end(), links.begin());
-        links.resize(links_.size());
-        links_.swap(links);
-        budget_.allocated = add(budget_.allocated, bytes);
-    }
+    if (required > links_.size())
+        make_room(links_, budget_, "arbiter.members", required-links_.size());
     for (const auto& placement : result.placements) sm_time(placement.device, now);
     Hold hold{{}, std::pmr::vector<Placement>(held_.get_allocator().resource())};
     hold.links.reserve(count);
@@ -266,12 +267,7 @@ Admission Arbiter::admit(const Request& request, Id now) {
 void Arbiter::release(Id key, Id now) {
     auto& hold = held_.at(key);
     for (const auto& placement : hold.placements) sm_time(placement.device, now);
-    Id required = add(released.size(), hold.links.size());
-    if (required > released.capacity()) {
-        auto count = std::max<Id>(required, product(released.capacity(), 2));
-        budget_.check("arbiter.released", product(count, sizeof(Resource)));
-        released.reserve(count);
-    }
+    make_room(released, budget_, "arbiter.released", hold.links.size());
     for (Id i : hold.links) {
         auto& link = links_[i];
         auto& counter = slot(link.resource);

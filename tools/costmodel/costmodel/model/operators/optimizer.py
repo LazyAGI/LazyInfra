@@ -3,16 +3,18 @@ from collections.abc import Mapping
 from fractions import Fraction
 from math import prod
 
-from ...common.contracts import Incompatible, InputError, count
+from ...common.contracts import Incompatible, InputError, count, validate
 from ...common.encoding import byte_size
-from ..graph import MathWork, PortKey, ReplayRule
+from ..graph import MathWork, PortKey, ReplayRule, predecessors
 from .common import gemm
 
 
 def consistency(update, options):
     path = f"update[{update.attempt}]"
     overflow = update.overflow
-    if overflow and not options.get("allow_skip", False):
+    allow_skip = options.get("allow_skip", False)
+    validate(type(allow_skip) is bool, "overflow", "optimizer.allow_skip", allow_skip)
+    if overflow and not allow_skip:
         raise InputError("overflow", path, True, False, {"tokens": update.tokens})
     for rank, decisions in enumerate(options.get("decisions", ())):
         if (update.attempt >= len(decisions) or decisions[update.attempt] is not overflow):
@@ -29,7 +31,7 @@ def reduction(denominator, averaging):
 
 
 def norm_work(size):
-    return MathWork(counts={"square": size, "add": max(0, size-1), "finite": size})
+    return MathWork(counts={"square": size, "add": predecessors(size), "finite": size})
 
 
 def _state(ref, opts):
@@ -79,9 +81,12 @@ class UpdateBuilder:
         iterations = opts.get("iterations")
         coefficients = opts.get("coefficients")
         columns = count(opts.get("columns", 1))
-        if (not iterations or not columns or columns > b or not coefficients or
-                len(coefficients) != iterations or any(len(row) != 3 for row in coefficients)):
+        if (type(iterations) is not int or iterations <= 0 or not 0 < columns <= b
+                or not isinstance(coefficients, (list, tuple)) or len(coefficients) != iterations):
             raise InputError("matrix_iterations", name, (iterations, coefficients, columns))
+        for row in coefficients:
+            validate(isinstance(row, (list, tuple)) and len(row) == 3
+                     and all(type(v) in (int, float, Fraction) for v in row), "matrix_iterations", name, row)
         context = {"a": a, "b": b, "matrices": matrices, "transpose": height > width, "columns": columns}
         token = predecessor
         for iteration, coeff in enumerate(coefficients):

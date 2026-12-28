@@ -1,17 +1,18 @@
 """Run-local event journal, finite replay inputs and detached snapshots."""
 from collections import Counter, defaultdict
+from collections.abc import Mapping
 from functools import cached_property
 from dataclasses import field, replace
 from typing import Optional
 
-from ..common.contracts import FrozenRecord, SignalId, record_digest
+from ..common.contracts import Failure, FrozenRecord, SignalId, record_digest, uint64
 
 
 def signal_owner(signal, default=None):
     """Recover the producing execution of either a typed output or a completion token."""
     if isinstance(signal, SignalId):
         return signal.execution
-    if isinstance(signal, tuple) and signal and signal[0] == "finished":
+    if isinstance(signal, tuple) and len(signal) >= 2 and signal[0] == "finished":
         return signal[1]
     return default
 
@@ -21,7 +22,7 @@ def activity_tags(template, part):
         return (part,)
     tags = template.attrs.get("activity", template.attrs.get("runtime", {}).get("activity"))
     if tags:
-        return tuple(tags)
+        return (tags,) if isinstance(tags, str) else tuple(tags)
     if template.kind in ("collective", "p2p", "communication", "exchange"):
         return ("comm",)
     if template.kind in ("copy", "H2D", "D2H") or template.attrs.get("protocol") in ("H2D", "D2H"):
@@ -47,8 +48,11 @@ class ActivityMeter:
                 self.partition[labels] += elapsed
             if "comm" in labels and "compute" in labels:
                 comm, compute = self.active["comm"].keys(), self.active["compute"].keys()
-                self.crossed += elapsed if len(comm | compute) > 1 else 0
-                self.fused += elapsed if comm & compute else 0
+                fused = not comm.isdisjoint(compute)
+                if not fused or len(comm) > 1 or len(compute) > 1:
+                    self.crossed += elapsed
+                if fused:
+                    self.fused += elapsed
         for tag in before:
             entries = self.active[tag]
             entries[event] -= 1
@@ -81,6 +85,19 @@ class ReplaySequence(FrozenRecord):
         super().__post_init__()
         if not self.updates or not self.cycles or not self.weight:
             raise ValueError("empty sequence")
+
+    def check(self):
+        if (not isinstance(self.limits, Limits) or type(self.drain) is not bool or type(self.pressure) is not bool
+                or not isinstance(self.updates, tuple) or not uint64(self.cycles * len(self.updates))
+                or not uint64(self.index) or self.prefix >= len(self.updates) or self.prefix and not self.pressure):
+            return Failure("INVALID_INPUT", "sequence", str(self.index), actual=self.prefix,
+                           required="finite replay with valid limits, flags and pressure prefix")
+        for i, update in enumerate(self.updates):
+            if (not isinstance(update, Mapping) or type(update.get("overflow", False)) is not bool
+                    or any(k in update and not isinstance(update[k], Mapping) for k in ("bindings", "timers"))):
+                return Failure("INVALID_INPUT", "sequence", f"{self.index}.updates[{i}]",
+                               required="mapping with boolean overflow and named bindings and timers")
+        return None
 
 
 def template_bytes(plan, sequence):

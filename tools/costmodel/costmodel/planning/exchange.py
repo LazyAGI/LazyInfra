@@ -14,10 +14,8 @@ from .mesh import Index, bounds
 
 def intersection(a, b):
     """Fast contiguous intersections, fall back to exact ordered coordinates for strided masks."""
-    if a.runs == b.runs or a.covers(b):
+    if a.covers(b):
         return Index(b.runs)
-    if b.covers(a):
-        return Index(a.runs)
     if len(a.runs) == len(b.runs) == 1 and a.runs[0][2] == b.runs[0][2] == 1:
         lo = max(a.runs[0][0], b.runs[0][0])
         hi = min(a.runs[0][1], b.runs[0][1])
@@ -44,7 +42,10 @@ def pieces(sources, need, local, reduce=False):
         result[rank] = box
     expected = prod(i.valid for i in need)
     sizes = [prod(i.valid for i in box) for box in result.values()]
-    matches = sizes == [expected] * len(sources) if reduce and expected else sum(sizes) == expected
+    if reduce and expected:
+        matches = bool(sources) and sizes == [expected] * len(sources)
+    else:
+        matches = sum(sizes) == expected
     require(matches, "no_source", local, sizes, expected)
     return freeze(result)
 
@@ -202,9 +203,14 @@ class ExchangeRule:
         self.rule = freeze(declaration)
 
     def plan(self, demand, group=None, path=None, serial=0, *, resolve=None):
-        members = getattr(group, "members", group) or demand.members
-        require(tuple(members) == demand.members and len(set(members)) == len(members) > 0,
-                "collective_mismatch", demand.position)
+        members = demand.members if group is None else tuple(getattr(group, "members", group))
+        team = set(members)
+        require(members == demand.members and len(team) == len(members) > 0
+                and all(type(r) is int and r >= 0 for r in members)
+                and all(type(n) is int and n >= 0 for n in demand.parts), "collective_mismatch", demand.position)
+        for pair, size in demand.matrix.items():
+            require(isinstance(pair, tuple) and len(pair) == 2 and all(type(r) is int and r in team for r in pair)
+                    and type(size) is int and size >= 0, "collective_mismatch", demand.position, (pair, size))
         rule = self.rule
         if "phases" in rule:
             common = dict(rule)
@@ -216,18 +222,23 @@ class ExchangeRule:
             fields = {"block_bytes", "row_bytes", "alignment", "header", "metadata", "protocol", "path",
                       "channels", "credits", "depth", "service", "buffers", "publish", "links", "barrier"}
             require(all(isinstance(p, Mapping) and p.keys() <= fields for p in phases), "phase", demand.position)
-            stages = [dict(common, **p) for p in phases]
-            for phase in stages:
-                require(all(type(phase.get(k, 1)) is int and phase.get(k, 1) > 0
-                            for k in ("row_bytes", "block_bytes", "channels", "alignment", "credits", "depth")),
-                        "phase", demand.position)
-            rule = dict(common, phases=stages)
+            rule = dict(common, phases=[dict(common, **p) for p in phases])
+        for phase in (*rule.get("phases", (rule,)), rule.get("control", {})):
+            require(isinstance(phase, Mapping)
+                    and all(type(phase.get(k, 1)) is int and phase.get(k, 1) > 0
+                            for k in ("row_bytes", "block_bytes", "channels", "alignment", "credits", "depth"))
+                    and all(type(phase.get(k, 0)) is int and phase.get(k, 0) >= 0
+                            for k in ("header", "metadata", "count_bytes")), "phase", demand.position)
         builder = _Packets(demand, serial, rule, path, resolve)
         active = demand.attributes.get("bitmap", {})
         union = ()
         control = ()
         if active:
-            require(set(active) == set(members) and len({len(v) for v in active.values()}) == 1,
+            require(type(rule.get("allow_skip", False)) is bool and isinstance(active, Mapping)
+                    and active.keys() == team and all(type(rank) is int for rank in active)
+                    and all(isinstance(bits, (tuple, bytes)) for bits in active.values())
+                    and all(type(b) in (bool, int) and b in (0, 1) for bits in active.values() for b in bits)
+                    and len({len(v) for v in active.values()}) == 1,
                     "collective_mismatch", demand.position)
             union = tuple(any(column) for column in zip(*(active[r] for r in members)))
             builder.tree(members, (len(union)+7)//8, 0, "bitmap")
@@ -238,6 +249,13 @@ class ExchangeRule:
         if not skip and len(members) > 1:
             builder.emit()
         return ExchangePlan(demand, serial, rule, builder.messages, union, skip, control)
+
+
+def packet_bytes(size, request, rule, kind):
+    spec = rule if kind == "data" else rule.get("control", {})
+    # Tensor encoding already happened at the shard boundary.
+    wire = size if kind == "data" and "wire_format" in request.attributes else encoded(size, 8, spec.get("format"))
+    return align(wire + spec.get("header", 0) + spec.get("metadata", 0), spec.get("alignment", 1))
 
 
 class _Packets:
@@ -258,7 +276,6 @@ class _Packets:
         credits = rule.get("credits", 1)
         depth = rule.get("depth", credits)
         self.depth = min(credits, depth)
-        require(min(self.width, self.depth) > 0, "channel", self.request.position)
 
     def advance(self, sizes, *, repartition=False):
         if repartition:
@@ -276,8 +293,7 @@ class _Packets:
     def send(self, src, dst, size, step, shard=0, reduce=False, kind="data", deps=()):
         if src == dst or not size and not self.rule.get("empty"):
             return
-        control = kind != "data"
-        spec = self.rule.get("control", {}) if control else self.rule
+        spec = self.rule if kind == "data" else self.rule.get("control", {})
         block = spec.get("block_bytes", size or 1)
         row = spec.get("row_bytes", 1)
         require(block > 0 and size >= 0 and row > 0 and block % row == 0 and size % row == 0,
@@ -290,6 +306,11 @@ class _Packets:
                     self.request.position, block, rows * row)
         if src in self.prior:
             deps = tuple(dict.fromkeys((*deps,*self.prior[src])))
+        group = self.request.group
+        if kind == "bitmap":
+            group = ("bitmap", *group)
+        attempt, wave = self.request.position[:2]
+        wave = self.request.attributes.get("wave", wave)
         for offset in range(0, size or 1, block):
             n = min(size - offset, block)
             tag = step, src, dst, kind
@@ -297,14 +318,7 @@ class _Packets:
             self.blocks[tag] += 1
             channel = index % self.width
             protocol = spec.get("protocol", kind)
-            # Tensor encoding already happened at the shard boundary.
-            wire = n if not control and "wire_format" in self.request.attributes else encoded(n, 8, spec.get("format"))
-            wire = align(wire + spec.get("header", 0) + spec.get("metadata", 0),
-                         spec.get("alignment", 1))
-            group = self.request.group
-            if kind == "bitmap":
-                group = ("bitmap", *group)
-            attempt, wave = self.request.position[:2]
+            wire = packet_bytes(n, self.request, self.rule, kind)
             key = MessageKey(group, attempt, wave or 0, self.request.kind, self.serial, step,
                              channel, src, dst, kind, index)
             route = None
@@ -365,10 +379,13 @@ class _Packets:
         return max(next_step.values(), default=step)
 
     def hierarchical(self, members):
-        domains = self.rule["domains"]
+        domains = self.rule.get("domains")
+        require(isinstance(domains, tuple) and domains and all(isinstance(g, tuple) for g in domains)
+                and len({len(g) for g in domains}) == 1
+                and Counter(r for g in domains for r in g) == Counter(members), "domains", members)
+        outer = self.rule.get("outer", "ring")
+        require(outer in ("ring", "tree"), "algorithm", self.request.position, outer)
         width = len(domains[0])
-        require(sorted(r for row in domains for r in row) == sorted(members)
-                and all(len(g) == width for g in domains), "domains", members)
         parts = self.divide(self.request.size, width)
         for team in domains:
             self.ring(team, parts, 0, "ReduceScatter")
@@ -376,7 +393,7 @@ class _Packets:
         self.advance(owners,repartition=True)
         end = width-1
         for i, rail in enumerate(zip(*domains)):
-            if self.rule.get("outer") == "tree":
+            if outer == "tree":
                 end = max(end, self.tree(rail, parts[i], width-1))
             else:
                 pieces = self.divide(parts[i], len(rail))
@@ -398,15 +415,23 @@ class _Packets:
             count_bytes = self.rule.get("count_bytes", 4 if mode in ("AllToAll", "Direct") else 0)
             prior = defaultdict(list)
             rounds = p-1 if count_bytes else 0
-            for step in range(rounds+p-1):
-                offset = 1 + step % (p-1)
-                for j,src in enumerate(team):
-                    dst = team[(j+offset) % p]
-                    if step<rounds:
-                        self.send(src,dst,count_bytes,step,kind="count")
-                        prior[dst].extend(self.rounds[step,dst,0])
-                    elif mode!="P2P" or (src,dst) in r.matrix:
-                        self.send(src,dst,r.matrix.get((src,dst),0),step,reduce=mode=="Direct",deps=tuple(prior[dst]))
+            for step in range(rounds):
+                for j, src in enumerate(team):
+                    dst = team[(j + step + 1) % p]
+                    self.send(src, dst, count_bytes, step, kind="count")
+                    prior[dst].extend(self.rounds[step, dst, 0])
+            if mode == "P2P" or (mode == "Sparse" and not self.rule.get("empty")):
+                # Preserve ring round and sender order without probing absent edges.
+                index = {rank: i for i, rank in enumerate(team)}
+                pairs = sorted(((index[dst] - index[src]) % p, index[src], dst)
+                               for src, dst in r.matrix if src != dst)
+            else:
+                pairs = ((offset, j, team[(j + offset) % p]) for offset in range(1, p) for j in range(p))
+            reduce = mode == "Direct" or r.attributes.get("reduction") == "sum"
+            for offset, j, dst in pairs:
+                src = team[j]
+                self.send(src, dst, r.matrix.get((src, dst), 0), rounds + offset - 1,
+                          reduce=reduce, deps=tuple(prior[dst]))
             return
         require(mode in ("AllReduce", "AllGather", "ReduceScatter"), "primitive", mode)
         if algo == "tree" and mode == "AllReduce":

@@ -2,7 +2,7 @@
 from collections.abc import Mapping
 from statistics import median
 
-from ..common.contracts import FrozenRecord, freeze
+from ..common.contracts import FrozenRecord, dumps, uint64
 from ..common.units import ratio
 
 
@@ -35,6 +35,8 @@ def line(pairs):
 
 
 def clock(meta):
+    require(type(meta.get("synchronized", False)) is bool and type(meta.get("cross_clock", False)) is bool,
+            "clock_scope")
     if not meta.get("synchronized"):
         return "device_only"
     slope, offset = line(meta["markers"])
@@ -47,9 +49,11 @@ def validate_key(key):
               "stage cache residency distribution stream clock power kind")
     if key.get("kind") == "transfer":
         fields += " direction path protocol channels size transport mode"
+        require(uint64(key.get("size")), "key_size")
+        require(uint64(key.get("channels")) and key["channels"], "key_channels")
     elif key.get("kind") == "compute":
         fields += " inputs outputs accumulate strides tile fusion alignment wave"
-        require(any(k in key for k in ("shape", "rows", "grouped")), "shape")
+        require(any(key.get(k) is not None for k in ("shape", "rows", "grouped")), "shape")
     elif key.get("kind") in ("operator", "communication"):
         # Absolute prediction hashes a nested primitive. Its condition ID
         # binds the implementation-specific layout and measurement settings.
@@ -68,6 +72,8 @@ def validate_key(key):
                 required += " direction"
         for name in required.split():
             require(primitive.get(name) is not None, "key_" + name)
+    else:
+        raise Disabled("key_kind")
     for name in fields.split():
         require(key.get(name) is not None, "key_" + name)
 
@@ -77,13 +83,16 @@ def estimate(point, version):
     require(not point.get("revoked"), "revoked")
     meta = point["meta"]
     validate_key(point["key"])
-    require(meta.get("timestamps") and meta.get("counters") and meta.get("independent"), "metadata")
+    require(meta.get("independent") is True, "metadata")
+    for name in ("timestamps", "counters"):
+        value = meta.get(name)
+        require(value is True or isinstance(value, (tuple, list, Mapping)) and value, "metadata")
     scope = clock(meta)
     require(scope != "device_only" or not meta.get("cross_clock"), "clock_scope")
-    require(meta.get("warmup", 0) >= 5, "warmup")
+    require(type(meta.get("warmup")) is int and meta["warmup"] >= 5, "warmup")
     groups = point["groups"]
-    require(len(groups) >= 3, "repetitions")
-    require(all(len(g) >= 30 for g in groups), "measurements")
+    require(isinstance(groups, (tuple, list)) and len(groups) >= 3, "repetitions")
+    require(all(isinstance(g, (tuple, list)) and len(g) >= 30 for g in groups), "measurements")
     resolution = ratio(meta["resolution_ns"])
     require(resolution > 0, "resolution")
     medians = []
@@ -127,7 +136,7 @@ def measurement(point, version):
 
 
 def verify(check, duration, totals, progress):
-    require(check.get("independent") and check.get("window_ns", 0) > 0, "checks")
+    require(check.get("independent") is True and ratio(check.get("window_ns", 0)) > 0, "checks")
     truth = check["observed"]
     require(agrees(duration, truth["ns"]) and agrees(progress, truth["progress"]), "validation")
     if totals is None:
@@ -139,7 +148,7 @@ def verify(check, duration, totals, progress):
 
 
 def without_axis(key, axis):
-    return freeze({k: v for k, v in key.items() if k != axis})
+    return dumps({k: v for k, v in key.items() if k != axis})
 
 
 def _mix(left, right, weight):
@@ -159,7 +168,7 @@ def interpolate(a, b, weight):
 def derive(spec, key, method, points, bases, disabled):
     axis = spec["axis"]
     members = spec["points"]
-    require(len(members) >= 2, "distinct_points")
+    require(len(members) >= 2 and len(set(members)) == len(members), "distinct_points")
     scope = without_axis(key, axis)
     for name in members:
         require(name in points, "dependency")
@@ -170,7 +179,7 @@ def derive(spec, key, method, points, bases, disabled):
     target = ratio(key[axis])
     checks = spec["checks"]
     require(checks and len({c["id"] for c in checks}) == len(checks), "checks")
-    require(all(c["id"] not in members for c in checks), "checks")
+    require(all(c["id"] not in members and c["id"] != spec["id"] for c in checks), "checks")
     info = {"axis": axis, "range": (lo, hi), "error": spec.get("error")}
     require(spec.get("workspace_bound", -1) >= max(bases[k].workspace for k in members), "workspace")
     for flag in ("inseparable", "collective", "covers"):

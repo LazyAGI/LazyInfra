@@ -24,6 +24,7 @@ class SealedRowsTests(TestCase):
         plan = native.bind_view(empty, fields(order=[], lane=[], tail=[]))
         self.assertEqual(len(plan), 0)
         self.assertEqual(empty.chunk("ends", 0, 1), bytes(4))
+        self.assertEqual(empty.chunk("ends", 1, 1), b"")
         with self.assertRaises(IndexError):
             probes.parents(empty, 0)
         with self.assertRaises(ValueError):
@@ -40,6 +41,8 @@ class SealedRowsTests(TestCase):
         self.assertEqual(probes.readers(base, 0), (1, 2))
         self.assertEqual(probes.parents(base, 3), (0,))
         self.assertEqual(base.layout()["delivery"]["size"], 3)
+        self.assertEqual(list(memoryview(base.chunk("out_offset", 0, 5)).cast("I")),
+                         list(memoryview(base.column("out_offset"))))
         self.assertEqual(array("I", base.chunk("ends", 0, 5)), array("I", [0, 2, 2, 2, 2]))
         self.assertEqual(array("I", base.chunk("uses", 0, 4)), array("I", [1, 2]))
         self.assertEqual(array("Q", base.chunk("released", 0, 4)), array("Q", [17, 34, 34, 17]))
@@ -60,6 +63,7 @@ class SealedRowsTests(TestCase):
             probes.sync_cost(view, 3, [1, sentinel, 3, 4])
         self.assertEqual(array("i", view.chunk("tail", 0, 4)), array("i", [-1, 0, -1, 2]))
         lane = memoryview(view.column("lane"))
+        self.assertTrue(native.Column(lane, len(lane)).borrowed)
         del base, view, data
         gc.collect()
         self.assertTrue(lane.readonly)

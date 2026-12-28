@@ -1,7 +1,7 @@
 """Late-bound shapes and service lookup for the native run."""
 from dataclasses import replace
 
-from ..common.contracts import Failure, Incompatible, InputError, FrozenRecord
+from ..common.contracts import Failure, FrozenMap, Incompatible, InputError, FrozenRecord
 from ..common.encoding import contiguous_strides
 from ..model.workload import RandomKey
 from ..planning.mesh import Mesh
@@ -51,11 +51,12 @@ def _dynamic_key(key, bound):
 
 def lookup_service(model, primitives, stage, state):
     """Only fixed-work primitives are independent of the launch state."""
-    if "totals" not in stage:
+    if "totals" not in stage or not isinstance(stage, FrozenMap):
         return model.lookup(stage, state)
     if id(stage) not in primitives:
-        primitives[id(stage)] = model.lookup(stage, state)
-    return primitives[id(stage)]
+        # Keep the bound stage alive while its identity is used as the cache key.
+        primitives[id(stage)] = stage, model.lookup(stage, state)
+    return primitives[id(stage)][1]
 
 
 def _transition(initial, transitions, key):
@@ -114,8 +115,7 @@ class RuntimeBinder:
             implementation = template.attrs.get("implementation")
             if hasattr(self.catalog, "rules"):
                 declaration = self.catalog.rules.get(implementation, {})
-                if "key" in declaration:
-                    stages = declaration.get("stages", (declaration,))
+                stages = declaration.get("stages", (declaration,) if "key" in declaration else ())
             else:
                 stages = self.catalog.get(implementation, ())
         payload = cost.payload if cost else options.get("payload", 0)
@@ -125,7 +125,20 @@ class RuntimeBinder:
         actual = []
         for stage in stages:
             key = stage["key"]
-            if key.get("kind") == "transfer" and ("wire" in options or "payload_expr" in options or cost):
+            if "message" in template.attrs and "wire" in options:
+                wire = options["wire"]
+                if "totals" in stage:
+                    # A cut-through hop may cross one charged resource more than once.
+                    if hop := stage.get("hop"):
+                        if not key["size"] and wire:
+                            raise Incompatible("empty_route", str(instance), wire, pending=True)
+                        totals = {r: n // (key["size"] or 1) * wire for r, n in hop.resources.items()}
+                        stage = dict(stage, hop=replace(hop, resources=totals, buffer=wire if hop.buffer else 0))
+                    else:
+                        totals = dict.fromkeys(stage["totals"], wire)
+                    stage = dict(stage, totals=totals)
+                key = dict(key, size=wire)
+            elif key.get("kind") == "transfer" and ("wire" in options or "payload_expr" in options or cost):
                 key = dict(key, size=options.get("wire", payload))
             elif cost:
                 key = _dynamic_key(key, cost)

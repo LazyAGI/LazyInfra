@@ -5,22 +5,30 @@ from ..graph import Extent
 
 def attention_stack(meta, config, model, sources):
     count = config["num_hidden_layers"]
+    for start, end, ratio in config["ratios"]:
+        validate(all(type(v) is int for v in (start, end, ratio)) and 0 <= start < end <= count
+                 and ratio in (0, 1, 2), "shape", "ratios", (start, end, ratio))
     names = ("kv", "index", "candidate")
     validate(set(names) <= set(sources), "sources", "attention")
-    structure = dict(config)
-    for name in names:
-        structure[name + "_sources"] = sources[name]["at"]
     rows = []
     for layer in range(count):
         ratio, = (r for start, end, r in config["ratios"] if start <= layer < end)
         latest = [max((i for i in sources[k]["at"] if i <= layer), default=None) for k in names]
-        validate(ratio in (0, 1, 2) and (not ratio or None not in latest[:2]), "shared_source", str(layer))
+        validate(not ratio or None not in latest[:2], "shared_source", str(layer))
         rows.append((ratio, *latest))
     attention = {i: {field: Extent(f"attention.{i}.{field}")
                      for field in ("groups", "window", "selected", "comparisons", "scan")}
-                 for i in (0, *structure["index_sources"])}
-    meta.update(structure=structure, sources=rows, attention=attention,
+                 for i in (0, *sources["index"]["at"])}
+    meta.update(structure=config, sources=rows, attention=attention,
                 index_projection=model["index_projection"], engram_projection=model["engram_projection"])
+    groups, streams = config["o_groups"], config["streams"]
+    width = model["q_width"]
+    validate(type(groups) is int and groups > 0 and width % groups == 0, "shape", "o_groups")
+    return dict(group_width=width // groups, group_offsets=groups + 1, merged_width=groups * config["o_rank"],
+                index_size=config["index_heads"] * config["index_width"], stream_width=streams * config["hidden_size"],
+                mix_terms=streams * (streams + 2), group_rows=groups * model["tokens"],
+                output_rows=(model["tokens"],) * groups, patches=Extent("patches"), merged=Extent("merged"),
+                visual_pairs=Extent("vision_pairs") * config["vision_heads"])
 
 
 def layer_symbols(meta, i):
@@ -28,18 +36,11 @@ def layer_symbols(meta, i):
     if "attention" in meta:
         ratio, _, index, candidate = meta["sources"][i]
         config = meta["structure"]
-        groups, streams = config["o_groups"], config["streams"]
-        q_width = config["heads"] * config["head_width"]
-        validate(groups > 0 and q_width % groups == 0, "shape", "o_groups")
         a = meta["attention"][index or 0]
         symbols.update(groups=a["groups"], comparisons=a["comparisons"], compress_refs=a["groups"] * ratio,
                        index_pairs=config["index_heads"] * a["comparisons"], scan=config["index_heads"] * a["scan"],
                        pairs=(a["window"] + a["selected"]) * config["heads"],
                        compressed_pairs=a["selected"] * config["heads"], kv_rows=Extent("tokens") + a["groups"],
-                       q_width=q_width, group_width=q_width // groups, group_offsets=groups + 1,
-                       merged_width=groups * config["o_rank"], index_size=config["index_heads"] * config["index_width"],
-                       stream_width=streams * config["hidden_size"], mix_terms=streams * (streams + 2),
-                       group_rows=groups * Extent("tokens"), output_rows=(Extent("tokens"),) * groups,
                        sliding=not ratio, complete=candidate is None and index == i,
                        table_rows=dict(config["engram"]).get(i))
     return dict(symbols, layer=i)

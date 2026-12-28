@@ -35,24 +35,34 @@ def fetches(instructions, rank_order, policy):
     for k in rank_order:
         spec = dict(automatic.get(k, {}))
         spec.update(instructions[k].attrs.get("schedule", {}))
-        if "fetch_for" in spec and (not spec.get("scheduled") or "movement" in policy):
-            reader = spec["fetch_for"]
-            require(reader in rank_order, "fetch", k, reader)
-            arrivals[reader].add(spec.get("arrival", k))
+        if "fetch_for" not in spec:
+            continue
+        for flag in ("scheduled", "known", "switch"):
+            require(type(spec.get(flag, False)) is bool, "fetch", (k, flag), spec.get(flag))
+        if not spec.get("scheduled") or "movement" in policy:
+            arrivals[spec["fetch_for"]].add(spec.get("arrival", k))
             targets[k] = spec
     if not targets:
         return ()
     # The caller may supply the numbered first-use list explicitly.
-    order = policy.get("readers", {}).get(rank_order[0].rank)
-    if order is None:
-        order = [k for k in rank_order if k not in targets and instructions[k].kind == "compute"]
+    rank = rank_order[0].rank
+    readers = policy.get("readers", {}).get(rank)
+    order = readers if readers is not None else [
+        k for k in rank_order if k not in targets and instructions[k].kind == "compute"]
+    require(isinstance(order, (tuple, list)), "fetch", ("readers", rank))
+    positions = {k: i for i, k in enumerate(order)}
+    if readers is not None:
+        require(len(positions) == len(order) and positions.keys().isdisjoint(targets)
+                and positions.keys() <= set(rank_order), "fetch", ("readers", rank))
+    movement = policy.get("movement", "auto")
+    require(movement in ("auto", "prefetch", "demand"), "movement", "schedule", movement)
     result = []
-    on_demand = policy.get("movement") == "demand"
+    on_demand = movement == "demand"
     for command, spec in targets.items():
         reader = spec["fetch_for"]
-        require(reader in order, "fetch", command, reader)
+        require(reader in positions, "fetch", command, reader)
         t = instructions[command]
-        i = order.index(reader)
+        i = positions[reader]
         distance = 0 if on_demand else spec.get("distance", policy.get("distance", i))
         require(type(distance) is int and distance >= 0, "distance", command, distance)
         position = spec.get("position", policy.get("fetch_position", "reader" if distance else "entry"))

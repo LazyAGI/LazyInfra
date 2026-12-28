@@ -5,7 +5,7 @@ from dataclasses import replace
 from ..common.contracts import require
 from ..common.encoding import byte_size, contiguous_strides
 from ..model.model import precision_target
-from ..model.precision import BF16_PRODUCTS, BITS, PrecisionCompiler, layout
+from ..model.precision import BF16_PRODUCTS, BITS, PrecisionCompiler, layout, workspace_peak
 
 
 def enabled(graph):
@@ -20,6 +20,8 @@ class LocalPolicy:
         self.policy = PrecisionCompiler(self.graph.metadata.get("precision_policy"))
         self.instances = self.graph.metadata.get("precision_instances", {})
         self.formats = {}
+        self.sources = {t.result: t.sources[0] for t in recovery.transfers
+                        if t.sources and t.demand.kind != "GradientSum"}
         for call in recovery.calls:
             for (key, port), material in call.writes.items():
                 node = self.graph.calls[key[0]]
@@ -34,9 +36,6 @@ class LocalPolicy:
                     source = next(m for m in call.reads.values() if m.shard.version.value == alias)
                     spec = self.format(source)
                 self.formats[material] = spec
-        for transfer in recovery.transfers:
-            if transfer.sources and transfer.demand.kind != "GradientSum":
-                self.formats[transfer.result] = self.format(transfer.sources[0])
 
     def resolve(self, node, purpose):
         node, phase, name, role = precision_target(self.graph, node)
@@ -51,6 +50,8 @@ class LocalPolicy:
         return role or name, phase, rule
 
     def format(self, material):
+        while material in self.sources:
+            material = self.sources[material]
         return self.formats.get(material, {"format": material.shard.version.dtype.lower()})
 
 
@@ -158,7 +159,7 @@ def _compile_kernel(compiler, policy, sharded, template, local, work):
             if output:
                 if template.attrs.get("emitted_rows") and shape:
                     shape = (template.attrs["emitted_rows"],*shape[1:])
-                outputs[port] = shape,spec
+                outputs[port] = shape, spec, len(dtypes) + i
                 continue
             if local.phase == "update":
                 owner = sharded.graph.producer(material.shard.version.value)
@@ -179,22 +180,28 @@ def _compile_kernel(compiler, policy, sharded, template, local, work):
             if native and port not in ports and spec["format"].lower()!=dtype.lower():
                 ports[port] = {"storage":dtype}
 
-    before, after = [], []
+    before, after, spans = [], [], []
     audit = None
     # An effect-only update carries no physical operand shapes to split.
     require(rule["compute"] not in BF16_PRODUCTS or not work.flops or inputs,
             "unbound_precision_shape",local.key,pending=True)
     # Auxiliary outputs use their own shape/format without issuing another main op.
-    for port, (shape, spec) in (outputs or {None: ((0,), {"format": "bf16"})}).items():
+    for port, (shape, spec, index) in (outputs or {None: ((0,), {"format": "bf16"}, 0)}).items():
         part = compiler.compile(name, phase, inputs if audit is None else {}, shape,
                                 work.flops if audit is None else 0, defaults=dict(rule, output=spec),
                                 extra_bytes=extra if audit is None else 0, op_name=local.op,
                                 matrix=local.node.traits.get("matrix", False))
-        split, main = next((i,op) for i,op in enumerate(part["ops"]) if "conversion" not in op)
+        split = part["compute_index"]
+        main = part["ops"][split]
         before.extend(part["ops"][:split])
+        # Auxiliary accumulators start at the same kernel, then encode in series.
+        for kind, size, start, end in part["spans"]:
+            if audit is not None:
+                start = len(before) + (len(after) + start if start else 0)
+                end += len(before) + len(after)
+            spans.append((kind, size, start, end))
         following = part["ops"][split+1:]
         if following and not following[-1].get("fused"):
-            index = len(dtypes) + len(emitted)
             if index < len(key.get("strides", ())) and key["strides"][index] != contiguous_strides(shape):
                 following[-1].update(output_index=index, output_strides=key["strides"][index])
         after.extend(following)
@@ -206,12 +213,13 @@ def _compile_kernel(compiler, policy, sharded, template, local, work):
             audit["intermediates"] = []
         else:
             audit["bytes"] += main["bytes"]
-            audit["workspace_bytes"] = max(audit["workspace_bytes"], part["workspace_bytes"])
             for field in ("conversions", "conversion_bytes", "conversion_instructions"):
                 audit[field] += part["audit"][field]
         audit["intermediates"].extend(part["intermediates"])
         if port is not None:
             audit["outputs"][port] = layout(shape, spec["format"], spec)
+    if len(outputs) > 1:
+        audit["workspace_bytes"] = workspace_peak(spans)
     for port, trace in audit["inputs"].items():
         dtypes[port] = (trace["source"] if trace["fused"] else trace["target"]).upper()
     stages = template.stages
@@ -226,6 +234,10 @@ def lower_precision(ir, recovery, order):
     policy = LocalPolicy(recovery)
     compiler = PrecisionCompiler()
     owners = {}
+    prototypes = {}
+    for key, template in ir.templates.items():
+        if template.kind == "compute" and template.stages and "local" in template.attrs:
+            prototypes.setdefault(key.rank, template.stages[0])
     for key in order:
         template = ir.templates[key]
         formats = {port: policy.format(m) for port, m in template.writes.items()
@@ -234,7 +246,7 @@ def lower_precision(ir, recovery, order):
             template = replace(template, attrs=dict(template.attrs, storage_formats=formats))
             ir.templates[key] = template
         if "index" in template.attrs:
-            _exchange_stages(ir, template)
+            _exchange_stages(ir, template, prototypes)
             continue
         if template.kind != "compute" or "local" not in template.attrs:
             continue
@@ -259,10 +271,7 @@ def lower_precision(ir, recovery, order):
                                     cost=replace(template.cost, executedWork=executed))
 
 
-def _floating_request(policy, req, sharded):
-    if not req.inputs:
-        return None
-    material = req.inputs[0]
+def _floating_request(policy, req, sharded, material):
     if material.shard.version.dtype.lower() not in BITS:
         return None
     node = policy.graph.producer(material.shard.version.value)
@@ -283,14 +292,18 @@ def encode_requests(recovery, requests):
     result = []
     gradients = {}
     for req in requests:
-        selected = _floating_request(policy, req, recovery.sharded)
+        selected = _floating_request(policy, req, recovery.sharded, req.inputs[0]) if req.inputs else None
+        if "bucket" in req.attributes:
+            for material in req.inputs[1:]:
+                other = _floating_request(policy, req, recovery.sharded, material)
+                require((other and other[2:]) == (selected and selected[2:]), "mixed_bucket_precision",
+                        req.position, req.attributes["bucket"], pending=True)
         if req.purpose == "gradient" and selected:
             for name in req.attributes.get("bucket", (req.attributes["name"],)):
-                gradients[name] = selected
+                gradients[name] = selected, req.attributes.get("dtype", req.inputs[0].shard.version.dtype)
         if req.purpose in ("replica", "broadcast_gradient"):
-            selected = gradients.get(req.attributes["name"])
+            selected, dtype = gradients.get(req.attributes["name"], (None, None))
             if selected and "dtype" not in req.attributes:
-                dtype = policy.graph.parameters[req.attributes["name"]].dtype
                 req = replace(req, attributes=dict(req.attributes, dtype=dtype))
         if selected is None or len(req.members) == 1:
             result.append(req)
@@ -321,8 +334,8 @@ def _encode_request(compiler, req, name, phase, source, wire):
         for side, ranks in (("send", senders), ("receive", receivers)):
             for rank in ranks:
                 part = compiler.transfer(name, phase, tensor, defaults=options,
-                                         send_shape=shape if side == "send" else (),
-                                         receive_shape=shape if side == "receive" else ())
+                                         send_shape=None if side == "send" else (),
+                                         receive_shape=None if side == "receive" else ())
                 endpoints[rank, side].append(part["audit"])
         return size
 
@@ -340,7 +353,11 @@ def _encode_request(compiler, req, name, phase, source, wire):
             if not amount:
                 sizes.append(0)
                 continue
-            if req.kind in ("AllGather", "Context"):
+            if req.kind == "AllGather" and pieces:
+                dst = next((dst for dst in pieces if req.matrix.get((rank, dst)) == amount), None)
+                require(dst is not None, "unbound_precision_shape", req.position, pending=True)
+                shape = shape_for((rank, dst), amount)
+            elif req.kind in ("AllGather", "Context"):
                 shape = tensor_shapes[rank]
             else:
                 shape = shape_for((team[0], rank), amount)
@@ -354,7 +371,7 @@ def _encode_request(compiler, req, name, phase, source, wire):
     return replace(req, size=size, parts=sizes, matrix=matrix, attributes=attrs)
 
 
-def _exchange_stages(ir, template):
+def _exchange_stages(ir, template, prototypes):
     key = template.id
     req = ir.ex.calls[template.attrs["index"]].request
     if "wire_format" not in req.attributes:
@@ -373,8 +390,7 @@ def _exchange_stages(ir, template):
         return
     stages = []
     conversions = []
-    prototype = next((t.stages[0] for k, t in ir.templates.items() if k.rank == key.rank
-                      and t.kind == "compute" and t.stages and "local" in t.attrs), {"key": {}})
+    prototype = prototypes.get(key.rank, {"key": {}})
     for audit in audits:
         ops = audit["conversions"]
         conversions.extend(ops)

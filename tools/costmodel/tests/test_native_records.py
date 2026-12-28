@@ -8,7 +8,7 @@ from unittest import TestCase
 
 from costmodel.common.contracts import (ExecutionId, InstructionId, SignalId, _compact_json,
                                         _encode, digest)
-from costmodel.planning.columns import MemoryLimit, memory_budget
+from costmodel.planning.columns import MemoryLimit, memory_budget, native
 from costmodel.simulation.event_kernel import IntervalProgress
 from costmodel.simulation.native_records import run_record, restore
 from costmodel.simulation.run_record import Boundary
@@ -21,6 +21,22 @@ def sample(n, mapped=True, detail=True):
 
 
 class RecordTests(TestCase):
+    def test_invalid_sequence_does_not_abort_batch(self):
+        from costmodel.planning.ir import DependencyBuilder
+        from costmodel.simulation.simulator import Simulator
+        from tests.test_traffic import bind_probe, emit
+
+        graph = DependencyBuilder()
+        emit(graph, "clock", 0, 5)
+        plan = bind_probe(graph)
+        sim = Simulator()
+        batch = (dict(updates=[3]), dict(index=2**70), dict(limits={"time": 1}), {})
+        runs = sim.run_many(plan, batch, stop_at=[None] * len(batch))
+        self.assertEqual([r.status for r in runs], ["INVALID_INPUT", "INVALID_INPUT", "INCOMPLETE", "COMPLETE"])
+        self.assertEqual(runs[-1].time_ns, 5)
+        for config in ([], {"detail": 2}, {"destination": "other"}, {"journal": "bad"}):
+            self.assertEqual(sim.run(plan, recording=config).status, "INVALID_INPUT")
+
     def test_recording_preserves_runtime_cycle_and_latest_waiters(self):
         from costmodel.planning.ir import DependencyBuilder
         from costmodel.simulation.run_record import Limits, ReplaySequence
@@ -242,6 +258,27 @@ class RecordTests(TestCase):
                        for i in range(n))
         self.assertEqual(full.fingerprint, replace(full, changes=events).fingerprint)
         self.assertEqual(tuple(e.ordinal for e in full.changes[255:257]), (255, 256))
+
+    def test_empty_archive_and_page_bounds(self):
+        for mapped in (True, False):
+            handle = sample(0, mapped).changes.handle
+            with self.assertRaises(MemoryError):
+                native.archive_result(handle, limit=1, pending=0, reserve=0)
+            with self.assertRaises(IndexError):
+                handle.wire_page(2**64-1)
+
+    def test_distinct_keys_sharing_sort_order(self):
+        trace = TraceRecorder("test", 0, "synthetic")
+        keys = (("k", (65,)), ("k", b"A"), 5e-324, 0, 1e-307)
+        for i, key in enumerate(keys):
+            trace.record(i, "publish", key, signal=key)
+        original = trace.seal(len(keys), {}, {})
+        run = run_record(probes.record_replay(original, True, True)[0])
+        self.assertEqual(run.fingerprint, original.fingerprint)
+        for i, key in enumerate(keys):
+            self.assertEqual(run.index[key], (i,))
+            self.assertEqual(run.signals[key], i)
+        self.assertEqual(run.signals[False], run.signals[0])
 
     def test_mapping_lifetime_reopen_and_damage(self):
         for mapped in (True, False):

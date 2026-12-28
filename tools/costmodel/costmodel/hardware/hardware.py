@@ -4,7 +4,8 @@ from collections.abc import Mapping
 from fractions import Fraction
 from functools import cached_property
 
-from ..common.contracts import Failure, InputError, FrozenRecord, count, digest, freeze, normalize, readiness, sort_key, validate
+from ..common.contracts import (Failure, InputError, FrozenRecord, count, digest, freeze, normalize,
+                                readiness, sort_key, uint64, validate)
 from ..common.encoding import align
 from ..common.units import ratio
 
@@ -117,11 +118,16 @@ class MachineSpec(FrozenRecord):
         """Map NUMA-local names to distinct, stable scheduler queue IDs."""
         used = set()
         names = {}
-        next_id = 1 + max((t for host in self.hosts.values() for t in host["threads"]), default=-1)
+        reserved = {t for host in self.hosts.values() for t in host["threads"]}
+        next_id = 1 + max(reserved, default=-1)
         for uid, host in self.hosts.items():
             for local in host["threads"]:
                 global_id = local
                 if local in used:
+                    if not uint64(next_id):
+                        next_id = 0
+                    while next_id in reserved:
+                        next_id += 1
                     global_id = next_id
                     next_id += 1
                 used.add(global_id)
@@ -152,8 +158,8 @@ class MachineSpec(FrozenRecord):
                 latency = sum(e["latency"] for e in group)
                 hops.append(Hop(tuple(e["id"] for e in group), usage, latency,
                                 size if i + 1 < len(groups) else 0, i - 1 if i else None))
-            bandwidth = min(self.capacities[r] for hop in hops for r in hop.resources)
-            score = sum(hop.latency for hop in hops) + size / bandwidth
+            score = sum(h.latency + max(n / self.capacities[r] for r, n in h.resources.items())
+                        for h in hops)
             options.append(Route(route_id, mode, score, hops))
         if options:
             return tuple(sorted(options, key=lambda x: (x.score, sort_key(x.id))))
@@ -181,12 +187,19 @@ def _device_limits(d, path, gaps):
                                   "concurrency capture preemption switch_ns queue_depth channels")
     for key, fields in mandatory.items():
         gaps.extend(_missing(d[key], fields, f"{path}.{key}"))
-    for name in ("warp_width", "sm_count", "register_unit", "shared_unit", "memory"):
-        validate(count(d[name], name), "range", f"{path}.{name}", d[name])
+    for prefix, data, names in ((path, d, ("warp_width", "sm_count", "register_unit", "shared_unit", "memory")),
+                                (path + ".cache", d["cache"], ("line",)),
+                                (path + ".capabilities", d["capabilities"], ("concurrency", "channels"))):
+        for name in names:
+            if data.get(name) is not None:
+                validate(uint64(data[name]) and data[name], "range", f"{prefix}.{name}", data[name])
+    for key in ("cache", "hbm"):
+        if d[key].get("shared") is not None:
+            validate(type(d[key]["shared"]) is bool, "flag", f"{path}.{key}.shared", d[key]["shared"])
     validate(d["register_scope"] in ("warp", "block"), "scope", path, d["register_scope"])
     for name in ("sm_limits", "block_limits", "dma"):
         for field, value in d[name].items():
-            count(value, f"{path}.{name}.{field}")
+            validate(uint64(value), "range", f"{path}.{name}.{field}", value)
     for dtype, peak in d["peaks"].items():
         _positive(peak, f"{path}.peaks.{dtype}")
 
@@ -230,7 +243,8 @@ class HardwareModel:
             for k in ("time", "version", "source", "units"):
                 if not meta[label].get(k):
                     gaps.append(Failure("PENDING", "missing", f"{label}.meta.{k}"))
-            complete |= bool(snapshot.get("complete", False))
+            validate(type(snapshot.get("complete", False)) is bool, "flag", f"{label}.complete")
+            complete |= snapshot.get("complete", False)
             for rid, rate in snapshot.get("resources", {}).items():
                 provenance[f"resources.{rid}"] = ("rate",)
                 add(rid, rate, "resources.")
@@ -255,7 +269,7 @@ class HardwareModel:
                 raise InputError("duplicate_endpoint", "hardware", required="globally unique endpoint ids")
             for uid, host in hosts.items():
                 threads = host["threads"]
-                validate(isinstance(threads, tuple) and threads and all(type(t) is int and t >= 0 for t in threads)
+                validate(isinstance(threads, tuple) and threads and all(map(uint64, threads))
                          and len(set(threads)) == len(threads), "host_queues", uid, threads)
             for uid, device in devices.items():
                 _device_limits(device, f"devices.{uid}", gaps)
@@ -292,8 +306,8 @@ class HardwareModel:
             for dtype, peak in device["peaks"].items():
                 add(f"{uid}.{dtype}", peak)
         for uid, obj in hosts.items():
-            count(obj["memory"], "memory")
-            count(obj["pinned"], "pinned")
+            for field in ("memory", "pinned"):
+                validate(uint64(obj[field]), "range", f"hosts.{uid}.{field}", obj[field])
             add(f"{uid}.bandwidth", obj["bandwidth"])
             transmit[uid] = receive[uid] = (f"{uid}.bandwidth",)
         for uid, obj in nics.items():
@@ -307,7 +321,9 @@ class HardwareModel:
         for record in tables["links"].values():
             duplex = record["duplex"]
             validate(duplex in ("full", "half", "simplex"), "duplex", "links", duplex)
-            validate(record["latency"] >= 0 and count(record["width"], "width"), "link", "links", record)
+            latency = record["latency"]
+            validate(type(latency) in (int, float, Fraction) and latency >= 0 and count(record["width"], "width"),
+                     "link", "links", record)
             source, target = (record["src"],record["port"]), (record["dst"],record["peer"])
             directions = [(source,target)] if duplex=="simplex" else [(source,target),(target,source)]
             for (src,port),(dst,peer) in directions:

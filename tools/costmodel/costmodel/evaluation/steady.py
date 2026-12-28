@@ -123,8 +123,8 @@ class WindowTracker:
         self.states.append(digest(normalize_boundary(b, self.period)))
         recent = self.periods[-self.stable:]
         n = len(self.periods)
-        stable = (n >= self.stable and median(recent) > 0 and
-                  max(recent) - min(recent) <= self.spread * median(recent) and
+        center = median(recent) if n >= self.stable else 0
+        stable = (center > 0 and max(recent) - min(recent) <= self.spread * center and
                   len(set(self.states[-self.stable:])) == 1)
         if self.first is not None and (not stable or self.states[-1] != self.states[self.first-1]):
             self.first = None
@@ -141,6 +141,8 @@ class WindowTracker:
         return self.result
 
     def select(self, record):
+        if record.failure:
+            return record.failure
         if self.mode == "drain":
             if len(record.boundaries) != self.period:
                 return Failure("PENDING", "partial_cycle", str(record.sequence))
@@ -150,8 +152,7 @@ class WindowTracker:
         for boundary in record.boundaries:
             if self.observe(boundary):
                 return self.result
-        return record.failure or Failure("PENDING", "partial_cycle", str(record.sequence),
-                                         actual=self.count, required=self.period)
+        return Failure("PENDING", "partial_cycle", str(record.sequence), actual=self.count, required=self.period)
 
 
 class Step(FrozenRecord):

@@ -5,6 +5,7 @@ from heapq import heappop, heappush
 from dataclasses import replace
 from hashlib import file_digest
 from operator import attrgetter
+from numbers import Real
 from pathlib import Path
 import sqlite3
 from time import monotonic
@@ -22,7 +23,7 @@ from ..planning.schedule import Schedule, SchedulePlanner, canonical_policy, con
 from .bounds import BoundEstimator
 from .candidates import CandidateSpace, split_identity, apply_rule
 from .frontier import Branch, Frontier
-from .history import Binary, Entry, History, Results, candidate_score, resolve
+from .history import Binary, Entry, History, Results, candidate_score, resolve, score
 from .selection import Outcome, Region, assess, ranking_cutoff
 
 
@@ -30,11 +31,6 @@ def _admitted(value):
     if isinstance(value, Failure) and value.reason == "host_memory":
         raise MemoryLimit(value)
     return value
-
-
-def _score(ev, key):
-    peak = max((c.peak or 0 for c in ev.capacity.values() if c.key[1:] == ("device",)), default=0)
-    return ev.step_ns, peak, key
 
 
 def _expand(node, columns):
@@ -80,6 +76,7 @@ class SearchState(FrozenRecord):
     revoked: tuple
     progress: object
     schema: str = "D10.v2"
+    elapsed_ns: int = 0
 
 
 def _winner(evaluations, keys):
@@ -164,13 +161,19 @@ class SearchSession:
         maxima = dict(per_config=8, combinations=32, bases=4, solves=16)
         limits = dict(maxima, deterministic=0.2)
         limits.update(budget or {})
-        validate(0 <= limits["deterministic"] <= 0.2, "range", "deterministic")
+        global_limits = ("candidates", "expansions", "wall_ns")
+        unknown = limits.keys() - {*maxima, "deterministic", *global_limits}
+        validate(not unknown, "unknown", "budget", tuple(unknown))
+        limit = limits["deterministic"]
+        validate(isinstance(limit, Real) and type(limit) is not bool and 0 <= limit <= 0.2, "range", "deterministic")
         for key, high in maxima.items():
             validate(int(key != "solves") <= count(limits[key]) <= high, "range", key, limits[key], high)
         self.budget = freeze(limits)
+        validate(type(options.get("full", False)) is bool and type(continue_search) is bool,
+                 "boolean", "full/continue_search")
         self.k = None if options.get("full") else options.get("k", 1)
         validate(self.k is None or type(self.k) is int and self.k > 0, "range", "k", self.k, "positive integer")
-        for field in ("candidates","expansions","wall_ns"):
+        for field in global_limits:
             if self.budget.get(field) is not None:
                 count(self.budget[field],field)
         self.compiler = PlanCompiler(prepared,registry=registry)
@@ -216,40 +219,79 @@ class SearchSession:
         self.history = list(state.history) if state else []
         self.revoked = set(state.revoked) if state else set()
         self.stopped = None
-        self.started = monotonic()
+        self.started = monotonic() - (state.elapsed_ns / NS_PER_SECOND if state else 0)
 
     def snapshot(self, *, frontier=True, _journal=False):
         queued = self.queue.snapshot() if frontier else ()
         bases = self.bases if _journal else {k: resolve(v) for k, v in self.bases.items()}
+        elapsed = 0 if _journal or self.budget.get("wall_ns") is None else self.elapsed_ns()
         return SearchState(self.version,queued,self.queue.seed,self.active,
                            self.plans.snapshot(),bases,self.outcomes,self.evaluations.snapshot(),self.pruned,
-                           self.history, tuple(self.space.table.columns), self.splits, sorted(self.revoked), self.progress)
+                           self.history, tuple(self.space.table.columns), self.splits, sorted(self.revoked), self.progress,
+                           elapsed_ns=elapsed)
+
+    def elapsed_ns(self):
+        return int((monotonic() - self.started) * NS_PER_SECOND)
 
     def matches(self, plan, evaluation):
-        keys = self.prepared.keys
-        return (isinstance(evaluation, Evaluation) and evaluation.plan == plan.fingerprint
-                and evaluation.schedule in (None, plan.schedule)
-                and evaluation.reference.version == keys.prediction
-                and evaluation.reference.task == keys.comparison)
+        if not isinstance(evaluation, Evaluation) or evaluation.plan != plan.fingerprint or (
+                evaluation.schedule is not None and evaluation.schedule != plan.schedule):
+            return False
+        runner = CandidateRunner(self.prepared, plan)
+        return (evaluation.reference == runner.timed_reference(plan)
+                or not evaluation.records and evaluation.reference == runner.reference)
+
+    def _outcome(self, key, branch, evaluation, evidence, revoked):
+        snapshot = self.prepared.snapshot
+        acceptance = evaluation.reference.qualification
+        qualified = (evaluation.formal and snapshot.formal_inputs_ready and not revoked
+                     and not isinstance(evidence, Failure)
+                     and acceptance == snapshot.conditions["acceptance"])
+        status = "PENDING" if evaluation.status == "FEASIBLE" and not qualified else evaluation.status
+        interval = evaluation.reference.interval
+        if qualified and interval is None and acceptance:
+            interval = acceptance.get("interval_ns")
+        order = (*branch.key, score(evaluation, key)[1:])
+        return Outcome(key, branch.split, order, status, branch.bound, evaluation.step_ns,
+                       qualified, interval, evidence)
 
     def restore(self, state):
         validate(state.schema == "D10.v2" and self.version == state.version, "version", "search", state.version, self.version)
+        active = set(state.active)
+        validate(active.isdisjoint(state.outcomes) and active <= state.plans.keys() <= active | state.outcomes.keys()
+                 and state.evaluations.keys() <= state.plans.keys(), "inconsistent", "search.plans")
         plans = Results(state.plans)
         evaluations = Results(state.evaluations, evaluation=True)
+        issued = {key: node for action, node, key in state.history if action == "lease"}
+        revoked = set(state.revoked)
+        for key in state.outcomes.keys() - evaluations.entries.keys():
+            row = state.outcomes[key]
+            validate(row.key == key and isinstance(row.evidence, Failure) and row.status == row.evidence.status
+                     and row.step_ns is None and row.qualified is False, "inconsistent", "search.failure", key)
         for key, entry in evaluations.entries.items():
             row = state.outcomes.get(key)
-            if (isinstance(entry, Entry) and isinstance(entry.stored, Binary)
-                    and plans.entries.get(key) is entry):
+            validate(row and key in issued and type(row.qualified) is bool, "inconsistent", "search.outcome", key)
+            binary = (isinstance(entry, Entry) and isinstance(entry.stored, Binary)
+                      and plans.entries.get(key) is entry)
+            evaluation = entry.metadata(verify=True) if binary else state.evaluations[key]
+            branch = replace(issued[key], bound=row.bound)
+            expected = self._outcome(key, branch, evaluation, row.evidence, key in revoked)
+            # Withdrawal after commit preserves the original acceptance interval.
+            if key in revoked and expected.interval is None and row.interval is not None:
+                acceptance = evaluation.reference.qualification or {}
+                expected = replace(expected, interval=acceptance.get("interval_ns"))
+            validate(row == expected, "inconsistent", "search.outcome", key)
+            gap = isinstance(row.evidence, Failure)
+            if binary:
                 saved = entry.stored
-                validate(row and saved.candidate == key and saved.base == entry.base.fingerprint
-                         and (isinstance(row.evidence, Failure) or row.evidence == saved.summary),
+                validate(saved.candidate == key and saved.base == entry.base.fingerprint
+                         and saved.origin == saved.receipt() and (gap or row.evidence == saved.summary),
                          "inconsistent", "search", key)
                 plans[key] = evaluations[key] = entry.attach(self.archive)
                 continue
-            evaluation = state.evaluations[key]
             plan = state.plans.get(key)
-            validate(row and plan and key == plan.schedule.fingerprint and self.matches(plan, evaluation)
-                     and (isinstance(row.evidence, Failure) or row.evidence == evaluation.summary),
+            validate(plan and key == plan.schedule.fingerprint and self.matches(plan, evaluation)
+                     and (gap or row.evidence == evaluation.summary),
                      "inconsistent", "search", key)
             entry = plans.entries[key]
             if not isinstance(entry, Entry) or entry.archive is not self.archive:
@@ -257,6 +299,8 @@ class SearchSession:
                 entry = self.archive.stage(key, verified, evaluation)
                 plans[key] = evaluations[key] = entry
         for key, job in state.active.items():
+            validate(key in issued and replace(issued[key], bound=job.branch.bound) == job.branch,
+                     "inconsistent", "lease", key)
             stored = state.plans[key]
             plan = checked(PlanVerifier().checkExecutable(job.plan))
             if stored is not job.plan:
@@ -289,6 +333,7 @@ class SearchSession:
             key = digest(inputs)
             if key not in self.bases:
                 self.bases[key] = _admitted(self.compiler.lower(graph, inputs))
+            if key not in self.recipes:
                 self.recipes[key] = freeze(inputs)
             base = resolve(self.bases[key])
             if isinstance(base, Failure) and base.reason == "unbound":
@@ -413,6 +458,14 @@ class SearchSession:
     def _job(self, node):
         state = self.progress[node.split]
         base = resolve(self.bases[node.training])
+        if node.training not in self.compiled_bounds:
+            self.compiled_bounds[node.training] = self.estimator.compiled(base, node.bound)
+        bound = self.compiled_bounds[node.training]
+        if "training" in self.constraints or self.estimator.bindings:
+            bound = replace(bound, failures=())
+        elif bound.failures:
+            state["closed"] = (*state["closed"], node.training)
+            return bound.failures[0]
         schedule = _admitted(self._plan(node, base, state))
         if not isinstance(schedule, Schedule):
             if schedule is None or isinstance(schedule, Failure) and schedule.location != "initial":
@@ -426,11 +479,6 @@ class SearchSession:
         if key in self.plans:
             return ()
         gap = precision_gap(self.prepared, base)
-        if node.training not in self.compiled_bounds:
-            self.compiled_bounds[node.training] = self.estimator.compiled(base, node.bound)
-        bound = self.compiled_bounds[node.training]
-        if "training" in self.constraints:
-            bound = replace(bound, failures=())
         return Job(key, replace(node, bound=self.estimator.scheduled(compiled, bound)), compiled, gap)
 
     def record_failure(self, key, node, failure):
@@ -485,6 +533,8 @@ class SearchSession:
         if node.split is not None and (isinstance(result, Failure) or result == ()):
             children = self._next(node)
         if not self.queue.exchange(node,children,reserve):
+            if checkpoint is not None:
+                self.progress[node.split] = checkpoint
             if outer:
                 state = self.progress.pop(outer.split)
                 self.splits = {k: v for k, v in self.splits.items() if v not in state["bases"]}
@@ -530,7 +580,7 @@ class SearchSession:
             self.stopped = limit() if limit else self.limit(
                 candidates=len(self.evaluations) + len(self.active),
                 expansions=len(self.history),
-                wall_ns=int((monotonic() - self.started) * NS_PER_SECOND))
+                wall_ns=self.elapsed_ns())
             if not self.stopped and (job := self.advance(reserve)):
                 return job
 
@@ -574,19 +624,9 @@ class SearchSession:
     def commit(self, job, evaluation, *, _issued=None):
         active = self.active.get(job.key)
         check(active is job or active == job, "no matching lease")
-        check(self.matches(job.plan, evaluation), "foreign evaluation")
-        branch = job.branch
-        qualified = (evaluation.formal and self.prepared.snapshot.formal_inputs_ready and
-                     evaluation.reference.qualification == self.prepared.snapshot.conditions["acceptance"]
-                     and job.gap is None and job.key not in self.revoked)
-        status = "PENDING" if evaluation.status == "FEASIBLE" and not qualified else evaluation.status
-        interval = evaluation.reference.interval
-        acceptance = evaluation.reference.qualification
-        if qualified and interval is None and acceptance:
-            interval = acceptance.get("interval_ns")
-        order = (*branch.key, _score(evaluation, job.key)[1:])
-        result = Outcome(job.key, branch.split, order, status, branch.bound, evaluation.step_ns,
-                         qualified,interval,job.gap or evaluation.summary)
+        if _issued is None:
+            check(self.matches(job.plan, evaluation), "foreign evaluation")
+        result = self._outcome(job.key, job.branch, evaluation, job.gap or evaluation.summary, job.key in self.revoked)
         for record in evaluation.records:
             if record.failure and record.failure.reason in ("host_memory", "storage"):
                 raise MemoryLimit(record.failure)
@@ -600,7 +640,7 @@ class SearchSession:
         self.archive.remember(saved, job.plan, evaluation)
         self.outcomes[job.key] = result
         self.finish(job)
-        if status != "REJECTED":
+        if result.status != "REJECTED":
             self.queue.finish_seed()
         if result.contradiction:
             self._reopen()

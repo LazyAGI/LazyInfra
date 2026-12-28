@@ -76,6 +76,8 @@ def finalists(outcomes):
 
 
 def cutoff(ordered, k):
+    if k is not None and (type(k) is not int or k < 1):
+        raise ValueError("k must be positive")
     if k is not None and len(ordered) >= k:
         return ordered[k-1][0].step_ns
 
@@ -87,29 +89,32 @@ def ranking_cutoff(outcomes, k):
 
 def assess(outcomes, regions=(), *, devices=1, tokens=None, k=1):
     """k=None means full listing. A failed proof reopens exactly its dependent regions."""
-    if k is not None and (type(k) is not int or k < 1):
-        raise ValueError("k must be positive")
     outcomes = tuple(outcomes)
     regions = tuple(regions)
     invalid = tuple(o for o in outcomes if o.contradiction)
     ordered, threshold = ranking_cutoff(outcomes, k)
     basis = {o.key for o in outcomes if o.eligible}
-    reopened = tuple(r for r in regions if r.status == "PRUNED" and
-                     (not set(r.basis) <= basis or not r.bound.prune(threshold)))
-    coverage = [replace(r,status="FRONTIER",basis=(),threshold=None)
-                if r in reopened else r for r in regions]
+    reopened, coverage = [], []
+    for r in regions:
+        if r.status == "PRUNED" and (not set(r.basis) <= basis or not r.bound.prune(threshold)):
+            reopened.append(r)
+            r = replace(r, status="FRONTIER", basis=(), threshold=None)
+        coverage.append(r)
     for o in outcomes:
         if o.contradiction or not o.eligible and o.status != "REJECTED":
             status = "PENDING" if o.contradiction or o.status=="FEASIBLE" else o.status
             coverage.append(Region(status,o.bound,o.split,o.key))
     pending = tuple(r for r in coverage if not r.bound.failures)
     remaining = tuple(r for r in pending if not r.bound.prune(threshold))
+    floors = {}
+    for r in pending:
+        floors[r.split] = min(floors.get(r.split, r.bound.lower), r.bound.lower)
     ranking = []
     for o, overlap in ordered:
-        still_possible = any(r.split in (o.split,None) and r.bound.lower <= o.step_ns for r in pending)
+        still_possible = any(k in floors and floors[k] <= o.step_ns for k in (o.split, None))
         ranking.append(Ranked(o,overlap,not still_possible))
     fastest = ranking[0].outcome.step_ns if ranking else None
-    lowest = min((r.bound.lower for r in pending),default=None)
+    lowest = min(floors.values(), default=None)
     gap = None
     if fastest is not None:
         best = fastest if lowest is None else min(fastest, lowest)

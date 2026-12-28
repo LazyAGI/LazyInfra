@@ -125,24 +125,21 @@ std::string normalize(Budget& budget, Value point, Id index) {
 bool Window::observe(Id number, Id now, std::string state) {
     lengths.push_back(now-end);
     end = now;
-    states.push_back(std::move(state));
-    if (lengths.size() > stable) {
-        states.pop_front();
-        lengths.pop_front();
-    }
+    if (lengths.size() > stable) lengths.pop_front();
     Id cycles = number/period;
+    if (state != selected) {
+        selected = std::move(state);
+        first = consecutive = 0;
+    }
+    if (++consecutive < stable) return cycles >= cap;
     Ids sorted(lengths.begin(), lengths.end());
     std::sort(sorted.begin(), sorted.end());
     auto n = sorted.size();
     Rational median = (Rational(sorted[(n-1)/2]) + sorted[n/2])/2;
-    bool ok = n >= stable && median > 0 && sorted.back()-sorted.front() <= spread.rational()*median &&
-        std::ranges::all_of(states, [&](const auto& s) { return s == states.front(); });
-    if (first && (!ok || selected != states.back())) first = 0;
-    if (!first && ok) {
-        selected = states.back();
-        first = cycles;
-    }
-    return (first && cycles == first+timed) || cycles >= cap;
+    bool ok = median > 0 && sorted.back()-sorted.front() <= spread.rational()*median;
+    if (!ok) first = 0;
+    else if (!first) first = cycles;
+    return (first && cycles-first == timed) || cycles >= cap;
 }
 
 }  // namespace costmodel::sim

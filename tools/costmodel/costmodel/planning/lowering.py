@@ -2,6 +2,7 @@
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import field, replace
+from functools import cached_property
 from math import prod
 
 from ..common.contracts import FrozenRecord, freeze, require
@@ -32,6 +33,14 @@ class BoundCost(FrozenRecord):
     branch: object = None
 
 
+def _symbols(dims):
+    for value in dims:
+        if isinstance(value, tuple):
+            yield from _symbols(value)
+        elif isinstance(value, DimExpr):
+            yield from value.symbols
+
+
 class CostExpr(FrozenRecord):
     op: str
     domain: WorkDomain
@@ -42,14 +51,9 @@ class CostExpr(FrozenRecord):
     traits: Mapping = field(default_factory=dict)
     version: int = 1
 
-    @property
+    @cached_property
     def symbols(self):
-        result = []
-        for value in self.domain.dims.values():
-            for d in value if isinstance(value, tuple) else (value,):
-                if isinstance(d, DimExpr):
-                    result.extend(d.symbols)
-        return tuple(dict.fromkeys(result))
+        return tuple(dict.fromkeys(_symbols(self.domain.dims.values())))
 
     def evaluate(self, bindings=None, registry=None):
         required = tuple(r for r in self.symbols if r not in (bindings or {}))
@@ -70,23 +74,27 @@ class CostExpr(FrozenRecord):
         spec = dict(self.emission)
         selected = None
         if self.branches:
-            rows = sum(dims["rows"]) if "rows" in dims else dims["m"]
-            for branch in self.branches:
-                if branch["min"] <= rows <= branch["max"]:
-                    selected = branch["id"]
-                    spec.update(branch.get("emission",{}))
-                    break
-            require(selected is not None,"range",self.op,rows,self.branches)
+            rows = dims.get("rows", dims.get("m"))
+            if isinstance(rows, tuple):
+                rows = sum(rows)
+            matches = [b for b in self.branches if type(rows) is int and b["min"] <= rows <= b["max"]]
+            require(len(matches) == 1 and matches[0]["id"] is not None, "range", self.op, rows, self.branches)
+            selected = matches[0]["id"]
+            spec.update(matches[0].get("emission", {}))
         issued = dict(dims,**spec.get("dims",{}))
         if self.traits.get("scan_pairs"):
             issued["pairs"] = issued.get("scanned",issued["pairs"])
-        if "rows" in issued and isinstance(issued["rows"],tuple):
-            issued["rows"] = tuple(align(v,spec.get("tile",1)) for v in issued["rows"])
+        if isinstance(dims.get("rows"), tuple):
+            rows = issued["rows"]
+            require(isinstance(rows, tuple) and len(rows) == len(dims["rows"]) and
+                    all(type(v) is int and v >= n for v, n in zip(rows, dims["rows"])),
+                    "shape", (self.op, "rows"), rows, dims["rows"])
+            issued["rows"] = tuple(align(v, spec.get("tile", 1)) for v in rows)
         for name, unit in spec.get("alignment",{}).items():
             issued[name] = align(issued[name],unit)
         for name, size in dims.items():
-            if name in issued and type(size) is int:
-                require(issued[name] >= size,"shape",(self.op,name),issued[name],size)
+            if type(size) is int:
+                require(type(issued[name]) is int and issued[name] >= size,"shape",(self.op,name),issued[name],size)
         valid, emitted = WorkDomain(dims), WorkDomain(issued)
         payload = buffer = 0
         key = self.traits.get("work_key", (self.op, self.version))
@@ -97,11 +105,12 @@ class CostExpr(FrozenRecord):
         elif self.traits.get("matrix"):
             payload = byte_size((dims["m"],dims["k"]),self.dtype)
             buffer = byte_size((issued["m"],issued["n"]),self.dtype)
-        actual = definition.work(emitted,self.attrs)
+        effective = definition.work(valid, self.attrs)
+        actual = effective if emitted == valid else definition.work(emitted, self.attrs)
         if spec.get("rebuild"):
             require(hasattr(definition, "rebuild_work"), "incompatible", self.op, "rebuild")
             actual = total((actual, definition.rebuild_work(emitted)))
-        return BoundCost(valid,emitted,definition.work(valid,self.attrs),actual,payload,buffer,selected)
+        return BoundCost(valid,emitted,effective,actual,payload,buffer,selected)
 
 
 class KernelPlan(FrozenRecord):
@@ -203,10 +212,11 @@ class KernelModel(Requirements):
         row = node.traits.get("partition") if impl.get("vector") else None
         if row:
             axis, tile = row["axis"], impl["vector"]
-            require(not domain[axis] % tile and not tile % row.get("grain",1), "block",local.key)
+            require(type(tile) is int and tile > 0 and not domain[axis] % tile and not tile % row.get("grain",1),
+                    "block",local.key)
             domain = WorkDomain(dict(domain.dims, **{axis:tile}))
-        expr = CostExpr(local.op,domain,node.attrs,spec,impl.get("branches",()),
-                        traits=node.traits, version=node.version)
+        dtype = next(local.operands())[1].shard.version.dtype if node.traits.get("matrix") else "BF16"
+        expr = CostExpr(local.op, domain, node.attrs, spec, impl.get("branches", ()), dtype, node.traits, node.version)
         dynamic = expr.symbols or expr.branches
         if expr.symbols:
             result = BoundCost(domain,domain,node.work,MathWork(expression="dynamic"))
@@ -216,9 +226,7 @@ class KernelModel(Requirements):
             work = node.work
             if node.traits.get("split_columns"):
                 attrs = node.attrs
-                cols, tail = divmod(attrs["b"],attrs["columns"])
-                width = cols + int(local.rank % attrs["columns"] < tail)
-                work = MathWork(2*attrs["a"]**2*width*attrs["matrices"])
+                work = MathWork(2*attrs["a"]**2*domain["width"]*attrs["matrices"])
             if node.traits.get("projection") == "bias":
                 m,n = local.inputs["dy"].shape
                 work = MathWork(counts={"add":max(0,m-1)*n})

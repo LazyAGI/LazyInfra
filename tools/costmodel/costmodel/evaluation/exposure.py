@@ -81,7 +81,9 @@ def composition(prediction, path, *, sequence=0, attempt=0, cycle=0, rank=None, 
     graph = prediction.prepared.graph.at(sequence, attempt)
     members = set(graph.metadata["compositions"][path]["nodes"])
     members.update(n.id.index for n in graph.calls if n.forward and n.forward.index in members)
-    record = prediction.evaluation.records[sequence]
+    record = next((r for r in prediction.evaluation.records if r.sequence == sequence), None)
+    if record is None:
+        return None
     instructions = prediction.plan.base.instructions
     ends = {c.instance: c.time_ns for c in projected(record, finish=())}
     intervals, shared = {}, []
@@ -132,8 +134,12 @@ def _critical(record, start_ns=0, end_ns=None):
     """Wait and slowdown are diagnostics, never additional terms in the step time."""
     if end_ns is None:
         end_ns = record.boundaries[-1].time_ns if record.boundaries else record.time_ns
-    finished = {c.instance: c for c in projected(record, finish=())}
-    submitted = {c.instance: c.time_ns for c in projected(record, submitted=())}
+    finished, submitted = {}, {}
+    for c in projected(record, finish=(), submitted=()):
+        if c.kind == "finish":
+            finished[c.instance] = c
+        else:
+            submitted[c.instance] = c.time_ns
     releases = defaultdict(list)
     prior, memory, last_thread = {}, {}, {}
     latest, causes, waits = {}, {}, {}
@@ -161,15 +167,15 @@ def _critical(record, start_ns=0, end_ns=None):
             for holder in d["holders"]:
                 owners = memory.get(holder, ()) if isinstance(holder, AllocationId) else (holder,)
                 releases[eid].extend((finished[p].time_ns, d["admission"].reason, p) for p in owners if p in finished)
-        elif c.kind == "start":
-            rows = releases[eid]
-            rows.extend((finished[p].time_ns, "update", p) for p in prior.pop(eid, ()) if p in finished)
-            for label, time in (("ready", d["qualified"]), ("submission", submitted.get(eid)), ("admission", c.time_ns)):
-                if time is not None:
-                    rows.append((time, label, None))
-    for c in projected(record, start=()):
-        eid, stop = c.instance, c.time_ns
-        rows = causes[eid] = tuple(row for row in releases[eid] if row[0] <= stop)
+        if c.kind != "start":
+            continue
+        stop = c.time_ns
+        rows = releases.pop(eid, [])
+        rows.extend((finished[p].time_ns, "update", p) for p in prior.pop(eid, ()) if p in finished)
+        for label, time in (("ready", d["qualified"]), ("submission", submitted.get(eid)), ("admission", stop)):
+            if time is not None:
+                rows.append((time, label, None))
+        rows = causes[eid] = tuple(row for row in rows if row[0] <= stop)
         owners = {p for t, _, p in rows if t == stop and isinstance(p, ExecutionId)
                   and p in finished and finished[p].time_ns <= stop}
         latest[eid] = tuple(sorted(owners, key=sort_key))
@@ -237,8 +243,9 @@ def attribution(record, start_ns=0, end_ns=None):
 
 
 def step_delta(baseline, variant):
-    if baseline.failure or variant.failure or not baseline.endpoints or not variant.endpoints:
+    first, second = baseline.boundaries, variant.boundaries
+    if baseline.failure or variant.failure or not first or not second:
         return None
-    if len(baseline.endpoints) != len(variant.endpoints):
+    if len(first) != len(second):
         raise ValueError("unequal attempt counts")
-    return Fraction(baseline.endpoints[-1] - variant.endpoints[-1], len(baseline.endpoints))
+    return Fraction(first[-1].time_ns - second[-1].time_ns, len(first))

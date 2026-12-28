@@ -11,17 +11,17 @@ from functools import cache, cached_property
 
 from ..common.contracts import (FrozenRecord, Incompatible, InstructionId, MessageKey, SignalId, StorageId,
                                 digest, freeze, require, journal_digest, legacy_record_digest,
-                                record_digest, FrozenMap, sort_key)
+                                record_digest, FrozenMap)
 from ..common.encoding import byte_size, contiguous_strides
 from ..model.graph import MathWork
 from ..hardware.performance import primitive_duration, stages
 from .exchange import prepare_graph, ExchangeRule, Message, Request, ordered
-from .layout import parameter_storage
+from .layout import _projection_owner, parameter_storage
 from .schedule import Schedule
 from .columns import (PackedData, Projection, RowBatch, admit, certified, certify,
                       seal_legacy, view)
 from .extension import seal_graph
-from .projection import GeneratedKeys, Items, NamedRows, RowMap, ordinals
+from .projection import GeneratedKeys, Items, NamedRows, RowMap, key_order, ordinals
 from .storage_plan import OpCost, StorageObject, StoragePlan, StoragePlanner, measure
 from .symbol_precision import enabled, lower_precision
 
@@ -73,6 +73,9 @@ class Columns:
         return self.parents[self.offset[i]:self.offset[i+1]]
 
     def readers(self, i):
+        if hasattr(self, "_read_targets"):
+            start = self.out_offset[i]
+            return self._read_targets[start:start+self.read_count[i]]
         return self.uses[self.ends[i]:self.ends[i+1]]
 
     def append(self, rank, kind, ns, deps, released=0, allowed=0, group=-1, demand=0, slots=0):
@@ -106,6 +109,8 @@ class Columns:
                 token = t.attrs["group"], t.attrs["serial"]
                 joint = groups.setdefault(token, len(groups))
             fixed = spec.get("fixed")
+            if "fixed" in spec:
+                require(type(fixed) is int and 0 <= fixed < 256, "stream", key, fixed)
             ns,sms = cls.resources(t.stages,runtime.get("duration_ns",t.attrs.get("estimate_ns")))
             columns.append(key.rank, t.kind, ns, (indices[p] for p in t.predecessors),
                            sum(memory[s].size for s in t.release), 0 if fixed is None else 1 << fixed,
@@ -126,6 +131,7 @@ class SealedColumns(Columns):
         for key in ("rank", "peer", "layer", "wave", "block", "node", "persistent",
                     "profile", "reads", "parents", "offset", "out_offset", "target", "read_count"):
             setattr(self, key, view(handle, key))
+        self._read_targets = self.target
         for key, name in (("slots", "size"), ("duration", "duration"), ("demand", "demand")):
             values = view(handle, "profile_" + name)
             setattr(self, key, Projection(self.profile, values.__getitem__))
@@ -137,10 +143,6 @@ class SealedColumns(Columns):
     def release_bytes(self, i):
         start = self.offset[i]
         return self.slots[i] + sum(map(self.slots.__getitem__, self.parents[start:start+self.reads[i]]))
-
-    def readers(self, i):
-        start = self.out_offset[i]
-        return self.target[start:start+self.read_count[i]]
 
     @cached_property
     def ends(self):
@@ -243,6 +245,13 @@ class Packed(FrozenRecord):
                     c.offset[-1]==len(c.parents) and c.ends[-1]==len(c.uses),"coverage","columns")
         require(set(c.rank)==set(base.ranks)==set(c.peer), "rank","columns")
         direct = isinstance(base.messages, DirectMessages) and base.messages.packed.data is self.data and base.messages.packed.profiles is self.profiles
+        if direct:
+            previous = ()
+            for i in base.messages.order:
+                require(i in c.keys and c.rank[i] != c.peer[i], "message", i)
+                current = base.messages.sort_key(i)
+                require(previous < current, "message", i)
+                previous = current
         messages = {} if direct else {m.call:m for m in base.messages}
         remaining = len(base.messages)
         require(direct or len(messages)==remaining, "message", "ordinal")
@@ -260,6 +269,7 @@ class Packed(FrozenRecord):
                         require(expected[p]<c.ends[p+1] and c.uses[expected[p]]==i, "no_producer", i, p)
                         expected[p] += 1
             if c.rank[i]!=c.peer[i]:
+                require(c.reads[i] and c.peer[c.parents[first]] == c.rank[i], "no_producer", i)
                 remaining -= 1
                 key = base.messages.key(i) if direct else messages.pop(i,None)
                 require(key and key.source==c.rank[i] and key.destination==c.peer[i] and
@@ -288,6 +298,8 @@ class RowObjects(Mapping):
         return (StorageId(c.peer[i],"device",i) for i in c.keys)
 
     def __getitem__(self, sid):
+        if not isinstance(sid, StorageId):
+            raise KeyError(sid)
         c = self.packed.columns
         i = sid.ordinal
         if sid.domain!="device" or i not in c.keys or sid.device!=c.peer[i]:
@@ -298,20 +310,6 @@ class RowObjects(Mapping):
 
     def values(self):
         return map(self.__getitem__,self)
-
-
-
-
-def _projection_owner(graph, node):
-    """Trace F, DX and DW to the actual forward weight, even for a shared layer."""
-    origin = graph.calls[node.forward.index] if node.forward is not None else node
-    weight = origin.inputs.get("w")
-    require(weight and weight.spec.parameter, "route", node.id, required="projection weight")
-    if node.forward is not None:
-        operand = "w" if node.traits.get("direction") == "dx" else "x"
-        require(node.inputs[operand].value_id == origin.inputs[operand].value_id,
-                "route", node.id, operand, "matching forward operand")
-    return weight.spec.parameter.name
 
 
 def _block_routes(graph, mesh, coords, count, block):
@@ -546,9 +544,9 @@ class Blocks:
         require(not tail and count and train["expand_replicas"] and train["micro_batch_size"]==1,
                 "layout","row_block")
         # A logical row keeps its identity across permutations, slices and replay.
-        coords = [(w,m,b) for w in range(dims["M"]) for m in range(dims["D"]*dims["C"])
-                  for b in range(count)]
-        stages = {p:[mesh.rank(p,m,0) for _,m,_ in coords] for p in range(dims["P"])}
+        members = range(dims["D"] * dims["C"])
+        coords = [(w,m,b) for w in range(dims["M"]) for m in members for b in range(count)]
+        stages = [[mesh.rank(p,m,0) for m in members] for p in range(dims["P"])]
         routes, projections = _block_routes(graph, mesh, coords, count, block)
         source_order = tuple(range(len(coords)))
         axes = graph.metadata.get("tile_axes", {})
@@ -605,7 +603,7 @@ class Blocks:
                     slot = slots[value]
                     owner = graph.metadata["buffers"][slot["owner"]]
                     self.current = t.id.layer or 0
-                    for rank in dict.fromkeys(stages[t.stage[0]]):
+                    for rank in stages[t.stage[0]]:
                         if (owner,rank) not in buffers:
                             buffers[owner,rank] = self.emit("buffer",rank,"control",slot["size"],
                                 node=owner.node.index,keep=True,buffers=tuple(aliases[slot["owner"]]))
@@ -621,9 +619,9 @@ class Blocks:
                 if param.name in projections:
                     layer, expert, _, assigned, _ = projections[param.name]
                     stage = stages[mesh.stages[layer][0]]
-                    residents = {destination(r, layer, expert)[0] for r in set(stage)}
+                    residents = {destination(r, layer, expert)[0] for r in stage}
                     if not param.frozen:
-                        residents.difference_update(destination(stage[i], layer, expert)[0] for i in assigned)
+                        residents.difference_update(destination(stage[coords[i][1]], layer, expert)[0] for i in assigned)
                 else:
                     # A partial row view can exclude an entire CP member.
                     users = (graph.calls[use.node.index] for use in graph.uses(value))
@@ -666,7 +664,7 @@ class Blocks:
                     require(tensor.shape and tensor.shape[0]==size,"row_layout",data,tensor.shape,
                             f"{size} rows",pending=True)
                     owner = graph.metadata["buffers"][slots[data]["owner"]]
-                    values[out] = {i:buffers[owner,r] for i,r in enumerate(rank_for)}
+                    values[out] = {i:buffers[owner, rank_for[m]] for i, (_,m,_) in enumerate(coords)}
                     slot = slots[data]
                     if (size != block or slot["offset"] or slot["stride"] != contiguous_strides(tensor.shape)
                             or slot["size"] != byte_size(tensor.shape,tensor.dtype)):
@@ -710,8 +708,8 @@ class Blocks:
                              if spec.shape[axis]]
                     values[out] = {}
                     for i in scope:
-                        self.batch, _, self.tile = coords[i]
-                        rank = rank_for[i]
+                        self.batch, member, self.tile = coords[i]
+                        rank = rank_for[member]
                         inputs = [local(rows[i], rank, ref=ref) for ref, rows in ports]
                         values[out][i] = self.emit("concat", rank, service, width, *inputs,
                                                    node=index, demand=(0, 2*width))
@@ -744,7 +742,7 @@ class Blocks:
                 for i in source_order:
                     v = values[source][i]
                     self.batch,member,self.tile = coords[i]
-                    r = rank_for[i] if direct else stages[mesh.coordinates[self.peer[v]][0]][i]
+                    r = rank_for[member] if direct else stages[mesh.coordinates[self.peer[v]][0]][member]
                     x = local(v,r,ref=source) if direct else v
                     table = pair,r,i
                     if table not in metadata:
@@ -812,7 +810,7 @@ class Blocks:
                 raise Incompatible("missing_implementation",n.key,pending=True)
             for i in scope:
                 self.batch,m,self.tile = coords[i]
-                r = rank_for[i]
+                r = rank_for[m]
                 if rule:
                     if out in routed:
                         r, = destination(r, layer, expert)
@@ -892,16 +890,13 @@ class DirectMessages(FrozenMap):
     __slots__ = ("packed", "order")
 
     def __init__(self, packed, calls):
-        c = packed.columns
-        names = tuple(p["role"] for p in packed.profiles)
-
-        def order(i):
-            return names[c.profile[i]], c.rank[i], c.peer[i], c.wave[i], i
-
         admit("graph.messages", 160 * len(calls))
-        ids = array("I", sorted(calls, key=order))
-        object.__setattr__(self, "order", memoryview(ids.tobytes()).cast("I"))
         object.__setattr__(self, "packed", packed)
+        object.__setattr__(self, "order", ordinals(sorted(calls, key=self.sort_key)))
+
+    def sort_key(self, i):
+        c = self.packed.columns
+        return self.packed.profiles[c.profile[i]]["role"], c.rank[i], c.peer[i], c.wave[i], i
 
     @classmethod
     def project(cls, messages, order=None):
@@ -916,12 +911,15 @@ class DirectMessages(FrozenMap):
         role = self.packed.profiles[c.profile[i]]["role"]
         return MessageKey((role,rank,dest),0,c.wave[i],role,i,0,0,rank,dest,"data",c.block[i])
 
-    def __getitem__(self, key):
+    def _ordinal(self, key):
         c = self.packed.columns
         if (not isinstance(key, MessageKey) or key.call not in c.keys or key.source == key.destination
                 or key != self.key(key.call)):
             raise KeyError(key)
-        size = c.slots[key.call]
+        return key.call
+
+    def __getitem__(self, key):
+        size = self.packed.columns.slots[self._ordinal(key)]
         return Message(key, size, size, (), False, (), None, "dma", 0, 0)
 
     def __iter__(self):
@@ -931,13 +929,12 @@ class DirectMessages(FrozenMap):
         return len(self.order)
 
     def __eq__(self, other):
-        # Mapping.__eq__ constructs two dictionaries. Recovery compares every
-        # projected key and value in wire order with only one pair live.
+        # Compare by key without materializing two dictionaries.
         if not isinstance(other, Mapping):
             return NotImplemented
         if type(self) is type(other) and self.packed is other.packed:
             return self.order == other.order
-        return len(self) == len(other) and all(a == b for a, b in zip(self.items(), other.items()))
+        return len(self) == len(other) and all(other.get(k) == v for k, v in self.items())
 
     __hash__ = FrozenMap.__hash__
 
@@ -947,12 +944,18 @@ class DirectMessages(FrozenMap):
 
 class DirectEndpoints(DirectMessages):
     def __getitem__(self, key):
-        super().__getitem__(key)
-        return self.packed.key(key.call)
+        return self.packed.key(self._ordinal(key))
 
 
 def _named_object(obj, keys):
     return replace(obj, acquire=keys[obj.acquire], release=tuple(keys[p] for p in obj.release))
+
+
+def _rank_rows(entries):
+    rows = defaultdict(lambda: array("I"))
+    for i, rank in entries:
+        rows[rank].append(i)
+    return {r: ordinals(indices) for r, indices in rows.items()}
 
 
 class NamedObjects(FrozenMap):
@@ -1049,12 +1052,13 @@ class BasePlan(FrozenRecord):
                  for r, ir in self.ranks.items()}
         return self._project(columns, ranks, self.endpoints, certified(self))
 
-    def _project(self, columns, ranks, endpoints, verified):
+    def _project(self, columns, ranks, endpoints=None, verified=False):
         programs = {r: RankIR(r, Items(columns.handle, ids, "instruction")) for r, ids in ranks.items()}
         plan = replace(self, ranks=programs, order=columns.keys)
         object.__setattr__(plan, "columns", columns)
         object.__setattr__(plan, "instructions", columns.instructions)
-        object.__setattr__(plan, "endpoints", endpoints)
+        if endpoints is not None:
+            object.__setattr__(plan, "endpoints", endpoints)
         if verified:
             certify(plan)
         return plan
@@ -1092,10 +1096,7 @@ class BasePlan(FrozenRecord):
         ids = c.keys
         keys = Projection(ids, rows.key)
         templates = self._named_rows(keys, NamedObjects(rows, keys))
-        ordered = ordinals(sorted(ids, key=lambda i: sort_key(keys[i])))
-        positions = array("I", [0]) * len(ids)
-        for rank, i in enumerate(ordered):
-            positions[i] = rank
+        ordered, positions = key_order(keys)
         c.handle = NamedRows(templates, ordinals(positions))
         c.keys = Items(c.handle, ids)
         c.index = GeneratedKeys(rows)
@@ -1106,15 +1107,8 @@ class BasePlan(FrozenRecord):
         c.optional = c.conditional = ()
         c.publications = tuple(templates.output(keys[i]) for i in ordered
                                if rows.prototypes[c.profile[i]].attrs["traits"].get("publish"))
-        ranks = defaultdict(lambda: array("I"))
-        for i in ids:
-            ranks[c.rank[i]].append(i)
-        programs = {r: RankIR(r, Items(c.handle, ordinals(indices), "instruction"))
-                    for r, indices in ranks.items()}
-        result = replace(self, ranks=programs, order=c.keys, packed=None, storage=templates.storage)
-        object.__setattr__(result, "columns", c)
-        object.__setattr__(result, "instructions", c.instructions)
-        return result
+        header = replace(self, packed=None, storage=templates.storage)
+        return header._project(c, _rank_rows(enumerate(c.rank)))
 
     @cached_property
     def endpoints(self):
@@ -1253,6 +1247,8 @@ class DependencyBuilder:
     def connect(self,recovery,kernels,exchanges,task,training, *, assembled=False):
         self.s = s = recovery.sharded
         self.ex = exchanges
+        kernels = tuple(kernels)
+        require(len(kernels) == len(recovery.calls), "coverage", "kernels", len(kernels), len(recovery.calls))
         self.vector = any(k.implementation.get("vector") for k in kernels)
         admit("graph.templates", 4096 * len(recovery.calls), ordinary=not self.vector)
         self._kernels(recovery,kernels)
@@ -1316,10 +1312,7 @@ class DependencyBuilder:
             return base
         # These dictionaries belong only to this just-verified draft. Release
         # each batch's IR before importing the next batch into native memory.
-        by_rank = defaultdict(lambda: array("I"))
-        for i, key in enumerate(base.order):
-            by_rank[key.rank].append(i)
-        ids = {rank: ordinals(rows) for rank, rows in by_rank.items()}
+        ids = _rank_rows((i, key.rank) for i, key in enumerate(base.order))
         header = replace(base, ranks={})
         endpoints = base.endpoints
         object.__setattr__(header, "instructions", dict(base.instructions))
@@ -1478,7 +1471,7 @@ class DependencyBuilder:
         local = s.calls.get(req.attributes.get("target"))
         effect = req.attributes.get("effect")
         if effect is not None:
-            local = next(c for c in s.calls.values() if c.node.id.index == effect)
+            local = s.calls[effect, None, req.members[0]]
         wave = req.attributes.get("wave",req.position[1])
         phase = local.phase if local else "backward" if req.purpose in (
             "gradient","replica","accumulate") else "forward"
@@ -1687,22 +1680,23 @@ class DependencyBuilder:
 
     def _dispatch(self):
         """Connect each logical gate slot to the sender and the selected VJP kernel."""
-        for pattern in self.s.mesh.config.get("patterns",()):
-            weighting = pattern.statistics.get("weighting")
-            if not weighting:
-                continue
-            wave = pattern.requests[0].position[1]
+        patterns = [p for p in self.s.mesh.config.get("patterns", ()) if p.statistics.get("weighting")]
+        if not patterns:
+            return
+        # A short position prefix is valid only for a single routed layer in the wave.
+        ports = {p.requests[0].position[1:-2]: defaultdict(dict) for p in patterns}
+        for key, ident in self.original.items():
+            local = self.s.calls[key]
+            port = local.node.traits.get("route_port")
+            if port:
+                wave, rank = key[1:]
+                group = ports.get((wave, local.layer), ports.get((wave,)))
+                if group is not None:
+                    group[port][rank] = ident
+        for pattern in patterns:
+            weighting = pattern.statistics["weighting"]
+            locations = ports[pattern.requests[0].position[1:-2]]
             positions = {req.purpose:req.position for req in pattern.requests}
-            locations = defaultdict(dict)
-            for (node,micro,rank),ident in self.original.items():
-                if micro != wave:
-                    continue
-                local = self.s.calls[node,micro,rank]
-                if len(pattern.requests[0].position) > 4 and pattern.requests[0].position[2] != local.layer:
-                    continue
-                port = local.node.traits.get("route_port")
-                if port:
-                    locations[port][rank] = ident
             active = defaultdict(list)
             for slot,(source,dest,expert,index) in pattern.inverse.items():
                 owner = source if weighting=="source" else dest
@@ -1847,20 +1841,28 @@ class DependencyBuilder:
         return result or [(mat, self.producer[mat], lo, hi)]
 
     def _migrations(self):
+        if not self.ex.migration:
+            return
         mesh = self.s.mesh
+        waves = defaultdict(list)
+        for key, t in self.templates.items():
+            waves[key.rank, t.wave].append(key)
         for mig in self.ex.migration:
             for stage in range(mesh.dims["P"]):
                 for tp in range(mesh.dims["T"]):
                     rank = mesh.rank(stage,mig.member,tp)
-                    before = [i for i,t in self.templates.items() if i.rank==rank and t.wave==mig.wave-1]
-                    after = [i for i,t in self.templates.items() if i.rank==rank and t.wave==mig.wave]
+                    before = waves[rank, mig.wave-1]
+                    after = waves[rank, mig.wave]
+                    added = []
                     for name in mig.kinds:
                         new = self._add(rank,name,"migration",("source",mig.wave,(stage,0)),
                                         "copy",attrs={"migration":mig})
-                        self.edges[new].update({i:"migration" for i in before})
+                        self.edges[new].update(dict.fromkeys(before, "migration"))
+                        added.append(new)
                         before = [new]
                     for key in after:
                         self.edges[key][new] = "migration"
+                    after.extend(added)
 
     def _read(self, key, source, reason):
         self.edges[key][source] = reason
@@ -1869,6 +1871,10 @@ class DependencyBuilder:
 
     def _readers(self):
         waits = self.s.mesh.config.get("wait_for",{})
+        drains = defaultdict(list)
+        for key, t in self.templates.items():
+            if t.phase == "backward" or key.purpose == "replay" or t.attrs.get("traits", {}).get("writes"):
+                drains[key.rank].append(key)
         for key,t in self.templates.items():
             traits = t.attrs.get("traits", {})
             for material in (*t.reads.values(),*t.attrs.get("after",())):
@@ -1889,10 +1895,7 @@ class DependencyBuilder:
                     fwd = self.original[node.forward.index,t.wave,key.rank]
                     self.edges[key][fwd] = "loss"
             if traits.get("publish") and t.attrs.get("local"):
-                for other,endpoint in self.templates.items():
-                    if other.rank==key.rank and (endpoint.phase=="backward" or other.purpose=="replay" or
-                                               endpoint.attrs.get("traits",{}).get("writes")):
-                        self.edges[key][other] = "drain"
+                self.edges[key].update(dict.fromkeys(drains[key.rank], "drain"))
             expr = t.attrs.get("expr")
             if expr:
                 for scalar in expr.symbols:
@@ -1919,42 +1922,63 @@ class PlanVerifier:
             if base.packed is not None:
                 require(base.storage==base.packed,"storage","columns")
                 base.packed.validate(base)
+            storage = base.packed.templates if base.packed else base.storage
             seq = base.instructions
-            require(len(seq) == len(base.order) and set(seq)==set(base.order),"coverage","rank_ir")
-            signals = {s for t in seq.values() for s in t.provides}
+            count = sum(len(ir.instructions) for ir in base.ranks.values())
+            require(count == len(seq) == len(base.order) and set(seq)==set(base.order),"coverage","rank_ir")
+            signals = set()
             produced = {}
             endpoints = base.endpoints
             for rank,ir in base.ranks.items():
-                require(rank == ir.rank and all(t.id.rank==rank for t in ir.instructions),"rank",rank)
+                require(type(rank) is int and rank == ir.rank and all(t.id.rank == rank for t in ir.instructions),
+                        "rank", rank)
             for key,t in seq.items():
+                for signal in t.provides:
+                    require(signal.instruction == key and signal not in signals, "signal", key, signal)
+                    signals.add(signal)
                 for material in t.writes.values():
                     require(material not in produced,"duplicate_source",key,material)
                     require(material.shard.rank==key.rank,"rank",key)
                     produced[material] = key
                 for port in (*t.cost.inputs.values(),*t.cost.outputs.values()):
-                    require(port.valid <= port.elements and len(port.shape)==len(port.physical)
-                            and all(a<=b for a,b in zip(port.shape,port.physical)),"shape",key,port)
-                for sig in t.requires:
-                    require(sig in signals,"signal",key,sig)
+                    require(len(port.shape) == len(port.physical) and port.valid == prod(port.shape)
+                            and port.elements == prod(port.physical)
+                            and all(0 <= a <= b for a,b in zip(port.shape,port.physical)), "shape",key,port)
             prepare_graph(TopologicalSorter({key:t.predecessors for key,t in seq.items()}),"dependencies")
             if not isinstance(base.messages, DirectMessages):
                 for msg in base.messages:
                     require(msg in endpoints["send"] and msg in endpoints["receive"],"missing_receive",
                             (msg.group,msg.call,msg.round,msg.block),msg)
+            allocations = 0
             for key,t in seq.items():
+                require(t.allocate == storage.acquire.get(key, ()) and t.release == storage.release.get(key, ()),
+                        "storage", key)
+                if t.allocate:
+                    allocations += len(t.allocate)
+                    require(len(set(t.allocate)) == len(t.allocate) and
+                            all(sid in storage.objects and storage.objects[sid].acquire == key for sid in t.allocate),
+                            "storage", key)
                 # A many-input reduction needs one membership index, not a
                 # fresh traversal of every prerequisite at every input port.
-                parents = {s.instruction for s in t.requires}
+                parents = set()
+                for sig in t.requires:
+                    require(sig in signals, "signal", key, sig)
+                    parents.add(sig.instruction)
                 for port,mat in t.reads.items():
                     if mat not in produced:
                         same = [x for x in produced if x.shard.version.value==mat.shard.version.value]
                         raise Incompatible("version" if same else "no_producer",key,port,mat)
                     require(produced[mat] in parents,"no_producer",key,port)
                     require(mat.shard.reduction!="sum" or key.purpose=="submit","partial",key,port)
-                for _, mode, mat, signal, lo, hi in t.attrs.get("regions", ()):
-                    require(mat in produced and 0 <= lo <= hi, "region", key, mat)
+                for i, (port, mode, mat, signal, lo, hi) in enumerate(t.attrs.get("regions", ())):
+                    # StoragePlanner records regions first, including packet-buffer reads.
+                    accesses = storage.accesses.get(key, ())
+                    require(mat in produced and mode in ("read", "write") and i < len(accesses), "region", key, mat)
+                    access = accesses[i]
+                    require((port, mode, mat, (lo, hi)) == (access.port, access.mode, access.material, access.interval)
+                            and 0 <= lo <= hi <= storage.objects[access.storage].size, "region", key, mat)
                     if mode == "read":
-                        require(signal in t.predecessors, "region", key, signal)
+                        require(signal in parents, "region", key, signal)
                     else:
                         require(produced[mat] == t.attrs["parent"] and key in seq[produced[mat]].predecessors,
                                 "region", key, mat)
@@ -1962,9 +1986,14 @@ class PlanVerifier:
                     gradients = [v for port,v in t.reads.items() if port[-1]=="gradient"]
                     require(gradients,"gradient_coverage",key)
                     require(len(gradients)==len(set(gradients)),"duplicate_gradient",key)
-            storage = base.packed.templates if base.packed else base.storage
-            for item in storage.objects.values():
-                require(item.acquire in seq and all(k in seq for k in item.release),"storage",item.id)
+            require(allocations == len(storage.objects), "storage", "allocations")
+            # Expanded row blocks can read the same buffer through several ports.
+            releases = Counter((sid, k) for k, ids in storage.release.items() for sid in ids)
+            for sid, item in storage.objects.items():
+                require(item.id == sid and item.acquire in seq and all(k in seq for k in item.release),"storage",sid)
+                for k in item.release:
+                    releases[sid, k] -= 1
+            require(not any(releases.values()), "storage", "releases")
             for first,last,sid in storage.aliases:
                 require(first in seq[last].predecessors,"alias",sid)
         except Incompatible as exc:

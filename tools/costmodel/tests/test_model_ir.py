@@ -1,6 +1,5 @@
 """Model IR migration, expansion, cache and offline capture checks."""
 from collections import OrderedDict
-from copy import deepcopy
 from csv import DictReader
 from fractions import Fraction
 from functools import partial
@@ -16,11 +15,14 @@ from costmodel.common.contracts import InputError, digest, loads
 from costmodel.model import cache, model
 from costmodel.model.builder import GraphBuilder
 from costmodel.model.compiler import compile_ir
-from costmodel.model.graph import ParameterRef, TensorSpec
-from costmodel.model.ir import manifest, parse
+from costmodel.model.graph import ParameterRef, PortKey, TensorSpec
+from costmodel.model.ir import manifest, parse, public_blocks
 from costmodel.model.operators import OpRegistry
+from costmodel.model.operators.common import OpSchema
 from costmodel.model.operators.expand import apply, backward
+from costmodel.model.operators.linear import LinearOp
 from costmodel.model.routing import build_routes
+from costmodel.planning.layout import LayoutPlanner
 from costmodel.planning.patterns import dispatch
 from costmodel.prediction import CostModel
 from tests import FIXTURES, ROOT, config
@@ -90,6 +92,75 @@ class ModelIRTests(unittest.TestCase):
         self.assertEqual(self.cm.load("F5"), b)
         self.assertNotEqual(path.read_text(), "incomplete")
 
+    def test_cache_validates_once_and_does_not_retry_compilation_errors(self):
+        with patch.object(model.ModelBundle, "validate", autospec=True, side_effect=model.ModelBundle.validate) as check:
+            first = self.cm.load("F5")
+            self.assertIs(self.cm.load("F5"), first)
+            cache._memory.clear()
+            self.assertEqual(self.cm.load("F5"), first)
+            self.assertEqual(check.call_count, 2)
+        with patch.object(cache, "compile_ir", side_effect=ImportError("operator")) as compile_model:
+            with self.assertRaisesRegex(ImportError, "operator"):
+                self.cm.load("Llama")
+            compile_model.assert_called_once()
+
+    def test_inherited_vjp_invalidates_both_caches(self):
+        class Unsupported(LinearOp):
+            def vjp(self, *args):
+                raise InputError("missing_vjp", "Linear")
+
+        def custom(base):
+            class Variant(base):
+                pass
+
+            ops = dict(self.cm.registry.definitions)
+            ops["Linear", 1] = Variant()
+            return CostModel(OpRegistry(ops))
+
+        self.assertEqual(custom(LinearOp).load("F5").graph, self.cm.load("F5").graph)
+        changed = custom(Unsupported)
+        self.assertEqual(changed.load("F5").reason, "missing_vjp")
+        cache._memory.clear()
+        self.assertEqual(changed.load("F5").reason, "missing_vjp")
+
+    def test_editable_ir_is_isolated(self):
+        entry = manifest(source("F5"))
+        entry["ir"]["parameters"]["W"]["shape"][0] = 9
+        entry["blocks"]["MLP"]["body"].clear()
+        public_blocks()["MLP"]["body"].clear()
+        self.assertTrue(public_blocks()["MLP"]["body"])
+        self.assert_migrated(self.cm.load("F5"))
+
+    def test_bound_signature_and_alias_lookup(self):
+        library = self.cache / "models"
+        self.enterContext(patch.dict(os.environ, COSTMODEL_MODEL_PATH=str(library)))
+        for name in ("bad", "sparse"):
+            path = library / name / "v1" / "model.yaml"
+            path.parent.mkdir(parents=True)
+            text = source("sparse").read_text().replace("model: sparse", f"model: {name}")
+            extra = "bundle_name: other\nwrong: 1" if name == "bad" else "bundle_name: routed\nbind: {choices: 1}"
+            path.write_text(text + "\n" + extra)
+        bundle = self.cm.load("routed")
+        self.assertEqual(self.cm.load("sparse"), bundle)
+        self.assertEqual(bundle.structure["routing"]["layers"], bundle.graph.routers)
+        self.assertEqual(model.ModelAnalyzer().structure("routed")["choices"], 1)
+        self.assertEqual(self.cm.load("bad").reason, "structure")
+
+    def test_conditions_and_public_block_scope(self):
+        ir = manifest(source("Llama"))["ir"]
+        ir["config"].update(enabled=False, mode={"enabled": False}, levels=[0, 1])
+        for condition in ({"enabled": 0}, {"mode": {"enabled": 0}}):
+            ir["network"].append(dict(use="Missing", out="x", when=condition))
+        ir["blocks"] = {"MLP": {"in": ["x"], "out": "x", "body": "MLP"}}
+        step = {"call": "MLP", "in": {"x": "x"}, "out": "x", "when": {"layer": "$levels"}}
+        ir["network"][2]["body"][1]["residual"] = ["RMSNorm", step]
+        graph = compile_ir(ir, self.cm.registry).graph
+        self.assertEqual(len(graph.calls), len(self.cm.load("Llama").graph.calls))
+        for layers in ([0, 2], [0, 0], True, -1):
+            step["when"]["layer"] = layers
+            with self.subTest(layers=layers), self.assertRaisesRegex(InputError, "layer"):
+                compile_ir(ir, self.cm.registry)
+
     def test_signature_catalog(self):
         # Verify every D01 signature without expanding the training graphs.
         actual = []
@@ -142,13 +213,13 @@ class ModelIRTests(unittest.TestCase):
     def test_fingerprinted_capture_fragments(self):
         for name in ("routed-rows", "synthetic-projection-64"):
             self.assert_migrated(self.cm.load(name))
-        changed = deepcopy(manifest(source("routed-rows"))["ir"])
+        changed = manifest(source("routed-rows"))["ir"]
         changed["network"][0]["args"] = "((x, 1, slots), {})"
         with self.assertRaisesRegex(InputError, "version"):
             compile_ir(changed, self.cm.registry)
 
     def test_shared_and_frozen(self):
-        ir = deepcopy(manifest(source("F5"))["ir"])
+        ir = manifest(source("F5"))["ir"]
         del ir["evidence"]
         ir["parameters"]["W"]["shape"] = [3, 3]
         ir["parameters"]["V"] = dict(shape=[3, 3], frozen=True)
@@ -167,7 +238,7 @@ class ModelIRTests(unittest.TestCase):
         for extra in ("loss: sum", "foo: !tag x", "other: 1", "blocks: &a [*a]"):
             with self.assertRaises(InputError):
                 parse(p.read_text() + "\n" + extra, p)
-        ir = deepcopy(manifest(p)["ir"])
+        ir = manifest(p)["ir"]
         with self.assertRaisesRegex(InputError, "missing_semantics"):
             compile_ir(dict(ir, loss="custom"), self.cm.registry)
         with self.assertRaisesRegex(InputError, "objective"):
@@ -175,12 +246,64 @@ class ModelIRTests(unittest.TestCase):
         ir["network"][1]["in"]["x"] = "absent"
         with self.assertRaisesRegex(InputError, r"model.yaml:\d+.*absent"):
             compile_ir(ir, self.cm.registry)
-        ir = deepcopy(manifest(source("Mistral"))["ir"])
+        ir = manifest(source("Mistral"))["ir"]
         ir["config"]["kv_heads"] = 3
         with self.assertRaisesRegex(InputError, "kv_heads"):
             compile_ir(ir, self.cm.registry)
         ir["config"]["kv_heads"] = 2
         self.assertEqual(len(compile_ir(ir, self.cm.registry).graph.parameters), 21)
+
+    def test_invalid_guards_variants_and_ports(self):
+        p = source("F5")
+        for extra in ("symbols: {tokens: '>=9'}", "symbols: {tokens: [false, 9]}",
+                      "routing: {}\nconfig: {layers: true, experts: 2, choices: 1}",
+                      "routing: {}\nconfig: {layers: 1, experts: 1, choices: 2}",
+                      "matrix: [[]]\nvariants: [{model: {}}]", "variants: [{model: [[kind, F5]]}]",
+                      "matrix: [[{model: {a: false}}], [{model: {a: 0}}]]"):
+            with self.subTest(extra=extra), self.assertRaises(InputError):
+                parse(p.read_text() + "\n" + extra, p)
+        with self.assertRaises(InputError):
+            parse(b"\x80", p)
+        schema = LinearOp.signature
+        with self.assertRaisesRegex(InputError, "duplicate_port"):
+            OpSchema(schema.inputs * 2, schema.outputs, schema.attrs)
+        ir = manifest(p)["ir"]
+        ir.update(config={"max_seq_len": 8}, bind={"max_seq_len": 4})
+        bundle = compile_ir(ir, self.cm.registry)
+        self.assertEqual(bundle.structure["symbols"]["length"], (1, 4))
+        self.assertEqual(self.prepared(bundle).metadata["length"], 4)
+        env = self.environment(bundle, length=5)
+        env["task"]["symbols"] = {"length": 2}
+        self.assertEqual(self.cm.prepare(env["task"], env["hardware"], env["catalogs"]).reason, "shape_guard")
+        ir["inputs"] = [dict(shape=[4, 888], dtype="FP32")]
+        with self.assertRaisesRegex(InputError, "signature"):
+            compile_ir(ir, self.cm.registry)
+
+    def test_rule_matching_before_layout_choice(self):
+        from costmodel.task.catalog import RuleCatalog
+
+        node = next(n for n in self.cm.load("F5").graph.calls if n.op == "Linear")
+        rule = dict(op="Linear", version=1)
+        catalog = RuleCatalog.build(dict(version=1, layouts=[
+            dict(rule, id="a", match={"module": node.module}),
+            dict(rule, id="b", match={"version": True}),
+            dict(rule, id="c", match={"missing": None})],
+            exchanges=[dict(id="d", version=1, match={"members": [0, 1]})]))
+        choices, pending = LayoutPlanner(catalog).layouts((node,), {})
+        self.assertFalse(pending)
+        self.assertEqual(choices[node.id.index].rule, ("a", 1))
+        self.assertFalse(catalog.exchanges({}, (False, 1)))
+        self.assertTrue(catalog.exchanges({}, (0, 1)))
+
+    def test_sparse_attention_sources_are_exact(self):
+        path = ROOT / "models" / "DeepSeek-V4.1-Flash" / "v1" / "model.yaml"
+        ir = manifest(path)["variants"][0]["ir"]
+        ir["sources"]["kv"]["from"] = "compress.unknown.y"
+        with self.assertRaisesRegex(InputError, "shared_source"):
+            compile_ir(ir, self.cm.registry)
+        ir["config"]["ratios"][0][-1] = False
+        with self.assertRaisesRegex(InputError, "ratios"):
+            compile_ir(ir, self.cm.registry)
 
     def test_capacity_and_inverse_slots(self):
         for width, gates in ((8, (Fraction(1, 2),)*2), (12, (Fraction(1, 4), Fraction(3, 4)))):
@@ -225,6 +348,102 @@ class ModelIRTests(unittest.TestCase):
         env = self.environment(bundle, **options)
         return self.cm.prepare(env["task"], env["hardware"], env["catalogs"]).graph
 
+    def test_bound_view_and_segment(self):
+        ir = manifest(source("F5"))["ir"]
+        view = {"shape": ["$tokens", 3], "strides": [4, 1]}
+        ir["network"][1:1] = [
+            {"call": "View", "in": {"x": "x"}, "attrs": view, "out": "x"},
+            {"call": "Input", "attrs": {"name": "map", "shape": [2]}, "out": "map"},
+            {"call": "Segment", "in": {"x": "x", "map": "map"}, "out": "x",
+             "attrs": {"rows": "$tokens", "references": "$tokens"}},
+        ]
+
+        def bind(length):
+            env = self.environment(compile_ir(ir, self.cm.registry), length=length)
+            return self.cm.prepare(env["task"], env["hardware"], env["catalogs"])
+
+        self.assertEqual(bind(2).reason, "bounds")
+        view["strides"] = [3, 1]
+        self.assertEqual(bind(4).location, "Segment.map")
+        self.assertFalse(bind(2).graph.gaps)
+
+    def test_bound_copy_and_reduction_work(self):
+        ir = manifest(source("F5"))["ir"]
+        ir["network"].insert(1, {"call": "Copy", "in": {"x": "x"}, "attrs": {"dtype": "BF16"}, "out": "x"})
+        ir["network"].extend([
+            {"call": "Reduce", "in": {"x": "y"}, "attrs": {"axis": 1}, "out": "rows"},
+            {"call": "Reduce", "in": {"x": "rows"}, "attrs": {"axis": 0}, "out": "total"},
+        ])
+        ir["objective"] = "total"
+        bundle = compile_ir(ir, self.cm.registry)
+        for dtype, casts in (("BF16", 0), ("FP32", 12)):
+            env = self.environment(bundle)
+            env["task"]["precision"] = dtype
+            calls = self.cm.prepare(env["task"], env["hardware"], env["catalogs"]).graph.calls
+            self.assertEqual([n.work.counts["cast"] for n in calls if n.op.startswith("Copy")], [casts, casts])
+            self.assertEqual([n.work.counts["add"] for n in calls if n.op == "Reduce"], [16, 3])
+
+    def test_individual_expert_gradients(self):
+        blocks = public_blocks()
+        moe = blocks["MoE"]
+        gate = moe["parameters"].pop("gate")
+        names = [f"gate{i}" for i in range(4)]
+        for i, name in enumerate(names):
+            moe["parameters"][name] = dict(gate, shape=gate["shape"][1:], frozen=i == 2)
+        step = next(s for s in moe["body"] if s.get("role") == "gate")
+        step["in"]["weights"] = ["@" + name for name in names]
+        bundle = compile_ir(manifest(source("Mixtral"))["ir"], self.cm.registry, public=blocks)
+        rows = [dict(valid=True, experts=[0, i], gates=[0.5, 0.5]) for i in (1, 2, 1, 1)]
+        graph = self.prepared(bundle, routing=dict(mode="actual", rows=rows))
+        grads = [(n.attrs["group"], n.work.flops) for n in graph.calls
+                 if n.op == "GroupedDW" and len(n.outputs["grad"].spec.shape) == 2]
+        self.assertEqual(grads, [(0, 4096), (1, 3072), (3, 0)] * 2)
+        plan = self.cm.compile(self.two_rank_task(bundle, rows * 2), dict(D=2, E=2))
+        work = [0, 0]
+        for key, launch in plan.instructions.items():
+            if key.operation != "GroupedDW" or len(next(iter(launch.cost.outputs.values())).shape) != 2:
+                continue
+            flops = launch.cost.effectiveWork.flops
+            work[key.rank] += flops
+            for (_, port), block in launch.cost.inputs.items():
+                if port in ("dy", "x"):
+                    self.assertEqual(flops, 2 * block.shape[0] * 16 * 32)
+        self.assertEqual(work, [2 * (8192 + 6144), 0])
+
+    def test_bound_compositions_and_input_guards(self):
+        group = dict(path="extra", nodes=[2], inputs={"x": [0, "value"]}, outputs={"y": [2, "y"]})
+        bundle = self.cm.load(dict(kind="nested", compositions=[group]))
+        self.assertIn("extra", self.prepared(bundle).metadata["compositions"])
+        self.assertNotIn("extra", self.cm.load("nested").graph.metadata["compositions"])
+        group.update(nodes=[4], inputs={"x": [2, "y"], "map": [3, "value"]}, outputs={"y": [4, "y"]})
+        bundle = self.cm.load(dict(kind="F5", compositions=[group]))
+        region = self.prepared(bundle).metadata["compositions"]["extra"]
+        self.assertEqual((region["nodes"], region["outputs"]["y"]), ((), region["inputs"]["x"]))
+        env = self.environment(bundle)
+        for options, reason in ((dict(symbols={"tokens": 5}), "shape_guard"),
+                                (dict(precision_overrides={"typo.Linear": {}}), "unknown_selector")):
+            result = self.cm.prepare(dict(env["task"], **options), env["hardware"], env["catalogs"])
+            self.assertEqual(result.reason, reason)
+
+    def test_graph_port_and_owner_conflicts(self):
+        b = GraphBuilder()
+        x = b.parameter(ParameterRef("x", (3,), shared="W"))
+        with self.assertRaises(InputError):
+            b.parameter(ParameterRef("W", (3,), shared="other"))
+        self.assertIs(b.parameter(ParameterRef("W", (3,))), x)
+        with self.assertRaises(InputError):
+            b.append("Add", [("x", x), (PortKey("x"), x)], {}, {})
+        self.assertEqual(len(b.calls), 1)
+
+    def test_causal_value_only_gradient(self):
+        b = GraphBuilder()
+        inputs = {name: b.source(name, TensorSpec((4, 4), differentiable=name == "v"))
+                  for name in ("q", "k", "v", "rotary")}
+        out = apply(b, "attn", "CausalSDPA", inputs, dict(heads=1, kv_heads=1, d=4, length=4))
+        backward(b, out["y"])
+        grad, = [n for n in b.calls if n.op == "CausalSDPAGrad"]
+        self.assertEqual({key.name for key, _ in grad.inputs.items()}, {"q", "k", "rotary", "dy", "lse"})
+
     def test_attention_and_grouped_query_costs(self):
         for name, kv in (("Llama", 2), ("Mistral", 1)):
             bundle = self.cm.load(name)
@@ -267,23 +486,79 @@ class ModelIRTests(unittest.TestCase):
                 if n.op == "SoftmaxRouterGrad":
                     self.assertEqual(n.inputs["probabilities"].spec.shape, (4, 4))
 
-    def test_two_routed_layers_on_one_dma_engine(self):
+    def two_rank_task(self, bundle, rows=None, **layouts):
         from tests.test_traffic import two_devices
 
-        bundle = self.cm.load("Mixtral")
-        rows = [dict(valid=True, experts=[0, 1], gates=[0.5, 0.5])] * 8
-        env = self.environment(bundle, routing=dict(mode="actual", rows=rows))
+        env = self.environment(bundle, routing=dict(mode="actual", rows=rows) if rows else None)
         two_devices(env)
         task, catalog = env["task"], env["catalogs"]
-        task["global_batch"] = 2
-        task["load"]["sequences"][0]["updates"][0]["packs"] *= 2
+        if rows:
+            task["global_batch"] = 2
+            task["load"]["sequences"][0]["updates"][0]["packs"] *= 2
         ops = {n.op for n in bundle.graph.calls if not n.traits.get("control")}
         for name in sorted(ops - {rule["op"] for rule in catalog["layouts"]}):
             catalog["layouts"].append(dict(id="layout-" + name, version=1, op=name))
             catalog["kernels"].append(dict(id=name, version=1, op=name, discrete=dict(slots=1)))
         catalog["exchanges"][0].update(service=dict(discrete=dict(engines="D2H")), count_bytes=0)
-        prepared = self.cm.prepare(task, env["hardware"], catalog)
-        plan = self.cm.compile(prepared, dict(D=2, E=2))
+        for rule in catalog["layouts"]:
+            rule.update(layouts.get(rule["op"], {}))
+        return self.cm.prepare(task, env["hardware"], catalog)
+
+    def test_pipeline_sources_and_context_owners(self):
+        task = self.two_rank_task(self.cm.load("Llama"))
+        planner = LayoutPlanner(task.catalog, task.workload)
+        stages = planner.partition(task.graph, dict(P=2))
+        self.assertIn(("head.weight", 1), stages.parameters)
+        self.assertFalse({d.port for d in stages.demands} & {"labels", "weights", "upstream"})
+        groups = planner.partition(task.graph, dict(C=2, T=2, domains=[[0, 1, 2, 3]]))
+        self.assertEqual({d.members for d in groups.demands if d.kind == "Context"}, {(0, 2), (1, 3)})
+
+    def test_projection_axes_and_contributors(self):
+        for axes, shape, ranks in ((dict(w=-1, y=-1), (3, 3), (0,)), (dict(x=0, y=0), (5, 3), (0, 1))):
+            rules = {op: dict(axes=axes, tail="uneven") for op in ("Linear", "LinearDX", "LinearDW")}
+            task = self.two_rank_task(self.cm.load("F5"), **rules)
+            plan = LayoutPlanner(task.catalog, task.workload).partition(task.graph, dict(T=2, domains=[[0, 1]]))
+            weight = plan.parameters["W", 0]
+            self.assertEqual((weight.shape, weight.contributors), (shape, ranks))
+
+    def test_local_elementwise_and_attention_work(self):
+        task = self.two_rank_task(self.cm.load("Llama"), Add=dict(axes=dict(left=1, right=1, y=1)),
+                                  DenseAttention=dict(axes=dict(q=1, k=1, v=1, y=1, probabilities=1, softmax=1)))
+        plan = self.cm.compile(task, dict(T=2, domains=[[0, 1]]))
+        for op, metric, count in (("Add", "add", 32), ("DenseAttention", "exp", 16)):
+            self.assertEqual({launch.cost.effectiveWork.counts[metric] for k, launch in plan.instructions.items()
+                              if k.operation == op}, {count})
+
+    def test_attention_head_coverage(self):
+        config = dict(T=2, domains=[[0, 1]], kv_mode="repeat", kv_inverse="sum")
+        for model in ("Llama", "Mistral"):
+            bundle = self.cm.load(model)
+            for port in ("q", "k", "v"):
+                task = self.two_rank_task(bundle, DenseAttention=dict(axes={port: 1}))
+                self.assertEqual(self.cm.compile(task, config).reason, "row_layout")
+            task = self.two_rank_task(bundle, DenseAttention=dict(axes=dict(q=1, y=1, probabilities=1, softmax=1)))
+            plan = self.cm.compile(task, config)
+            self.assertEqual({t.cost.effectiveWork.counts["rotary"] for k, t in plan.instructions.items()
+                              if k.operation == "DenseAttention"}, {192})
+
+    def test_layout_choice_types(self):
+        bundle = self.cm.load("F5")
+        task = self.two_rank_task(bundle)
+        for field in ("layouts", "implementations", "algorithms", "locked", "SP"):
+            self.assertEqual(self.cm.compile(task, {field: "false"}).reason, "schema")
+        task = self.two_rank_task(bundle, Linear=dict(sp="false"))
+        self.assertEqual(self.cm.compile(task, dict(T=2, domains=[[0, 1]])).reason, "schema")
+
+    def test_two_routed_layers_on_one_dma_engine(self):
+        blocks = public_blocks()
+        blocks["MoE"]["body"] = blocks["TopKMoE"]["body"]
+        full = compile_ir(manifest(source("Mixtral"))["ir"], self.cm.registry, public=blocks)
+        for bundle in (self.cm.load("Mixtral"), full):
+            self.check_routed_plan(bundle)
+
+    def check_routed_plan(self, bundle):
+        rows = [dict(valid=True, experts=[0, 1], gates=[0.5, 0.5])] * 8
+        plan = self.cm.compile(self.two_rank_task(bundle, rows), dict(D=2, E=2))
         returns = [c for c in plan.exchanges.calls if c.request.purpose == "dx"]
         self.assertEqual([c.request.position[2] for c in returns], [1, 0])
         self.assertEqual([sum(m.payload for m in c.messages) for c in returns], [256, 256])
@@ -293,7 +568,7 @@ class ModelIRTests(unittest.TestCase):
                 self.assertEqual(work.counts["sigmoid"], 512 if key.rank == 0 else 0)
             if key.operation in ("GroupedMatmul", "GroupedDX", "GroupedDW"):
                 self.assertEqual(work.flops, 16384 if key.rank == 0 else 0)
-            if key.operation == "CompactCombine":
+            if key.operation in ("CompactCombine", "Combine"):
                 self.assertEqual(work.counts["mul"], 128)
 
     def test_public_variant_and_cache_invalidation(self):

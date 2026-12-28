@@ -177,7 +177,7 @@ void calibration() {
     for (int fault : {0, 1, 2, 3}) {
         TestRates bad(budget, math);
         auto spec = low;
-        if (fault == 0) spec.members[0].demands[0].amount = q(5);
+        if (fault == 0) spec.members[1].demands[0].amount = q(5);
         if (fault == 1) spec.disabled = "invalid_sample";
         if (fault == 2) bad.calibration(low);
         if (fault == 3) spec.members[0].demands.push_back({77, {}});
@@ -185,7 +185,9 @@ void calibration() {
         bad.load(9, {});
         bad.join(1, a);
         bad.join(2, b);
-        pending(bad.rebalance(), fault == 1 ? "invalid_sample" : "uncovered_combo", 9, {1, 2});
+        auto failure = bad.rebalance();
+        pending(failure, fault == 1 ? "invalid_sample" : "uncovered_combo", 9, {1, 2});
+        check(failure.work[1].demands.size() == 1, "partial correction leaked into failure");
     }
     TestRates duplicate(budget, math);
     auto repeated = first;
@@ -199,11 +201,14 @@ void calibration() {
     expected(duplicate.rebalance(), {{1, q(1, 2)}, {3, q(1, 4)}});
     TestRates relaxed(budget, math, false, false);
     a.estimated = b.estimated = true;
-    b.domain = NO_ID;
     relaxed.capacity(1, q(5));
     relaxed.join(1, a);
-    relaxed.join(2, b);
-    expected(relaxed.rebalance(), {{1, q(5, 8)}, {2, q(5, 12)}});
+    for (Id domain : {a.domain, NO_ID}) {
+        b.domain = domain;
+        relaxed.join(2, b);
+        expected(relaxed.rebalance(), {{1, q(5, 8)}, {2, q(5, 12)}});
+        relaxed.leave(2);
+    }
 }
 
 template<class Action>
@@ -259,13 +264,14 @@ void invalid_services() {
     rates.capacity(1, q(5));
     rates.join(1, solo(1));
     expected(rates.rebalance(), {{1, q(1, 2)}});
-    for (int fault : {0, 1, 2, 3, 4, 5}) {
+    for (int fault : {0, 1, 2, 3, 4, 5, 6}) {
         auto service = solo(1);
         if (fault == 0) service.weight = {};
         if (fault == 1) service.cap = q(-1);
         if (fault == 2) service.shared_cap = q(2);
         if (fault == 3) service.demands.push_back({1, q(2)});
         if (fault == 4) service.demands.front().amount = q(-3);
+        if (fault == 6) service.profile.channels = 0;
         try {
             rates.join(fault == 5 ? 1 : 2, service);
             throw std::logic_error("accepted invalid service");

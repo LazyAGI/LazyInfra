@@ -7,41 +7,13 @@ using columns::Dense;
 using columns::product;
 using Text = std::string_view;
 
-bool present(Value v) { return v && v.tag() != Tag::null; }
-bool flag(Value v) { return v.text() == "true"; }
+using records::present;
+using records::flag;
+using records::equal;
+using records::find;
+using records::lookup;
+using records::replace;
 Value or_null(Builder& b, Value v) { return v ? v : b.null(); }
-bool equal(Value a, Value b) {
-    return a == b || (a && b && !records::less(a, b) && !records::less(b, a));
-}
-
-// Frozen maps are in sort_key order. The two dictionaries need not share IDs.
-Id find(Value map, Value key) {
-    Id low = 0, high = map.size();
-    while (low < high) {
-        Id mid = low + (high-low)/2;
-        if (records::less(map.key(mid), key)) low = mid+1;
-        else high = mid;
-    }
-    return low < map.size() && equal(map.key(low), key) ? low : NO_ID;
-}
-
-Value lookup(Value map, Value key) {
-    Id i = find(map, key);
-    return i == NO_ID ? Value{} : map.item(i);
-}
-
-Value replace(Builder& b, Value value, const records::Fields& changes) {
-    records::Fields items;
-    items.reserve(value.size());
-    for (Id i = 0; i < value.size(); ++i) {
-        auto name = value.key(i).text();
-        Value item = value.item(i);
-        for (auto& [k, replacement] : changes)
-            if (name == k) item = replacement;
-        items.emplace_back(name, item);
-    }
-    return b.record(value.text(), items);
-}
 }
 
 std::map<Id, Id> Input::observation_devices() const {
@@ -81,8 +53,20 @@ Id Input::external(Value v) {
 }
 
 Id Input::ordinal(Value key) const {
-    if (key.tag() == Tag::integer) return key.number();
-    if (formula_) return key.get("call").number();
+    if (key.tag() == Tag::integer) {
+        Id i = key.number();
+        require(i < n(), "instruction ordinal out of range");
+        return i;
+    }
+    if (formula_) {
+        Id i = key.get("call").number();
+        require(i < n(), "unknown instruction");
+        if (!final_.contains(i) || !equal(key, final_.at(i).get("instruction"))) {
+            Builder check(budget_);
+            require(equal(key, instruction(check,i)), "unknown instruction");
+        }
+        return i;
+    }
     // The sealed ordering covers references from every input dictionary.
     Id lo = 0, hi = n();
     while (lo < hi) {
@@ -187,6 +171,7 @@ void Input::index_outputs() {
             Id i = positions_[pos];
             Id first = outputs_.size();
             auto provided = base().field(i, "provides");
+            make_room(outputs_, budget_, "simulation.outputs", add(provided.size(),1));
             if (formula_) outputs_.push_back({});
             else {
                 for (Id k = 0; k < provided.size(); ++k) outputs_.push_back(provided.item(k));
@@ -235,7 +220,6 @@ Id Input::named(Id f, Id i, Value descriptor) const {
 Id Input::find_signal(Id f, Value key) const {
     return named(f, ordinal(key.get("instruction")), key);
 }
-Id Input::terminal(Id f, Value key) const { return find_signal(f, key); }
 
 Id Input::publication(Id signal) const {
     if (meta.summary) return signal < size() ? signal : NO_ID;
@@ -275,13 +259,22 @@ Value Input::instance(Builder& b, Id row, Value key) const {
         {"instruction",key}});
 }
 
-Value Input::output(Builder& b, Id i, Value descriptor, Value eid) const {
+Value Input::output(Builder& b, Id row, Value descriptor) const {
+    auto eid = meta.summary ? instance(b,row,descriptor.get("instruction")) : execution(b,row);
     if (descriptor) return replace(b, descriptor, {{"execution", eid}});
-    if (final_.contains(i)) return replace(b, final_.at(i), {{"execution", eid}});
+    if (auto it = final_.find(index(row)); it != final_.end())
+        return replace(b, it->second, {{"execution", eid}});
     Value key = eid.get("instruction");
     return b.record("costmodel.contracts.SignalId", {
         {"instruction",key}, {"result",b.text("done")}, {"block",key.get("block")},
         {"phase",b.text("complete")}, {"execution",eid}});
+}
+
+Value Input::published_terminal(Builder& b, Id row, Id signal) const {
+    // Packed rows have one output. Ordinary rows can have several, each
+    // repeated at consecutive signal IDs across frames.
+    auto it = final_.find(formula_ ? index(row) : signal-frame_of(row));
+    return it == final_.end() ? Value{} : output(b,row,it->second);
 }
 
 Value Input::signal(Builder& b, Id key) const {
@@ -292,7 +285,7 @@ Value Input::signal(Builder& b, Id key) const {
     if (meta.summary && key >= external_start_) return externals_.at(key-external_start_);
     if (key < cancel_signal && !meta.summary) {
         Id row = publication(key);
-        return output(b, index(row), outputs_.at((key-size())/sequence.size()), execution(b, row));
+        return output(b, row, outputs_.at((key-size())/sequence.size()));
     }
     if (key == cancel_signal) return b.tuple({b.text("cancel")});
     if (key >= external_start_) return externals_.at(key-external_start_);
@@ -311,6 +304,8 @@ const Profile& Input::profile(Id row) const {
 }
 
 void Input::index_storage() {
+    if (!formula_) objects_ = plan.rows->root("storage").get("objects");
+    make_room(kinds_, budget_, "simulation.kinds", formula_ ? base().profiles() : objects_.size());
     if (formula_) {
         for (Id j = 0; j < doc.get("initial").size(); ++j)
             initial_.insert(doc.get("initial").item(j).number());
@@ -319,7 +314,6 @@ void Input::index_storage() {
         for (Id i = 0; i < n(); ++i)
             if (symbol(kinds_[base().profile(i)]).text() == "W") initial_.insert(i);
     } else {
-        objects_ = plan.rows->root("storage").get("objects");
         for (Id j = 0; j < objects_.size(); ++j) {
             auto obj = objects_.item(j);
             Id i = ordinal(obj.get("acquire"));
@@ -339,6 +333,7 @@ void Input::index_storage() {
 
 void Input::index() {
     auto dictionary = doc.get("symbols");
+    make_room(symbols_, budget_, "simulation.symbols", dictionary.size());
     for (Id i = 0; i < dictionary.size(); ++i) {
         auto v = dictionary.item(i);
         symbols_.push_back(v);
@@ -359,12 +354,20 @@ void Input::index() {
     require(base().details != nullptr && profiles.size() >= base().profiles(), "missing base templates");
     index_plan();
     index_outputs();
-    for (auto& p : profiles) {
+    for (Id j = 0; j < profiles.size(); ++j) {
+        auto& p = profiles[j];
         p.options = p.fields.get("options");
         p.inputs = p.fields.get("inputs");
         p.publications = p.fields.get("publications");
         p.missing = p.fields.get("missing").size() != 0;
         auto opts = p.options;
+        p.once = flag(opts.get("once"));
+        if (j < base().profiles()) {
+            auto service = base().details->service(j);
+            auto attrs = formula_ ? service : service.get("attrs");
+            p.cold = flag(attrs.get("semantic").get("cold_start_only"));
+            flag(attrs.get("traits").get("state_commit"));
+        }
         if (auto capture = opts.get("capture")) external(capture);
         auto pools = opts.get("pools");
         for (Id i=0; i<pools.size(); ++i) intern(pools.item(i));
@@ -372,9 +375,11 @@ void Input::index() {
     auto domains = doc.get("domains");
     bool remapped = false;
     for (Id i=0; i<domains.size(); ++i) {
-        Id from = intern(domains.key(i).item(1));
-        intern(domains.item(i).item(1));
-        if (from == device_ && !equal(domains.key(i),domains.item(i))) remapped = true;
+        auto source = domains.key(i), target = domains.item(i);
+        Pair from{source.item(0).number(),intern(source.item(1))};
+        Pair to{target.item(0).number(),intern(target.item(1))};
+        domains_.emplace(from,to);
+        if (from.second == device_ && from != to) remapped = true;
     }
     static_edges = meta.summary && sequence.size() == 1 && !sequence.limits.host_bytes;
     // Generated allocations use only the device domain. A machine can also
@@ -387,7 +392,7 @@ void Input::index() {
     index_storage();
     // Resource callbacks follow the original typed key order, even when a
     // device name doubles as a slot label.
-    std::map<Value,Resource,Less> resources;
+    std::multimap<Value,Resource,Less> resources;
     resources.emplace(symbol(memory_key),Resource{ResourceClass::memory,0});
     for (auto [key,limit] : hardware.limits)
         resources.emplace(symbol(key),Resource{ResourceClass::slot,key});
@@ -404,7 +409,7 @@ Id Input::storage_id(Id f, Value key) const {
         Id i = key.get("ordinal").number();
         require(i < n() && key.get("device").number() == base().peer(i) &&
                 key.get("domain").text() == "device", "unknown storage");
-        return base().persistent(i) ? i : id(f,i);
+        return base().persistent(i) ? i : f*n()+i;
     }
     Id i = find(objects_, key);
     require(i != NO_ID, "unknown storage");
@@ -489,15 +494,8 @@ MemoryRequest Input::request(Id f, Id j, bool initial) const {
             if (req.accesses.empty()) req.accesses.push_back(release(id(f,ordinal(obj.get("acquire")))));
         }
     }
-    auto domains = doc.get("domains");
-    for (Id k = 0; k < domains.size(); ++k) {
-        auto source = domains.key(k);
-        if (source.item(0).number() == req.device && equal(source.item(1), symbol(req.domain))) {
-            req.device = domains.item(k).item(0).number();
-            req.domain = ids_.at(domains.item(k).item(1));
-            break;
-        }
-    }
+    auto found = domains_.find({req.device,req.domain});
+    if (found != domains_.end()) std::tie(req.device,req.domain) = found->second;
     return req;
 }
 
@@ -512,7 +510,12 @@ void Input::attempt(Id f, Attempt& frame) {
         frame.by_issuer.emplace(frame.queues[i].thread,i);
     frame.remaining = n();
     auto signals = doc.get("terminals");
-    for (Id i = 0; i < signals.size(); ++i) frame.terminals.push_back(terminal(f, signals.item(i)));
+    for (Id i = 0; i < signals.size(); ++i) {
+        auto descriptor = signals.item(i);
+        frame.terminals.push_back(find_signal(f,descriptor));
+        if (!f && !formula_ && !meta.recording.detail)
+            final_.emplace(frame.terminals.back(),descriptor);
+    }
     auto timers = doc.get("updates").item(f%meta.period).get("timers");
     for (Id i = 0; i < timers.size(); ++i) {
         auto t = timers.item(i);
@@ -523,22 +526,21 @@ void Input::attempt(Id f, Attempt& frame) {
     }
     if (f && (!formula_ || !alternatives.empty())) {
         for (Id i = 0; i < n(); ++i) {
-            if ((!formula_ && flag(base().field(i,"attrs").get("semantic").get("cold_start_only"))) ||
-                    flag(profile(id(f,i)).fields.get("options").get("once"))) {
+            if (profiles[base().profile(i)].cold || profile(id(f,i)).once) {
                 frame.skipped.push_back(id(f,i));
-                skipped[f].insert(i);
                 --frame.remaining;
             }
         }
     }
     if (meta.multi && sequence.size() > 1) {
+        std::set<Id> skipped(frame.skipped.begin(), frame.skipped.end());
         for (auto& [rank, streams] : streams_) {
             for (auto& stream : streams) {
                 auto [it, inserted] = lanes_.try_emplace({rank,plan.rows->stream(stream.front())},lanes_.size());
                 Id last = NO_ID;
                 bool gap = false;
                 for (Id i : stream) {
-                    if (skipped[f].contains(i)) gap = true;
+                    if (skipped.contains(id(f,i))) gap = true;
                     else {
                         if (gap && last != NO_ID) bridges[id(f,i)] = last;
                         last = id(f,i);
@@ -562,7 +564,6 @@ void Input::retire(Id f, Dependencies& deps, const Slots& tails) {
         deps.forget(started_+row);
         deps.forget(pause_+row);
     }
-    skipped.erase(f);
     lane_tails.erase(lane_tails.lower_bound({f,0}), lane_tails.lower_bound({f+1,0}));
     bridges.erase(bridges.lower_bound(f*n()), bridges.lower_bound((f+1)*n()));
 }
@@ -602,8 +603,8 @@ void Input::message(Id row, Task& task, Builder* b, Value* transfer) const {
     Id payload = msg.get("payload").number(), wire = msg.get("wire").number();
     if (opts.get("payload") || opts.get("payload_expr")) {
         if (auto value = src.fields.get("bound").get("payload")) payload = value.number();
-        wire = opts.get("wire") ? opts.get("wire").number() : payload;
     }
+    if (auto value = opts.get("wire")) wire = value.number();
     if (sender == row) {
         task.channel = Message{key,sender,receiver,payload,wire};
         task.posted = receiver;
@@ -944,28 +945,23 @@ RowInfo Input::read(Builder& b, Id row, RowPart part) const {
             std::move(group),service.slots,bool(service.grid && service.grid->exclusive),fetches_.contains(i)};
 }
 
-UpdateInfo Input::frame(Builder& b, Id f) const {
+UpdateInfo Input::frame(Builder& b, Id f, bool posts) const {
     auto key = sequence.frame(f);
-    auto update = meta.sequence.get("updates").item(key.attempt);
-    auto terms = doc.get("terminals");
-    std::vector<Value> signals;
-    for (Id j = 0; j < terms.size(); ++j) {
-        auto s = terms.item(j);
-        Id i = ordinal(s.get("instruction"));
-        Value eid = execution(b,id(f,i));
-        if (meta.summary) {
-            eid = b.record("costmodel.contracts.ExecutionId", {
-                {"config",meta.plan}, {"sequence",b.integer(sequence.index)}, {"cycle",b.integer(key.cycle)},
-                {"attempt",b.integer(key.attempt)}, {"microbatch",b.integer(*base().wave(i))},
-                {"instruction",s.get("instruction")}});
+    if (!posts) {
+        auto update = meta.sequence.get("updates").item(key.attempt);
+        auto terms = doc.get("terminals");
+        std::vector<Value> signals;
+        for (Id j = 0; j < terms.size(); ++j) {
+            auto s = terms.item(j);
+            signals.push_back(output(b,id(f,ordinal(s.get("instruction"))),s));
         }
-        signals.push_back(output(b,i,s,eid));
+        return {key,b.tuple(signals),
+                update.get("controls") ? update.get("controls") : b.map(),
+                update.get("lag") ? update.get("lag") : b.map(),
+                update.get("overflow") ? update.get("overflow") : b.boolean(false)};
     }
-    UpdateInfo result{key,b.tuple(signals),
-        update.get("controls") ? update.get("controls") : b.map(),
-        update.get("lag") ? update.get("lag") : b.map(),
-        update.get("overflow") ? update.get("overflow") : b.boolean(false),
-        doc.get("updates").item(key.attempt).get("mesh")};
+    UpdateInfo result{key};
+    result.mesh = doc.get("updates").item(key.attempt).get("mesh");
     if (meta.recording.detail) {
         auto received = plan.rows->root("receives");
         for (Id j = 0; j < received.size(); ++j) {

@@ -1,5 +1,6 @@
 """Simulation entry points and process budgets for the native executor."""
 from collections.abc import Mapping
+from dataclasses import replace
 import os
 import resource
 import sys
@@ -10,7 +11,7 @@ from ..model.workload import Sequence
 from ..planning.columns import COMPACT_BYTES
 # Register snapshot record types even when replaying before the first run.
 from . import arbiter as arbiter, event_kernel as event_kernel, memory as memory, runtime_binding as runtime_binding
-from .run_record import ReplaySequence, StopRun
+from .run_record import Limits, ReplaySequence, StopRun
 
 
 class Simulator:
@@ -19,22 +20,25 @@ class Simulator:
                  capacity=None, loads=None, initial_cache=None, catalog=None, domains=None, compact=False,
                  reserve_bytes=0):
         self.reserve_bytes = count(reserve_bytes)
+        if type(compact) is not bool:
+            raise TypeError("compact must be boolean")
         self.compact = compact
         self.machine = machine
         self.performance = performance
         settings = dict(pools=pools, slots=slots, capacity=capacity, loads=loads,
                         initial_cache=initial_cache, catalog=catalog, domains=domains)
-        for name,table in settings.items():
-            setattr(self,name,freeze(table or {}))
+        for name, table in settings.items():
+            if name in ("loads", "initial_cache", "domains") and table is not None and not isinstance(table, Mapping):
+                raise TypeError(f"{name} must be a mapping")
+            setattr(self, name, freeze(table or {}))
 
     def run(self, plan, sequence=None, *, stop_at=None, recording=None):
         return self.run_many(plan, (sequence,), stop_at=stop_at, recording=recording)[0]
 
     def run_many(self, plan, sequences, *, stop_at=None, recording=None):
         started = perf_counter_ns()
-        sequences = tuple(self._sequence(sequence) for sequence in sequences)
         from .native_run import simulate
-        return simulate(self, plan, sequences, stop_at, started, recording=recording)
+        return simulate(self, plan, list(sequences), stop_at, started, recording=recording)
 
     @staticmethod
     def _sequence(sequence):
@@ -47,6 +51,10 @@ class Simulator:
                                       prefix=sequence.prefix)
         elif isinstance(sequence, Mapping):
             sequence = ReplaySequence(**sequence)
+        elif not isinstance(sequence, ReplaySequence):
+            raise TypeError("invalid replay sequence")
+        if isinstance(sequence.limits, Mapping):
+            sequence = replace(sequence, limits=Limits(**sequence.limits))
         return sequence
 
 

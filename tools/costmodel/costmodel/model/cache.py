@@ -1,5 +1,6 @@
 """One atomic local publication per typed Model IR signature."""
 from collections import OrderedDict
+from contextlib import ExitStack, suppress
 from functools import lru_cache
 import json
 import os
@@ -10,7 +11,7 @@ from threading import Lock
 
 from ..common.contracts import digest
 from .compiler import compile_ir
-from .model import ModelBundle, _read, _revision, publish
+from .model import _read_variant, _revision, publish
 
 
 _memory = OrderedDict()
@@ -28,7 +29,8 @@ def _implementation():
 
 @lru_cache
 def _operator(cls):
-    return _revision(cls), _revision(cls.work)
+    # A variant can inherit infer, vjp or replay_rule while keeping the same work.
+    return digest((_revision(cls.work), tuple(_revision(base) for base in cls.__mro__ if base is not object)))
 
 
 def _disk(folder, key, manifest, registry):
@@ -39,15 +41,21 @@ def _disk(folder, key, manifest, registry):
         if (meta["cache_key"] != key or entry["signature"] != manifest["variants"][0]["signature"]
                 or meta["name"] != manifest["bundle_name"] or meta["version"] != manifest["version"]):
             return
-        bundle = _read(path, path.stat().st_ctime_ns, meta["sha256"], entry["root"])
-        if (isinstance(bundle, ModelBundle) and bundle.manifest["name"] == manifest["bundle_name"]
-                and bundle.manifest["version"] == manifest["version"] and meta["schema"] == bundle.schema
-                and entry == bundle.variant(entry["root"])
-                and manifest["ir"].get("evidence", {}).get("fingerprint", bundle.fingerprint) == bundle.fingerprint):
-            bundle.validate(registry)
+        bundle = _read_variant(path, meta, entry, manifest["bundle_name"], registry)
+        expected = manifest["ir"].get("evidence", {}).get("fingerprint")
+        if expected is None or expected == entry["digest"]:
             return bundle
     except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, RecursionError):
         return None
+
+
+def _publish(folder, bundle, defaults):
+    key = folder.name
+    with TemporaryDirectory(dir=folder.parent, prefix="." + key + "-") as tmp:
+        directory = publish([bundle], Path(tmp), defaults=defaults, cache_key=key)
+        if folder.exists():
+            folder.rename(Path(tmp) / ".invalid")
+        directory.rename(folder)
 
 
 def _load(root, key, manifest, registry, source):
@@ -55,32 +63,27 @@ def _load(root, key, manifest, registry, source):
     bundle = _disk(folder, key, manifest, registry)
     if bundle:
         return bundle
-    try:
-        import fcntl
+    with ExitStack() as stack:
+        try:
+            import fcntl
 
-        root.mkdir(parents=True, exist_ok=True)
-        with (root / (key + ".lock")).open("a") as lock:
+            root.mkdir(parents=True, exist_ok=True)
+            lock = stack.enter_context((root / (key + ".lock")).open("a"))
             fcntl.flock(lock, fcntl.LOCK_EX)
+        except (OSError, ImportError):
+            lock = None
+        else:
             bundle = _disk(folder, key, manifest, registry)
             if bundle:
                 return bundle
             for stale in root.glob("." + key + "-*"):
                 rmtree(stale, ignore_errors=True)
-            bundle = compile_ir(manifest["ir"], registry, source, manifest["blocks"])
-            bundle.validate(registry)
-            with TemporaryDirectory(dir=root, prefix="." + key + "-") as tmp:
-                publish([bundle], Path(tmp), defaults=manifest["defaults"])
-                directory = Path(tmp) / manifest["bundle_name"] / manifest["version"]
-                index = directory / "manifest.json"
-                meta = json.loads(index.read_bytes())
-                meta["cache_key"] = key
-                index.write_text(json.dumps(meta))
-                if folder.exists():
-                    folder.rename(Path(tmp) / "invalid")
-                directory.rename(folder)
-            return bundle
-    except (OSError, ImportError):
-        return bundle or compile_ir(manifest["ir"], registry, source, manifest["blocks"])
+        bundle = compile_ir(manifest["ir"], registry, source, manifest["blocks"])
+        bundle.validate(registry)
+        if lock is not None:
+            with suppress(OSError):
+                _publish(folder, bundle, manifest["defaults"])
+        return bundle
 
 
 def cached_bundle(source, manifest, registry):

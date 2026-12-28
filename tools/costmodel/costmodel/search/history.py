@@ -175,7 +175,7 @@ def _legacy_record(store, record, pages):
     writer = PageWriter()
     for blocks in pages:
         admit("history.events", 2 * BLOCK * len(blocks))
-        for raw in b"".join(map(store.get_bytes, blocks)).splitlines():
+        for raw in b"".join(store.get_bytes(key, limit=BLOCK) for key in blocks).splitlines():
             writer.append(raw)
     return replace(record, changes=writer.seal(record.boundaries))
 
@@ -200,11 +200,17 @@ def copy_blocks(stored, source, target, base):
                 check(target.put_bytes(source.get_bytes(key, limit=BLOCK)) == key, "inconsistent result block")
 
 
+def score(evaluation, key):
+    peak = max((c.peak or 0 for c in evaluation.capacity.values() if c.key[1:] == ("device",)), default=0)
+    return evaluation.step_ns, peak, key
+
+
 def candidate_score(evaluation, key):
+    if isinstance(evaluation, Entry):
+        return evaluation.stored.score
     if (evaluation.step_ns and (evaluation.status == "FEASIBLE" or evaluation.estimated)
             and not any(r.failure for r in evaluation.records)):
-        peak = max((c.peak or 0 for c in evaluation.capacity.values() if c.key[1:] == ("device",)), default=0)
-        return evaluation.step_ns, peak, key
+        return score(evaluation, key)
 
 
 class _FullIdentity:
@@ -442,8 +448,7 @@ class View(FrozenMap):
         return key in self._data
 
     def score(self, key):
-        value = self._data[key]
-        return value.stored.score if isinstance(value, Entry) else candidate_score(value, key)
+        return candidate_score(self._data[key], key)
 
 
 class Results(MutableMapping):
@@ -485,5 +490,4 @@ class Results(MutableMapping):
         return self[key].records
 
     def score(self, key):
-        value = self.entries[key]
-        return value.stored.score if isinstance(value, Entry) else candidate_score(value, key)
+        return candidate_score(self.entries[key], key)

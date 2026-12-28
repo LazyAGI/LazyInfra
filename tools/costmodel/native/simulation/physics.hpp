@@ -23,6 +23,7 @@ struct Step {
 
 struct Pause {
     Id signal, at, save, restore;
+    bool armed = false;
 };
 
 struct Fetch {
@@ -43,7 +44,6 @@ struct Guard {
     std::vector<Probe> probes;
     std::map<std::pair<Id, Id>, Id> limits;
     Id staging_bytes = NO_ID;
-    std::vector<Id> devices;
 };
 
 struct Message {
@@ -53,13 +53,14 @@ struct Message {
 };
 
 class Messages {
-    Budget& budget_;
-    std::vector<uint8_t> state_;
-    std::unordered_map<Id, Message> pending_;
+    SignalMemory backing_;
+    std::pmr::vector<uint8_t> state_{&backing_};
+    std::pmr::unordered_map<Id, Message> pending_;
 
 public:
     Id payload = 0, wire = 0, sent = 0, received = 0;
-    explicit Messages(Budget& budget) : budget_(budget) {}
+    explicit Messages(Budget& budget, std::pmr::memory_resource* arena = nullptr)
+        : backing_(budget, "message.state"), pending_(arena ? arena : &backing_) {}
     bool sent_already(Id key) const { return key < state_.size() && state_[key]; }
     void send(Id row, const Message& channel, Id posted);
     const Message& pending(Id key) const;
@@ -85,6 +86,7 @@ struct Task {
     Id posted = NO_ID, receive = NO_ID;
     std::optional<Pause> pause;
     std::vector<Id> activity;
+    Id placement = 0;
 };
 
 struct Meter {
@@ -111,7 +113,7 @@ struct UsageMeter {
 struct InFlight {
     Task task;
     Token token;
-    Id start, group = NO_ID, index = 0;
+    Id lease, group = NO_ID, index = 0, issued = 0;
     bool next_wave = false, active = false;
     std::optional<Part> switching;
     Exact paused;
@@ -165,7 +167,7 @@ class Physics {
     std::set<Id> seen_, fallback_;
     std::pmr::unordered_set<Id> timers_{&pool_};
     std::pmr::unordered_map<Id, InFlight> flights_{&pool_};
-    std::pmr::unordered_map<Id, Id> keys_{&pool_};
+    std::pmr::unordered_set<Id> keys_{&pool_};
     std::pmr::unordered_map<Id, Joint> groups_{&pool_};
     std::pmr::unordered_map<Id, Lease> leases_{&pool_};
     std::pmr::unordered_map<Id, std::vector<Callback>> callbacks_{&pool_};
@@ -180,7 +182,7 @@ class Physics {
     Mode mode(Id row);
     void block(Id row, Admission decision);
     void retry_released();
-    void subscribe(Id signal, Callback callback);
+    bool subscribe(Id signal, Callback callback);
     void apply(Id signal, const Callback& callback);
     void publish(Id signal);
     void hold(Candidate& candidate, const Admission& decision);
@@ -190,11 +192,14 @@ class Physics {
     void begin(InFlight& flight, const Exact& duration);
     void end(InFlight& flight);
     void pause(Id row);
+    void restore(InFlight& flight);
     void settle(InFlight& flight);
+    void settle_active();
+    void signal(Id id);
     void complete();
     void next(InFlight& flight);
     void activity(const InFlight& flight, bool entering);
-    void arm_pause(const Task& task);
+    void arm_pause(Task& task);
     bool earlier(Id left, Id right) const;
 
 public:
@@ -239,7 +244,6 @@ public:
     virtual void retired(const Allocation&, Id, bool) {}
     virtual void returned(Id) {}
     virtual void settled(std::span<const Id>) {}
-    virtual bool pause_due(const InFlight&) { return true; }
     virtual void before_admit(const Request&, bool) {}
     virtual void before_start(Id) {}
     virtual void after_start(Id) {}

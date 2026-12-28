@@ -8,7 +8,7 @@ from hashlib import sha256
 import json
 from itertools import product
 from math import gcd, prod
-from operator import add, mul, sub
+from operator import add, getitem, mul, sub
 import os
 from pathlib import Path
 import re
@@ -17,7 +17,7 @@ from ..common.contracts import (InputError, NodeId, FrozenRecord, Record, ValueI
                                 dumps, freeze, loads, validate)
 from ..common.encoding import byte_size, contiguous_strides
 from .builder import GraphBuilder
-from .graph import Extent, TrainingGraph, WorkDomain
+from .graph import Extent, InputPack, TrainingGraph, predecessors
 from .operators import default_registry
 from .operators.optimizer import UpdateBuilder
 from .operators.tensor import AtenOp
@@ -104,9 +104,11 @@ def _manifests(name, version):
             if not exact and b"bundle_name" not in data:
                 continue
             if path == source:
-                from .ir import parse
+                from .ir import _manifest
+                manifest = _manifest(path, data, None if exact else name)
+                if manifest is None:
+                    continue
                 validate(not index.exists(), "conflict", str(folder))
-                manifest = parse(data, path)
             else:
                 manifest = json.loads(data)
             if exact or manifest.get("bundle_name") == name:
@@ -299,8 +301,10 @@ class ModelBundle(FrozenRecord):
                  "version", "parameters", required="matching source capture")
         return captured
 
-    def guard(self, bindings):
+    def guard(self, bindings, pending=()):
         for key, limits in self.structure["symbols"].items():
+            if key in pending and key not in bindings:
+                continue
             value = bindings.get(key)
             if isinstance(limits,str):
                 limits = (1,None) if key=="tokens" else (0,bindings["tokens"])
@@ -317,9 +321,14 @@ class ModelBundle(FrozenRecord):
                     operations=dumps(self.manifest["operations"]), digest=self.fingerprint, root=root)
 
 
-def publish(bundles, library=LIBRARY, *, defaults=None):
+def validate_bundle_name(name, version):
+    validate(all(isinstance(key, str) and re.fullmatch(r"[\w-][\w.-]*", key) for key in (name, version)),
+             "identifier", "bundle", (name, version))
+
+
+def publish(bundles, library=LIBRARY, *, defaults=None, cache_key=None):
     """Write related specializations together. Singleton arrays reference a shared immutable row."""
-    rows, variants = {}, []
+    rows, variants, folder = {}, [], None
 
     def encode(value):
         if isinstance(value, Record):
@@ -336,19 +345,22 @@ def publish(bundles, library=LIBRARY, *, defaults=None):
     for bundle in bundles:
         validate_storage(bundle.graph)
         name, version = (bundle.manifest[k] for k in ("name", "version"))
-        validate(all(re.fullmatch(r"[\w-][\w.-]*", key) for key in (name, version)),
-                 "identifier", "bundle", (name, version))
+        validate_bundle_name(name, version)
         target = library / name / version
-        validate(not variants or target == folder, "conflict", "bundle.name")
+        validate(folder is None or target == folder, "conflict", "bundle.name")
         folder = target
         variants.append(bundle.variant(encode(bundle)[0]))
+    validate(variants, "missing_bundle", "bundles")
     data = "\n".join(rows).encode()
     manifest = dict(schema=bundle.schema, name=name, version=version, defaults=defaults or {},
                     sha256=sha256(data).hexdigest(),
                     variants=variants)
+    if cache_key is not None:
+        manifest["cache_key"] = cache_key
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "graph.jsonl").write_bytes(data)
     (folder / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    return folder
 
 
 @lru_cache(8, typed=True)
@@ -375,18 +387,30 @@ def _read(path, stamp, checksum, index):
     return bundle
 
 
+def _read_variant(path, meta, entry, name, registry):
+    location = f"{name}/{meta['version']}"
+    validate(path.is_file(), "missing_bundle", location, required=entry["digest"])
+    bundle = _read(path, path.stat().st_ctime_ns, meta["sha256"], entry["root"])
+    validate(isinstance(bundle, ModelBundle) and bundle.schema == meta["schema"]
+             and bundle.manifest["name"] == name and bundle.manifest["version"] == meta["version"]
+             and dumps(entry) == dumps(bundle.variant(entry["root"])), "digest_mismatch", location)
+    bundle.validate(registry)
+    return bundle
+
+
+_EXPRESSIONS = {"mul": mul, "add": add, "sub": sub, "row": getitem, "sum": sum, "predecessors": predecessors,
+                "empty": lambda n: int(n == 0), "active": lambda rows: sum(n > 0 for n in rows)}
+
+
 def _bind(value, bindings, values=None):
     if values is not None and isinstance(value, ValueId):
         return values[value].value_id
     if isinstance(value, Extent):
         if not value.args:
             return bindings[value.name]
-        args = _bind(value.args, bindings)
-        if value.name == "predecessors":
-            return max(0, args[0]-1)
-        if value.name == "active":
-            return sum(x > 0 for x in args[0])
-        return {"mul": mul, "add": add, "sub": sub}[value.name](*args)
+        if value.name == "cast":
+            return int(bindings["dtype"] != value.args[0])
+        return _EXPRESSIONS[value.name](*_bind(value.args, bindings))
     if isinstance(value, Record) and values is None:
         return replace(value, **{f.name: _bind(getattr(value, f.name), bindings) for f in fields(value)})
     if isinstance(value, tuple):
@@ -917,8 +941,16 @@ def port_layouts(calls, axes):
 
 
 def _row_metadata(bundle):
+    def local(value):
+        if value == slots[0]:
+            return slots[1]
+        if isinstance(value, Extent) and value.args:
+            return Extent(value.name, tuple(local(v) for v in value.args))
+        return value
+
     def expressions(mapping):
-        return {k: v for k, v in mapping.items() if isinstance(v, Extent) and _row_expression(v, names)}
+        return {k: local(v) if slots else v for k, v in mapping.items()
+                if isinstance(v, Extent) and _row_expression(v, names)}
 
     graph = bundle.graph
     names = _ROWS
@@ -929,8 +961,28 @@ def _row_metadata(bundle):
     dims, work, gaps = {}, {}, {}
     if bundle.coverage.get("inputs"):
         _captured_rows(bundle, axes, gaps)
+    packed = {}
     for node in graph.calls:
+        # A full dispatch stores tokens * top_k rows globally. Follow its
+        # dataflow, since an equal extent elsewhere need not be an expert row.
+        role = node.traits.get("route_port")
+        slots = None
+        if role == "expert_input":
+            size = node.domain.dims.get("size")
+            ids = node.inputs.get("ids")
+            target = f"accepted.{node.layer}"
+            if target in names and ids and isinstance(size, Extent) and size == prod(ids.spec.shape):
+                slots = size, Extent(target)
+        elif packed:
+            slots = next((packed[v.value_id] for _, v in node.inputs.items() if v and v.value_id in packed), None)
+        if slots and role not in ("weighted_output", "gate_gradient", "token_gradient"):
+            for _, ref in node.outputs.items():
+                if ref.spec.shape and ref.spec.shape[0] == slots[0]:
+                    axes[ref.value_id] = 0, slots[1].name
+                    packed[ref.value_id] = slots
         if terms := expressions(node.domain.dims):
+            if slots and role and "m" in terms:
+                terms["m"] = node.domain["m"]
             dims[node.id] = terms
         flops = expressions({"flops": node.work.flops})
         counts = expressions(node.work.counts)
@@ -950,6 +1002,12 @@ def row_sources(graph):
             value = call.outputs.entries[0][1].value_id
             if value not in excluded and graph.uses(value):
                 yield value, call.attrs["name"]
+
+
+def _check_bound(registry, node, inputs, attrs):
+    """Recheck shape constraints that were undecidable on symbolic inputs."""
+    if node.phase == "forward" and (op := registry.definitions.get(node.key)) and op.check_bound:
+        op.infer(inputs.specs(), attrs)
 
 
 class ModelAnalyzer:
@@ -978,11 +1036,14 @@ class ModelAnalyzer:
                 params = dict(manifest.get("defaults", {}), **spec)
                 if "bundle_name" in manifest and params.get("kind") == manifest["name"]:
                     params["kind"] = manifest["bundle_name"]
-                requested = freeze(params)
+                requested = dumps(params) if params else None
                 for entry in manifest["variants"]:
                     signature = loads(entry["signature"])
                     available.append((manifest["version"], signature))
-                    if ((not requested or dumps(requested) == dumps(signature["model"]))
+                    model = signature["model"]
+                    if "ir" in manifest and "kind" not in model and params.get("kind") == manifest["bundle_name"]:
+                        model = dict(model, kind=manifest["bundle_name"])
+                    if ((not requested or requested == dumps(model))
                             and (loss is None or dumps(loss) == dumps(signature["loss"]))
                             and (not tensors or dumps(tensors) == dumps(signature.get("inputs")))):
                         matches.append((path, manifest, entry))
@@ -990,11 +1051,10 @@ class ModelAnalyzer:
         return matches[0]
 
     def structure(self, name):
-        _, manifest, _ = self._select({"kind": name})
+        _, manifest, entry = self._select({"kind": name})
         if "ir" in manifest:
-            ir = manifest["ir"]
-            sources = {k + "_sources": s["at"] for k, s in ir.get("sources", {}).items() if "when" not in s}
-            return freeze(dict(ir.get("config", {}), **sources))
+            from .ir import model_structure
+            return freeze(model_structure(entry["ir"]))
         return self.load(name).graph.metadata["structure"]
 
     def load(self, model, loss=None, tensors=()):
@@ -1012,17 +1072,12 @@ class ModelAnalyzer:
             selected = dict(manifest, ir=entry["ir"], variants=[dict(signature=entry["signature"])])
             bundle = cached_bundle(path, selected, self.registry)
         else:
-            path = path.with_name("graph.jsonl")
-            location = f"{manifest['name']}/{manifest['version']}"
-            validate(path.is_file(), "missing_bundle", location, required=entry["digest"])
-            bundle = _read(path, path.stat().st_ctime_ns, manifest["sha256"], entry["root"])
-            validate(dumps(entry) == dumps(bundle.variant(entry["root"])) and bundle.manifest["name"] == sealed_name
-                     and bundle.manifest["version"] == manifest["version"], "digest_mismatch", location)
-        bundle.validate(self.registry)
+            bundle = _read_variant(path.with_name("graph.jsonl"), manifest, entry, sealed_name, self.registry)
         if groups:
             b = GraphBuilder(self.registry)
             b.calls, b.refs = bundle.graph.calls, bundle.graph.values.refs
             b.metadata.update(bundle.graph.metadata)
+            b.metadata["compositions"] = dict(b.metadata.get("compositions", {}))
             for group in groups:
                 b.composition(**group)
             graph = replace(bundle.graph, metadata=b.metadata)
@@ -1057,18 +1112,16 @@ class ModelAnalyzer:
                 param = replace(spec.parameter, dtype=spec.dtype)
                 values[node.outputs["value"].value_id] = b.parameter(param, node.module)
             else:
-                inputs = [(k, values[v.value_id] if v else None) for k, v in node.inputs.items()]
-                work = replace(node.work, flops=bind(node.work.flops), counts=bind(node.work.counts))
-                traits = node.traits
-                if node.traits.get("captured") and "rng" in specs:
-                    traits = dict(traits, rng_stream=True)
-                result = b.append(node.op, inputs, bind(node.attrs), specs, WorkDomain(bind(node.domain.dims)),
-                                  work, node.replay, node.phase, nodes.get(node.forward), node.version,
-                                  node.constraints, traits, requested=node.requested, module=node.module)
+                inputs = InputPack(tuple((k, values[v.value_id] if v else None) for k, v in node.inputs.items()))
+                attrs = bind(node.attrs)
+                _check_bound(b.registry, node, inputs, attrs)
+                result = b.append(node.op, inputs, attrs, specs, bind(node.domain), bind(node.work),
+                                  node.replay, node.phase, nodes.get(node.forward), node.version,
+                                  node.constraints, node.traits, requested=node.requested, module=node.module)
                 values.update((v.value_id, result[k]) for k, v in node.outputs.items())
             nodes[node.id] = b.calls[-1].id
-            if node.phase == "forward" and (intent := overrides.get(f"{node.module}.{node.op}")):
-                b.metadata.setdefault("precision_instances", {})[b.calls[-1].id] = intent
+            if node.id in overrides:
+                b.metadata.setdefault("precision_instances", {})[b.calls[-1].id] = overrides[node.id]
         if rows is not None:
             axes, terms = rows
             b.metadata["row_axes"] = {values[k].value_id: role for k, role in axes.items() if k.node in nodes}
@@ -1083,9 +1136,11 @@ class ModelAnalyzer:
                 if node in nodes:
                     b.metadata.setdefault(key, {}).setdefault(nodes[node], value)
         for path, group in meta.get("compositions", {}).items():
-            ports = {kind: _bind(group[kind], bindings, values) for kind in ("inputs", "outputs", "parameters")}
-            b.metadata.setdefault("compositions", {})[path] = dict(
-                ports, **{key: tuple(nodes[NodeId(i)].index for i in group[key]) for key in ("nodes", "effects")})
+            ports = {kind: {k: values[v].value_id for k, v in group[kind].items() if v in values}
+                     for kind in ("inputs", "outputs", "parameters")}
+            for key in ("nodes", "effects"):
+                ports[key] = tuple(nodes[n].index for i in group[key] if (n := NodeId(i)) in nodes)
+            b.metadata.setdefault("compositions", {})[path] = ports
         b.aliases.update(_bind(template.values.aliases, bindings, values))
         for vid, grad in template.gradients.items():
             b.gradients[values[vid].value_id] = values[grad.value_id]
@@ -1113,6 +1168,21 @@ class ModelAnalyzer:
         precision = task.get("precision_policy")
         if precision is not None:
             PrecisionCompiler(precision)
+        template = bundle.graph
+        overrides = task.get("precision_overrides", {})
+        instances = {}
+        if overrides:
+            PrecisionCompiler({"operators": overrides})
+            names = {n.id: f"{n.module}.{n.op}" for n in template.calls if n.phase == "forward"}
+            unknown = overrides.keys() - names.values()
+            validate(not unknown, "unknown_selector", "precision_overrides", sorted(unknown))
+            instances = {key: overrides[name] for key, name in names.items() if overrides.get(name)}
+        lengths = {n.domain["length"] for n in template.calls if n.traits.get("context") and "length" in n.domain.dims}
+        ambiguous = [group for group in template.metadata.get("shared_storage", ())
+                     if not all(template.parameters[name].frozen for name in group)]
+        missing = [n for n in template.calls if n.traits.get("missing_work")]
+        symbols = task.get("symbols", {})
+        supplied = bundle.structure["symbols"].keys() & symbols.keys()
         graphs = {}
         for s, sequence in enumerate(workload.sequences):
             version = 0
@@ -1127,11 +1197,11 @@ class ModelAnalyzer:
                     "local_denominators": tuple(p.denominator for p in update.packs),
                     "input_key": digest((update.positions, update.packs)),
                 })
-                template = bundle.graph
-                if any(n.traits.get("context") and "length" in n.domain.dims for n in template.calls):
+                if lengths or "length" in bundle.structure["symbols"]:
                     b.metadata["length"] = workload.length
-                    if any(len(pack.valid) != workload.length for pack in update.packs):
-                        b.pending("attention_padding", "load", "dense packs with length valid positions")
+                if lengths and any(len(pack.valid) != workload.length for pack in update.packs):
+                    b.pending("attention_padding", "load", "dense packs with length valid positions")
+                pending = set()
                 for layer in template.routers:
                     if layer in update.routes:
                         routes = update.routes[layer]
@@ -1141,6 +1211,7 @@ class ModelAnalyzer:
                         b.metadata[f"route.{layer}"] = routes.histogram
                         b.metadata[f"accepted.{layer}"] = sum(routes.histogram)
                     else:
+                        pending.add(f"accepted.{layer}")
                         b.pending("missing_routes", f"layer.{layer}")
                 if "sources" in template.metadata:
                     access(b, workload, update, template.metadata["sources"], template.metadata["structure"])
@@ -1150,17 +1221,20 @@ class ModelAnalyzer:
                     sizes = [p.grid[0]*p.grid[1] for p in patches]
                     b.metadata.update(patches=sum(sizes), merged=sum(len(p.merge) for p in patches),
                                       vision_pairs=sum(n*n for n in sizes))
-                for key in bundle.structure["symbols"].keys() & task.get("symbols", {}).keys():
-                    b.metadata.setdefault(key, task["symbols"][key])
-                bundle.guard(b.metadata)
+                for key in supplied:
+                    value = symbols[key]
+                    actual = b.metadata.setdefault(key, value)
+                    validate(type(value) is int and value == actual, "shape_guard", f"symbols.{key}", value, actual)
+                bundle.guard(b.metadata, pending)
                 if not b.gaps:
-                    self._instantiate(b, template, update, task["optimizer"], task.get("precision_overrides", {}), rows)
-                for group in template.metadata.get("shared_storage", ()):
-                    if not all(template.parameters[name].frozen for name in group):
-                        b.pending("ambiguous_write_order", group[0], group)
-                for node in template.calls:
-                    if node.traits.get("missing_work"):
-                        b.pending("missing_work", node.module, node.key)
+                    for length in lengths:
+                        actual = _bind(length, b.metadata)
+                        validate(actual == workload.length, "shape_guard", "attention.length", actual, workload.length)
+                    self._instantiate(b, template, update, task["optimizer"], instances, rows)
+                for group in ambiguous:
+                    b.pending("ambiguous_write_order", group[0], group)
+                for node in missing:
+                    b.pending("missing_work", node.module, node.key)
                 graph = b.freeze()
                 if graph.metadata.get("mutations"):
                     invocation = contribution_plan(graph)[3]
@@ -1171,6 +1245,11 @@ class ModelAnalyzer:
         first = graphs.pop((0, 0))
         extra_gaps = tuple(replace(gap, location=f"sequence[{s}].update[{t}].{gap.location}")
                            for (s, t), graph in graphs.items() for gap in graph.gaps)
+        gap = workload.capacity_gap
+        if gap and (template.routers if gap.location == "routing" else
+                    any(source[0] for source in template.metadata.get("sources", ())) or
+                    template.metadata.get("structure", {}).get("engram")):
+            extra_gaps += (gap,)
         attempts = (first, *graphs.values())
         if (precision or any(g.metadata.get("precision_instances") for g in attempts)) and not (
                 first.gaps or extra_gaps):
@@ -1190,10 +1269,12 @@ class ModelAnalyzer:
                 validate(all(template.parameters[name].frozen for name in group), "alias", "parameters", group)
             # A row template describes one sequence. Bind every port, saved
             # alias and work expression before counting physical invocations.
-            bindings = {"tokens": workload.length}
+            bindings = {"tokens": workload.length, "length": workload.length}
             bundle.guard(bindings)
             if symbolic_rows(template):
                 template = _bind(template, bindings)
+                for node in template.calls:
+                    _check_bound(self.registry, node, node.inputs, node.attrs)
             physical = training["dp"] * training["wave_count"]
             meta = dict(template.metadata, **common, tokens=workload.length * physical, effective_tokens=update.tokens,
                         effective_flops=template.effective_flops * physical, placement={})

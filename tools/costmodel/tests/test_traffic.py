@@ -95,6 +95,40 @@ class ProbeCase(FieldChecks):
 
 
 class TrafficTests(ProbeCase):
+    def test_hbm_modes(self):
+        train = dict(pp=1, world_size=1)
+        for options in ({}, dict(shared_hbm=True)):
+            raw = theoretical_environment(dict(hardware=dict(PROBE_HW, **options)), train)
+            self.assertIs(HardwareModel.build(raw["hardware"]).devices["g0"]["hbm"]["shared"], True)
+        with self.assertRaisesRegex(ValueError, "shared_hbm"):
+            theoretical_environment(dict(hardware=dict(PROBE_HW, shared_hbm=False)), train)
+        self.assertIs(HardwareModel.build(f5()["hardware"]).devices["g0"]["hbm"]["shared"], False)
+
+    def test_serial_and_shared_route_cost(self):
+        raw = f5()
+        two_devices(raw, bandwidth=10, latency=0)
+        spec = raw["hardware"]
+        first, = spec["links"]
+        spec["resources"] = {"bus": 10}
+        spec["links"] = [dict(first, dst="s", resources=["bus"]),
+                         dict(first, src="s", port="c", peer="d", resources=["bus"]),
+                         dict(first, port="p", peer="q", bandwidth=7)]
+        for mode in ("store", "cut"):
+            spec["routes"] = [dict(id="hops", mode=mode, edges=["a>b", "c>d"]), dict(id="one", edges=["p>q"])]
+            paths = HardwareModel.build(spec).paths("g0", "g1", 70)
+            self.assertEqual([(p.id, p.score) for p in paths], [("one", 10), ("hops", 14)])
+
+    def test_runtime_service_includes_host_issue(self):
+        table = f5()["catalogs"]["performance"]
+        point = table["points"][0]
+        point.update(groups=[[11] * 30] * 3, fixed=[7, 1, 1], totals={"BF16": 1})
+        key = emit(self.builder, "host", 0, 0)
+        template = self.builder.templates[key]
+        attrs = dict(template.attrs, runtime=dict(services=[dict(key=point["key"], discrete={})]))
+        self.builder.templates[key] = replace(template, attrs=attrs)
+        run = execute(self.builder, performance=PerformanceModel.build(table))
+        self.assertEqual(run.time_ns, 11, run.failure)
+
     @skipUnless(find_spec("torch"), "optional offline intake")
     def test_input_state_precedes_independent_parameter_initialization(self):
         import torch
@@ -179,6 +213,54 @@ class TrafficTests(ProbeCase):
             stages(0, [op], train, hw)
         self.assertFields(caught.exception.failure, status="PENDING", reason="missing_service", actual="BF16")
 
+    def test_gram_effect_on_each_pipeline_stage(self):
+        from costmodel.planning.compiler import PlanCompiler
+        from tests.test_operator_reuse import ModelCase
+
+        case = ModelCase()
+        case.setUp()
+        case.register("Gram", "GramSum", "GramSquare", "LeftMultiply", "MatrixCoefficients", "MatrixUpdate")
+        for kernel in case.env["catalogs"]["kernels"]:
+            kernel.pop("match", None)
+        case.env["catalogs"]["exchanges"] = [dict(id="ring", version=1)]
+        bundle = case.model.load(dict(kind="projection", layers=[dict(width=3), dict(width=5)]), loss="sum")
+        prepared = case.prepare(bundle, optimizer=dict(kind="matrix", iterations=1, coefficients=[[1, 1, 1]], columns=2))
+        compiler = PlanCompiler(catalog=prepared.catalog, workload=prepared.workload)
+        plan = compiler.lower(prepared.graph, dict(P=2, T=2, domains=[[0, 1], [2, 3]], mapping=[3, 2, 1, 0]))
+        groups = [(e.request.members, e.request.size) for e in plan.exchanges.calls if e.request.purpose == "GramSum"]
+        self.assertCountEqual(groups, [((3, 2), 36), ((1, 0), 36)])
+        waits = [(k.rank, p.rank) for k, t in plan.instructions.items() if k.operation == "GramSquare"
+                 for p in t.predecessors if p.operation == "AllReduce"]
+        self.assertCountEqual(waits, [(r, r) for r in range(4)])
+
+    def test_table_replica_traffic(self):
+        from costmodel.planning.mesh import Mesh
+        from costmodel.planning.patterns import table
+
+        conf = dict(rows=4, L=2, Rt=2, stage=1, row_bytes=8, row_map=[[[0, 1], [2, 3]], [[0, 2], [1, 3]]])
+        mesh = Mesh.build(dict(P=2, D=4, tables={"t": conf}))
+        refs = [(4, 0, 0), (5, 0, 1), (4, 1, 2)]
+        sparse = table(mesh, "t", refs)
+        self.assertEqual(set(sparse.statistics["weights"]), {4, 5, 6, 7})
+        unions = {q.members: dict(q.matrix) for q in sparse.requests if q.purpose == "row_union"}
+        self.assertEqual(unions, {(4, 6): {(4, 6): 4}, (4, 7): {(4, 7): 4}})
+        dense = table(mesh, "t", refs, dense=True)
+        sync = {q.members: q.size for q in dense.requests if q.purpose == "row_sync"}
+        self.assertEqual(sync, {(4, 6): 8, (4, 7): 8})
+
+    def test_exchange_choice_and_bitmap_types(self):
+        from costmodel.planning.communication import select
+        from costmodel.task.catalog import RuleCatalog
+
+        req = Request("AllReduce", (0, 0), (0, 1), size=8)
+        catalog = RuleCatalog.build(dict(version=1, exchanges=[dict(id="ring", version=1)]))
+        rule = ExchangeRule(select(req, catalog, {"*": ("ring", 1)}))
+        for key in (("ring", True), ("ring", 1.0), ("ring", 1, None, None, True)):
+            with self.assertRaisesRegex(Incompatible, "incompatible"):
+                select(req, catalog, {"*": key})
+        with self.assertRaisesRegex(Incompatible, "collective_mismatch"):
+            rule.plan(replace(req, attributes=dict(bitmap={False: (0,), True: (1,)})))
+
     def test_packetized_joint_launch(self):
         grid = dict(blocks=4, sm=4, registers=8, threads=32, launch_ns=7)
         service = dict(key=dict(device="g0", transport="kernel"), discrete=grid,
@@ -198,6 +280,13 @@ class TrafficTests(ProbeCase):
         self.assertEqual(record.time_ns, 11008 + 7)
         self.assertEqual(len(record.select("residency")), 2)
         self.assertFalse(record.boundaries[-1].state["held"])
+        send = {t.attrs["message"]: k for k, t in self.builder.templates.items() if k.purpose == "send"}
+        bindings = {send[messages[0].key]: {"payload": 4000}, send[messages[2].key]: {"wire": 1024}}
+        sim = Simulator(machine=machine(), performance=THEORY, capacity=service["peaks"])
+        changed = sim.run(bind_probe(self.builder, [exchange]), dict(updates=({"bindings": bindings},)))
+        packets = sorted((c.detail["message"] for c in changed.select("transfer")), key=lambda m: m.offset)
+        self.assertEqual([(m.payload, m.wire) for m in packets], [(4000, 4096), (4096, 4352), (2048, 1024)])
+        self.assertEqual(changed.time_ns, 4096 + 4352 + 1024 + 7)
         following = replace(request, position=(0, 1), after=(request.position,))
         second = ExchangeRule(rule).plan(following, serial=1)
         self.builder._exchange(1, second)
@@ -268,6 +357,22 @@ class TrafficTests(ProbeCase):
         emit(builder, "unrelated", 1, 14)
         self.assertEqual(execute(builder, capacity=dict(hbm=20, rx=10)).time_ns, 14)
         self.assertEqual(execute(builder, capacity=dict(hbm=10, rx=10)).time_ns, 19)
+
+    def test_calibrated_concurrent_hbm(self):
+        catalog = f5()["catalogs"]["performance"]
+        point = dict(catalog["points"][0], groups=[[10]*30]*3, totals={"BF16": 60})
+        observed = dict(ns=20, progress=0.5, totals={"BF16": 60, "HBM": 80})
+        checks = [dict(id=f"check{i}", x=i, independent=True, window_ns=10, observed=observed)
+                  for i in range(2)]
+        combo = dict(id="pair", version=catalog["version"], points=[point["id"]]*2, domain="sm",
+                     priorities=[0, 0], channels=[1, 1], load=[0, 1], independent=True, checks=checks,
+                     windows=[[[0.5, 40]]*2], window_ns=10, capacity={"BF16": 60, "HBM": 8})
+        model = PerformanceModel.build(dict(catalog, points=[point], combinations=[combo]))
+        for i in range(2):
+            emit(self.builder, f"work{i}", i, 10, services=(dict(key=point["key"]),), domain="sm")
+        run = execute(self.builder, performance=model, capacity={"g0.BF16": 60, "g0.HBM": 8},
+                      loads={"sm": 0}, machine=None)
+        self.assertEqual((run.status, run.time_ns), ("COMPLETE", 20))
 
     def test_calibrated_wave_and_missing_tail(self):
         catalog = f5()["catalogs"]["performance"]

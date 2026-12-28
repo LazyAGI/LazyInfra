@@ -24,10 +24,17 @@ void Result::check() const {
     auto rows = root_[Column::positions];
     require(root_[Column::order].size==keys() && starts.size==keys()+1 &&
             !starts[0] && starts[keys()]==rows.size && rows.size<=size(), "D08 index length");
+    Id first_equal = 0;
     for (Id i=0; i<keys(); ++i) {
         require(ordered(i)<keys() && starts[i]<starts[i+1] && starts[i+1]<=rows.size,
                 "D08 index key");
-        if (i) require(compare(instance(ordered(i-1)),instance(ordered(i))) < 0, "D08 key order");
+        if (!i) continue;
+        auto key = instance(ordered(i));
+        int order = compare(instance(ordered(i-1)),key);
+        require(order<=0, "D08 key order");
+        if (order<0) first_equal=i;
+        for (Id j=first_equal; j<i; ++j)
+            require(compare(instance(ordered(j)),key,true)!=0, "D08 duplicate key");
     }
     auto hashes = root_[Column::hashes];
     Id last = 0, indexed = 0;
@@ -59,29 +66,33 @@ void Result::check() const {
 std::optional<Id> Result::lookup(Value key, bool signal) const {
     auto signals = meta().get("signals");
     auto at = [&](Id i) { return signal ? signals.key(i) : instance(ordered(i)); };
-    Id first=0, count=signal ? signals.size() : keys(), last=count;
-    while (first<last) {
-        Id middle=first+(last-first)/2;
-        if (compare(at(middle),key)<0) first=middle+1;
-        else last=middle;
-    }
-    if (first==count || compare(at(first),key)!=0) return std::nullopt;
-    return signal ? first : ordered(first);
+    Id i = find_key(signal ? signals.size() : keys(), at, key);
+    if (i==columns::NO_ID) return std::nullopt;
+    return signal ? i : ordered(i);
 }
 
 std::vector<Id> Result::positions(Id index) const {
     auto starts = root_[Column::begin], rows = root_[Column::positions];
     std::vector<Id> result;
-    for (Id i=starts[index]; i<starts[index+1]; ++i) result.push_back(rows[i]);
+    auto first=starts[index], end=starts[index+1];
+    if (end-first>4096) store_->limits().check("D08.positions",product(end-first,sizeof(Id)));
+    result.reserve(end-first);
+    for (Id i=first; i<end; ++i) result.push_back(rows[i]);
     return result;
 }
 
 std::vector<Id> Result::select(Kind kind, std::optional<Id> index) const {
     std::vector<Id> result;
     if (index) {
-        for (Id ordinal : positions(*index)) {
-            auto p = page(ordinal/page_size);
-            if (p[Column::kind][ordinal%page_size]==Id(kind)) result.push_back(ordinal);
+        auto starts=root_[Column::begin], rows=root_[Column::positions];
+        std::optional<Block> p;
+        for (Id i=starts[*index]; i<starts[*index+1]; ++i) {
+            auto ordinal = rows[i];
+            if (!p || p->number()!=ordinal/page_size+1) {
+                p.reset();
+                p.emplace(page(ordinal/page_size));
+            }
+            if ((*p)[Column::kind][ordinal%page_size]==Id(kind)) result.push_back(ordinal);
         }
     } else visit(kind,[&](const Block& p, Id i) { result.push_back((p.number()-1)*page_size+i); });
     return result;
@@ -93,8 +104,10 @@ std::vector<Id> Result::timeline(Id start, Id end, std::optional<Id> rank) const
     for (Id number=0; number<store_->pages(); ++number) {
         auto p = page(number);
         for (Id i=0; i<p.rows(); ++i) {
-            auto key = owner(p,i);
-            if (rank && (!key || key.get("instruction").get("rank").number()!=*rank)) continue;
+            if (rank) {
+                auto key = owner(p,i);
+                if (!key || key.get("instruction").get("rank").number()!=*rank) continue;
+            }
             auto time=p[Column::time_ns][i];
             bool visible = start<=time && time<=end;
             if (p[Column::kind][i]==Id(Kind::interval)) {
@@ -118,6 +131,7 @@ std::map<Id,Exposure> Result::overlap(Id start, Id end) const {
     };
     std::map<Id,Labels> tags;
     std::map<Id,std::vector<Edge>> edges;
+    auto budget = store_->limits();
     auto activity = facts().get("activity");
     visit(Kind::interval,[&](const Block& p, Id i) {
         auto detail=p.detail(i), part=detail.get("part");
@@ -142,8 +156,10 @@ std::map<Id,Exposure> Result::overlap(Id start, Id end) const {
             labels=&pos->second;
         }
         if (labels->empty()) return;
-        edges[rank].push_back({a,index,labels,true});
-        edges[rank].push_back({b,index,labels,false});
+        auto& events = edges[rank];
+        columns::make_room(events,budget,"D08.overlap",2);
+        events.push_back({a,index,labels,true});
+        events.push_back({b,index,labels,false});
     });
     std::map<Id,Exposure> result;
     for (auto& [rank,events] : edges) {

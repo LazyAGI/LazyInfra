@@ -70,6 +70,8 @@ class ResultPageTests(TestCase):
         trace.record(2, "grouping", nested={"kind": "timer"})
         record = trace.seal(2, {}, {})
         indexed = native_pages(record)
+        selected = native.timeline_rows(indexed.changes.handle, 0, {"memory": (), "absent": ()})
+        self.assertEqual([row[0] for row in selected], ["memory"])
         for kind in ("memory", "timer", "absent", 'event🌊"'):
             self.assertEqual(indexed.select(kind), record.select(kind))
 
@@ -84,6 +86,9 @@ class ResultPageTests(TestCase):
         self.assertEqual(packed.select("event", 5), record.inspect(5))
         self.assertEqual(packed.fingerprint, record.fingerprint)
         view = packed.changes.view(-1)
+        self.assertEqual(packed.changes._pages.raw(-1), view)
+        with memory_budget(1), self.assertRaises(MemoryLimit):
+            packed.changes[-1]
         self.assertTrue(view.readonly)
         self.assertTrue(view.obj.borrowed)
         with self.assertRaises(TypeError):

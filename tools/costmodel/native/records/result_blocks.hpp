@@ -45,7 +45,6 @@ class Store {
     std::shared_ptr<FILE> stream_;
     std::vector<Entry> entries_{1};
     Budget budget_;
-    void grow();
     mutable Id cached_id_ = columns::NO_ID;
     mutable Blob cached_;
     Id written_ = 0;
@@ -133,18 +132,15 @@ struct Ref {
     }
     Ref get(string_view name) const {
         if (!keyed()) return {};
-        for (Id i=0; i<size(); ++i)
-            if (key(i).tag() == Tag::text && key(i).text() == name) return item(i);
+        for (Id i=0, n=size(); i<n; ++i) {
+            auto field = entry(2*i);
+            if (field.tag() == Tag::text && field.text() == name) return entry(2*i+1);
+        }
         return {};
     }
     Id number() const {
         require(tag() == Tag::integer, "D08 integer");
-        auto data = text();
-        Id value;
-        auto stop = data.data()+data.size();
-        auto status = std::from_chars(data.data(), stop, value);
-        require(status.ec == std::errc{} && status.ptr == stop, "D08 integer range");
-        return value;
+        return columns::parse_integer(text(), "D08 integer range");
     }
 };
 

@@ -1,9 +1,9 @@
 """Translate policy decisions into base and bound extensions, in physical row order."""
 from array import array
 
-from ..common.contracts import freeze, sort_key
+from ..common.contracts import freeze
 from .columns import admit, budget_options, checked, column, native, view, Projection
-from .projection import Items, RowIndex, RowMap, ordinals
+from .projection import Items, RowIndex, RowMap, key_order, ordinals
 
 
 def _service(row, size, duration, demand):
@@ -117,10 +117,7 @@ def seal_graph(base, c, *, consume=False):
                 first.append(i)
             ids.append(p)
         del rows, services
-    ordered = ordinals(sorted(range(n), key=lambda i: sort_key(keys[i])))
-    inverse = array("I", [0]) * n
-    for pos, i in enumerate(ordered):
-        inverse[i] = pos
+    ordered, inverse = key_order(keys)
     roots = freeze(dict(storage=base.storage, initial=base.storage.initial, messages=base.messages,
                         exchanges=base.exchanges, training=base.training, hardware=base.training.get("hardware", {})))
     details = checked(draft.seal(roots))
@@ -140,6 +137,10 @@ def seal_graph(base, c, *, consume=False):
     c.index = RowIndex(c.keys, keys)
     c.ordered = Items(handle, ordered)
     c.instructions = RowMap(c.ordered, c.index, handle.instruction)
+    # Logical parents preserve signal order, unlike the repeated physical read ports.
+    c.parents, c.offset = ordinals(c.parents), ordinals(c.offset)
+    c.optional, c.conditional = tuple(c.optional), frozenset(c.conditional)
+    c._read_targets = view(handle, "target")
     for name in ("rank", "peer", "profile", "wave", "node", "reads", "released", "read_count", "out_offset"):
         setattr(c, name, view(handle, name))
     c.kind = Projection(c.profile, tuple(c.kind[i] for i in first).__getitem__)

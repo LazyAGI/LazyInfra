@@ -1,7 +1,8 @@
 """Versioned immutable rule declarations, independent of per-candidate state."""
 from collections.abc import Mapping
 
-from ..common.contracts import Failure, FrozenRecord, digest, freeze, sort_key, validate
+from ..common.contracts import Failure, FrozenRecord, digest, freeze, sort_key, validate, value_key
+from ..model.operators import OpRegistry
 
 
 def _field(obj, key, default=None):
@@ -9,16 +10,24 @@ def _field(obj, key, default=None):
 
 
 def _op(value):
-    if isinstance(value, str):
-        return (value, 1)
-    if isinstance(value, (list, tuple)):
-        return tuple(value)
-    return _field(value, "op"), _field(value, "version", 1)
+    if isinstance(value, list):
+        value = tuple(value)
+    if not isinstance(value, (tuple, str)):
+        value = _field(value, "op"), _field(value, "version", 1)
+    return OpRegistry._key(value)
 
 
-def _matches(rule, fields, subject):
-    return all(freeze(fields.get(key, _field(subject, key))) == expected
-               for key, expected in rule.get("match", {}).items())
+def _rule_key(ref):
+    return (isinstance(ref, (list, tuple)) and len(ref) == 2
+            and all(type(v) in (str, int) for v in ref))
+
+
+def matches(rule, fields, subject):
+    for key, expected in rule.get("match", {}).items():
+        actual = fields[key] if key in fields else _field(subject, key, ...)
+        if actual is ... or value_key(actual) != value_key(expected):
+            return False
+    return True
 
 
 class RuleCatalog(FrozenRecord):
@@ -41,11 +50,10 @@ class RuleCatalog(FrozenRecord):
         for family, index in indexes.items():
             for raw in descriptions.get(family, ()):
                 ref = raw["id"], raw["version"]
-                validate(None not in ref and ref not in rules, "duplicate_rule", family, ref, "unique versioned id")
+                validate(_rule_key(ref), "rule_key", family, ref)
+                validate(ref not in rules, "duplicate_rule", family, ref, "unique versioned id")
                 rules[ref] = freeze(dict(raw, family=family))
                 op = None if family == "exchanges" else _op(raw["op"])
-                if op is not None:
-                    validate(len(op)==2 and None not in op, "op_key", family, op)
                 index.setdefault(op, []).append(ref)
             for ids in index.values():
                 ids.sort(key=sort_key)
@@ -61,17 +69,19 @@ class RuleCatalog(FrozenRecord):
     def kernels(self, local, device):
         fields = {"device": _field(device, "id", device)}
         return tuple(self.rules[k] for k in self.kernel_index.get(_op(local), ())
-                     if _matches(self.rules[k], fields, local))
+                     if matches(self.rules[k], fields, local))
 
     def exchanges(self, demand, group):
         members = _field(group, "members", group)
         fields = {"size": len(members), "members": members}
-        return tuple(self.rules[k] for k in self.exchange_ids if _matches(self.rules[k], fields, demand))
+        return tuple(self.rules[k] for k in self.exchange_ids if matches(self.rules[k], fields, demand))
 
     def choose(self, options, ref, location, work=None, lower=None, violation=None):
         """Known illegal choices reject. Missing declarations affect only this request."""
         if violation is not None:
             return Failure("REJECTED", violation, location, work=work, lower=lower, actual=ref)
+        if not _rule_key(ref):
+            return Failure("REJECTED", "rule_key", location, work=work, lower=lower, actual=ref)
         ref = tuple(ref)
         if ref in self.rules and self.rules[ref] in options:
             return self.rules[ref]

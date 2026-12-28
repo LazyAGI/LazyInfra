@@ -6,31 +6,15 @@
 
 #include "common/dense.hpp"
 #include "common/exact.hpp"
+#include "common/storage.hpp"
 
 namespace costmodel::sim {
 
 using columns::add;
 using columns::Budget;
 using columns::Id;
+using columns::make_room;
 using columns::NO_ID;
-
-// Charge the whole replacement while the old buffer is still resident. Fault
-// in every element before another admission (the budget samples resident pages).
-template<class T>
-void make_room(std::vector<T>& items, Budget& budget, const char* point) {
-    if (items.size() < items.capacity()) return;
-    Id count = items.empty() ? 8 : add(items.size(), items.size());
-    Id bytes = columns::product(count, sizeof(T));
-    auto allocation = budget.allocate(point, bytes);
-    std::vector<T> replacement(count);
-    auto page = reinterpret_cast<volatile std::byte*>(replacement.data());
-    for (Id i = 0; i < bytes; i += 4096) page[i] = page[i];
-    if (bytes) page[bytes-1] = page[bytes-1];
-    std::move(items.begin(), items.end(), replacement.begin());
-    replacement.resize(items.size());
-    items.swap(replacement);
-    budget.allocated = add(budget.allocated, bytes);
-}
 
 struct Token {
     Id slot = NO_ID, generation = 0;

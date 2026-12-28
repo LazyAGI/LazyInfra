@@ -4,17 +4,10 @@ import json
 from pathlib import Path
 import sys
 
-from costmodel.common.contracts import Failure, dumps, loads
+from costmodel.common.contracts import Failure, loads, unique_object as _unique
 from costmodel.prediction import predict
-from costmodel.planning.archive import load_schedule
+from costmodel.planning.archive import _save, load_schedule
 from costmodel.report import readable, summary
-
-
-def _unique(pairs):
-    result = dict(pairs)
-    if len(result) != len(pairs):
-        raise ValueError("duplicate JSON key")
-    return result
 
 
 def main():
@@ -34,16 +27,13 @@ def main():
         schedule = load_schedule(args.schedule) if args.schedule else None
         result = predict(raw, bundle=bundle, schedule=schedule, allow_static=args.allow_static,
                          without_services=args.without_services)
-        if args.export:
-            saved = dumps(result)
-            if loads(saved) != result:
-                raise ValueError("snapshot round trip failed")
-            with args.export.open("x", encoding="utf-8") as output:
-                output.write(saved)
         report = summary(result, args.records)
         if not isinstance(result, Failure):
             report["planning"] = result.coverage
-        print(json.dumps(readable(report), ensure_ascii=False, indent=2))
+        text = json.dumps(readable(report), ensure_ascii=False, indent=2)
+        if args.export:
+            _save(args.export, result, verify=True)
+        print(text)
         return int(isinstance(result, Failure))
     except (TypeError, ValueError, LookupError, OSError, AttributeError, ArithmeticError) as exc:
         parser.error(str(exc))

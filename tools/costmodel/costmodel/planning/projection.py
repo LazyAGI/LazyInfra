@@ -1,17 +1,34 @@
 """Read-only D01 projections over the verified physical row space."""
 from array import array
-from collections.abc import Mapping, Sequence
+from bisect import bisect_left
+from collections.abc import Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 
-from ..common.contracts import FrozenMap, InstructionId, SnapshotView, sort_key
+from ..common.contracts import FrozenMap, InstructionId, TupleView, _compact_json, _encode, sort_key
+from .columns import Projection
 
 
 def ordinals(ids):
-    return memoryview(array("I", ids).tobytes()).cast("I")
+    if not isinstance(ids, array) or ids.typecode != "I":
+        ids = array("I", ids)
+    return memoryview(ids.tobytes()).cast("I")
+
+
+def key_order(keys):
+    ordered = ordinals(sorted(range(len(keys)), key=lambda i: sort_key(keys[i])))
+    positions = array("I", [0]) * len(keys)
+    for rank, i in enumerate(ordered):
+        positions[i] = rank
+    return ordered, positions
+
+
+def _wire_page(lookup, rows):
+    return _compact_json([_encode(lookup(i)) for i in rows])[1:-1].encode()
 
 
 @dataclass(frozen=True, eq=False)
-class Items(Sequence, SnapshotView):
+class Items(TupleView):
     owner: object
     rows: object
     field: str = "id"
@@ -40,24 +57,16 @@ class Items(Sequence, SnapshotView):
             if self.field == "id":
                 yield self.owner.key_wire(self.rows[start:start+256])
             else:
-                from ..common.contracts import _compact_json, _encode
-                yield _compact_json([_encode(self.at(i)) for i in self.rows[start:start+256]])[1:-1].encode()
+                yield _wire_page(self.at, self.rows[start:start+256])
         yield b']]'
 
-    def snapshot(self):
-        return tuple(self)
-
-    def __reduce__(self):
-        return tuple, (self.snapshot(),)
+    __hash__ = TupleView.__hash__
 
     def __eq__(self, other):
         if isinstance(other, Items) and self.owner is other.owner and self.field == other.field:
-            return self.rows == other.rows
-        return isinstance(other, Sequence) and len(self) == len(other) and all(
-            a == b for a, b in zip(self, other))
-
-    def __hash__(self):
-        return hash(self.snapshot())
+            return self.rows == other.rows or len(self) == len(other) and all(
+                a == b for a, b in zip(self.rows, other.rows))
+        return super().__eq__(other)
 
 
 def row_ids(columns, sequence):
@@ -107,8 +116,7 @@ class NamedRows:
         return getattr(self.instruction(row), name)
 
     def key_wire(self, ids):
-        from ..common.contracts import _compact_json, _encode
-        return _compact_json([_encode(self.packed.key(i)) for i in ids])[1:-1].encode()
+        return _wire_page(self.packed.key, ids)
 
     def policy(self, row):
         return {"schedule": self.attribute(row, "schedule")}
@@ -122,27 +130,28 @@ class NamedRows:
 class RowIndex(Mapping):
     """Resolve the common (rank, call) addressing rule and exact sparse exceptions."""
     def __init__(self, keys, original):
-        self.keys = keys
+        self._keys = keys
         rows = {}
         for i, k in enumerate(original):
             rows.setdefault(k.rank, []).append(i)
-        self.ranks = {}
-        self.irregular = {}
+        ranks, irregular = {}, {}
         for rank, indices in rows.items():
             if all(original[i].call < len(indices) for i in indices):
                 inverse = array("I", [0]) * len(indices)
                 for i in indices:
                     inverse[original[i].call] = i
                 if all(inverse[original[i].call] == i for i in indices):
-                    self.ranks[rank] = memoryview(inverse.tobytes()).cast("I")
+                    ranks[rank] = ordinals(inverse)
                     continue
-            self.irregular[rank] = ordinals(sorted(indices, key=lambda i: sort_key(original[i])))
+            irregular[rank] = ordinals(sorted(indices, key=lambda i: sort_key(original[i])))
+        self.ranks = MappingProxyType(ranks)
+        self.irregular = MappingProxyType(irregular)
 
     def __len__(self):
-        return len(self.keys)
+        return len(self._keys)
 
     def __iter__(self):
-        return iter(self.keys)
+        return iter(self._keys)
 
     def __getitem__(self, key):
         if not isinstance(key, InstructionId):
@@ -151,20 +160,13 @@ class RowIndex(Mapping):
         if rows is not None:
             if key.call < len(rows):
                 i = rows[key.call]
-                if self.keys.owner.key_matches(i, key):
+                if self._keys.owner.key_matches(i, key):
                     return i
         elif key.rank in self.irregular:
-            target = sort_key(key)
             rows = self.irregular[key.rank]
-            lo, hi = 0, len(rows)
-            while lo < hi:
-                mid = (lo + hi) // 2
-                if sort_key(self.keys[rows[mid]]) < target:
-                    lo = mid + 1
-                else:
-                    hi = mid
-            if lo < len(rows) and self.keys[rows[lo]] == key:
-                return rows[lo]
+            pos = bisect_left(rows, sort_key(key), key=lambda i: sort_key(self._keys[i]))
+            if pos < len(rows) and self._keys[rows[pos]] == key:
+                return rows[pos]
         raise KeyError(key)
 
 
@@ -190,22 +192,10 @@ class RowMap(FrozenMap):
         return key in self.index
 
     def values(self):
-        return ItemsValues(self.keys_view.rows, self.lookup)
+        return Projection(self.keys_view.rows, self.lookup)
 
     def _rows(self):
         return zip(self.keys_view, self.values())
-
-
-@dataclass(frozen=True)
-class ItemsValues:
-    rows: object
-    lookup: object
-
-    def __len__(self):
-        return len(self.rows)
-
-    def __iter__(self):
-        return map(self.lookup, self.rows)
 
 
 @dataclass(frozen=True)

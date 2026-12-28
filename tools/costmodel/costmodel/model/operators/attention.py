@@ -1,6 +1,6 @@
 """Attention, rotary positions and discrete index selection."""
-from ..graph import Extent, MathWork, TensorSpec
-from .common import OpSchema, Port, derived, discrete, require, result
+from ..graph import MathWork, TensorSpec
+from .common import OpSchema, Port, concrete, derived, discrete, require, result
 from .registry import OpDef
 
 
@@ -37,7 +37,7 @@ class DenseAttentionOp(OpDef):
     def infer(self, specs, attrs):
         y, m, h, kv, d = self.dimensions(specs, attrs)
         rows, length = specs["mask"].shape
-        require(rows == m and specs["rotary"].shape == (m, 2, d), "DenseAttention.mask")
+        require(length and rows == m and specs["rotary"].shape == (m, 2, d), "DenseAttention.mask")
         scores = (m, h, length)
         return result({"y": y, "probabilities": TensorSpec(scores, y.dtype, False),
                        "softmax": TensorSpec(scores, "FP32", False)}, m=m, length=length, heads=h, kv=kv, d=d)
@@ -87,7 +87,7 @@ class CausalSDPAOp(DenseAttentionOp):
     def infer(self, specs, attrs):
         y, m, h, kv, d = self.dimensions(specs, attrs)
         length = attrs["length"]
-        require(specs["rotary"].shape == (length, d), "CausalSDPA.rotary")
+        require(length and specs["rotary"].shape == (length, d), "CausalSDPA.rotary")
         return result({"y": y, "lse": TensorSpec((m, h), "FP32", False)},
                       m=m, length=length, heads=h, kv=kv, d=d)
 
@@ -104,12 +104,25 @@ class CausalSDPAOp(DenseAttentionOp):
         return MathWork(2 * product, {"softmax_rows": m*h, "rotary": 3*m*d*(h+kv)})
 
     def vjp(self, ctx, output_grads, requested):
-        reads = {name: ctx.primal(name) for name in ("q", "k", "v", "rotary")}
-        reads.update(dy=output_grads["y"], y=ctx.result("y"), lse=ctx.result("lse"))
+        through_scores = any(k.name != "v" for k in requested)
+        names = ("q", "k", "v", "rotary") if through_scores else ("q", "k", "rotary")
+        reads = {name: ctx.primal(name) for name in names}
+        reads["dy"] = output_grads["y"]
+        if through_scores:
+            reads["y"] = ctx.result("y")
+        reads["lse"] = ctx.result("lse")
         return self.gradient(ctx, reads, requested)
 
 
+def _scan(attrs, op):
+    pairs = attrs["pairs"]
+    scan = attrs.get("scan", pairs)
+    require(not concrete(pairs, scan) or scan >= pairs, f"{op}.scan")
+    return scan
+
+
 class SparseAttentionOp(OpDef):
+    check_bound = True
     traits = dict(context=("kv", "compressed", "index"), scan_pairs=True)
     signature = OpSchema((Port("q"), Port("kv"), Port("compressed", optional=True), discrete("index"),
                           discrete("mask"), Port("positions", differentiable=False, optional=True)),
@@ -123,14 +136,14 @@ class SparseAttentionOp(OpDef):
         d, heads = attrs["d"], attrs["heads"]
         pairs = attrs["pairs"]
         cp = attrs.get("compressed_pairs", 0)
-        require(d > 0 and q.shape[1] == d*heads and kv.shape[1] % d == 0, "SparseAttention.q")
-        if not isinstance(pairs, Extent):
-            require(cp <= pairs and (not cp or comp is not None), "SparseAttention.compressed")
-            require(attrs.get("scan", pairs) >= pairs, "SparseAttention.scan")
-        require(comp is None or comp.shape[1] == d, "SparseAttention.compressed")
+        require(len(q.shape) == len(kv.shape) == 2 and d > 0 and heads > 0 and q.shape[1] == d*heads
+                and kv.shape[1] > 0 and kv.shape[1] % d == 0 and attrs.get("rotary", 0) <= d, "SparseAttention.q")
+        require(comp is None or len(comp.shape) == 2 and comp.shape[1] == d, "SparseAttention.compressed")
+        require(comp is not None or not concrete(cp) or not cp, "SparseAttention.compressed")
+        require(not concrete(cp, pairs) or cp <= pairs, "SparseAttention.compressed")
         return result({"y": derived(q.shape, q, kv, comp),
                        "stats": TensorSpec((q.shape[0], heads), "FP32", False)},
-                      d=d, pairs=pairs, compressed_pairs=cp, scanned=attrs.get("scan", pairs),
+                      d=d, pairs=pairs, compressed_pairs=cp, scanned=_scan(attrs, "SparseAttention"),
                       kv_rows=attrs.get("kv_rows"), rows=q.shape[0]*heads,
                       rotary=3*q.shape[0]*(heads+1)*attrs.get("rotary", 0))
 
@@ -167,6 +180,7 @@ class SparseAttentionOp(OpDef):
 
 class IndexOp(OpDef):
     """Discrete top-k selection. An auxiliary continuous score loss requires its own declaration."""
+    check_bound = True
     traits = dict(scan_pairs=True)
     signature = OpSchema((discrete("q"), discrete("keys"), discrete("candidates"),
                           Port("weights", optional=True, differentiable=False)), (discrete("index"),),
@@ -175,10 +189,11 @@ class IndexOp(OpDef):
 
     def infer(self, specs, attrs):
         m, w = specs["q"].shape
-        require(w == attrs["width"]*attrs["heads"], "Index.q")
-        require(specs["keys"].shape[1] in (w, attrs["width"]), "Index.keys")
+        require(w > 0 and w == attrs["width"]*attrs["heads"], "Index.q")
+        keys = specs["keys"].shape
+        require(len(keys) == 2 and keys[1] in (w, attrs["width"]), "Index.keys")
         return result({"index": TensorSpec((m, attrs["k"]), "int32", False)},
-                      pairs=attrs["pairs"], d=attrs["width"], scanned=attrs.get("scan", attrs["pairs"]), m=m)
+                      pairs=attrs["pairs"], d=attrs["width"], scanned=_scan(attrs, "Index"), m=m)
 
     def work(self, domain, attrs):
         return MathWork(2*domain["pairs"]*domain["d"],

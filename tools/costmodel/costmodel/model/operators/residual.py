@@ -25,11 +25,13 @@ class AddOp(OpDef):
 
 
 class MixOp(OpDef):
+    check_bound = True
     signature = OpSchema((Port("state"), Port("coeff")), (Port("y"), Port("next")), {"iterations": "count"})
 
     def infer(self, specs, attrs):
         x, c = specs["state"], specs["coeff"]
         m, s, h = x.shape
+        require(s, "Mix.state")
         require(c.shape == (m, s*s+2*s), "Mix.coeff")
         return result({"y": derived((m, h), x, c), "next": derived(x.shape, x, c)},
                       m=m, s=s, h=h, rounds=attrs["iterations"])
@@ -43,7 +45,7 @@ class MixOp(OpDef):
 
     def vjp(self, ctx, output_grads, requested):
         reads = {"state": ctx.primal("state"), "coeff": ctx.primal("coeff")}
-        reads.update({k: v for k, v in output_grads.items()})
+        reads.update(output_grads.items())
         d = ctx.call.domain
         grads = {}
         for key in requested:

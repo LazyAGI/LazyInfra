@@ -25,11 +25,12 @@ _ELAPSED = re.compile(
 
 
 def _timing_key(key, path):
-    if not isinstance(key, str) or key == "wall_ns" and re.fullmatch(r"(?:input\[\d+\]\.)?budget", path):
+    if not isinstance(key, str) or key == "wall_ns" and re.fullmatch(r"(?:input(?:\[\d+\])?\.)?budget", path):
         return False
     name = re.sub("[^a-z0-9]", "", key.lower())
-    if name in {"time", "times", "timing", "timings", "latency"}:
-        return re.search(r"\.(step|stage|phase|train|rank|wall)s?(\[|$)", path, re.I)
+    if re.fullmatch(r"(?:times?|timings?|latency)(?:ns|us|ms|s|sec|seconds)?", name):
+        if re.search(r"\.(step|stage|phase|train(?:ing)?|iteration|rank|wall)s?(\[|$)", path, re.I):
+            return True
     return (name in {"acceptance", "coverage", "curves", "duration"} or _ELAPSED.fullmatch(name)
             or key.lower().endswith(("_ms", "_us", "_seconds")))
 
@@ -100,13 +101,19 @@ def split_model(task):
         return model
     spec = dict(model)
     if "precision_policy" in spec:
-        task["precision_policy"] = spec.pop("precision_policy")
-    if spec.get("kind") == "projection":
-        layers = [dict(layer) for layer in spec.get("layers", ())]
+        policy = spec.pop("precision_policy")
+        validate(digest(task.setdefault("precision_policy", policy)) == digest(policy),
+                 "conflict", "task.precision_policy")
+    if spec.get("kind") == "projection" and "layers" in spec:
+        layers = spec["layers"] = [dict(layer) for layer in spec["layers"]]
+        overrides = dict(task.get("precision_overrides", {}))
         for i, layer in enumerate(layers):
             if "precision" in layer:
-                task.setdefault("precision_overrides", {})[f"projection.{i}.Linear"] = layer.pop("precision")
-        spec["layers"] = layers
+                key, policy = f"projection.{i}.Linear", layer.pop("precision")
+                validate(digest(overrides.setdefault(key, policy)) == digest(policy),
+                         "conflict", "task.precision_overrides." + key)
+        if overrides:
+            task["precision_overrides"] = overrides
     return spec
 
 

@@ -13,6 +13,8 @@ inline Integer read_integer(py::handle value) {
 }
 
 inline Exact read_ratio(Arithmetic& arithmetic, py::handle num, py::handle den) {
+    if (PyBool_Check(num.ptr()) || PyBool_Check(den.ptr()))
+        throw std::invalid_argument("boolean ratio");
     int num_overflow, den_overflow;
     auto n = PyLong_AsLongLongAndOverflow(num.ptr(), &num_overflow);
     if (PyErr_Occurred()) throw py::error_already_set();
@@ -28,7 +30,7 @@ inline Exact read_exact(Arithmetic& arithmetic, py::handle value) {
         if (pair.size() != 2) throw py::value_error("expected (numerator, denominator)");
         return read_ratio(arithmetic, pair[0], pair[1]);
     }
-    if (PyLong_CheckExact(value.ptr())) return read_ratio(arithmetic, value, py::int_(1));
+    if (PyLong_Check(value.ptr())) return read_ratio(arithmetic, value, py::int_(1));
     auto ratio = py::hasattr(value, "denominator")
         ? py::reinterpret_borrow<py::object>(value)
         : py::module_::import("costmodel.common.units").attr("ratio")(value);

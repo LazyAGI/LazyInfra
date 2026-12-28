@@ -139,6 +139,19 @@ class FlashPrecisionTests(FieldChecks):
         self.assertFields(row, conversion_bytes=0, weight_cache_bytes=0)
         self.assertGreater(row["conversion_instructions"], 0)
 
+    def test_paired_projection_retains_both_conversion_chains(self):
+        codec = dict(format="fp8", group=16, scale_bytes=1)
+        rule = dict(forward=dict(inputs={"x": codec, "w": codec}, reuse_inputs=True, output="fp8"))
+        block = first_layer({"expert.gate": rule, "expert.up": rule}, expert_gate_up=True)
+        pair, = [cost for _, cost in records(block, 0, "forward")
+                 if cost.get("audit", {}).get("name") == "expert.gate_up"]
+        row = pair["audit"]
+        self.assertEqual(row["output_shape"][-1], 4608)
+        self.assertTrue(row["inputs"]["expert.up.x"]["reused"])
+        self.assertEqual(len(pair["ops"]), len(row["conversions"]) + 1)
+        self.assertEqual(sum(op["conversion"] == "Quantize" for op in row["conversions"]), 5)
+        self.assertEqual(len(pair["weight_reads"]["expert"]), 2)
+
     def test_ep_payload_scale_and_schedule(self):
         codec = dict(format="fp4", group=48, scale_dtype="ue8m0", alignment=256, pad=True)
         policy = {"expert.dispatch": dict(forward=dict(communication=codec, output="fp32"))}

@@ -13,8 +13,11 @@ from _lazyinfra_costmodel import service_input
 
 from ..common.contracts import ExecutionId, Failure, FrozenMap, Incompatible, InputError, SignalId, count, digest
 from ..common.encoding import byte_size
-from ..hardware.performance import _calibrate_combo, primitive_duration
+from ..common.units import ratio
+from ..hardware.performance import _calibrate_combo, _reason, combo_members, primitive_duration, theoretical_step
 from ..planning.columns import admit
+from ..planning.exchange import packet_bytes
+from .event_kernel import channel_count
 from .memory import PoolConfig
 from .run_record import StopRun, activity_tags, template_bytes
 from .runtime_binding import RuntimeBinder
@@ -157,17 +160,23 @@ class Services:
         model = self.simulator.performance
         result = []
         for spec in (model.combinations or {}).values() if model else ():
+            signature = combo_members(spec)
+            if not signature:
+                continue
             disabled = model.disabled.get(spec["id"], "")
             members = []
             if not disabled:
-                correction = _calibrate_combo(spec, [model.measured[k] for k in spec["points"]])
-            for i, point in enumerate(spec["points"]):
+                try:
+                    correction = _calibrate_combo(spec, [model.measured[k] for k in spec["points"]])
+                except (ValueError, TypeError, ArithmeticError, KeyError) as error:
+                    disabled = _reason(error)
+            for i, (point, priority, channels) in enumerate(signature):
                 rates, weight, cap = (), 1, 1
                 if not disabled:
-                    rates = self.slots(correction["demands"][i])
+                    device = model.points[point]["key"]["device"]
+                    rates = self.slots(self.resources.rates(correction["demands"][i], device))
                     weight, cap = correction["weights"][i], correction["caps"][i]
-                members.append((self.symbols(point), spec["priorities"][i], spec["channels"][i],
-                                rates, weight, cap))
+                members.append((self.symbols(point), priority, channels, rates, weight, cap))
             result.append((self.symbols(spec["domain"]), self.symbols(spec["id"]),
                            *spec["load"], members, disabled))
         return result
@@ -197,14 +206,12 @@ class Services:
         for stage in stages:
             work = stage["totals"]
             lower = primitive_duration(work, stage["peaks"])
-            duration = primitive_duration(work, stage.get("effective", {}))
-            demands = [(self.symbols(key), value/duration) for key, value in work.items() if value]
-            launch = stage.get("launch_ns", 0)
-            tail = getattr(stage.get("hop"), "latency", 0)
+            launch, duration, tail = theoretical_step(stage)
+            demands = [(self.symbols(key), ratio(value)/duration) for key, value in work.items() if value]
             if launch:
                 steps.append((1, launch, (), 1, 1, 1, NONE, NONE, NONE, 0, 1, False, 0))
             steps.append((2, duration, demands, 1, 1, 1, NONE, NONE, NONE, 0,
-                          stage["key"].get("channels", 1), True, lower))
+                          channel_count(stage["key"].get("channels", 1)), True, lower))
             if tail:
                 steps.append((3, tail, (), 1, 1, 1, NONE, NONE, NONE, 0, 1, False, 0))
         return steps
@@ -215,6 +222,8 @@ class Services:
         if cache:
             self.symbols((state.key.rank, cache.get("partition", 0)))
             for action, _, version, offset in cache["accesses"]:
+                if action not in ("read", "write"):
+                    raise ValueError(f"invalid cache action: {action}")
                 self.symbols(version)
                 self.symbols(offset)
                 readings += action == "read"
@@ -224,7 +233,9 @@ class Services:
                 waves = {grid.grid_peak}
             elif isinstance(candidates := grid.candidates(), tuple):
                 waves = set(candidates)
-                remaining = [grid.remaining]
+                remaining = [grid.remaining] if len(candidates) > 1 else []
+                if not remaining and (tail := grid.remaining % candidates[0]):
+                    waves.add(tail)
                 seen = set(remaining)
                 while remaining:
                     n = remaining.pop()
@@ -247,12 +258,16 @@ class Services:
                 try:
                     for kind, stage in self.resources.stages(state, lookup, profiles):
                         profile = stage.profile
+                        basis = profile.basis if profile else None
+                        variable = NONE
+                        if stage.domain is not None and basis and basis.method == "exact":
+                            variable = self.symbols(self.resources.resource("HBM", profile.key["device"]))
                         steps.append((PARTS.index(kind), stage.duration, self.slots(stage.demands), stage.weight,
                                       stage.cap, 1, 0 if stage.packet else NONE,
                                       self.symbols(stage.domain) if stage.domain is not None else NONE,
-                                      self.symbols(profile.basis.id) if profile and profile.basis else NONE,
+                                      self.symbols(basis.id) if basis else NONE,
                                       0, stage.channels, bool(profile and profile.source in ("theory", "isolated")),
-                                      profile.lower if profile else 0))
+                                      profile.lower if profile else 0, variable))
                 except ERRORS as exc:
                     error = self.problem(exc)
                 variants.append((issued, hits, len(self.services), steps, error))
@@ -330,6 +345,16 @@ class Services:
             values.update(attributes=template.attrs, phase=template.phase,
                           stage=template.stage, accesses=template.cost.accesses)
         try:
+            if key.purpose == "send":
+                message = self.plan.messages[template.attrs["message"]]
+                if "payload_expr" in options:
+                    options["payload"] = options.pop("payload_expr").evaluate(bindings)
+                payload = count(options.setdefault("payload", message.payload), "payload")
+                if "wire" in options:
+                    count(options["wire"], "wire")
+                elif payload != message.payload:
+                    call = self.plan.base.exchanges.calls[template.attrs["index"]]
+                    options["wire"] = packet_bytes(payload, call.request, call.rule, message.key.kind)
             state.bound = self.binder.resolve(template, bindings or {}, instance=state.instance,
                                               condition=condition, options=options)
             values["bound"] = replace(state.bound, instance=None, reads={}, writes={})
@@ -337,8 +362,8 @@ class Services:
             settings["bind_error"] = self.problem(exc)
             return settings, values
         try:
-            if self.simulator.performance and state.template.stages:
-                settings["extra"] = self.resources.host_cost(template, options, self.isolated)
+            if self.simulator.performance and state.bound.stages:
+                settings["extra"] = self.resources.host_cost(state.bound, options, self.isolated)
             slots, state.grid = self.resources.demand(state)
             settings["slots"] = self.slots(slots)
             if state.grid:
@@ -355,7 +380,11 @@ class Services:
         for row in rows:
             template = self.dynamic_template(row)
             opts = dict(template.attrs.get("runtime", {}))
-            opts.update(update.get("bindings", {}).get(self.key(row)) or {})
+            override = update.get("bindings", {}).get(self.key(row))
+            if override is not None:
+                if not isinstance(override, Mapping):
+                    raise ValueError("binding must be a mapping")
+                opts.update(override)
             specs[row] = opts
         decisions, groups = {}, {}
         publications, errors = {}, {}
@@ -431,17 +460,14 @@ class Services:
                     except ERRORS:
                         missing.append(self.sample(source, attempt))
                 options = dict(options, union=any(flags))
-            raw_options = options
-            if key.purpose in ("send", "receive"):
+            if key.purpose == "receive":
                 message = self.plan.messages[template.attrs["message"]]
-                amount = payloads.get(message.key, message.payload)
-                options = dict({"payload": amount}, **options)
+                options.setdefault("payload", payloads.get(message.key, message.payload))
             settings, info = self.service(row, template, options, attempt, needed, condition)
-            info["options"] = raw_options
             if not self.plan.base.packed and "bound" in info and info["bound"].cost:
                 self.allocation_sizes(key, info)
             if key.purpose == "send" and "bound" in info:
-                payloads[message.key] = info["bound"].payload
+                payloads[template.attrs["message"]] = info["bound"].payload
             if row in errors:
                 settings["publish_error"] = errors[row]
             forwarded = {ref: self.index(v.instruction)
@@ -530,11 +556,7 @@ class Services:
         overrides, updates = [], []
         for attempt, update in enumerate(seq.updates):
             rows = set(selected)
-            for key in update.get("bindings", {}):
-                try:
-                    rows.add(self.index(key))
-                except KeyError:
-                    continue
+            rows.update(self.index(key) for key in update.get("bindings", {}))
             if not options["window"]:
                 for row, data, values in self.dynamic(rows, attempt, update):
                     overrides.append((attempt, row, len(settings)))
@@ -551,7 +573,7 @@ class Services:
                 timers.append((name, ns, trim))
             updates.append(dict(mesh=mesh, timers=timers))
         model = sim.performance
-        used = {p.basis.id for p in self.binder.primitives.values() if p.source == "isolated"}
+        used = {p.basis.id for _, p in self.binder.primitives.values() if p.source == "isolated"}
         source = plan.source if sim.machine and getattr(model, "source", "synthetic") != "synthetic" else "synthetic"
         costs = [(rank, dev.host_record_ns, dev.host_wait_ns, dev.record_ns, dev.wait_ns)
                  for rank, dev in plan.schedule.devices.items()]

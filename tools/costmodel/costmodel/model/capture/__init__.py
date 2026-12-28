@@ -10,7 +10,7 @@ import yaml
 from ...common.contracts import Failure, InputError, validate
 from ..compiler import _names, compile_ir
 from ..ir import public_blocks
-from ..model import BUILTINS
+from ..model import BUILTINS, validate_bundle_name
 from ..operators import default_registry
 
 
@@ -51,6 +51,7 @@ def _trace(module, blocks, params):
     current = None
     for node in graph.nodes:
         if node.op == "placeholder":
+            validate(current is None, "inputs", node.name, required="one token input")
             current = node
         elif node.op == "get_attr":
             key = "buffer:" + node.target.rsplit(".", 1)[-1]
@@ -64,6 +65,9 @@ def _trace(module, blocks, params):
             validate(options, "missing_semantics", node.target, type(child).__name__, "matching operator variant")
             validate(len(options) == 1, "ambiguous_mapping", node.target, options)
             name, = options
+            if isinstance(child, torch.nn.Embedding):
+                validate(not child.sparse and child.max_norm is None and not child.scale_grad_by_freq,
+                         "missing_semantics", node.target, "nonstandard embedding")
             if getattr(module, "tied", False):
                 name = blocks[name].get("tied", name)
             for key, attr in blocks[name].get("config", {}).items():
@@ -83,7 +87,9 @@ def _trace(module, blocks, params):
             if not node.users:
                 continue
             full = isinstance(index, tuple) and all(s in (slice(None), slice(0, None)) for s in index)
-            unpack = index == 0 and any(u.target == getitem and u.args[1] == 1 for u in source.users)
+            unpack = (index == 0 and source.op == "call_module"
+                      and not isinstance(module.get_submodule(source.target), (torch.nn.Linear, torch.nn.Embedding))
+                      and any(u.target == getitem and u.args[1] == 1 for u in source.users))
             validate(source is current and (unpack or full), "selection", node.name)
             current = node
         elif node.target == add:
@@ -130,7 +136,7 @@ def _parameters(module, graph):
                   and not n.attrs.get("transpose_w") for ref in n.inputs.parameters() if len(ref.spec.shape) >= 2}
     for p in graph.parameters.values():
         shape, copies = p.shape, 1
-        if p.category == "routed":
+        if p.category == "routed" and len(shape) == 3:
             copies, *shape = shape
         if p.name in transposed:
             shape = tuple(reversed(shape))
@@ -152,8 +158,9 @@ def capture_ir(factory, tensors=(), loss="cross_entropy", registry=None, *, libr
             params = module.configuration()
             calls, sources = _trace(module, blocks, params)
         network = _fold(calls, params["layers"])
-        name = module.model_name
-        ir = dict(schema="ModelIR.v1", model=name, version=getattr(module, "model_version", "v1"),
+        name, version = module.model_name, getattr(module, "model_version", "v1")
+        validate_bundle_name(name, version)
+        ir = dict(schema="ModelIR.v1", model=name, version=version,
                   loss=loss, config=params, network=network)
         bundle = compile_ir(ir, registry or default_registry(), public=blocks)
         _parameters(module, bundle.graph)

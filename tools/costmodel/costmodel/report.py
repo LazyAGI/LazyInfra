@@ -115,8 +115,9 @@ def _physical(result, usage):
     report = dict(config=dict(training=plan.base.training, hardware=prepared.task["hardware"],
                               model=prepared.task["policy"]), packing=prepared.workload.sparse["packing"],
                   model_flops=meta["effective_flops"], physical_positions=physical, effective_tokens=effective,
-                  replica_factor=ranks // len(plan.ranks), peak_memory_bytes=max((c.peak or 0 for c in devices.values()),
-                                                                               default=None),
+                  replica_factor=ranks // len(plan.ranks),
+                  peak_memory_bytes=max((c.peak for c in devices.values()), default=None)
+                  if all(c.peak is not None for c in devices.values()) else None,
                   step_ms=None, hypothetical_step_ms=None, tokens_per_second_per_gpu=None,
                   effective_tokens_per_second_per_gpu=None, lower_bound_ms=None, critical_path=[],
                   assumptions=("symmetric stage replicas", "per-GPU share of node NIC",
@@ -191,7 +192,10 @@ def readable(value):
         row = {field.name: getattr(value, field.name) for field in fields(value)}
         return readable(row | getattr(value, "__dict__", {}))
     if isinstance(value, Mapping):
-        return {str(k):readable(v) for k,v in value.items()}
+        result = {str(k): readable(v) for k, v in value.items()}
+        if len(result) != len(value):
+            raise ValueError("duplicate report key after conversion to text")
+        return result
     if isinstance(value,(list,tuple)):
         return [readable(v) for v in value]
     if isinstance(value,Fraction):

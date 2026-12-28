@@ -73,6 +73,8 @@ struct Feasibility {
             std::vector<Choice> choices;
             for (;;) {
                 if (done.size() == jobs.size()) return true;
+                std::map<Id, Id> occupied;
+                for (Id row : active) ++occupied[jobs.at(row).slot];
                 Jobs immediate;
                 choices.clear();
                 for (const auto& [key, group] : groups) {
@@ -90,13 +92,12 @@ struct Feasibility {
                         pending.insert(pending.end(), host.begin(), host.end());
                     }
                     std::map<Id, Id> demand;
-                    for (Id row : active) ++demand[jobs.at(row).slot];
                     bool fits = true, local = true;
                     for (Id row : required) {
                         const auto& job = jobs.at(row);
                         Id capacity = limits.contains(job.slot) ? limits.at(job.slot) : 1;
                         if (!std::ranges::all_of(job.gates, settled) ||
-                            ++demand[job.slot] > capacity) {
+                            ++demand[job.slot] + occupied[job.slot] > capacity) {
                             fits = false;
                             break;
                         }

@@ -1,8 +1,13 @@
 """Service stage specifications and interval snapshot records."""
 from dataclasses import dataclass, field
 
-from ..common.contracts import FrozenRecord, freeze
+from ..common.contracts import FrozenRecord, check, freeze, uint64
 from ..common.units import ratio
+
+
+def channel_count(value):
+    check(uint64(value) and value, "invalid channel count")
+    return value
 
 
 @dataclass
@@ -18,6 +23,7 @@ class Stage:
     packet: bool = False
 
     def __post_init__(self):
+        channel_count(self.channels)
         if self.profile is not None:
             if self.profile.failure or self.profile.body != self.duration:
                 raise ValueError("launch requires an applicable service body")

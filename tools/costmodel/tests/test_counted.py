@@ -253,6 +253,9 @@ class CountedTests(FieldChecks):
                         dict(expert_fsdp=True),dict(unknown=True),dict(engram_shards=0)):
             with self.subTest(options=options), self.assertRaises(ValueError):
                 workload(**options)
+        packed = dict(microbatches=1, positions_per_dp=32, microbatch_cp=[1])
+        with self.assertRaisesRegex(ValueError, "packed microbatch"):
+            workload(dict(sequence_length=128, cp=2, packed=packed), vision_grids=[[24, 24]])
 
     def test_local_head_rows_and_empty_shard(self):
         for rows in (8192,11,0):

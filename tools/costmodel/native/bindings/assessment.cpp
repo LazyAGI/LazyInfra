@@ -3,6 +3,7 @@
 #include "records/record_values.hpp"
 #include "records/result.hpp"
 #include "bindings/value_io.hpp"
+#include "common/storage.hpp"
 
 namespace costmodel {
 namespace {
@@ -119,10 +120,10 @@ py::dict assessment_work(const columns::BaseRows& base, Id limit, Id reserve, Id
                     it->second=builder.ratio(total);
                 }
                 auto key=builder.tuple({base.field(row,"id"),builder.integer(j)});
+                columns::make_room(items,budget,"D09.work");
                 items.emplace_back(key,it->second);
             }
         }
-        budget.check("D09.work",columns::product(items.size(),sizeof(Pairs::value_type)));
         lower.entries=builder.map(std::move(items));
         lower.owner=builder.seal();
     }
@@ -136,7 +137,10 @@ using Projection=std::map<std::string,std::vector<std::string>>;
 
 py::list selected(const Result& run, Id number, const Projection& requested) {
     std::array<const std::vector<std::string>*,std::size(names)> fields{};
-    for (const auto& [name,columns] : requested) fields[Id(kind_of(name))]=&columns;
+    for (const auto& [name,columns] : requested) {
+        auto kind=std::ranges::find(names,name);
+        if (kind!=std::end(names)) fields[kind-std::begin(names)]=&columns;
+    }
     auto page=run.page(number);
     py::list rows;
     for (Id i=0; i<page.rows(); ++i) {

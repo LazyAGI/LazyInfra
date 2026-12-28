@@ -7,7 +7,7 @@ from itertools import groupby, product
 from math import lcm
 from operator import itemgetter
 
-from ..common.contracts import Failure, MaterializationId, freeze, require
+from ..common.contracts import Failure, MaterializationId, freeze, require, value_key
 from ..common.encoding import byte_size
 from .exchange import ExchangePlans, ExchangeRule, Request, ordered, pieces
 from .mesh import Index
@@ -39,7 +39,10 @@ def select(req, catalog, choices):
     options = variants(catalog, req)
     key = next((k for k in (req.position,req.purpose,req.kind,"*") if k in choices), None)
     selected = tuple(choices[key]) if key is not None else ()
-    allowed = [o for o in options if o[:len(selected)] == selected]
+    allowed = options
+    if selected:
+        prefix = tuple(map(value_key, selected))
+        allowed = [o for o in options if tuple(map(value_key, o[:len(selected)])) == prefix]
     require(allowed,"incompatible" if options else "missing_implementation",req.position,
             selected,options,pending=not options)
     require(len(allowed)==1,"unbound",req.position,required=allowed,pending=True)
@@ -139,29 +142,40 @@ def _gradient(s, series, training):
 
 
 def bucketize(requests, groups):
-    current = list(requests)
-    for names in groups:
-        candidates = defaultdict(list)
-        for req in current:
-            if req.purpose == "gradient" and req.attributes["name"] in names:
-                candidates[req.members,req.attributes["wave"],req.kind].append(req)
-        require(candidates,"bucket_group",names)
-        replacements = {}
-        for key, batch in candidates.items():
-            require({r.attributes["name"] for r in batch} == set(names)
-                    and len({r.attributes["dtype"] for r in batch}) == 1
-                    and key[-1] == "ReduceScatter", "bucket_group",names)
-            anchor = batch[0]
-            parts = tuple(map(sum,zip(*(r.parts for r in batch))))
-            inputs = tuple(m for r in batch for m in r.inputs)
-            attrs = dict(anchor.attributes,bucket=tuple(names),segments=tuple(r.parts for r in batch))
-            current[current.index(anchor)] = replace(anchor, size=sum(parts), parts=parts,
-                                                      inputs=inputs,attributes=attrs)
-            for req in batch[1:]:
-                replacements[req.position] = anchor.position
-                current.remove(req)
-        current = [replace(r,after=tuple(replacements.get(p,p) for p in r.after)) for r in current]
-    return current
+    requests = list(requests)
+    if not groups:
+        return requests
+    groups = tuple(map(tuple, groups))
+    owners = {name: i for i, names in enumerate(groups) for name in names}
+    require(len(owners) == sum(map(len, groups)), "bucket_group", groups)
+    batches = defaultdict(list)
+    for req in requests:
+        if req.purpose == "gradient" and req.attributes["name"] in owners:
+            group = owners[req.attributes["name"]]
+            batches[group, req.members, req.attributes["wave"]].append(req)
+    require(len({k[0] for k in batches}) == len(groups), "bucket_group", groups)
+    merged, replaced = {}, {}
+    for (group, _, _), batch in batches.items():
+        names = groups[group]
+        actual = tuple(r.attributes["name"] for r in batch)
+        require(len(actual) == len(names) and set(actual) == set(names)
+                and len({r.attributes["dtype"] for r in batch}) == 1
+                and all(r.kind == "ReduceScatter" and len(r.parts) == len(r.members) for r in batch),
+                "bucket_group", names)
+        anchor = batch[0]
+        segments = tuple(r.parts for r in batch)
+        parts = tuple(map(sum, zip(*segments)))
+        inputs = tuple(m for r in batch for m in r.inputs)
+        attrs = dict(anchor.attributes, bucket=actual, segments=segments)
+        merged[anchor.position] = replace(anchor, size=sum(parts), parts=parts, inputs=inputs, attributes=attrs)
+        replaced.update(dict.fromkeys((r.position for r in batch[1:]), anchor.position))
+    result = []
+    for req in requests:
+        if req.position not in replaced:
+            req = merged.get(req.position, req)
+            after = tuple(replaced.get(p, p) for p in req.after)
+            result.append(replace(req, after=after) if after != req.after else req)
+    return result
 
 
 def _first_use(recovery, requests):
@@ -288,16 +302,19 @@ class CommunicationPlanner:
                                     matrix={(rank,local.rank):move["bytes"]},
                                     attributes=dict(endpoints=(src,key),target=key,implementation=impl)))
             traits = local.node.traits
-            if local.choice.declaration.get("kernel") or local.rank != 0 or not ("reduce_bytes" in traits or "tp_reduce_bytes" in traits):
+            if local.choice.declaration.get("kernel"):
                 continue
             if "tp_reduce_bytes" in traits:
-                width = local.node.attrs["columns"]
-                group = s.mesh.groups[0,"TP"]
-                require(len(group)==width,"gram_group",key)
+                group = s.mesh.groups[local.rank,"TP"]
+                if local.rank != group[0]:
+                    continue
+                require(len(group) == local.node.attrs["columns"], "gram_group", key)
                 n = traits["tp_reduce_bytes"]
-            else:
+            elif "reduce_bytes" in traits and local.rank == 0:
                 group = s.mesh.physical
                 n = traits["reduce_bytes"]
+            else:
+                continue
             if len(group) > 1:
                 position = (s.graph.metadata.get("attempt",0),None,local.stage,"update",
                             local.layer,key[0],local.op,group)
@@ -312,39 +329,35 @@ class CommunicationPlanner:
 
     @staticmethod
     def _dependencies(recovery, requests):
-        produced = {m:q.position for q in requests for m in q.outputs}
-        called = {m:c for c in recovery.calls for m in c.writes.values()}
-        originals = {c.local:tuple(c.writes.values()) for c in recovery.calls if c.purpose=="original"}
-
-        @cache
-        def previous(m):
-            if m in produced:
-                return (produced[m],)
-            if m not in called:
-                return ()
-            call = called[m]
+        # Recovery emits producers before their readers, including replayed calls.
+        previous = {m: (q.position,) for q in requests for m in q.outputs}
+        originals = {}
+        calls = recovery.calls if previous and any(q.inputs for q in requests) else ()
+        for call in calls:
             deps = (*call.reads.values(),*call.after)
             local = recovery.sharded.calls[call.local]
             if local.node.traits.get("wait_forward") and local.node.forward is not None:
                 key = (local.node.forward.index,local.wave,local.rank)
                 deps += originals.get(key,())
-            return tuple(dict.fromkeys(k for origin in deps for k in previous(origin)))
-
-        try:
-            uses,submit_after = _first_use(recovery,requests)
-            result = []
-            for req in requests:
-                before = dict.fromkeys((*req.after,*(p for m in req.inputs for p in previous(m)),
-                                        *req.attributes.get("wait_all",())))
-                fields = dict(req.attributes)
-                if req.position in uses:
-                    fields["first_use"] = uses[req.position]
-                if submit_after.get(req.position):
-                    fields["submit_after"] = tuple(submit_after[req.position])
-                result.append(replace(req,after=tuple(before),attributes=fields))
-            return result
-        finally:
-            del previous
+            prior = tuple(dict.fromkeys(p for m in deps for p in previous.get(m, ())))
+            if not prior:
+                continue
+            for material in call.writes.values():
+                previous.setdefault(material, prior)
+            if call.purpose == "original":
+                originals[call.local] = tuple(call.writes.values())
+        uses, submit_after = _first_use(recovery, requests)
+        result = []
+        for req in requests:
+            before = dict.fromkeys((*req.after, *(p for m in req.inputs for p in previous.get(m, ())),
+                                    *req.attributes.get("wait_all", ())))
+            fields = dict(req.attributes)
+            if req.position in uses:
+                fields["first_use"] = uses[req.position]
+            if submit_after.get(req.position):
+                fields["submit_after"] = tuple(submit_after[req.position])
+            result.append(replace(req, after=tuple(before), attributes=fields))
+        return result
 
     @staticmethod
     def _transfer(s, series, pos):
@@ -375,7 +388,8 @@ class CommunicationPlanner:
                     matrix[src,dst] = 1 if dtype=="effect" else amount
             attrs["pieces"] = slices
             if d.kind == "ReduceScatter":
-                sizes = tuple(next(matrix[src,r] for src in team) for r in team)
+                require(set(team) == slices.keys() == by_rank.keys(), "collective_mismatch", pos)
+                sizes = tuple(matrix.get((team[0], rank), 0) for rank in team)
             elif d.kind == "AllGather":
                 sizes = tuple(max((n for (src,_),n in matrix.items() if src == r),default=0) for r in team)
         elif d.kind == "Context":

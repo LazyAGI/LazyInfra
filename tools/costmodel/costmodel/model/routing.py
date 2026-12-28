@@ -1,6 +1,6 @@
 """Freeze expert choices in logical position order, independently of rank placement."""
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from fractions import Fraction
 from itertools import count
@@ -46,10 +46,15 @@ def fraction(value, path, reason):
         raise InputError(reason, path, str(value), "finite rational") from None
 
 
+def _items(values, path):
+    validate(isinstance(values, Sequence) and not isinstance(values, (str, bytes)), "sequence", path)
+    return tuple(values)
+
+
 def _plan(n, mode, spec, path, experts, choices):
     total = n * choices
     if mode == "target":
-        targets = tuple(spec.get("targets", ()))
+        targets = _items(spec.get("targets", ()), path + ".targets")
         validate(len(targets)==experts and all(type(x) is int and 0<=x<=n for x in targets),
                  "target_range", path + ".targets", targets, f"{experts} integers in [0,{n}]")
         validate(sum(targets) == total, "target_total", path + ".targets", sum(targets), total)
@@ -64,7 +69,7 @@ def _plan(n, mode, spec, path, experts, choices):
         validate(1 <= rho <= limit, "ratio", path + ".rho", rho, f"[1,{limit}]")
         h = spec.get("h", 1)
         validate(type(h) is int and 1 <= h < experts, "hot_count", path + ".h", h, f"[1,{experts})")
-        ids = tuple(spec.get("hot", range(h)))
+        ids = _items(spec.get("hot", range(h)), path + ".hot")
         validate(len(ids)==h and all(type(i) is int and 0 <= i < experts for i in ids) and len(set(ids))==h,
                  "hot_ids", path + ".hot", ids, f"{h} distinct ids in [0,{experts})")
         if rho > 1:
@@ -109,22 +114,30 @@ def _actual(rows, positions, path):
     if isinstance(rows, Mapping):
         validate(set(rows) == set(positions), "position_mismatch", path, len(rows), "one row per position")
         rows = tuple(rows[p] for p in positions)
-    size = None if rows is None else len(rows)
-    validate(size == len(positions), "row_count", path, size, len(positions))
+    rows = _items(rows, path)
+    validate(len(rows) == len(positions), "row_count", path, len(rows), len(positions))
     for i, row in enumerate(rows):
         loc = f"{path}[{i}]"
         if isinstance(row, Route):
             row = vars(row)
         validate(isinstance(row,Mapping) and type(row.get("valid")) is bool,
                  "valid_flag", loc, row, "expert ids, gates and a boolean valid flag")
-        gates = tuple(fraction(x, loc, "gate") for x in row.get("gates", ()))
-        yield Route(tuple(row.get("experts", ())), gates, row["valid"])
+        gates = tuple(fraction(x, loc, "gate") for x in _items(row.get("gates", ()), loc + ".gates"))
+        yield Route(_items(row.get("experts", ()), loc + ".experts"), gates, row["valid"],
+                    _items(row.get("dropped", ()), loc + ".dropped"))
+
+
+def route_shape(shape, path):
+    validate(isinstance(shape, (tuple, list)) and len(shape) == 2 and all(type(n) is int for n in shape)
+             and 0 < shape[1] <= shape[0], "routing_shape", path, shape, "0 < choices <= experts")
+    return tuple(shape)
 
 
 def build_routes(positions, layer, step, spec, seed=0, path="routes", *, shape):
-    experts, choices = shape
+    experts, choices = route_shape(shape, path)
     n = len(positions)
-    spec = spec or {}
+    spec = {} if spec is None else spec
+    validate(isinstance(spec, Mapping), "routing", path, spec, "object")
     assumed = "mode" not in spec
     capacity = spec.get("capacity")
     if "capacity" in spec:
@@ -136,11 +149,12 @@ def build_routes(positions, layer, step, spec, seed=0, path="routes", *, shape):
     mode = spec.get("mode", "balanced")
     fields = {"balanced": {"mean"}, "actual": {"rows"}, "joint": {"rows"},
               "skew": {"rho", "h", "hot"}, "target": {"targets"}}
-    validate(mode not in fields or spec.keys() <= fields[mode] | {"mode","seed"},
+    validate(isinstance(mode, str) and mode in fields, "mode", path + ".mode", mode,
+             "actual, joint, balanced, skew or target")
+    validate(spec.keys() <= fields[mode] | {"mode","seed"},
              "mode_conflict", path, tuple(spec), f"parameters for {mode} only")
     seed = spec.get("seed", seed)
     validate(type(seed) is int and seed >= 0, "seed", path + ".seed", seed, "nonnegative integer")
-    validate(mode in fields, "mode", path + ".mode", mode, "actual, joint, balanced, skew or target")
     targets = rho = None
     hot = ()
     if mode in ("actual", "joint"):
@@ -154,8 +168,8 @@ def build_routes(positions, layer, step, spec, seed=0, path="routes", *, shape):
     if capacity is not None:
         # Preserve original top-k slots for the inverse map. Admit in logical position order.
         arrivals = [count() for _ in range(experts)]
-        rows = tuple(replace(row, dropped=tuple(slot for slot, expert in row.active()
-                                                if next(arrivals[expert]) >= capacity)) for row in rows)
+        rows = tuple(replace(row, dropped=row.dropped + tuple(slot for slot, expert in row.active()
+                                                             if next(arrivals[expert]) >= capacity)) for row in rows)
         counts = tuple(min(capacity,n) for n in counts)
     total = sum(counts)
     skew = Fraction(max(counts) * experts, total) if total else None
@@ -168,6 +182,9 @@ def histogram(rows, experts, choices, path):
         loc = f"{path}.rows[{index}]"
         validate(len(row.gates) == choices, "gate", loc, row.gates, f"{choices} weights")
         ids = row.experts
+        if row.dropped:
+            validate(all(type(i) is int and 0 <= i < choices for i in row.dropped)
+                     and len(set(row.dropped)) == len(row.dropped), "dropped_slots", loc, row.dropped)
         validate(len(ids) == choices and all(type(e) is int and 0 <= e < experts for e in ids) and len(set(ids)) == choices,
                  "expert_selection", loc, ids, f"{choices} distinct expert ids in [0,{experts})")
         for _, expert in row.active():

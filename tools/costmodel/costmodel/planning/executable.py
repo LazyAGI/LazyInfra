@@ -2,17 +2,18 @@
 from array import array
 from collections import defaultdict
 from graphlib import TopologicalSorter
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from types import SimpleNamespace
 from functools import cached_property
 from operator import attrgetter
 from dataclasses import replace
 from itertools import islice, pairwise
 
-from ..common.contracts import Failure, Incompatible, FrozenRecord, SignalId, SnapshotView, digest, require
+from ..common.contracts import (Failure, Incompatible, FrozenRecord, SignalId, SnapshotView, TupleView,
+                                digest, require, uint64)
 from .compiler import PlanCompiler as BaseCompiler, task_key
 from .exchange import prepare_graph
-from .ir import PlanVerifier as BaseVerifier, DirectEndpoints, DirectMessages, complete
+from .ir import PlanVerifier as BaseVerifier, DirectEndpoints, DirectMessages, _rank_rows, complete
 from .columns import (Ordinals, Projection, admit, bind_columns, certified, certify, holding, view)
 from .schedule import Device, Domain, cross_stream, submitters
 from .projection import Items, RowMap, ordinals, row_ids
@@ -187,6 +188,10 @@ class DispatchRows(FrozenRecord):
         return len(self.recorded)
 
     def __getitem__(self,i):
+        if i < 0:
+            i += len(self)
+            if i < 0:
+                raise IndexError(i)
         tail = self.tail[i]
         deps = self.base.columns.deps(i)
         return (*deps,*self.extra.get(i,()),*((tail,) if tail>=0 else ()))
@@ -240,7 +245,8 @@ class NativeDispatch(DispatchRows, SnapshotView):
 
     def __eq__(self, other):
         if isinstance(other, NativeDispatch):
-            return (self.base is other.base or self.base == other.base) and self.schedule == other.schedule
+            return (self.lanes == other.lanes and (self.base is other.base or self.base == other.base)
+                    and self.schedule == other.schedule)
         return isinstance(other, DispatchRows) and self.snapshot() == other
 
 
@@ -262,7 +268,10 @@ class RankRows(FrozenRecord):
                 return next(islice(self, i, i+1))
             raise IndexError(i)
         table = self.table
-        launch = table.launches[table.base.columns.rank[i],table.lanes[i]]
+        ranks = table.base.columns.rank
+        if not self.keys or not uint64(i) or i >= len(ranks) or ranks[i] != ranks[self.keys[0]]:
+            raise KeyError(i)
+        launch = table.launches[ranks[i],table.lanes[i]]
         if not table.schedule.multiqueue:
             return launch
         parents = table.host_edges.get(i, ())
@@ -300,7 +309,9 @@ class RankRows(FrozenRecord):
                 yield self._event(i,p)
 
 
-class Events(RankRows, Sequence, SnapshotView):
+class Events(RankRows, TupleView):
+    __eq__ = TupleView.__eq__
+
     def wire_parts(self):
         from .archive import BLOCK, _parts
         yield b'["list",['
@@ -309,16 +320,6 @@ class Events(RankRows, Sequence, SnapshotView):
                 yield b','
             yield from _parts(event, BLOCK)
         yield b']]'
-
-    def snapshot(self):
-        return tuple(self)
-
-    def __reduce__(self):
-        return tuple, (self.snapshot(),)
-
-    def __eq__(self, other):
-        return isinstance(other, Sequence) and len(self) == len(other) and all(
-            a == b for a, b in zip(self, other))
 
 
 class LaunchMap(RowMap):
@@ -357,7 +358,7 @@ class DirectChannels(DirectEndpoints):
 
 class Receives(DirectEndpoints):
     def __getitem__(self, key):
-        if not self.order or key.destination != self.packed.columns.peer[self.order[0]]:
+        if not self.order or getattr(key, "destination", None) != self.packed.columns.peer[self.order[0]]:
             raise KeyError(key)
         return super().__getitem__(key)
 
@@ -404,6 +405,7 @@ def _conditional(t, spec, base):
     choices = args.get("branches", getattr(expr, "branches", ()))
     selector = args.get("selector", "shape")
     if args:
+        require(selector in ("shape", "wave", "union"), "condition", t.id, selector)
         ids = tuple(v["id"] for v in choices)
         require(ids and len(set(ids)) == len(ids), "condition", t.id, ids)
     elif "migration" in t.attrs:
@@ -535,32 +537,24 @@ def _bind_validated(base, schedule, prepared):
     channels = _channels(base,ts)
     programs,received = {},defaultdict(dict)
     if isinstance(channels, DirectChannels):
-        by_rank = defaultdict(lambda: array("I"))
-        for i in channels.order:
-            by_rank[domain.columns.peer[i]].append(i)
+        by_rank = _rank_rows((i, domain.columns.peer[i]) for i in channels.order)
         for rank, ids in by_rank.items():
-            received[rank] = Receives.project(channels, memoryview(ids.tobytes()).cast("I"))
+            received[rank] = Receives.project(channels, ids)
     else:
         for key,c in channels.items():
             received[key.destination][key] = c.receive
-    merged = defaultdict(list)
+    c = domain.columns
     # Domain built the host mapping in physical order, including empty waits.
     keys = tuple(domain.host) if domain.index else ()
-    if domain.multiqueue:
-        if schedule.order:
-            for i in schedule.indices:
-                merged[domain.columns.rank[i]].append(keys[i] if domain.index else i)
-        else:
-            for seq in queues.values():
-                for key in seq:
-                    merged[key.rank].append(key)
+    shared = domain.multiqueue or len(queues) != len(base.ranks)
+    if shared:
+        order = schedule.indices if schedule.order else (
+            i for seq in queues.values() for i in row_ids(c, seq))
+        rank_ids = _rank_rows((i, c.rank[i]) for i in order)
     prepared_rows = {}
     if domain.index:
         for rank in schedule.devices:
-            thread = domain.threads[rank]
-            seq = merged[rank] if domain.multiqueue else queues.get(thread, ())
-            c = domain.columns
-            ids = ordinals(i for i in row_ids(c, seq) if c.rank[i] == rank)
+            ids = rank_ids.get(rank, ()) if shared else ordinals(row_ids(c, queues[domain.threads[rank]]))
             conditions, retained, fetches = {}, [], []
             by_key = {f.command: f for f in domain.fetches[rank]}
             for i in ids:
@@ -582,18 +576,15 @@ def _bind_validated(base, schedule, prepared):
     terminals = base.training.get("terminals", publications)
     context = domain, prepared_rows, channels, received, storage, terminals
     rows = _sync(base, schedule, streams, context)
-    c = domain.columns
     links = view(rows.handle, "next")
+    devices = defaultdict(dict)
+    for (rank, lane), seq in streams.items():
+        devices[rank][lane] = seq if domain.index else Ordinals(links, seq[0], len(seq))
     for rank in schedule.devices:
         thread = domain.threads[rank]
         conditions, fetches = {}, ()
         if not domain.index:
-            seq = merged[rank] if domain.multiqueue else queues.get(thread, ())
-            device = {n: Ordinals(links, ids[0], len(ids)) for (r,n),ids in streams.items() if r==rank}
-            if not domain.multiqueue and len(queues) == len(base.ranks):
-                queue = seq
-            else:
-                queue = Ordinals(ordinals(i for i in seq if c.rank[i] == rank))
+            queue = Ordinals(rank_ids.get(rank, ())) if shared else queues[thread]
             signals = RankRows(rows, Ordinals(queue, mask=rows.recorded, rank=rank), "record")
             barriers = RankRows(rows, Ordinals(queue, mask=rows.wait, rank=rank), "wait")
             launches = RankRows(rows,queue,"launch")
@@ -602,11 +593,10 @@ def _bind_validated(base, schedule, prepared):
             conditions, fetches = details.conditions, details.fetches
             ids = details.ids
             queue = Items(c.handle, ids)
-            device = {n: seq for (r,n),seq in streams.items() if r==rank}
             signals = Events(rows, Ordinals(ids, mask=rows.recorded, rank=rank), "record")
             barriers = Events(rows, Ordinals(ids, mask=rows.wait, rank=rank), "wait")
             launches = LaunchMap(rows, rank, ids)
-        programs[rank] = RankProgram(rank, thread, queue, device, launches,signals,barriers,
+        programs[rank] = RankProgram(rank, thread, queue, devices[rank], launches,signals,barriers,
                                      received[rank],fetches,conditions)
     predecessors = _dependencies(domain, schedule, rows, keys)
     for s in terminals:
@@ -622,6 +612,7 @@ def _check_binding(prepared, base, schedule, graph, selected=None):
     prepared.require_current()
     expected = task_key(prepared.keys.prediction, graph, selected)
     require(base.task == expected, "base", "prepared", (base.task, expected))
+    require(schedule.devices.keys() == base.ranks.keys(), "capabilities", "rank")
     for rank, device in schedule.devices.items():
         actual = Device.from_machine(prepared.machine, rank)
         require(device == actual, "capabilities", rank, device, actual)
@@ -678,10 +669,12 @@ class PlanVerifier(BaseVerifier):
         expected = StreamBinder().bind(actual, plan.schedule)
         if isinstance(expected, Failure):
             return expected
-        require(set(plan.ranks) == set(expected.ranks), "coverage", "ranks", tuple(plan.ranks))
+        require(all(map(uint64, plan.ranks)) and plan.ranks.keys() == expected.ranks.keys(),
+                "coverage", "ranks", tuple(plan.ranks))
         require(all(type(t) is int for t in plan.threads), "thread", "queues")
         for rank, program in plan.ranks.items():
             ref = expected.ranks[rank]
+            require(uint64(program.rank), "coverage", "program", program.rank)
             require(type(program.thread) is int, "thread", rank)
             if isinstance(program.launches, RankRows):
                 # Each compact table can share the entire schedule across ranks.

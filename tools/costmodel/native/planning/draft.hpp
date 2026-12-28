@@ -33,9 +33,7 @@ class Draft {
                 // Charge unfilled capacity too. Pages beyond the end are still
                 // committed to this builder and may be reused by the next page.
                 next.resize(capacity);
-                auto dest = reinterpret_cast<volatile std::byte*>(next.data());
-                for (Id i = bytes; i < capacity; i += 4096) dest[i] = std::byte{};
-                if (capacity > bytes) dest[capacity-1] = std::byte{};
+                touch_pages(next.data(), capacity, bytes);
                 data.swap(next);
             }
             data.resize(bytes);

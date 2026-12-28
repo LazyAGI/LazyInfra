@@ -200,14 +200,18 @@ struct Rates::State {
         });
     }
 
+    bool measured(const Service& solo) const {
+        return solo.profile.point != NO_ID && (strict || !solo.estimated);
+    }
+
     // The input table has already been calibrated against the original solo
     // duration. Match the full multiset and a unique half-open load range.
     std::string correct(Id id, const std::vector<Id>& indices, std::vector<View>& rates) {
         constexpr auto missing = "uncovered_combo";
         std::map<Participant, std::vector<Id>> positions;
         for (auto i : indices) {
-            auto profile = selected[i]->solo.profile;
-            if (profile.point != NO_ID) positions[profile].push_back(i);
+            const auto& solo = selected[i]->solo;
+            if (measured(solo)) positions[solo.profile].push_back(i);
         }
         if (positions.empty()) {
             for (auto i : indices) {
@@ -282,12 +286,12 @@ struct Rates::State {
         collect(all);
         rates.clear();
         Id demands = 0;
-        bool measured = false;
+        bool has_measured = false;
         bool grow = retry || selected.size() > rates.capacity();
         for (auto member : selected) {
             const auto& solo = member->solo;
             demands = add(demands, member->links.size());
-            measured |= solo.profile.point != NO_ID && (strict || !solo.estimated);
+            has_measured |= measured(solo);
             grow |= solo.demands.size() > 2 || solo.domain != NO_ID;
         }
         auto check = [&] {
@@ -303,8 +307,9 @@ struct Rates::State {
             issue.location = location;
             for (Id i = 0; i < rates.size(); ++i) {
                 const auto& solo = selected[i]->solo;
-                if (include(solo)) issue.work.push_back({rates[i].key, solo.profile.point,
-                                                        *rates[i].demands, solo.lower});
+                if (!include(solo)) continue;
+                const auto& demands = issue.reason == "capacity" ? *rates[i].demands : solo.demands;
+                issue.work.push_back({rates[i].key, solo.profile.point, demands, solo.lower});
             }
             return issue;
         };
@@ -322,10 +327,10 @@ struct Rates::State {
                     port.reset(epoch);
                     resources.push_back(&port);
                 }
-                if (!measured || j == solo.demands.size() || solo.demands[j].amount.zero()) continue;
+                if (!has_measured || j == solo.demands.size() || solo.demands[j].amount.zero()) continue;
                 if (!port.consumers++) port.domain = solo.domain;
                 port.mixed |= solo.domain != port.domain || solo.domain == NO_ID;
-                port.measured |= solo.profile.point != NO_ID && (strict || !solo.estimated);
+                port.measured |= measured(solo);
                 if (port.consumers > 1 && port.mixed && port.measured)
                     conflict = std::min(conflict, port.id);
             }
@@ -495,6 +500,7 @@ void Rates::calibration(const Calibration& spec) {
     Id bytes = product(spec.members.size(), sizeof(Correction));
     for (auto& member : spec.members) {
         if (member.profile.point == NO_ID) throw std::invalid_argument("missing point");
+        if (!member.profile.channels) throw std::invalid_argument("invalid channels");
         if (spec.disabled.empty()) validate(s.math, member.demands, member.weight, member.cap);
         bytes = add(bytes, product(member.demands.size(), sizeof(Demand)));
     }
@@ -524,6 +530,7 @@ void Rates::capacity(Id id, const Exact& amount) {
 void Rates::join(Id key, const Service& service, InFlight* flight) {
     auto& s = *state_;
     if (key == NO_ID || s.active.contains(key)) throw std::invalid_argument("invalid participant");
+    if (!service.profile.channels) throw std::invalid_argument("invalid channels");
     validate(s.math, service.demands, service.weight, service.cap);
     if (s.math.compare(service.shared_cap, {}) < 0 || s.math.compare(service.shared_cap, s.math.make(1)) > 0)
         throw std::invalid_argument("invalid shared cap");

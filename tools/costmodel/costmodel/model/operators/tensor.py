@@ -2,7 +2,7 @@
 from math import prod
 
 from ..graph import Extent, MathWork, ReplayRule, predecessors
-from .common import OpSchema, Port, derived, discrete, require, result
+from .common import OpSchema, Port, concrete, derived, discrete, require, result
 from .registry import OpDef
 
 
@@ -82,6 +82,7 @@ class ExtendedAtenOp(OpDef):
 
 
 class ReduceOp(OpDef):
+    check_bound = True
     traits = dict(reduce_axis=True)
     signature = OpSchema((Port("x"),), (Port("y"),), {"axis": "int", "identity": "number"})
 
@@ -95,6 +96,12 @@ class ReduceOp(OpDef):
         shape = x.shape[:axis] + x.shape[axis + 1:]
         return result({"y": derived(shape, x)}, g=prod(shape), k=k)
 
+    def template_work(self, domain, attrs):
+        g, k = domain["g"], domain["k"]
+        if isinstance(k, Extent):
+            return MathWork(counts={"add": g * predecessors(k), "identity_writes": g * Extent("empty", (k,))})
+        return self.work(domain, attrs)
+
     def work(self, domain, attrs):
         g, k = domain["g"], domain["k"]
         return MathWork(counts={"add": g * max(0, k - 1), "identity_writes": g if not k else 0})
@@ -105,6 +112,7 @@ class ReduceOp(OpDef):
 
 
 class ViewOp(OpDef):
+    check_bound = True
     traits = dict(alias=True)
     signature = OpSchema((Port("x"),), (Port("y"),),
                          {"shape": "tuple", "offset": "count", "strides": "tuple"})
@@ -115,15 +123,14 @@ class ViewOp(OpDef):
         spec = derived(shape, x)
         strides = attrs.get("strides", ())
         offset = attrs.get("offset", 0)
+        size, capacity = prod(shape), prod(x.shape)
         if strides:
             require(len(strides) == len(shape) and all(type(i) is int and i >= 0 for i in strides),
                     "View.strides")
-            extent = 1 + sum((size - 1) * step for step, size in zip(strides, shape)) if prod(shape) else 0
-        else:
-            extent = prod(shape)
-        if not isinstance(extent, Extent):
-            require(offset + extent <= prod(x.shape), "View.x", offset + extent, prod(x.shape), "bounds")
-        return result({"y": spec}, aliases={"y": "x"}, size=prod(shape))
+        if concrete(size, capacity, offset):
+            extent = 1 + sum((n - 1) * s for n, s in zip(shape, strides)) if strides and size else size
+            require(offset + extent <= capacity, "View.x", offset + extent, capacity, "bounds")
+        return result({"y": spec}, aliases={"y": "x"}, size=size)
 
     def work(self, domain, attrs):
         return MathWork()
@@ -145,8 +152,17 @@ class CopyOp(OpDef):
     def infer(self, specs, attrs):
         x = specs["x"]
         dtype = attrs.get("dtype", x.dtype)
+        cast = dtype != x.dtype
+        if cast and "parameter" in (x.dtype, dtype):
+            cast = Extent("cast", (x.dtype if dtype == "parameter" else dtype,))
         return result({"y": derived(x.shape, x, dtype=dtype, axes=x.axes)},
-                      size=prod(x.shape), cast=dtype != x.dtype)
+                      size=prod(x.shape), cast=cast)
+
+    def template_work(self, domain, attrs):
+        work = self.work(domain, attrs)
+        if isinstance(domain["cast"], Extent):
+            return MathWork(counts=dict(work.counts, cast=domain["size"] * domain["cast"]))
+        return work
 
     def work(self, domain, attrs):
         size = domain["size"]
@@ -154,12 +170,13 @@ class CopyOp(OpDef):
 
     def vjp(self, ctx, output_grads, requested):
         return {k: ctx.grad(k, "CopyGrad", {"dy": output_grads["y"]},
-                           self.work(ctx.call.domain, ctx.attrs), {"dtype": ctx.spec(k).dtype})
+                           ctx.call.work, {"dtype": ctx.spec(k).dtype}, work_key=ctx.call.key)
                 for k in requested}
 
 
 class SegmentOp(OpDef):
     """Row grouping, compression, map back to token positions, or visual merge."""
+    check_bound = True
     signature = OpSchema((Port("x"), discrete("map")), (Port("y"),),
                          {"rows": "count", "references": "count", "nonempty": "count", "kind": "str"})
 
@@ -167,8 +184,10 @@ class SegmentOp(OpDef):
         x = specs["x"]
         rows, refs = attrs["rows"], attrs["references"]
         nonempty = attrs.get("nonempty", rows)
-        if not isinstance(refs, Extent):
-            require(nonempty <= min(refs, rows) and prod(specs["map"].shape) >= refs, "Segment.map")
+        require(len(x.shape) == 2, "Segment.x")
+        capacity = prod(specs["map"].shape)
+        if concrete(nonempty, refs, rows, capacity):
+            require(nonempty <= min(refs, rows) and capacity >= refs, "Segment.map")
         return result({"y": derived((rows, x.shape[1]), x)}, rows=rows, refs=refs,
                       width=x.shape[1], nonempty=nonempty)
 

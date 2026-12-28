@@ -38,6 +38,7 @@ class ReadSets(FrozenRecord):
 def _port(key, name):
     if isinstance(name,tuple):
         node,port = name
+        require(type(node) is int, "fusion_scope", key, name)
         return (node,*key[1:]),port
     return key,name
 
@@ -80,7 +81,8 @@ class KernelPlanner:
             model = self.models.get((impl["id"],impl["version"]),self.default)
             spec = model.requirements(local,impl)
             covered = tuple((i,*key[1:]) for i in impl.get("covers",(key[0],)))
-            require(covered and covered[-1]==key and tuple(sorted(set(covered)))==covered,
+            require(covered and all(type(m[0]) is int for m in covered) and covered[-1]==key
+                    and tuple(sorted(set(covered)))==covered,
                     "fusion_scope",key,covered)
             require(all(m in s.calls and m not in leaders for m in covered), "fusion_scope", key)
             leaders.update(dict.fromkeys(covered, key))
@@ -299,9 +301,18 @@ def _groups(mesh,policy):
         require(mode in ("keep","group","layer","operator"),"mode","remat",mode)
         extent = rule.get("size",1) if mode=="group" else 1
         require(type(extent) is int and extent>0,"group_size","remat",extent)
-        layers = rule.get("layers",tuple(range(*rule.get("interval",(0,size)))))
+        layers = rule.get("layers")
+        if layers is None:
+            interval = rule.get("interval", (0, size))
+            require(1 <= len(interval) <= 3 and all(type(i) is int for i in interval)
+                    and (len(interval) < 3 or interval[2]), "layer", "remat", interval)
+            layers = range(*interval)
+            require(layers and min(layers[0], layers[-1]) >= 0 and max(layers[0], layers[-1]) < size,
+                    "layer", "remat", interval)
+        else:
+            require(all(type(i) is int and 0 <= i < size for i in layers)
+                    and len(set(layers)) == len(layers), "layer", "remat", layers)
         for layer in layers:
-            require(0<=layer<size,"layer","remat",layer)
             prior = assigned.get(layer)
             specificity = size+1 if index == 0 else len(layers)
             value = specificity,mode,extent,index
@@ -318,7 +329,12 @@ def _groups(mesh,policy):
 
 def recover(sharded, read_sets, policy):
     require(read_sets.fingerprint == sharded.fingerprint, "version", "read_sets")
-    return _Rewrite(sharded, read_sets, freeze(policy or {})).build()
+    policy = freeze(policy or {})
+    for flag in ("entire_groups", "keep_shared"):
+        require(type(policy.get(flag, False)) is bool, "mode", flag)
+    ops = policy.get("operators", ())
+    require(isinstance(ops, tuple) and all(type(i) in (int, str) for i in ops), "strategy_target", "operators")
+    return _Rewrite(sharded, read_sets, policy).build()
 
 
 class _Rewrite:
@@ -348,19 +364,28 @@ class _Rewrite:
         return value,key[1:]
 
     def _strategies(self):
-        for spec in self.policy.get("copies",()):
-            matches = [(key, port) for entry in self.rs.entries.values() for key, port in entry.external
-                       if key[0] == spec["reader"] and port == spec["input"]]
-            require(matches,"strategy_target","copies",spec)
-            for match in matches:
-                require(match not in self.copies, "strategy_conflict", match)
-            self.copies.update(matches)
-        for spec in self.policy.get("values",()):
+        copies = self.policy.get("copies", ())
+        if copies:
+            ports = defaultdict(list)
+            for entry in self.rs.entries.values():
+                for key, port in entry.external:
+                    ports[key[0], port].append((key, port))
+            for spec in copies:
+                matches = ports.get((spec["reader"], spec["input"]))
+                require(type(spec["reader"]) is int and matches, "strategy_target", "copies", spec)
+                require(self.copies.isdisjoint(matches), "strategy_conflict", matches[0])
+                self.copies.update(matches)
+        values = self.policy.get("values", ())
+        targets = defaultdict(list)
+        if values:
+            for key in self.s.calls:
+                targets[key[0]].append(key)
+        for spec in values:
             mode = spec["mode"]
             require(mode in ("keep","offload","replay","discard"),"mode","value",mode)
-            matches = [(key, port) for key, call in self.s.calls.items()
-                       if key[0] == spec["node"] and call.rank == spec.get("rank", call.rank)
-                       for port in call.outputs if port == spec.get("port", port)]
+            require(type(spec["node"]) is int and type(spec.get("rank", 0)) is int, "strategy_target", "values", spec)
+            matches = [(key, port) for key in targets[spec["node"]] if key[-1] == spec.get("rank", key[-1])
+                       for port in self.s.calls[key].outputs if port == spec.get("port", port)]
             require(matches, "strategy_target", "values", spec)
             priority = "rank" in spec, "port" in spec
             for ref in matches:
@@ -411,7 +436,7 @@ class _Rewrite:
         return MaterializationId(block.shard,domain,purpose,index)
 
     def transfer(self,demand,materials,purpose,scope,domain="device"):
-        key = demand.kind,materials,demand.target[-1],demand.block.shard,scope
+        key = demand.kind, demand.inverse, demand.members, materials, demand.target[-1], demand.block.shard, scope, domain
         if key in self.memo:
             return self.memo[key]
         result = self.new(demand.block,purpose,domain)
@@ -436,30 +461,55 @@ class _Rewrite:
             return self.transfer(replace(d,kind="H2D",inverse="D2H"),(host,),"fetch",group)
         leader = self.rs.leaders[key]
         require(mode=="replay" and local.phase=="forward","no_recovery",ref,mode)
-        if (leader,group) not in self.instances:
-            self.instances[leader,group] = None
-            self.emit(leader,group,True)
+        if (leader, group) not in self.instances:
+            self._replay(leader, group)
         require(self.instances[leader,group] is not None, "no_recovery", ref, "cycle")
         return self.instances[leader,group][ref]
+
+    def _replay(self, leader, group):
+        # Postorder preserves the read order and shares replayed ancestors.
+        pending = [(leader, False)]
+        while pending:
+            key, ready = pending.pop()
+            if ready:
+                self.emit(key, group, True)
+                continue
+            if (key, group) in self.instances:
+                require(self.instances[key, group] is not None, "no_recovery", key, "cycle")
+                continue
+            self.instances[key, group] = None
+            pending.append((key, True))
+            for reader, port in reversed(self.rs.entries[key].external):
+                call = self.s.calls[reader]
+                if port not in call.node.replay.restore:
+                    for src in reversed(call.sources[port]):
+                        if self.s.calls[src[0]].phase == "forward" and self.strategy(src, group) == "replay":
+                            pending.append((self.rs.leaders[src[0]], False))
 
     def row_sum(self, demand, materials):
         # Share the completed value across all consumers, including the
         # backward when storage was retained. Recomputed partials have a
         # different materialization identity and need their own reduction.
         scope = ("rows", tuple((m.purpose, m.ordinal) for m in materials))
+        by_rank = defaultdict(list)
+        for material in materials:
+            by_rank[material.shard.rank].append(material)
+        require(by_rank.keys() == set(demand.members), "no_source", demand.target, tuple(by_rank), demand.members)
+        origins = defaultdict(list)
+        for ref in demand.sources:
+            origins[ref[0][-1]].append(ref)
         partials = []
         for rank in demand.members:
-            sources = tuple(m for m in materials if m.shard.rank == rank)
+            sources = tuple(by_rank[rank])
             if len(sources) == 1:
                 partials.append(sources[0])
                 continue
-            refs = tuple(ref for ref in demand.sources if ref[0][-1] == rank)
             block = demand.block
             if len(demand.members) > 1:
                 shard = replace(sources[0].shard, version=block.shard.version)
                 block = replace(block, shard=shard)
             key = (*demand.target[:2], rank)
-            local = Demand("Accumulate", "identity", (rank,), refs, key, demand.port, block)
+            local = Demand("Accumulate", "identity", (rank,), origins[rank], key, demand.port, block)
             partials.append(self.transfer(local, sources, "accumulate", scope))
         if len(partials) == 1:
             return partials[0]

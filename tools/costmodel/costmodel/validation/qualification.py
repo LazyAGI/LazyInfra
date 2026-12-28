@@ -40,7 +40,7 @@ def _parallel(choices):
 def scope_issues(expected, supplied):
     return tuple(Issue(("scope", k), "scope", expected.get(k), supplied.get(k))
                  for k in SCOPE if expected.get(k) is None or
-                 freeze(expected.get(k)) != freeze(supplied.get(k)))
+                 digest(expected[k]) != digest(supplied.get(k)))
 
 
 def _partition(study):
@@ -90,7 +90,7 @@ def _domain(study):
                          and item.get("load") == group.get("load")
                          and item.get("implementation") == group.get("implementation"), (key,), "binding")
             issues.check(choice.get("implementation") in study["implementations"], (key,), "unknown_implementation")
-            issues.check(item.get("complete") and item.get("eligible"), (key,), "incomplete")
+            issues.check(item.get("complete") is True and item.get("eligible") is True, (key,), "incomplete")
             if study.get("source")=="measured":
                 actual_key = item.get("actual")
                 issues.check(actual_key and actual_choices.setdefault(actual_key, decision) == decision,
@@ -104,7 +104,8 @@ def _domain(study):
             original = actual.setdefault(decision, key)
             if key == original:
                 chosen[key] = decision
-            elif any(candidates[original].get(k) != item.get(k) for k in ("step_ms", "peaks", "group", "version")):
+            elif any(candidates[original].get(k) != item.get(k) for k in (
+                    "step_ms", "peaks", "group", "version", "plan", "source", "rejected", "allocation_failures")):
                 issues.append(Issue((key,), "duplicate_conflict"))
         by_role[role] = actual
     errors, speeds, stress = (set(by_role[name]) for name in ("errors", "speeds", "stress"))
@@ -220,7 +221,7 @@ def _estimate(study, group, keys, observations):
     errors = {rid: [] for rid in resources}
     for key, candidate, observed in _pairs(study, keys, observations, issues):
         pairs[key] = candidate, observed
-        if candidate.get("complete") and len(observations[key].get("repeats", ())) >= 3:
+        if candidate.get("complete") is True and len(observations[key].get("repeats", ())) >= 3:
             for rid, measured in observed.peaks.items():
                 peak = candidate.get("peaks", {}).get(rid)
                 if type(peak) is int and peak >= 0:
@@ -262,10 +263,12 @@ def _predict(candidate, resources, estimate):
         budget = resource.get("budget")
         correction = estimate.corrections[key]
         status, margin = "PENDING", None
-        if type(raw) == int and raw >= 0 and type(budget) == int and budget >= 0:
+        if key in candidate.get("allocation_failures", ()):
+            status = "REJECTED"
+        elif type(raw) == int and raw >= 0 and type(budget) == int and budget >= 0:
             if correction is not None:
                 margin = budget-raw-correction
-            if raw > budget or key in candidate.get("allocation_failures", ()):
+            if raw > budget:
                 status = "REJECTED"
             elif margin is not None and margin >= 0:
                 status = "PASS"
@@ -273,7 +276,7 @@ def _predict(candidate, resources, estimate):
     statuses = {v["status"] for v in states.values()}
     if "REJECTED" in statuses or candidate.get("rejected"):
         status = "REJECTED"
-    elif statuses == {"PASS"} and step is not None and candidate.get("complete"):
+    elif statuses == {"PASS"} and step is not None and candidate.get("complete") is True:
         status = "PASS"
     else:
         status = "PENDING"
@@ -323,12 +326,17 @@ def seal(study, errors):
 
 
 def speed_metrics(pairs):
-    if not pairs:
+    differences, errors = [], []
+    for predicted, actual in pairs:
+        truth = ratio(actual)
+        difference = ratio(predicted) - truth
+        differences.append(difference)
+        errors.append(abs(difference) / truth)
+    n = len(errors)
+    if not n:
         return {}
-    differences = [ratio(p)-ratio(t) for p,t in pairs]
-    errors = [abs(d)/ratio(t) for d,(_,t) in zip(differences,pairs)]
     return dict(median=median(errors), p95=percentile(errors),
-                mae_ms=sum(map(abs,differences))/len(pairs), bias_ms=sum(differences)/len(pairs))
+                mae_ms=sum(map(abs,differences))/n, bias_ms=sum(differences)/n)
 
 
 def _coverage(key, observed, prediction, classes, data, stress):
@@ -422,7 +430,7 @@ def _group(domain, group, observations, selected):
     issues.check(len(speed) >= 20, (group,), "speed_count", 20, len(speed))
     metrics = {}
     if speed and all(p is not None for p,t in speed.values()):
-        metrics = speed_metrics(tuple(speed.values()))
+        metrics = speed_metrics(speed.values())
         if len(speed)>=20 and (metrics["median"]>Fraction(1,20) or metrics["p95"]>Fraction(1,10)):
             issues.append(Issue((group,), "speed_error", (Fraction(1,20),Fraction(1,10)),
                                 (metrics["median"],metrics["p95"]), "FAIL"))

@@ -50,6 +50,8 @@ PY
 
 `COSTMODEL_MODEL_PATH` 指向库根目录，其下按 `<模型>/<版本>/` 组织。多个路径按系统路径分隔符分开，按顺序查找，最后查正式库。首个匹配名称或别名的库负责该模型的全部版本。一个版本目录放 `model.yaml` 或外部发布的联合图包，两者并存会返回 `conflict`。
 
+编辑 `model.yaml` 时，映射键须为唯一的非空字符串，公共结构用 `use`、`extends` 或 `repeat` 复用。YAML 别名会触发 `yaml_alias`。层号从 0 开始，`when: [1, 14]` 表示第 2、15 层，列表按升序填写，层号须在当前循环内且不能重复。条件值、变体和规则匹配会区分布尔值、整数和浮点数。[结构解析](costmodel/model/ir.py) · [条件示例](tests/test_model_ir.py)
+
 ### 生成 Model IR
 
 源码和 wheel 共用 [Flash 结构](models/DeepSeek-V4.1-Flash/v1/model.yaml) 和 [公共块](models/operators/)。在 `tools/costmodel` 目录执行下面的命令，可核对两个名称对应的模型指纹。
@@ -65,7 +67,7 @@ print(len(bundle.graph.calls), len(bundle.graph.parameters), len(bundle.graph.va
 PY
 ```
 
-默认 Flash 输出 `3899 586 161`，依次为调用、参数和别名数。`bundle.fingerprint` 标识模型包。磁盘目录名使用独立的缓存键，包含模型内容、公共块、选中签名、编译实现和算子版本。修改 YAML 后重新加载。修改 Python 实现后启动新进程。缓存损坏时加载器会重建，目录不可写时仍可在内存中编译。[缓存实现](costmodel/model/cache.py)
+默认 Flash 输出 `3899 586 161`，依次为调用、参数和别名数。`bundle.fingerprint` 标识模型包。磁盘缓存键还包括公共块、选中签名、编译实现、算子能力和实现类的继承链。修改 YAML 后重新加载即可。修改 Python 实现（包括继承的反向规则）后启动新进程。磁盘缓存损坏时加载器会重建，目录不可写时仍可在内存中编译。[缓存实现](costmodel/model/cache.py)
 
 按来源选择下面一组安装和捕获命令，将输入路径替换为本地文件。输出路径的模型名和版本写入 YAML，已有版本会被拒绝。
 
@@ -187,7 +189,7 @@ python3 -B -m costmodel predict --input tests/fixtures/inputs/absolute.json --al
 | `step_ms`、`tokens_per_second_per_gpu`、`effective_tokens_per_second_per_gpu` | 给定效率、执行顺序、通信争用和重叠方式下的条件估计。吞吐使用该步耗时作分母。 |
 | `stages` | 每个报告 rank 给出 `service_ns`、显存峰值、预算和峰值快照。`replica_factor` 表示同构副本数量。服务时间含可重叠部分。 |
 | `critical_path` | 回放中的一条关键路径。`instruction` 记录 rank、阶段和调用，`wave` 标识微批，起止时刻单位 ms。 |
-| `status`、`peak_memory_bytes` | 峰值超过预算时返回 `OOM`，步时与可用吞吐为空。若有完整排空记录，`hypothetical_step_ms` 保留忽略容量约束的结果。各 rank 预算见 `stages` 中的 `budget_bytes`。 |
+| `status`、`peak_memory_bytes` | 峰值超过预算时返回 `OOM`，步时与可用吞吐为空。若有完整排空记录，`hypothetical_step_ms` 保留忽略容量约束的结果。任一设备峰值未知时，汇总峰值为 `null`。各 rank 预算见 `stages` 中的 `budget_bytes`。 |
 | `mode`、`services` | `theory` 使用理论估算，`mixed` 优先使用独立测量，`strict` 要求完整服务覆盖。每项服务带来源、独占时间与资源需求。 |
 
 计数型 Flash 输入默认估算排空的一步。顶层 `window` 可指定 `drain` 或 `steady`，报告的 `windows` 给出实际计时区间。假设见 `assumptions`，合成结果标记 `formal=false`。资格与五项核对见 `qualification` 和 `Q`。
@@ -271,7 +273,9 @@ python3 -B -m costmodel predict --input tests/fixtures/inputs/precision.json --a
 - `fuse=true` 消除中间转换缓冲的读写，保留转换指令和最终边界读写。可逐输入覆盖。`reuse_inputs=true` 在本微批复用同一值的转换，`cache_weights=true` 在一次更新内复用同一版本和分片的权重转换。缓存占用计入显存。Flash 入口在每个块内跟踪这些标识。
 - `inputs` 的单个操作数可用 `materialize_qdq=true` 声明独立量化再反量化内核。寄存器内完成 FP4 或 FP8 量化与恢复，只将恢复后的稠密结果写回显存供后续矩阵乘读取。若还需要真实转置复制，另加 `transpose_copy=true`，按一次完整读写和两份同时存活的结果计费。纯视图转换省略该字段。两项均要求稠密计算输入，并与该操作数的 `fuse=true` 互斥。
 
-`precision_audit` 每条记录用 `pp_rank`、`layer`、`precision_id` 定位。查看 `name`、`phase`、`inputs`、`compute`、`accumulate`、`output_encoding` 和 `wire` 可核对实际精度。`conversions` 按执行次序列出 Cast、Quantize、Pack、Unpack 和 Dequantize 等操作。每条转换提供指令计数、读写字节、尺度和填充字节。`workspace_bytes` 是该模板新增的临时空间，`cache_bytes` 和 `weight_cache_bytes` 为新增缓存。命中时 `reused` 和 `producer` 指向前次转换。
+`precision_audit` 每条记录用 `pp_rank`、`layer`、`precision_id` 定位。查看 `name`、`phase`、`inputs`、`compute`、`accumulate`、`output_encoding` 和 `wire` 可核对实际精度。`conversions` 按执行次序列出 Cast、Quantize、Pack、Unpack 和 Dequantize 等操作。每条转换提供指令计数、读写字节、尺度和填充字节。`workspace_bytes` 按同时存活的临时分配计算峰值，`cache_bytes` 和 `weight_cache_bytes` 为新增缓存。命中时 `reused` 和 `producer` 指向前次转换。
+
+联合 gate 和 up 投影时，核对两条输入转换链及共同的主计算。跨次复用只会命中已成功编译的转换。[联合投影回归](tests/test_counted_precision.py)
 
 `conversion_bytes` 和 `conversion_instructions` 对应单次模板。展开次数见 `microbatch_indices`。按 `services` 的原语键检查转换输入、输出编码和实际单次服务。多微批累积从第二个微批开始读取旧梯度，在本地 DW 或分片 ReduceScatter 后计入额外读取与加法。
 
@@ -291,6 +295,8 @@ python3 -B -m costmodel predict --input tests/fixtures/inputs/precision.json --a
 编译器先将每个矩阵操作数转换为 FP32，再按每元素三次转换和两次残差相减估计 `SplitBF16`。假定每个分量读入一次后在九组乘积间复用，主算子的 BF16 FLOP 为原来的九倍，共用 FP32 累加器。默认物化的三分量占每元素 6 B，融合时设置 `fuse=true` 以按寄存器内拆分计费。实际分块、缓存和拆分融合程度仍取决于实现。向量算子不支持这种分解。可在审计行检查 `components`、`products`、`workspace_bytes`。同一配置的其他矩阵可继续选用 `tf32`、`bf16x3` 或直接按 `bf16` 计算并用 FP32 累加。
 
 ### 硬件、服务与调度
+
+简写硬件配置用总带宽建模，`hardware.shared_hbm` 可省略或填 `true`。如需区分读写，在显式设备描述中分别设置 `hbm.read` 和 `hbm.write`，并将 `hbm.shared` 设为 `false`。例如 F5 的读、写带宽各为 32 B/ns。[设备示例](tests/fixtures/inputs/f5.json) · [带宽测试](tests/test_traffic.py)
 
 主机有优化器工作时，在 `hardware.host_service` 提供每节点的 `fp32_Gflops` 和 `memory_GBps`。两项均为正数，由节点上的参与 rank 均分。缺少服务时结果为 `PENDING(missing_service)`。例如合成测试用 `{"fp32_Gflops":1024,"memory_GBps":320}`。[主机服务与梯度统计测试](tests/test_offline.py)
 
@@ -437,6 +443,8 @@ PY
 
 全局预算中，`candidates` 限制已评估及正在评估的候选总数，`expansions` 限制搜索历史条数，`wall_ns` 限制搜索经过的纳秒数。程序在分派工作前检查这些限额，正在执行的工作可以超过时间上限。
 
+全局限额用非负整数，`deterministic` 取 0 到 0.2 之间的数值，含两端。预算字段拼写错误会返回 `unknown`。在 `SearchSession` 中，`constraints.full` 和 `continue_search` 只接受布尔值。
+
 调度器先构造首解。若某条指令的流选择发生冲突或完整绑定被拒绝，调度器会在剩余求解预算内尝试修复。成功运行后将按仿真暴露的等待和资源争用选择局部窗口。每条主机队列的提交次序、相对固定指令的间隙、流分配和可选等待共同区分候选。CP-SAT 使用一个 CPU 工作线程、种子 42，每个窗口最多调整 64 条指令。提案通过全图校验后才进入仿真。窗口内 `OPTIMAL` 仅表示局部目标达到最优。比较计划请用完整仿真结果。
 
 CLI 在 `planning` 中返回覆盖统计。Python 读取 `Prediction.coverage` 或 `SearchResult.coverage`，`summary(result)` 单独生成报告。检查 `splits`、`combinations`、`evaluated`、`solves`、`truncated`，并用 `proposals` 和 `windows` 核对候选顺序与局部求解记录。搜索提前停止时查看 `SearchResult.stopped`。
@@ -480,6 +488,8 @@ PY
 首解选预计最早可用的线程，同刻取最小 ID。若提交和同步均为零时长，首解可以只用一条队列。Python 接口可用 `training["schedule"] = {"threads": {0: [0, 2]}, "locks": {"queues": {4: 2}}}` 限定 rank 0 的合法线程并把物理发射 4 固定在线程 2 上。示例要求发射 4 确实属于 rank 0。整数形式的 `threads[rank]` 固定一个线程。完整锁仅列出实际有指令的队列。跨线程提交同一设备流时，后项等待前项提交完成。独立流可能提前占满共享槽位，锁定后遇到真实等待环会报告死锁。[提交队列回归](tests/test_progress.py)
 
 训练配置中的 `training.schedule` 在编译、绑定和回放时持续生效。外加锁可收紧决策，冲突的计数、放置、优先级、顺序或提交约束会触发拒绝。搜索返回的 `best.base.training` 包含合并后的锁与线程约束。重新编译和回放时配套使用该配置与 `best.schedule`。
+
+每个设备的可选线程编号使用互不重复的非负整数。优先级使用对应设备流声明的整数等级，`true`、`false` 不能代替编号或等级。[锁与线程检查](costmodel/planning/schedule.py)
 
 完整锁 `Schedule.v2` 包含基础计划摘要、设备、策略、执行流、提交队列、优先级、指令顺序 `order`、逐指令流号 `lanes` 和可选等待边 `gates`。用 `lock.indices` 查看顺序。完整锁通过 `predict(..., schedule=lock)`、搜索的 `constraints["schedule"]` 或 `replay(prepared, base, lock)` 传入。配套使用生成锁时的训练配置，校验通过后直接回放。[CLI 示例](#导出与复现)
 
@@ -538,7 +548,9 @@ PY
 
 对独立调度，`store.run(workers=2)` 允许最多两个候选同时执行，`workers=1` 可用来串行复核。实际并发还受可发放的候选数、批次策略和主机内存预算限制。需要显式设置预算时，从 `costmodel.planning.columns` 导入 `memory_budget`，将构建和运行放在 `with memory_budget(1_024_000_000, reserve=8_388_608, pending=0):` 内。三个值分别是进程限额、安全余量和已承诺空间，单位均为 B。遇到 `host_memory` 时检查进程驻留量、保留的结果视图和在途数。模拟设备的显存峰值见评价中的 `capacity`。
 
-示例退出时会删除临时目录。实际续跑时把 `db` 改为持久路径，保持同一份准备结果、约束、预算、求解器版本和存储策略。进程内可用 `SearchSession.snapshot()` 和 `restore(state)` 保存、恢复 `D10.v2` 状态。日志版本为 `D11.v1`。搜索恢复还校验编译缓存键和调度策略。指定 `training.row_block` 的任务使用 `D05.v8` 和 `D10.v2-policy9`，其余任务使用 `D05.v7` 和 `D10.v2-policy8`。行块任务须按新常驻规则重新计算旧版计划的评价和容量。旧游标或事务日志版本不匹配时，请重新生成候选并另建日志。要在新配置中复核旧结果，可给新 `ResultStore` 传入 `previous=旧搜索结果`，程序重新检查可复用范围。[恢复测试](tests/test_offline.py) · [失效判定](costmodel/search/invalidation.py)
+示例退出时会删除临时目录。实际续跑时把 `db` 改为持久路径，保持同一份准备结果、约束、预算、求解器版本和存储策略。进程内可用 `SearchSession.snapshot()` 和 `restore(state)` 保存、恢复 `D10.v2` 状态。设置 `wall_ns` 后，恢复快照会计入此前已用时间。恢复时还会核对候选分支、锁、评价、排名及撤销状态。遇到 `inconsistent`，检查快照是否完整、计划和评价是否来自同一次搜索。
+
+日志版本为 `D11.v1`。搜索恢复还校验编译缓存键和调度策略。指定 `training.row_block` 的任务使用 `D05.v8` 和 `D10.v2-policy9`，其余任务使用 `D05.v7` 和 `D10.v2-policy8`。行块任务须按新常驻规则重新计算旧版计划的评价和容量。旧游标或事务日志版本不匹配时，请重新生成候选并另建日志。要在新配置中复核旧结果，可给新 `ResultStore` 传入 `previous=旧搜索结果`，程序重新检查可复用范围。[恢复测试](tests/test_offline.py) · [失效判定](costmodel/search/invalidation.py)
 
 ## 从训练配置估算步时与显存
 
@@ -551,6 +563,8 @@ PY
 提供独立测量时，按算子实际端口顺序填写 `key.strides`，单位为元素。例如，将一个标量广播到二维后直接作为 `LinearDX` 的 `dy`，该输入的步长为 `(0, 0)`。仅有连续输入测点时，这个服务可能返回 `PENDING(uncovered)`。阶段的 `key` 可指定实现信息。设备、形状、步长和端口类型取自实际发射。非单位缩放的加法还需核对 `key.alpha`。单位缩放时服务键省略该字段。行块融合遇到未支持的缩放会返回 `PENDING`。[测点和回放示例](tests/test_stage_engine.py)
 
 原生符号图入口支持[混合精度声明](#混合精度与逐算子审计)。模型对象在 `task.model.precision_policy` 指定策略，字符串模型可用 `task.precision_policy`。用 `projection.0.Linear` 或 `layer.0.attention.Linear` 选择模块内一类算子，用 `layer.0.attention.q1` 单独覆盖第一段 Q 投影。角色和实例来自模型包，实例精度声明优先级最高。检查候选的 `precision_audit` 可核对分片后的本地转换。缺少对应算子或通信服务时保留 `PENDING`。
+
+普通图可用 `task.precision_overrides` 按前向调用的 `<模块路径>.<算子名>` 覆盖精度，例如投影模型的 `projection.0.Linear`。同一策略或同一实例在两处声明时，两份内容须一致。遇到 `unknown_selector` 先核对模块路径和层号，遇到 `conflict` 再检查重复声明。[精度绑定](costmodel/model/model.py) · [任务解析](costmodel/task/prepare.py)
 
 ### 状态与分片检查
 
@@ -652,6 +666,7 @@ PY
 - 顶层 `status` 是单配置预测状态。样例 `ESTIMATED` 表示静态条件估算。搜索的覆盖范围与停止原因单独见 `SearchResult.coverage` 与 `SearchResult.stopped`。
 - `evaluations` 以选中计划的摘要为键，行内的 `schedule` 为调度摘要。样例的 `records[0].status` 为 `COMPLETE`，6 次更新共 42 ns，其中后 3 次计入 `metrics`，所以 `step_ns = 21 / 3 = 7`。JSON 中的分数字符串（如 `"9/350"`）保留精确值。
 - `capacity` 逐资源列出峰值、预算和修正。样例的设备峰值为 352 B。容量缺少校准修正，候选行仍为 `PENDING`，原因见 `missing_correction`。未提供独立测量记录时，`Q` 中的五项检查均为 `NOT_RUN`。可在 `missing` 和 `gaps` 中查原因。
+- 在 Python 中用 `result.evaluation.overlap` 查看逐卡通信重叠。单个融合事件的计算和通信计入 `fused_ns`，不同事件间的重叠计入 `overlap_ns`。只有整段汇总且计时窗口只覆盖其中一段时，相应项会缺失。需要复核时保留事件明细后重新回放。
 
 ### 检查计划列和回放
 
@@ -719,11 +734,13 @@ PY
 
 直接使用 `Simulator.run` 或 `run_many` 调试多帧计划时，可传入 `recording={"detail": True, "journal": "extended", "destination": "mapped"}`，保留事件明细并按跨帧信号计算日志摘要。小记录可将 `destination` 设为 `"memory"`。常规预测由运行选项选择记录方式。已有摘要需要复核时，`CandidateRunner(prepared, plan).rebuild(plan, summary)` 会重新评价并核对摘要，匹配后返回时间线。[回放实现](costmodel/evaluation/replay.py)
 
-若要分析两份可比记录，`step_delta(baseline, variant)` 按相同尝试次数计算每次节省的纳秒数。比较保留激活和重算两份完整时间线时，`rematerialization(keep, replay, sequence, rank=None)` 返回两份资源用量和差值。登记验证数据时，`bind_prediction` 将选中的计划、设备峰值与预算关联到研究记录。[时间差](costmodel/evaluation/exposure.py) · [重算差异](costmodel/evaluation/remat_delta.py) · [验证记录](costmodel/validation/evidence.py)
+批量回放的返回顺序与输入一致。若给每条序列单独传入 `stop_at`，列表长度须与序列数相同。逐条检查 `record.failure`，一条输入准备失败时，其他合法序列仍可得到运行结果。[批量回放](costmodel/simulation/native_run.py) · [序列隔离测试](tests/test_native_records.py)
+
+若要分析两份可比记录，`step_delta(baseline, variant)` 用基线与变体最后一次更新完成时刻的差值除以尝试次数。任一记录失败或缺少端点时返回 `None`，尝试次数不同会抛出 `ValueError`。比较保留激活和重算两份完整时间线时，`rematerialization(keep, replay, sequence, rank=None)` 返回两份资源用量和差值。登记验证数据时，`bind_prediction` 将选中的计划、设备峰值与预算关联到研究记录。[时间差](costmodel/evaluation/exposure.py) · [重算差异](costmodel/evaluation/remat_delta.py) · [验证记录](costmodel/validation/evidence.py)
 
 ### 导出与复现
 
-CLI 将可读报告写到标准输出，`--export` 将完整预测对象（包括计划和运行记录）或失败对象写到新文件。已有文件会被拒绝。重新读取快照时，先导入 `costmodel.prediction` 注册类型，再调用 `costmodel.common.contracts.loads`。
+CLI 将可读报告写到标准输出，`--export` 将完整预测对象（包括计划和运行记录）或失败对象写到新文件。选择已存在、可写且支持硬链接的目录。程序先生成报告，再分块写入同目录的临时文件，读回验证成功后才发布到目标路径。已有文件会被拒绝。重新读取快照时，先导入 `costmodel.prediction` 注册类型，再调用 `costmodel.common.contracts.loads`。
 
 下面在临时目录中导出预测，分别保存模型快照和完整锁，再用同一任务回放。两次预测的覆盖统计可以不同。示例核对计划及完整评价相同，最后打印 `ESTIMATED 7 1 0`，即估计步时 7 ns、回放仿真 1 次、求解 0 次。
 
@@ -782,7 +799,10 @@ CLI 退出码 0 表示生成了预测对象。先查看顶层 `status`，其中 
 | `F5` 返回 `missing_bundle` | 先确认当前目录有 `tests/fixtures/models/F5/v1/model.yaml`，再给命令加上 `COSTMODEL_MODEL_PATH="$PWD/tests/fixtures/models"`。仅安装 wheel 时使用自己的输入和模型库。 |
 | `INVALID_INPUT`、`missing_bundle` 或 `ambiguous_version` | 从 `error.reason`、`location`、`actual` 和 `required` 核对输入层级、模型版本、结构参数、损失和输入签名。 |
 | `REJECTED` | 当前配置或调度不满足实现约束。例如 `mesh_size` 需核对设备数和并行度，`legacy_schedule` 需迁移旧策略。 |
-| `digest_mismatch`、`version` 或 `shape_guard` | 核对图文件与清单摘要、算子版本、模型支持的符号形状范围。回放和续跑还需检查锁、日志及求解器版本。 |
+| `digest_mismatch`、`version` 或 `shape_guard` | 核对图文件与清单摘要、算子版本、模型支持的符号形状范围。核对实际序列长度是否同时满足 `max_seq_len`、`symbols.length` 和 Attention 声明。回放和续跑还需检查锁、日志及求解器版本。 |
+| `missing_routes`、`route_overflow` | 按层核对每次更新的路由。声明 `overflow: none` 时须保留所有分派项。 |
+| `row_layout`、`attention_padding` | 核对 Q、K、V 分片是否覆盖所需的完整头。普通图的稠密 Attention 还要求每个包的有效位置数等于序列长度。 |
+| `mixed_bucket_precision` | 同一梯度桶内统一存储和通信编码，或把规格不同的梯度分桶后重新编译。 |
 | `step_ns` 为 `null` | 检查 `local_gaps` 和候选行的 `reasons`。遇到 `uncovered` 时补齐对应的计算或通信服务。工作量见 `work`。 |
 | `OOM` | 在 `capacity` 核对设备峰值、预留和预算，Flash 可按 `stages` 的 `peak_event` 查峰值时刻仍存活的缓冲。 |
 | `host_memory` | 检查运行进程的 RSS、在途候选和保留的结果视图。用 `workers=1` 复核单个候选的内存需求，核对 [主机内存预算](#缓存与中断恢复)。 |

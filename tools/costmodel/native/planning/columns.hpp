@@ -79,6 +79,13 @@ class Plan {
             next_.set(tail, row+1);
             if (marks[tail] == row+1) flags_.set(row, flags_[row] | overlap);
         }
+        // Each row has at most one successor and one predecessor. A cycle
+        // has no head and would disappear when the runtime enumerates streams.
+        Id visited = 0;
+        for (Id i = 0; i < size(); ++i)
+            if (!prev_[i])
+                for (Id j = i; j != NO_ID; j = next(j)) ++visited;
+        require(visited == size(), "stream cycle");
         if (written) {
             Dense zero(budget, size(), 0);
             auto used = parents.view();
@@ -166,8 +173,8 @@ class SyncIndex {
     Dense records_, waits_, producers_, rec_start_, wait_start_;
 
     template<class F> void generate(Id rank, bool waits, F emit) const {
-        for (Id i : plan_.rank_order(rank)) {
-            if (plan_.rank(i) != rank) continue;
+        for (Id i : rank == NO_ID ? plan_.order() : plan_.rank_order(rank)) {
+            if (rank != NO_ID && plan_.rank(i) != rank) continue;
             if (!waits) {
                 if (plan_.recorded(i) && !emit(i, i)) return;
             } else if (plan_.wait(i)) {
@@ -198,14 +205,21 @@ public:
                 Dense records(budget, rec_start_[n], plan.size(), 4, "sync.records");
                 Dense waits(budget, total_wait, plan.size(), 4, "sync.waits");
                 Dense producers(budget, total_wait, plan.size(), 4, "sync.producers");
-                for (Id rank = 0; rank < n; ++rank) {
-                    Id r = rec_start_[rank], w = wait_start_[rank];
-                    generate(rank, false, [&](Id i, Id) { records.set(r++, i); return true; });
-                    generate(rank, true, [&](Id i, Id p) {
-                        waits.set(w, i);
-                        producers.set(w++, p);
+                // Reuse the prefix table as cursors. Scan global order once
+                // per kind, even when a rank spans multiple host queues.
+                for (bool waiting : {false, true}) {
+                    auto& starts = waiting ? wait_start_ : rec_start_;
+                    generate(NO_ID, waiting, [&](Id i, Id p) {
+                        Id rank = plan.rank(i), pos = starts[rank];
+                        if (waiting) {
+                            waits.set(pos, i);
+                            producers.set(pos, p);
+                        } else records.set(pos, i);
+                        starts.set(rank, pos+1);
                         return true;
                     });
+                    for (Id r = n; r; --r) starts.set(r, starts[r-1]);
+                    starts.set(0, 0);
                 }
                 records_ = std::move(records);
                 waits_ = std::move(waits);

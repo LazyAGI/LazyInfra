@@ -1,13 +1,14 @@
 """D01 schedule snapshots. Never build a base64 string the size of the graph."""
 from base64 import b64decode, b64encode
+from collections import deque
+from contextlib import contextmanager
 from hashlib import sha256
 from io import BytesIO
-import json
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from ..common.contracts import (SCHEMA, FrozenMap, Record, SnapshotView, _compact_json, _decode,
-                                _encode, _fields, _record_key)
+from ..common.contracts import (SCHEMA, FrozenMap, Record, SnapshotView, _compact_json,
+                                _encode, _fields, _record_key, loads)
 from .columns import admit, MemoryLimit
 
 
@@ -48,7 +49,9 @@ def _parts(value, block_size):
                 yield b','
             if mapping:
                 key, field = item
-                yield b'[' + _compact_json(_encode(key)).encode() + b','
+                yield b'['
+                yield from _parts(key, block_size)
+                yield b','
                 yield from _parts(field, block_size)
                 yield b']'
             else:
@@ -83,17 +86,26 @@ def save_schedule(path, schedule):
     return _save(path, schedule, ordinary=schedule.ordinary)
 
 
-def _save(path, value, *, ordinary=False):
+@contextmanager
+def _publish(path):
     path = Path(path)
-    size = _block_size("archive.write", 3, ordinary=ordinary)
-    state = sha256()
     with NamedTemporaryFile(dir=path.parent, delete_on_close=False) as stream:
+        yield stream
+        stream.close()
+        path.hardlink_to(stream.name)
+
+
+def _save(path, value, *, ordinary=False, verify=False):
+    size = _block_size("archive.write", 4 if verify else 3, ordinary=ordinary)
+    state = sha256()
+    with _publish(path) as stream:
         for block in _wire(value, size):
             stream.write(block)
             state.update(block)
-        stream.close()
-        # Link only a complete lock. Protect an existing prefix on a retry.
-        path.hardlink_to(stream.name)
+        if verify:
+            stream.seek(0)
+            if _read(stream, size, ordinary=ordinary) != value:
+                raise ValueError("snapshot round trip failed")
     return state.hexdigest()
 
 
@@ -109,61 +121,57 @@ def _decode_block(data, final):
 def _read(stream, size, *, ordinary=False):
     """Remove canonical byte payloads before parsing the smaller record tree."""
     metadata = BytesIO()
-    blobs = []
+    blobs = deque()
     pending = b""
     active = None
     while chunk := stream.read(size):
         admit("archive.block", 4 * size, ordinary=ordinary)
         pending += chunk
-        while pending:
+        start = 0
+        while start < len(pending):
             if active is None:
-                pos = pending.find(BLOB)
+                pos = pending.find(BLOB, start)
                 if pos < 0:
                     # Keep a possible partial match spanning the next read.
-                    cut = max(0, len(pending)-len(BLOB)+1)
-                    metadata.write(pending[:cut])
-                    pending = pending[cut:]
+                    cut = max(start, len(pending) - len(BLOB) + 1)
+                    metadata.write(pending[start:cut])
+                    start = cut
                     break
-                metadata.write(pending[:pos] + BLOB[:-1] + str(len(blobs)).encode())
-                pending = pending[pos+len(BLOB):]
+                metadata.write(pending[start:pos + len(BLOB) - 1])
+                start = pos + len(BLOB)
                 active = BytesIO()
-            end = pending.find(b'"')
+            end = pending.find(b'"', start)
+            cut = end if end >= 0 else start + max(0, (len(pending) - start - 1) // 4 * 4)
+            try:
+                active.write(_decode_block(pending[start:cut], end >= 0))
+            except ValueError:
+                # An ordinary key named "bytes" may precede any JSON string.
+                metadata.write(b'"')
+                metadata.write(b64encode(active.getbuffer()))
+                metadata.write(pending[start:cut])
+                active = None
+                start = cut
+                continue
             if end < 0:
-                cut = max(0, (len(pending)-1)//4*4)
-                active.write(_decode_block(pending[:cut], False))
-                pending = pending[cut:]
+                start = cut
                 break
-            active.write(_decode_block(pending[:end], True))
             blobs.append(active.getvalue())
+            # Reserve one non-D01 token per blob, in encounter order.
+            metadata.write(b'NaN')
             active = None
-            pending = pending[end+1:]
+            start = end + 1
+        pending = pending[start:]
     if active is not None:
         raise ValueError("incomplete byte payload")
     metadata.write(pending)
     admit("archive.decode", 8 * metadata.tell(), ordinary=ordinary)
-    schema, tree = json.loads(metadata.getvalue())
-    if schema != SCHEMA:
-        raise ValueError(f"unknown record schema {schema}")
-    return _decode(_restore_blobs(tree, blobs))
 
+    def payload(_):
+        if not blobs:
+            raise ValueError("unexpected non-finite number in schedule")
+        return blobs.popleft()
 
-def _restore_blobs(node, blobs):
-    # Keeping the recursive visitor at module scope lets the blob table die
-    # with the decoder, even when cyclic GC has not run between schedules.
-    if not isinstance(node, list):
-        return node
-    tag = node[0]
-    if tag == "bytes" and type(node[1]) is int:
-        return blobs[node[1]]
-    if tag == "record":
-        for pair in node[2]:
-            pair[1] = _restore_blobs(pair[1], blobs)
-    elif tag == "map":
-        for pair in node[1]:
-            pair[:] = [_restore_blobs(item, blobs) for item in pair]
-    elif tag == "list":
-        node[1][:] = [_restore_blobs(item, blobs) for item in node[1]]
-    return node
+    return loads(metadata.getvalue(), parse_constant=payload)
 
 
 def load_schedule(path, *, ordinary=False):

@@ -2,13 +2,14 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from hashlib import sha256
+import json
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
-from costmodel.common.contracts import dumps
+from costmodel.common.contracts import dumps, loads
 from costmodel.evaluation.archive import load_result, save_result
 from costmodel.evaluation.evaluation import Evaluation
 from costmodel.planning.columns import MemoryLimit, memory_budget
@@ -19,6 +20,15 @@ from costmodel.search.search import SearchSession
 from costmodel.search.transactions import Policy, ResultStore
 from costmodel.simulation.native_records import Changes
 from tests.test_traffic import f5
+
+
+class SnapshotTests(TestCase):
+    def test_malformed_d01_values(self):
+        for row in ({}, float("inf"), [], ["list", "ab"], ["list", [], 2], ["rational", 1, 0],
+                    ["map", [[0, 1], [False, 2]]],
+                    ["record", "costmodel.contracts.NodeId", [["index", 1], ["index", 2]]]):
+            with self.subTest(row=row), self.assertRaises(ValueError):
+                loads(json.dumps(["D01.v1", row]))
 
 
 class BinaryHistoryTests(TestCase):
@@ -43,6 +53,8 @@ class BinaryHistoryTests(TestCase):
             a, b = store.claim_batch()
             now = 99
             self.assertEqual(store.commit(b, second), "BUFFERED")
+            with self.assertRaisesRegex(ValueError, "foreign evaluation"):
+                store.commit(b, first)
             now = 101
             self.assertEqual(store.commit(a, first), "STALE")
             self.assertEqual(store.commit(b, second), "DUPLICATE")
@@ -54,6 +66,27 @@ class BinaryHistoryTests(TestCase):
             self.assertEqual(store.commit(fresh, first), "COMMITTED")
             self.assertEqual(store.settled, [a.key, b.key])
             self.assertEqual(store.commit(b, second), "DUPLICATE")
+
+    def test_dispute_preserves_withdrawal_and_pause(self):
+        first, second = self.answers
+        with ResultStore(None, self.session()) as store:
+            a, b = store.claim_batch()
+            store.commit(a, first)
+            store.commit(b, second)
+            store.revoke((b.key,))
+            store.cancel()
+            self.assertEqual(store.commit(a, replace(first, status="REJECTED")), "CONFLICT")
+            self.assertIn(b.key, store.session.revoked)
+            self.assertIsNotNone(store.paused_at)
+            self.assertEqual(store.session.stopped, "cancelled")
+
+    def test_dispatch_failure_preserves_retry(self):
+        with ResultStore(None, self.session()) as store:
+            with patch("costmodel.search.transactions.rescreen", side_effect=RuntimeError("interrupted")):
+                with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                    store.run(workers=2)
+            self.assertEqual([ticket.state for ticket in store.tickets.values()], ["RETRY"] * 2)
+            self.assertEqual(store.run(workers=1).coverage["proposals"], self.keys)
 
     def test_recheck_clock_after_digest(self):
         now = 0

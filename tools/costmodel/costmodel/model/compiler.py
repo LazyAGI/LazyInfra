@@ -1,8 +1,8 @@
 """Expand ModelIR.v1 to a symbolic D02 graph, before workload and policy binding."""
-from ..common.contracts import InputError, digest, validate
+from ..common.contracts import InputError, digest, validate, value_key
 from .builder import GraphBuilder
 from .graph import Extent, ParameterRef, TensorSpec
-from .ir import check_fields, public_blocks, signature
+from .ir import check_fields, configuration, model_structure, public_blocks, signature
 from .layers import attention_stack, layer_symbols, regions
 from .model import ModelBundle
 from .operators import MissingOperation
@@ -20,7 +20,32 @@ def _resolve(value, symbols):
 
 
 def _names(value):
-    return (value,) if isinstance(value, str) else tuple(value)
+    names = (value,) if isinstance(value, str) else value
+    validate(isinstance(names, (list, tuple)) and all(isinstance(k, str) and k for k in names)
+             and len(set(names)) == len(names), "ports", "names", value)
+    return names
+
+
+def _indices(indices, count, path):
+    validate(isinstance(indices, (tuple, list)) and all(type(i) is int and 0 <= i < count for i in indices)
+             and sorted(set(indices)) == list(indices), "layer", path, indices)
+
+
+def _enabled(condition, symbols, path):
+    when = _resolve(condition, symbols)
+    if type(when) is bool:
+        return when
+    if not isinstance(when, dict):
+        _indices(when, symbols["depth"], path)
+        return symbols["layer"] in when
+    matches = True
+    for key, expected in when.items():
+        choices = expected if isinstance(expected, (list, tuple)) else (expected,)
+        if key == "layer":
+            _indices(choices, symbols["depth"], path)
+        if value_key(symbols[key]) not in map(value_key, choices):
+            matches = False
+    return matches
 
 
 def _objective(b, y, kind):
@@ -45,9 +70,9 @@ class Compiler:
         self.sources = {}
         self.shared = {}
         self.instances = set()
-        self.symbols = {**ir.get("config", {}), **ir.get("defaults", {}), **ir.get("bindings", {}),
-                        "tokens": Extent("tokens"), "supervised": Extent("supervised"), "length": Extent("length")}
-        config = self.symbols
+        self.structure = signature(ir)
+        self.symbols = config = configuration(ir)
+        config.update(tokens=Extent("tokens"), supervised=Extent("supervised"), length=Extent("length"))
         if "heads" in config:
             heads = config["heads"]
             kv = config.setdefault("kv_heads", heads)
@@ -62,18 +87,19 @@ class Compiler:
             for name, source in sources.items():
                 check_fields(source, "at from", "when")
                 self.symbols[name + "_sources"] = tuple(source["at"])
-                if _resolve(source.get("when", True), config):
+                if _enabled(source.get("when", True), config, name):
                     self.sources[name] = source
-            attention_stack(self.b.metadata, ir["config"], ir["defaults"], sources)
-            config.update(patches=Extent("patches"), merged=Extent("merged"),
-                          visual_pairs=Extent("vision_pairs") * config["vision_heads"])
+            config.update(attention_stack(self.b.metadata, model_structure(ir), config, sources))
         if "routing" in ir:
-            for layer in signature(ir)["routing"]["layers"]:
+            for layer in self.structure["routing"]["layers"]:
                 config[f"route.{layer}"] = Extent(f"route.{layer}")
 
     def build(self):
         env = {}
         self.body(self.ir["network"], env, self.symbols, "", (), {})
+        if "inputs" in self.structure:
+            inputs = tuple(n.outputs["value"].spec for n in self.b.calls if n.phase == "source" and n.op == "Input")
+            validate(inputs == self.structure["inputs"], "signature", "inputs", inputs, self.structure["inputs"])
         output = env["y"] if "y" in env else env.get("x")
         loss = env[self.ir["objective"]] if "objective" in self.ir else _objective(self.b, output, self.ir["loss"])
         validate(loss.spec.shape == () and loss.spec.differentiable, "objective", "loss", loss.spec)
@@ -83,18 +109,16 @@ class Compiler:
         return self.b.freeze()
 
     def body(self, steps, env, symbols, path, stack, params):
+        if isinstance(steps, str):
+            steps = [steps]
+        validate(isinstance(steps, list) and steps, "structure", path or "network")
+        # Calls inside a public definition refer to operators, independent of the model's local block names.
+        blocks = self.blocks if not stack or stack[-1][0] == "call" else {}
         for index, step in enumerate(steps):
             self.line = getattr(step, "line", 1)
-            key = step if isinstance(step, str) else step.get("use")
-            if key is not None and key not in self.public:
-                raise MissingOperation((key, 1), f"{path or 'network'}.{key}")
-            if isinstance(step, str):
-                block = self.public[step]
-                module = block.get("module", step.lower())
-                if ".".join(filter(None, (path, module))) in self.instances:
-                    module += f".{index}"
-                outputs = ["x" if k == "y" else k for k in _names(block["out"])]
-                step = {"use": step, "in": {k: k for k in block["in"]}, "out": outputs, "module": module}
+            shorthand = isinstance(step, str)
+            if shorthand:
+                step = {"use": step}
             if "residual" in step:
                 check_fields(step, "residual")
                 skip = env["x"]
@@ -110,7 +134,8 @@ class Compiler:
                 if self.sources and not path:
                     validate(count == symbols["num_hidden_layers"], "repeat", path)
                     for key, source in self.sources.items():
-                        self.indices(source["at"], count, key)
+                        _indices(source["at"], count, key)
+                carry = _names(step.get("carry", "x"))
                 for i in range(count):
                     local = env.copy()
                     scope = dict(symbols, **layer_symbols(self.b.metadata if not path else {}, i), depth=count)
@@ -118,41 +143,40 @@ class Compiler:
                     for key, source in self.sources.items() if not path else ():
                         if i in source["at"]:
                             validate((i, key) in self.shared, "shared_source", source["from"])
-                    for key in _names(step.get("carry", "x")):
+                    for key in carry:
                         env[key] = local[key]
                 continue
-            name = step.get("call")
+            kind = "use" if "use" in step else "call"
+            name = step[kind]
+            block = (self.public if kind == "use" else blocks).get(name)
             options = "in id module when"
-            if "use" in step:
+            if kind == "use":
                 options += " with"
-            elif name in self.blocks:
+            elif block is not None:
                 options += " share"
             elif name != "Parameter":
                 options += " attrs" if name == "Input" else " attrs role precision"
-            check_fields(step, "use out" if "use" in step else "call out", options)
-            when = _resolve(step.get("when", True), symbols)
-            if isinstance(when, dict):
-                when = all(symbols[key] == value if not isinstance(value, tuple) else symbols[key] in value
-                           for key, value in when.items())
-            if type(when) is not bool:
-                self.indices(when, symbols["depth"], path)
-                when = symbols["layer"] in when
-            if when:
-                self.invoke(step, env, symbols, path, stack, params)
+            if not shorthand:
+                check_fields(step, f"{kind} out", options)
+            if not _enabled(step.get("when", True), symbols, path):
+                continue
+            if kind == "use" and block is None:
+                raise MissingOperation((name, 1), f"{path or 'network'}.{name}")
+            if shorthand:
+                module = block.get("module", name.lower())
+                if ".".join(filter(None, (path, module))) in self.instances:
+                    module += f".{index}"
+                outputs = ["x" if k == "y" else k for k in _names(block["out"])]
+                step = {"use": name, "in": {k: k for k in _names(block["in"])}, "out": outputs, "module": module}
+            self.invoke(step, block, env, symbols, path, stack, params)
 
-    @staticmethod
-    def indices(indices, count, path):
-        validate(isinstance(indices, (tuple, list)) and all(type(i) is int and 0 <= i < count for i in indices)
-                 and sorted(set(indices)) == list(indices), "layer", path, indices)
-
-    def invoke(self, step, env, symbols, path, stack, params):
+    def invoke(self, step, block, env, symbols, path, stack, params):
         b = self.b
-        if "use" in step:
-            name = step["use"]
-            block = self.public[name]
-        else:
-            name = step["call"]
-            block = self.blocks.get(name)
+        kind = "use" if "use" in step else "call"
+        name = step[kind]
+        for key in ("id", "module"):
+            if key in step:
+                validate(isinstance(step[key], str) and step[key], "identifier", key, step[key])
         child = step.get("module") or (step.get("id", name) if block else None)
         module = ".".join(filter(None, (path, child))) or "root"
 
@@ -180,14 +204,14 @@ class Compiler:
         if block is not None:
             if "use" not in step:
                 check_fields(block, "in out body", "parameters composition")
-            validate(name not in stack, "recursive_block", name)
+            validate((kind, name) not in stack, "recursive_block", name)
             validate(module not in self.instances, "duplicate_module", module, required="distinct module or id")
             self.instances.add(module)
             defaults = block.get("defaults", {})
             options = step.get("with", {})
             validate(options.keys() <= defaults.keys(), "options", module, options)
             scope = {**symbols, **defaults, **_resolve(options, symbols)}
-            validate(set(inputs) == set(block["in"]), "ports", module)
+            validate(set(inputs) == set(_names(block["in"])), "ports", module)
             local = inputs.copy()
             for key in step.get("share", ()):
                 if key not in self.sources:
@@ -197,7 +221,7 @@ class Compiler:
                 previous = max((i for i in layers if i < symbols["layer"]), default=None)
                 local[key] = self.shared.get((previous, key))
             start = len(b.calls)
-            self.body(block["body"], local, scope, module, (*stack, name), block.get("parameters", {}))
+            self.body(block["body"], local, scope, module, (*stack, (kind, name)), block.get("parameters", {}))
             outputs = {k: local[k] for k in _names(block["out"])}
             if block.get("composition"):
                 nodes = [c.id.index for c in b.calls[start:] if c.phase == "forward"]
@@ -215,10 +239,11 @@ class Compiler:
             outputs = apply(b, module, name, inputs, attrs, step.get("role"), step.get("precision"))
         if "id" in step:
             for key, source in self.sources.items():
-                if symbols.get("layer") in source["at"] and source["from"].startswith(step["id"] + "."):
+                owner, _, port = source["from"].rpartition(".")
+                if symbols.get("layer") in source["at"] and owner == step["id"]:
                     slot = symbols["layer"], key
                     validate(slot not in self.shared, "duplicate_source", key)
-                    self.shared[slot] = outputs[source["from"].split(".")[-1]]
+                    self.shared[slot] = outputs[port]
                     env[key] = self.shared[slot]
         for key, ref in zip(_names(step["out"]), outputs.values(), strict=True):
             env[key] = ref
@@ -238,7 +263,7 @@ def compile_ir(ir, registry, path="model.yaml", public=None):
         else:
             coverage.update(source="ModelIR.v1", source_version=digest(ir))
         return ModelBundle.seal(ir.get("bundle_name", ir["model"]), ir["version"], graph,
-                                signature(ir), coverage, registry)
+                                compiler.structure, coverage, registry)
     except (ValueError, TypeError, KeyError, IndexError, AttributeError) as exc:
         location = f"{path}:{getattr(compiler, 'line', 1)}"
         if isinstance(exc, InputError):

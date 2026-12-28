@@ -35,8 +35,6 @@ public:
     }
 
     ObservationText& operator<<(const char* text) { return *this << std::string_view(text); }
-    ObservationText& operator<<(signed char value) { return *this << static_cast<char>(value); }
-    ObservationText& operator<<(unsigned char value) { return *this << static_cast<char>(value); }
     ObservationText& operator<<(bool value) { return *this << (value ? '1' : '0'); }
 
     template<std::integral T>
@@ -61,7 +59,7 @@ namespace costmodel::sim {
 // resource IDs with the immutable input tables and compares per-clock batches.
 class Observations {
     ObservationText out_;
-    std::vector<Id> generations_;
+    std::map<Pair, Id> generations_;
     Arithmetic math_;
     std::map<Id,Id> resources_, devices_;
     std::map<Resource,Id> slots_;
@@ -74,10 +72,8 @@ class Observations {
     }
 
 public:
-    Observations(const std::string& path, Id ranks) {
-        if (path.empty()) return;
-        generations_.resize(ranks);
-        out_.open(path);
+    explicit Observations(const std::string& path) {
+        if (!path.empty()) out_.open(path);
     }
 
     explicit operator bool() const { return out_.is_open(); }
@@ -133,7 +129,7 @@ public:
 
     void allocate(Id now, const Block& block) {
         const auto& id = block.allocation;
-        generations_.at(id.device) = id.generation;
+        generations_[{id.device, id.domain}] = id.generation;
         out_ << now << " reserve " << block.storage << ' ' << id.device << ' ' << id.segment
              << ' ' << id.generation << ' ' << block.size << ' ' << block.owner;
         for (Id signal : block.accesses) out_ << ' ' << signal;
@@ -142,7 +138,7 @@ public:
 
     void retire(Id now, const Allocation& id, Id signal, Id pending, bool owner, bool freed) {
         line(now, "retire", id.device, id.segment, id.generation, signal, freed,
-             pending, owner, generations_.at(id.device));
+             pending, owner, generations_.at({id.device, id.domain}));
     }
 
     void retire(Id now, const Allocation& id, Id signal, const Block* remaining) {

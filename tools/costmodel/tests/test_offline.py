@@ -60,6 +60,35 @@ class OfflineTests(SyntheticCase):
     def session(self):
         return SearchSession(self.prepared, {"training": {}}, {"candidates": 1})
 
+    def test_search_reservation_and_capacity_proof(self):
+        session = SearchSession(self.prepared, {"training": {}}, {"candidates": 2})
+        job = session.next_work()
+        session.commit(job, session.evaluate(job))
+        before = session.snapshot()
+        self.assertIsNone(session.next_work(reserve=lambda old, new: False))
+        self.assertEqual(session.snapshot(), before)
+
+        raw = f5()
+        raw["hardware"]["devices"][0]["memory"] = 1
+        prepared = self.model.prepare(raw["task"], raw["hardware"], raw["catalogs"])
+        search = self.model.optimize(prepared, dict(policies=[{"mode": "keep"}, {"mode": "layer"}]))
+        self.assertEqual(search.coverage["splits"], 2)
+        self.assertFalse(search.evaluations)
+        self.assertEqual({o.evidence.reason for o in search.outcomes.values()}, {"necessary_capacity"})
+        fixed = self.model.optimize(prepared, {"training": {}}, {"candidates": 1})
+        self.assertEqual(len(fixed.evaluations), 1)
+
+    def test_restored_result_requires_matching_proposal_and_evaluation(self):
+        session = self.session()
+        job = session.next_work()
+        row = session.commit(job, session.evaluate(job))
+        state = session.snapshot()
+        for snapshot in (replace(state, evaluations={}),
+                         replace(state, outcomes={job.key: replace(row, split="other")}),
+                         replace(state, outcomes={job.key: replace(row, order=())})):
+            with self.assertRaisesRegex(ValueError, "inconsistent"):
+                self.session().restore(snapshot)
+
     def test_rebound_job_identity(self):
         plan = self.session().next_work().plan
         legacy = replace(plan.schedule, schema="D06.v1", order=b"", lanes=b"", gates=())

@@ -2,6 +2,7 @@
 from array import array
 from bisect import bisect_right
 from collections import Counter, defaultdict
+from heapq import nlargest
 from itertools import islice
 from math import ceil
 
@@ -9,6 +10,7 @@ from ..common.contracts import FrozenRecord, InputError
 from ..simulation.native_records import is_native
 from ..hardware.performance import reserve_engines
 from .columns import holding
+from .projection import GeneratedKeys
 
 VERSION = "9.15.6755"
 SEED = 42
@@ -25,13 +27,12 @@ class Feedback(FrozenRecord):
 def _focus(record):
     if is_native(record):
         return record.changes.facts["focus"]
-    blocked = [k for e in record.select("blocked") for k in (e.instance, *e.detail["holders"])]
-    starts = sorted(record.select("start"), key=lambda e: e.time_ns - e.detail["qualified"], reverse=True)
-    service = sorted(record.select("finish"), key=lambda e: e.time_ns - e.detail["start_ns"], reverse=True)
-    peaks = [p["snapshot"] for p in record.peaks.values() if p.get("snapshot")]
-    focus = [*blocked[:4], *(k for peak in peaks for k in peak.active[:2]),
-             *(e.instance for e in starts[:3]), *(e.instance for e in service[:WINDOW])]
-    return tuple(focus)
+    blocked = (k for e in record.select("blocked") for k in (e.instance, *e.detail["holders"]))
+    starts = nlargest(3, record.select("start"), key=lambda e: e.time_ns - e.detail["qualified"])
+    service = nlargest(WINDOW, record.select("finish"), key=lambda e: e.time_ns - e.detail["start_ns"])
+    peaks = (p["snapshot"] for p in record.peaks.values() if p.get("snapshot"))
+    return (*islice(blocked, 4), *(k for peak in peaks for k in peak.active[:2]),
+            *(e.instance for e in starts), *(e.instance for e in service))
 
 
 def feedback_inputs(record):
@@ -51,7 +52,8 @@ def feedback(domain, records):
             focus = () if critical else _focus(record)
         if critical:
             return critical
-        ids = tuple(domain.index[k.instruction] for k in focus if getattr(k, "instruction", None) in domain.index)
+        index = domain.index or GeneratedKeys(domain.base.packed)
+        ids = tuple(i for k in focus if (i := index.get(getattr(k, "instruction", None))) is not None)
         if ids:
             return ids
     return ()
@@ -88,6 +90,14 @@ def _window(domain, schedule, turn, focus, info):
                     info["frozen"][group[0]] = "joint_boundary"
         if len(selected) >= min(WINDOW, len(order)):
             break
+    if not selected:
+        # An oversized joint launch may cover the entire neighborhood.
+        for i in order:
+            group = domain.group.get(i, (i,))
+            if len(group) <= WINDOW - len(selected):
+                selected.update(group)
+            if len(selected) == WINDOW:
+                break
     info["coverage"] = len(selected), len(order)
     return tuple(k for k in order if k in selected)
 
@@ -132,9 +142,11 @@ def _project(domain, schedule, keys, info, m, point, split):
         outside.append(j)
         for i in consumers.get(j, ()):
             lower[i] = len(outside)
+    info["paths"] = 0
     for i in keys:
-        deps[i].update(p for p, gap in upper.items() if gap < lower.get(i, 0))
-    info["paths"] = sum(1 for i in keys for p in upper if upper[p] < lower.get(i, 0))
+        prior = {p for p, gap in upper.items() if gap < lower.get(i, 0)}
+        deps[i].update(prior)
+        info["paths"] += len(prior)
 
     for i, n in lower.items():
         m.add(point[i] > point[outside[n-1]])
@@ -351,7 +363,7 @@ def _propose(domain, schedule, seen, remaining, machine, turn, focus, limit, blo
             else:
                 m.add(execution[i] == linked.setdefault(members, execution[i]))
         unit = domain.by_id.get(i)
-        if unit and not set(unit) <= window:
+        if unit and (len(unit) > len(window) or not window.issuperset(unit)):
             options = (schedule.lanes[i],)
         for v in options:
             choice = select[i, v] = m.new_bool_var(f"use[{i},{v}]")
@@ -368,7 +380,9 @@ def _propose(domain, schedule, seen, remaining, machine, turn, focus, limit, blo
         for intervals in host_intervals.values():
             m.add_no_overlap(intervals)
         for rank, entries in queued.items():
-            m.add_cumulative(entries, [1] * len(entries), domain.devices[rank].depth)
+            depth = domain.devices[rank].depth
+            if depth < len(entries):
+                m.add_cumulative(entries, [1] * len(entries), depth)
         for i in keys:
             for p in sorted(deps[i] & window):
                 m.add(point[p] + issue.get(p, 0) < point[i])
@@ -378,28 +392,42 @@ def _propose(domain, schedule, seen, remaining, machine, turn, focus, limit, blo
                     m.add(2 * finish[p] * ticks < point[i])
         _submission_order(m, domain, keys, point, execution, lane, finish, begin, issue)
         deps = _device_paths(domain, schedule, keys, window, range(start, stop), m, point, select)
+    # Fixed launches only contribute their occupied lanes and common levels.
+    occupied = {r: set() for r in domain.counts.keys() | domain.pinned.keys()}
+    priorities = {}
     for rank, v in streams:
         levels = domain.devices[rank].streams[v].priorities
         if len(levels) > 1:
-            priority = m.new_int_var_from_domain(cp.Domain.from_values(levels), "")
-            for i in domain.ids:
-                if c.rank[i] != rank or v not in domain.choices(i):
-                    continue
-                active = select.get((i, v), schedule.lanes[i] == v)
-                legal = cp.Domain.from_values(domain.choices(i)[v])
-                m.add_linear_expression_in_domain(priority, legal).only_enforce_if(active)
-    for rank in domain.counts.keys() | domain.pinned.keys():
-        occupied = {schedule.lanes[i] for i in schedule.indices if i not in window and c.rank[i] == rank}
+            priorities[rank, v] = set(levels)
+    if occupied or priorities:
+        for i, v in enumerate(schedule.lanes):
+            if i in window:
+                continue
+            rank = c.rank[i]
+            if rank in occupied:
+                occupied[rank].add(v)
+            if (rank, v) in priorities:
+                priorities[rank, v].intersection_update(domain.choices(i)[v])
+    for (rank, v), levels in priorities.items():
+        # Hardware levels span int64. Only membership matters to the solver.
+        allowed = {p: m.new_bool_var("") for p in sorted(levels)}
+        m.add_exactly_one(allowed.values())
+        for i in keys:
+            if c.rank[i] == rank and (i, v) in select:
+                legal = domain.choices(i)[v]
+                if not levels.issubset(legal):
+                    m.add_bool_or(allowed[p] for p in legal if p in allowed).only_enforce_if(select[i, v])
+    for rank, occupied_lanes in occupied.items():
         active = []
         for (r, v) in streams:
-            if r == rank and v not in occupied:
+            if r == rank and v not in occupied_lanes:
                 used = m.new_bool_var("")
                 m.add_max_equality(used, [flag for (i, k), flag in select.items() if c.rank[i] == rank and k == v])
                 if v in domain.pinned[rank]:
                     m.add(used == 1)
                 active.append(used)
         if rank in domain.counts:
-            m.add(sum(active) + len(occupied) == domain.counts[rank])
+            m.add(sum(active) + len(occupied_lanes) == domain.counts[rank])
     for intervals in streams.values():
         m.add_no_overlap(intervals)
     for n, i in enumerate(keys):
