@@ -36,7 +36,7 @@ flowchart TB
     CP --> Bind
 ```
 
-日常预测从模型库读包。已有完整锁时，基础计划与锁直接进入绑定校验，跳过首解和 CP-SAT。三种调用方式及其输出见[固定配置、搜索与独立比较](#固定配置搜索与独立比较)。
+日常预测按结构签名加载模型，首次使用时展开 YAML 并写入本地缓存。已有完整锁时，基础计划与锁直接进入绑定校验，跳过首解和 CP-SAT。三种调用方式及其输出见[固定配置、搜索与独立比较](#固定配置搜索与独立比较)。
 
 ![训练负载和资源限制经模型分析、硬件建模、配置搜索与仿真后形成评估反馈。](figures/system.png)
 
@@ -44,11 +44,11 @@ flowchart TB
 
 ## 从 F5 输入到预测报告
 
-在 `tools/costmodel` 下运行 `python3 -B -m costmodel predict --input examples/f5.json --allow-static`。[命令行入口](costmodel/__main__.py) 的 `main` 读取 [F5 请求](examples/f5.json)，交给 [`predict(raw, …)`](costmodel/prediction.py)。请求中已有 `task`，因此直接使用其中的模型名、损失和负载。F5 已完成离线接入，日常运行从读取模型包开始。
+在 `tools/costmodel` 下运行 `COSTMODEL_MODEL_PATH="$PWD/tests/fixtures/models" python3 -B -m costmodel predict --input examples/f5.json --allow-static`。[命令行入口](costmodel/__main__.py) 的 `main` 读取 [F5 请求](examples/f5.json)，交给 [`predict(raw, …)`](costmodel/prediction.py)。请求中已有 `task`，因此直接使用其中的模型名、损失和负载。F5 已完成离线接入，日常运行从读取模型包开始。
 
 | 阶段 | 调用路径 | 可核对的结果 |
 | --- | --- | --- |
-| ① 复用接入结果 | [`ModelAnalyzer.load`](costmodel/model/model.py) 按 `F5` 和 `sum` 匹配[清单](models/F5/v1/manifest.json)，校验并读取[训练图](models/F5/v1/graph.jsonl)。 | `ModelBundle.v2` 保存符号图。加载时无需导入 PyTorch。 |
+| ① 复用接入结果 | [`ModelAnalyzer.load`](costmodel/model/model.py) 按 `F5` 和 `sum` 选择[单层投影](tests/fixtures/models/F5/v1/model.yaml)，编译或读取本地缓存。 | `ModelBundle.v2` 保存符号图。加载时无需导入 PyTorch。 |
 | ② 编译 | `CostModel.predict` 调用 [`prepare`](costmodel/task/prepare.py) 绑定 2 个 token，再经 `optimize` 进入 [`SearchSession._outer`](costmodel/search/search.py)。[`PlanCompiler.lower`](costmodel/planning/compiler.py) 编译计算、通信和存储依赖。 | `PreparedTask` 固定本次输入。`BasePlan` 可供多份调度共用。 |
 | ② 调度 | `SearchSession._plan` 先取 [`SchedulePlanner.initial`](costmodel/planning/schedule.py) 的首解，后续依据仿真反馈调用 [`propose`](costmodel/planning/cp_sat.py)。`_job` 将每份锁交给 [`StreamBinder.bind`](costmodel/planning/executable.py)。 | `ExecutablePlan` 同时保留基础计划 `base` 和完整锁 `schedule`。 |
 | ③ 仿真与评估 | [`CandidateRunner.evaluate`](costmodel/evaluation/replay.py) 把同一计划的序列交给 [`Simulator.run_many`](costmodel/simulation/simulator.py)，再由 [`Evaluator.evaluate`](costmodel/evaluation/evaluation.py) 汇总记录。 | 默认共评估 8 份调度。所选计划的 `Evaluation` 给出步时 7 ns、设备 0 显存峰值 352 B。 |
@@ -63,7 +63,7 @@ flowchart TB
 
 ### 结构与性能语义
 
-三个适配器用本地配置构造 `nn.Module`。FX 沿残差流识别公共模块、共享位置表与重复层，编译后核对参数形状、可训练性和共享投影。每个模型版本用一份 `model.yaml` 保存配置、网络、参数引用和例外。加载器按 `defaults`、`matrix` 与 `variants` 枚举带类型的签名，选中后才应用 `bind` 并构图。Flash 的 24 个配置组合和 `synthetic-v1` 共用一份网络。[捕获](costmodel/model/capture/) · [结构与签名](costmodel/model/ir.py) · [Flash 结构](models/ir/DeepSeek-V4.1-Flash/v1/model.yaml)
+三个适配器用本地配置构造 `nn.Module`。FX 沿残差流识别公共模块、共享位置表与重复层，编译后核对参数形状、可训练性和共享投影。每个模型版本用一份 `model.yaml` 保存配置、网络、参数引用和例外。加载器按 `defaults`、`matrix` 与 `variants` 枚举带类型的签名，选中后才应用 `bind` 并构图。Flash 的 24 个配置组合和 `synthetic-v1` 共用一份网络。[捕获](costmodel/model/capture/) · [结构与签名](costmodel/model/ir.py) · [Flash 结构](models/DeepSeek-V4.1-Flash/v1/model.yaml)
 
 编译器将 `repeat`、`residual` 和公共块展开为有序调用。`infer` 声明端口、形状、类型与别名，`work` 计算工作量，`vjp` 关联保存值与梯度贡献。反向按消费者顺序归并共享参数梯度。专家路由在负载绑定时确定接收槽和逆映射，切分和调度继续使用 `TrainingGraph`。新模型核对工作量、读写与生命周期、梯度、切分和通信。旧模型迁移另核对原图、签名和指纹。两个联合图样例保留带摘要的 ATen 片段。[编译器](costmodel/model/compiler.py) · [算子展开](costmodel/model/operators/expand.py) · [片段加载](costmodel/model/capture/trace.py)
 
@@ -73,7 +73,7 @@ flowchart TB
 
 需要保留 ATen 细节时，将模型工厂、损失和输入声明交给 `CostModel.extract`。捕获环境使用 PyTorch 2.10.0，在 CPU 上借助 FakeTensor 和 AOTAutograd 取得联合图。捕获器按实际端口核对算子、视图、共享存储、符号范围以及每个参数的梯度贡献。模型需输出单个标量损失，形状约束应可证明，算子应有对应实现。依赖张量数值的控制流、修改参数或用户输入等会阻止捕获。[捕获实现](costmodel/model/torch_capture.py) · [接入说明](USAGE.md#接入和复用模型包)
 
-`publish` 将结构签名、版本、算子清单和内容摘要写入 `manifest.json`，训练图保存在同目录的 `graph.jsonl`。例如 [Flash 的 v1](models/flash/v1/manifest.json) 中，`v1` 标识这次模型发布，`ModelBundle.v2` 标识包格式。日常运行只需已发布的模型包和运行时依赖，可以在未安装 PyTorch 的环境中完成预测、搜索和回放。[模型库](models/) · [发布与装载](costmodel/model/model.py)
+外部联合图包通过 `publish` 发布到指定目录。`manifest.json` 保存结构签名、版本、算子清单和内容摘要，`graph.jsonl` 保存训练图。`COSTMODEL_MODEL_PATH` 可指定外部库。加载器和本地缓存共用 `ModelBundle.v2` 的读写逻辑。[发布与装载](costmodel/model/model.py)
 
 | 变更或诊断 | 处理方式 |
 | --- | --- |
@@ -118,7 +118,7 @@ flowchart TB
 
 ### 从模型功能追到算子
 
-从 [Flash 模型包](models/flash/v1/manifest.json) 的模块路径和端口出发，可以按下列线索核对工作量。
+从 [Flash 结构](models/DeepSeek-V4.1-Flash/v1/model.yaml) 的模块路径和端口出发，可以按下列线索核对工作量。
 
 - Engram 查表与聚合涉及 `Embedding`、`Segment` 或 `View`，随后通过线性投影接入残差。[查表与聚合](costmodel/model/operators/embedding.py)
 - 稀疏注意力按可见配对数计算工作量。`SparseAttention` 将旋转维度计入前反向工作。上下文并行（CP）的通信由规划层生成。[注意力规则](costmodel/model/operators/attention.py) · [通信模式](costmodel/planning/patterns.py)
@@ -361,6 +361,6 @@ D03 的 `state_slots` 将每个缓冲区或随机流的源、写值及提交信�
 
 衡量单个候选时，从读取输入到结果可用记录总耗时，并分项记录建图与编译、调度生成与绑定、输入准备、物理仿真、结果转换、评价和持久化。需要恢复时另记读取、校验和首次查询耗时。单个候选端到端超过 300 秒时，优先定位最耗时的阶段，再继续规模回归。该值是性能排查阈值。执行预算、仿真精度、日志完整性与峰值内存分别验收。
 
-R4.2 的 CPU 合成验收使用 [64 层投影模型](models/synthetic-projection-64/v1/manifest.json)，256 个逻辑 rank，流水并行度 2，数据并行度 8，CP 与专家并行度均为 16。每次更新含 4 波微批，序列长 262,144，按 1,024 行分块，采用全重算。各层的 128×128 独立投影权重采用 FP32，层 0 和 32 将行块按 `(cp 坐标 + 本地行块编号) % 16` 路由到 16 个专家。优化器为动量 0.9、学习率 0.001 的 SGD。每份计划的前向、重算、输入梯度与权重梯度共需 2,097,152 次投影发射。
+R4.2 的 CPU 合成验收使用 [64 层投影模型](tests/fixtures/models/synthetic-projection-64/v1/model.yaml)，256 个逻辑 rank，流水并行度 2，数据并行度 8，CP 与专家并行度均为 16。每次更新含 4 波微批，序列长 262,144，按 1,024 行分块，采用全重算。各层的 128×128 独立投影权重采用 FP32，层 0 和 32 将行块按 `(cp 坐标 + 本地行块编号) % 16` 路由到 16 个专家。优化器为动量 0.9、学习率 0.001 的 SGD。每份计划的前向、重算、输入梯度与权重梯度共需 2,097,152 次投影发射。
 
 复核时在同一台 Apple M5、24 GiB 内存的参考机上分别冷启动两个 CPU 单进程，固定同一输入、服务表、调度种子和单个求解线程。先限制为两个候选，再按默认八个名额运行。总耗时从读包计到完整计划、摘要和可回放锁落盘，记录进程峰值 RSS、实际求解与完整评价次数、按类别统计的事件数及锁指纹。两份不同计划均需完成评价，合计耗时要求不超过 1,800 秒，峰值 RSS 不超过 8 GiB。默认预算另报资源消耗，并核对相同候选的锁与评价。合成服务用于验证执行规模和复现性，正式排名还需独立的服务与容量证据。

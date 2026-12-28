@@ -27,7 +27,7 @@ packages = [
 ]
 
 [tool.setuptools.package-dir]
-"costmodel.models" = "models/ir"
+"costmodel.models" = "models"
 "costmodel.models.operators" = "models/operators"
 
 [tool.setuptools.package-data]

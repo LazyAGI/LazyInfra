@@ -25,16 +25,16 @@ python3 -m pip install .
 
 ## 接入和复用模型包
 
-1. **读取已有模型**。调用 `CostModel().load({"name": "F5", "version": "v1"})`。这里 `v1` 是模型版本，`ModelBundle.v2` 是包格式。读取时，程序将清单默认值和请求参数合并，结合损失和输入签名匹配结构。只写 `"F5"` 时也须唯一匹配。出现 `ambiguous_version` 时补上版本和结构参数。日常使用只读模型库。[F5 清单](models/F5/v1/manifest.json)
+1. **读取已有模型**。调用 `CostModel().load({"name": "DeepSeek-V4.1-Flash", "version": "v1"})`，也可用兼容名 `flash`。`v1` 是模型版本，`ModelBundle.v2` 是包格式。加载器将默认值和请求参数合并，结合损失与输入签名选择结构。出现 `ambiguous_version` 时补上版本和结构参数。[Flash 结构](models/DeepSeek-V4.1-Flash/v1/model.yaml)
 2. **接入新结构**。按[生成 Model IR](#生成-model-ir)提取结构并核对公共算子映射。需要捕获原始联合图时，在独立源码环境用 `python3 -m pip install '.[capture]'` 安装 torch 2.10.0。将模型工厂定义在可读取的源码文件中，按[接入指南](.agents/skills/costmodel-intake/SKILL.md)用 CPU 虚拟张量和 AOTAutograd 提取联合图，核对梯度、端口、共享关系、别名、状态及算子覆盖后发布新版本。运行 `python3 -B -m unittest tests.test_operator_reuse.CaptureTests.test_joint_to_daily_prediction` 可复现发布、读包、绑定和预测。[接入示例](tests/test_operator_reuse.py)
 3. **验证发布物**。新结构在独立进程重载 YAML，核对包指纹与性能语义。使用已有联合图包时，版本目录中 `manifest.json` 记录结构签名、版本、摘要和图索引，`graph.jsonl` 存放图数据。通过 `COSTMODEL_MODEL_PATH` 指定联合图发布库，在日常环境核对模型摘要。旧 `ModelBundle.v1` 需要经过审核的 v2 发布物，或从原源码重新接入。CLI 只接受当前格式。
 
 ### 生成 Model IR
 
-候选 wheel 携带 [Flash 结构](models/ir/DeepSeek-V4.1-Flash/v1/model.yaml) 和 [公共块](models/operators/)。源码默认使用原包。从 `tools/costmodel` 目录运行下面的命令可独立验证候选库。
+源码和 wheel 共用 [Flash 结构](models/DeepSeek-V4.1-Flash/v1/model.yaml) 和 [公共块](models/operators/)。在 `tools/costmodel` 目录执行下面的命令，可核对两个名称对应的模型指纹。
 
 ```bash
-COSTMODEL_MODEL_PATH="$PWD/models/ir" python3 -B - <<'PY'
+python3 -B - <<'PY'
 from costmodel.prediction import CostModel
 
 cm = CostModel()
@@ -44,7 +44,7 @@ print(len(bundle.graph.calls), len(bundle.graph.parameters), len(bundle.graph.va
 PY
 ```
 
-默认 Flash 输出 `3899 586 161`。`COSTMODEL_MODEL_PATH` 按系统路径分隔符列出库根目录，首个匹配名称或别名的库负责该模型的全部版本。测试模型可指定 `"$PWD/tests/fixtures/ir"`。同一版本目录只选一种格式。首次加载把图写入 `~/.cache/costmodel/<指纹>/`，可用 `COSTMODEL_CACHE_DIR` 指定目录。模型、公共块、算子实现或编译器更新会触发重新编译。
+默认 Flash 输出 `3899 586 161`。`COSTMODEL_MODEL_PATH` 按系统路径分隔符列出库根目录，首个匹配名称或别名的库负责该模型的全部版本。测试模型可指定 `"$PWD/tests/fixtures/models"`。同一版本目录只选一种格式。首次加载把图写入 `~/.cache/costmodel/<指纹>/`，可用 `COSTMODEL_CACHE_DIR` 指定目录。模型、公共块、算子实现或编译器更新会触发重新编译。
 
 按来源选择下面一组安装和捕获命令，将输入路径替换为本地文件。输出路径的模型名和版本写入 YAML，已有版本会被拒绝。
 
@@ -59,7 +59,7 @@ python3 -m pip install '.[torchtitan]'
 python3 -m costmodel.model.capture torchtitan /path/to/args.json library/TitanLlama/v1/model.yaml
 ```
 
-- Transformers 4.57.6 读取本地配置。MS-Swift 4.1.0 还需本地分词器，`--model-type` 用来指定注册类型。两者使用空权重。Transformers 已验证 BF16、eager、无滑窗和无 dropout 的三种解码器样例，MS-Swift 已验证 Llama。[Llama](tests/fixtures/ir/Llama/v1/model.yaml) · [Mistral](tests/fixtures/ir/Mistral/v1/model.yaml) · [Mixtral](tests/fixtures/ir/Mixtral/v1/model.yaml)
+- Transformers 4.57.6 读取本地配置。MS-Swift 4.1.0 还需本地分词器，`--model-type` 用来指定注册类型。两者使用空权重。Transformers 已验证 BF16、eager、无滑窗和无 dropout 的三种解码器样例，MS-Swift 已验证 Llama。[Llama](tests/fixtures/models/Llama/v1/model.yaml) · [Mistral](tests/fixtures/models/Mistral/v1/model.yaml) · [Mixtral](tests/fixtures/models/Mixtral/v1/model.yaml)
 - TorchTitan 0.1.0 读取 Llama 3 的 `TransformerModelArgs`，例如 `{"dim":16,"n_layers":2,"n_heads":2,"n_kv_heads":1,"vocab_size":32,"multiple_of":8,"max_seq_len":16}`。因果 SDPA 按三角区域核算，保留 FP32 逐行统计量，反向重算得分。样本长度受旋转位置表容量约束。
 
 生成后用 `COSTMODEL_MODEL_PATH="$PWD/library"` 指定输出库，在独立进程复核 `CostModel().load("MyLlama").fingerprint`。静态预测需 `allow_static=True`、满长样本及匹配的布局、内核和硬件服务。MoE 还需提供路由负载。遇到 `PENDING` 时按首个缺口补齐语义并复捕。
@@ -85,7 +85,7 @@ blocks:
 示例给 F5 的前向投影命名为 `unit`，用内存中的文本演示跨进程传递的快照格式。
 
 ```bash
-python3 -B - <<'PY'
+COSTMODEL_MODEL_PATH="$PWD/tests/fixtures/models" python3 -B - <<'PY'
 import json
 from pathlib import Path
 from costmodel.common.contracts import dumps, loads
@@ -105,7 +105,7 @@ print(row["work"].flops, row["work_ns"], row["union_ns"], row["elapsed_ns"])
 PY
 ```
 
-将 `saved` 写入文件后，可通过 CLI 的 `--bundle` 读取这个模型快照。模型库中的清单和图文件由 `load` 配合读取。传入快照时，原生输入省略 `task.model`。计数型 Flash 仍用顶层 `model` 指定策略，其中的结构字段要与包一致。[完整文件示例](#导出与复现)
+将 `saved` 写入文件后，可通过 CLI 的 `--bundle` 读取这个模型快照。`load` 根据模型来源展开 YAML 或读取外部包。传入快照时，原生输入省略 `task.model`。计数型 Flash 仍用顶层 `model` 指定策略，其中的结构字段要与包一致。[完整文件示例](#导出与复现)
 
 用同一个包比较设备、并行方案、微批量或精度时，可核对各次报告的 `structure` 是否相同。模型结构、梯度或算子定义变更后需要发布新版本。
 
@@ -379,7 +379,7 @@ PY
 单配置预测和搜索使用相同的编译、调度和仿真流程。`CostModel.optimize(prepared, constraints, budget)` 返回搜索结果。要复现单配置，把输入的 `training` 传给 `constraints["training"]`，预算另作第三个参数。下面把两次评估的预算都限制为一个候选，核对计划和完整运行记录。
 
 ```bash
-python3 -B - <<'PY'
+COSTMODEL_MODEL_PATH="$PWD/tests/fixtures/models" python3 -B - <<'PY'
 import json
 from pathlib import Path
 from costmodel.prediction import CostModel, predict, gain
@@ -425,7 +425,7 @@ CLI 在 `planning` 中返回覆盖统计。Python 读取 `Prediction.coverage` �
 以下示例先约束 0 号卡只使用一条流，再完整回放选中计划。
 
 ```bash
-python3 -B - <<'PY'
+COSTMODEL_MODEL_PATH="$PWD/tests/fixtures/models" python3 -B - <<'PY'
 import json
 from pathlib import Path
 from costmodel.common.contracts import dumps, loads
@@ -486,7 +486,7 @@ PY
 需跨进程恢复搜索时，可在支持 `fcntl` 的系统上用 `ResultStore` 保存进度。下例模拟领到一个候选后退出。再次打开同一数据库，程序重新分派未提交的候选，打印恢复后的步时 `7`（ns）。
 
 ```bash
-python3 -B - <<'PY'
+COSTMODEL_MODEL_PATH="$PWD/tests/fixtures/models" python3 -B - <<'PY'
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -558,8 +558,8 @@ PY
 多次更新共享同一执行计划。回放前会逐次核对逻辑行、路由槽与专家归属、更新状态和算子模板。即使专家总数相同，若行的去向改变，所需的消息或读者也可能变化。无法复用时返回 `PENDING(topology_change)`，位置为首次不匹配的 `(sequence, attempt)`。可用 `CostModel.compile` 按这两个索引查看各次更新的通信计划。
 
 ```bash
-python3 -B -m costmodel predict --input examples/f5.json --allow-static > f5-result.json
-python3 -B -m costmodel predict --input examples/f5.json --allow-static --without-services > f5-without-services.json
+COSTMODEL_MODEL_PATH="$PWD/tests/fixtures/models" python3 -B -m costmodel predict --input examples/f5.json --allow-static > f5-result.json
+COSTMODEL_MODEL_PATH="$PWD/tests/fixtures/models" python3 -B -m costmodel predict --input examples/f5.json --allow-static --without-services > f5-without-services.json
 ```
 
 第一条使用[单卡合成样例](examples/f5.json)，报告 `ESTIMATED`。两条命令都用 `--allow-static` 允许基于静态模型包做条件估算。省略该开关时，样例在绑定前返回 `PENDING`，原因是 `static`。第二条额外使用 `--without-services` 移除性能目录和校准条件。此时仍可查看工作量，但缺少服务时长，`step_ns` 和 `metrics` 均为 `null`。
@@ -574,7 +574,7 @@ python3 -B -m costmodel predict --input examples/f5.json --allow-static --withou
 | `training.inflight`、`task.constraints.reserve_bytes` | 前者限制每卡同时取回的数量，须为正整数。后者按字节指定每卡预留显存。 |
 | `budget` | 顶层 `budget.candidates` 限制仿真次数。输入文件中 `training` 与 `budget` 同级。`constraints["training"]` 用在 Python 的 `optimize` 调用中。 |
 
-单卡样例的 `task.model` 取值为 `"F5"`，对应[模型库中的单层投影](models/F5/v1/manifest.json)。核对计算量或梯度时，可[按功能查找算子](DESIGN.md#按功能查找算子)。
+单卡样例的 `task.model` 取值为 `"F5"`，对应[测试库中的单层投影](tests/fixtures/models/F5/v1/model.yaml)。核对计算量或梯度时，可[按功能查找算子](DESIGN.md#按功能查找算子)。
 
 ### 复用或扩展算子
 
@@ -607,7 +607,7 @@ python3 -B -m costmodel predict --input examples/f5.json --allow-static --withou
 ### 给每张卡预留 1 MiB
 
 ```bash
-python3 -B - <<'PY'
+COSTMODEL_MODEL_PATH="$PWD/tests/fixtures/models" python3 -B - <<'PY'
 import json
 from pathlib import Path
 from costmodel.prediction import predict
@@ -635,7 +635,7 @@ PY
 一次评价可能包含多条序列，每条序列有独立的 `RunRecord`。以下示例保存 F5 的第一条记录，按摘要校验并重新读取。目标路径必须尚未存在。将 `record` 换成 `result.evaluation` 可以保存该候选的完整评价。
 
 ```bash
-python3 -B - <<'PY'
+COSTMODEL_MODEL_PATH="$PWD/tests/fixtures/models" python3 -B - <<'PY'
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -671,9 +671,9 @@ CLI 将可读报告写到标准输出，`--export` 将完整预测对象（包�
 
 ```bash
 work=$(mktemp -d)
-python3 -B -m costmodel predict --input examples/f5.json --allow-static \
+COSTMODEL_MODEL_PATH="$PWD/tests/fixtures/models" python3 -B -m costmodel predict --input examples/f5.json --allow-static \
   --export "$work/prediction.json" > "$work/report.json"
-python3 -B - "$work" <<'PY'
+COSTMODEL_MODEL_PATH="$PWD/tests/fixtures/models" python3 -B - "$work" <<'PY'
 import json
 from pathlib import Path
 import sys
@@ -690,10 +690,10 @@ assert saved.structure == bundle.fingerprint
 (folder / "bundle.json").write_text(dumps(bundle))
 (folder / "lock.json").write_text(dumps(saved.plan.schedule))
 PY
-python3 -B -m costmodel predict --input "$work/task.json" --allow-static \
+COSTMODEL_MODEL_PATH="$PWD/tests/fixtures/models" python3 -B -m costmodel predict --input "$work/task.json" --allow-static \
   --bundle "$work/bundle.json" --schedule "$work/lock.json" \
   --export "$work/replay.json" > "$work/replay-report.json"
-python3 -B - "$work" <<'PY'
+COSTMODEL_MODEL_PATH="$PWD/tests/fixtures/models" python3 -B - "$work" <<'PY'
 import json
 from pathlib import Path
 import sys

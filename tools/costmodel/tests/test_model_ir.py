@@ -1,6 +1,7 @@
-"""Small equivalence witnesses for the opt-in Model IR prototypes."""
+"""Model IR migration, expansion, cache and offline capture checks."""
 from collections import OrderedDict
 from copy import deepcopy
+from csv import DictReader
 from fractions import Fraction
 from functools import partial
 from importlib.util import find_spec
@@ -11,7 +12,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from costmodel.common.contracts import InputError
+from costmodel.common.contracts import InputError, digest, loads
 from costmodel.model import cache, model
 from costmodel.model.builder import GraphBuilder
 from costmodel.model.compiler import compile_ir
@@ -22,13 +23,16 @@ from costmodel.model.operators.expand import apply, backward
 from costmodel.model.routing import build_routes
 from costmodel.planning.patterns import dispatch
 from costmodel.prediction import CostModel
-from tests import ROOT, config
+from tests import FIXTURES, ROOT, config
 
-LIBRARY = ROOT / "tests" / "fixtures" / "ir"
+# Frozen from the original ModelBundle.v2 manifests at b81f183, independently of the IR.
+with (FIXTURES / "model-fingerprints.tsv").open() as stream:
+    FINGERPRINTS = {(r["model"], r["version"], r["signature_sha256"]): r["bundle_sha256"]
+                    for r in DictReader(stream, delimiter="\t")}
 
 
 def source(name):
-    return LIBRARY / name / "v1" / "model.yaml"
+    return FIXTURES / "models" / name / "v1" / "model.yaml"
 
 
 def prototype(name, **options):
@@ -52,20 +56,21 @@ class ModelIRTests(unittest.TestCase):
         self.enterContext(patch.object(cache, "_memory", OrderedDict()))
         self.cm = CostModel()
 
-    def library(self):
-        self.enterContext(patch.dict(os.environ, COSTMODEL_MODEL_PATH=str(LIBRARY)))
-        self.enterContext(patch.object(model, "LIBRARY", ROOT / "models" / "ir"))
+    def assert_migrated(self, bundle):
+        key = bundle.manifest["name"], bundle.manifest["version"], digest(bundle.structure)
+        self.assertEqual(bundle.fingerprint, FINGERPRINTS[key], key)
 
     def test_migrated_signatures(self):
-        old = {name: self.cm.load(name) for name in ("F5", "flash")}
-        self.library()
-        self.assertEqual(model.ModelAnalyzer().structure("flash"), old["flash"].graph.metadata["structure"])
+        structure = model.ModelAnalyzer().structure("flash")
         self.assertFalse(list(self.cache.iterdir()))
-        for name, expected in old.items():
-            actual = self.cm.load(name)
-            self.assertEqual(actual.fingerprint, expected.fingerprint)
-            self.assertEqual(actual.graph, expected.graph)
-        graph = self.cm.load("DeepSeek-V4.1-Flash").graph
+        self.assert_migrated(self.cm.load("F5"))
+        with patch.dict(os.environ, COSTMODEL_MODEL_PATH=""):
+            self.assertEqual(self.cm.load("F5").reason, "missing_bundle")
+            flash = self.cm.load("DeepSeek-V4.1-Flash")
+            self.assert_migrated(flash)
+            self.assertEqual(self.cm.load("flash"), flash)
+        graph = flash.graph
+        self.assertEqual(structure, graph.metadata["structure"])
         self.assertEqual((len(graph.calls), len(graph.parameters), len(graph.values.aliases)), (3899, 586, 161))
         merge = graph.calls[3148]
         self.assertEqual(merge.op, "GradSum")
@@ -74,7 +79,6 @@ class ModelIRTests(unittest.TestCase):
         self.assertEqual(self.cm.load(dict(kind="flash", engram_trainable=1)).reason, "missing_bundle")
 
     def test_disk_and_corrupt_cache(self):
-        self.library()
         b = self.cm.load("F5")
         with patch.object(cache, "compile_ir", side_effect=AssertionError):
             self.assertIs(self.cm.load("F5"), b)
@@ -87,31 +91,27 @@ class ModelIRTests(unittest.TestCase):
         self.assertNotEqual(path.read_text(), "incomplete")
 
     def test_signature_catalog(self):
-        # Only inspect D01 signatures here. Full D02 equivalence is a separate migration check.
-        total = 0
-        for path in [*LIBRARY.glob("*/v1/model.yaml"), *(ROOT / "models/ir").glob("*/v1/model.yaml")]:
-            if path.parent.parent.name in ("Llama", "Mistral", "Mixtral"):
-                continue
-            candidate = manifest(path)
-            (_, legacy), = model._manifests(candidate["bundle_name"], "v1")
-            expected = [v["signature"] for v in legacy["variants"]]
-            self.assertCountEqual([v["signature"] for v in candidate["variants"]], expected)
-            total += len(expected)
-        self.assertEqual(total, 39)
-        self.library()
+        # Verify every D01 signature without expanding the training graphs.
+        actual = []
+        for name, version in sorted({key[:2] for key in FINGERPRINTS}):
+            (path, entry), = model._manifests(name, version)
+            self.assertEqual(path.name, "model.yaml")
+            actual.extend((name, version, digest(loads(v["signature"]))) for v in entry["variants"])
+        self.assertEqual(len(FINGERPRINTS), 39)
+        self.assertCountEqual(actual, FINGERPRINTS.keys())
         self.assertEqual(self.cm.load(dict(name="projection")).reason, "ambiguous_version")
         self.assertFalse(list(self.cache.iterdir()))
 
     def test_alias_respects_library_precedence(self):
-        root = ROOT / "models" / "ir"
-        with patch.dict(os.environ, COSTMODEL_MODEL_PATH=str(root)):
+        root = ROOT / "models"
+        (self.cache / "flash").mkdir()
+        with patch.object(model, "LIBRARY", self.cache), patch.dict(os.environ, COSTMODEL_MODEL_PATH=str(root)):
             path, _, _ = model.ModelAnalyzer._select(dict(kind="flash"))
             self.assertEqual(path, root / "DeepSeek-V4.1-Flash" / "v1" / "model.yaml")
 
     def test_registry_compatibility(self):
         from costmodel.model.operators import IR_OPERATORS
 
-        self.library()
         ops = self.cm.registry.definitions
         prior = OpRegistry({key: op for key, op in ops.items() if key not in IR_OPERATORS})
         for name in ("F5", "Llama"):
@@ -130,22 +130,18 @@ class ModelIRTests(unittest.TestCase):
     def test_variant_isolation_and_visual_backward(self):
         spec = dict(kind="flash", vision_enabled=True, vision_frozen=False, index_projection="latent",
                     engram_projection="concat", engram_trainable=False)
-        expected = self.cm.load(spec)
-        self.library()
-        self.assertEqual(self.cm.load(spec), expected)
+        self.assert_migrated(self.cm.load(spec))
         normal = self.cm.load("flash")
         synthetic = self.cm.load(dict(kind="flash", source_version="synthetic-v1"))
+        self.assert_migrated(synthetic)
         self.assertEqual(normal.graph, synthetic.graph)
         self.assertNotEqual(normal.fingerprint, synthetic.fingerprint)
         self.assertEqual(len(list(self.cache.glob("*/manifest.json"))), 3)
         self.assertEqual(self.cm.load(dict(spec, source_version="synthetic-v1")).reason, "missing_bundle")
 
     def test_fingerprinted_capture_fragments(self):
-        names = ("routed-rows", "synthetic-projection-64")
-        expected = [self.cm.load(name) for name in names]
-        self.library()
-        for name, original in zip(names, expected):
-            self.assertEqual(self.cm.load(name), original)
+        for name in ("routed-rows", "synthetic-projection-64"):
+            self.assert_migrated(self.cm.load(name))
         changed = deepcopy(manifest(source("routed-rows"))["ir"])
         changed["network"][0]["args"] = "((x, 1, slots), {})"
         with self.assertRaisesRegex(InputError, "version"):
@@ -230,7 +226,6 @@ class ModelIRTests(unittest.TestCase):
         return self.cm.prepare(env["task"], env["hardware"], env["catalogs"]).graph
 
     def test_attention_and_grouped_query_costs(self):
-        self.library()
         for name, kv in (("Llama", 2), ("Mistral", 1)):
             bundle = self.cm.load(name)
             self.assertEqual(bundle.coverage["mode"], "static")
@@ -252,7 +247,6 @@ class ModelIRTests(unittest.TestCase):
                 self.assertFalse(any(n.op.startswith("aten.") for n in graph.calls))
 
     def test_routing_changes_bound_forward_and_backward(self):
-        self.library()
         bundle = self.cm.load("Mixtral")
         self.assertEqual(dict(bundle.graph.routers), {0: (4, 2), 1: (4, 2)})
         rows = [dict(valid=True, experts=[0, 1], gates=[0.5, 0.5])] * 4
@@ -276,7 +270,6 @@ class ModelIRTests(unittest.TestCase):
     def test_two_routed_layers_on_one_dma_engine(self):
         from tests.test_traffic import two_devices
 
-        self.library()
         bundle = self.cm.load("Mixtral")
         rows = [dict(valid=True, experts=[0, 1], gates=[0.5, 0.5])] * 8
         env = self.environment(bundle, routing=dict(mode="actual", rows=rows))
@@ -359,7 +352,6 @@ class ModelIRTests(unittest.TestCase):
         from torch.utils.flop_counter import FlopCounterMode
         from costmodel.model.capture import capture_ir, Draft
 
-        self.library()
         for name in ("Llama", "Mixtral", "Mistral"):
             factory = prototype(name)
             draft = capture_ir(factory)

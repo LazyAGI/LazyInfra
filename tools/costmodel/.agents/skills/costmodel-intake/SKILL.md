@@ -9,16 +9,16 @@ description: 在 tools/costmodel 离线接入或升级逻辑训练模型，从 T
 
 ## 核对结构和版本
 
-用 `costmodel.prediction.CostModel().load({"name": "F5", "version": "v1"})` 读取已有包。`v1` 表示模型版本，`ModelBundle.v2` 表示文件格式。先检查返回值是否为 `Failure`，再读取 `bundle.structure` 中的 `model`、`loss` 和 `symbols`。其中 `symbols` 记录绑定时检查的形状约束。新捕获的联合图还会记录输入声明 `inputs`。[模型库用法](../../../USAGE.md#接入和复用模型包)
+用 `costmodel.prediction.CostModel().load({"name": "DeepSeek-V4.1-Flash", "version": "v1"})` 读取已有包。`v1` 表示模型版本，`ModelBundle.v2` 表示文件格式。先检查返回值是否为 `Failure`，再读取 `bundle.structure` 中的 `model`、`loss` 和 `symbols`。其中 `symbols` 记录绑定时检查的形状约束。新捕获的联合图还会记录输入声明 `inputs`。[模型库用法](../../../USAGE.md#接入和复用模型包)
 
-清单的 `defaults` 与请求中的结构字段合并后，应与一个结构签名匹配。若只给名称和版本仍有多个候选，补充 `kind`、层定义等结构字段，必要时为 `load` 指定 `loss` 和 `tensors`。例如，`projection/v1` 的共享权重版本使用 `{"kind": "projection", "version": "v1", "layers": [{"width": 3, "weight": "W"}, {"width": 3, "weight": "W"}]}`。[投影清单](../../../models/projection/v1/manifest.json)
+模型声明中的 `defaults` 与请求中的结构字段合并后，应与一个结构签名匹配。若只给名称和版本仍有多个候选，补充 `kind`、层定义等结构字段，必要时为 `load` 指定 `loss` 和 `tensors`。例如，测试库中的 `projection/v1` 可通过 `COSTMODEL_MODEL_PATH="$PWD/tests/fixtures/models"` 指定库目录，其共享权重版本使用 `{"kind": "projection", "version": "v1", "layers": [{"width": 3, "weight": "W"}, {"width": 3, "weight": "W"}]}`。[投影结构](../../../tests/fixtures/models/projection/v1/model.yaml)
 
 ## 提取与审核 Model IR
 
 1. 从本地配置和训练源码确认完整未切分的模型、损失、精度、路由和动态形状。选用 [框架适配器](../../../USAGE.md#生成-model-ir) 生成新版本 `<库>/<模型>/<版本>/model.yaml`。通过 `capture_ir` 返回的 `source_map` 和 `counts` 核对模块对应关系、重复层及例外。
 2. 对 `PENDING` 按首个模块路径查 PyTorch 实现和实际依赖。能复用的变体在 [公共块](../../../models/operators/) 补 `match`、`requires`、`config`，通过 `extends` 和 `replace` 更换核心算子。全新语义在 [公共注册表](../../../costmodel/model/operators/) 定义端口、形状、存储别名、工作量、反向与切分。将共享逻辑留在公共层，模型文件只描述模型事实。补齐后复捕。
 3. 用小输入独立核对参数量、前反向 FLOP、保存与重算、梯度归并、实际访存和通信。检查 Attention 的头宽、掩码和位置上限，MoE 的容量、空专家、逆槽和溢出。记录缺失的布局、内核和服务。静态覆盖显式启用 `allow_static=True`。涉及 ATen 状态、别名或特殊梯度时，可用下节联合图逐项查证。
-4. 在无 Torch 的独立进程指定 `COSTMODEL_MODEL_PATH`，复核冷编译与缓存命中的指纹，执行小规模预测和锁回放。正式模型放在 `models/ir/`，样例放在 `tests/fixtures/ir/`。Git 保存审核后的 YAML，展开图留在本地缓存。迁移存量模型时按签名另对照原包。[验证用例](../../../tests/test_model_ir.py)
+4. 在无 Torch 的独立进程指定 `COSTMODEL_MODEL_PATH`，复核冷编译与缓存命中的指纹，执行小规模预测和锁回放。正式模型放在 `models/`，样例放在 `tests/fixtures/models/`。Git 保存审核后的 YAML，展开图留在本地缓存。迁移存量模型时核对[原包签名和指纹](../../../tests/fixtures/model-fingerprints.tsv)。[验证用例](../../../tests/test_model_ir.py)
 
 ## 复现一次接入
 
@@ -68,7 +68,7 @@ ops = [node.op for node in bundle.graph.calls]
 assert {"Linear", "LinearDX", "LinearDW"} <= set(ops)
 assert bundle.structure["symbols"]["tokens"] == (2, 1000)
 assert not any(n.traits.get("missing_work") for n in bundle.graph.calls)
-publish([bundle], Path("models"))
+publish([bundle], Path("bundles"))
 Path("expected.txt").write_text(bundle.fingerprint)
 print(ops)
 PY
@@ -76,7 +76,7 @@ PY
 .capture/bin/python -B -m unittest -v tests.test_operator_reuse
 ```
 
-输出的节点应包含参数、输入、投影、求和、反向种子及 `LinearDW`、`LinearDX`。示例的 `publish` 在临时副本生成 `models/DemoProjection/v1/`。测试覆盖共享与冻结参数、别名、缓冲区更新、动态路由散回、形状越界和分片。64 层合成模型的工厂与核对方法见 [scale_bundle 和接入测试](../../../tests/test_operator_reuse.py)。
+输出的节点应包含参数、输入、投影、求和、反向种子及 `LinearDW`、`LinearDX`。示例的 `publish` 在临时副本生成 `bundles/DemoProjection/v1/`。测试覆盖共享与冻结参数、别名、缓冲区更新、动态路由散回、形状越界和分片。64 层合成模型的工厂与核对方法见 [scale_bundle 和接入测试](../../../tests/test_operator_reuse.py)。
 
 多次调用同一投影时，逐条核对 `LinearDW` 和 `LinearDX` 的 `forward`、原始输入和共同的 `dy`。接入器保留展平前的 AOT 求导序号，结合矩阵乘的实际操作数确定来源。转置权重的各份梯度应与参数同形，贡献列表中的值须对应累加树的输入端口。共享同一转置视图时，接入器将转置分配到各项并抵消成对的转置。[多分支与共享转置回归](../../../tests/test_operator_reuse.py)
 
@@ -89,7 +89,7 @@ PY
 ```bash
 uv venv --python 3.12 .runtime
 uv pip install --python .runtime/bin/python .
-COSTMODEL_MODEL_PATH="$PWD/models" .runtime/bin/python -IB - <<'PY'
+COSTMODEL_MODEL_PATH="$PWD/bundles" .runtime/bin/python -IB - <<'PY'
 import json
 from importlib.util import find_spec
 from pathlib import Path
@@ -134,7 +134,7 @@ PY
 2. **声明输入与损失**。按 `forward` 的参数顺序给出 `TensorSpec(shape, dtype, differentiable)`。索引等离散输入关闭求导。固定维度用整数，动态维度用 `Extent`，在模块的 `shape_ranges` 中声明对应范围，输入符号下界至少为 2。首个输入默认以固定首维约束 `tokens`。转置输入可声明 `TensorSpec((6, 4), axes=("feature", "tokens"))`，表示 4 行、6 个特征。其余输入逐项标明 `tokens` 或 `supervised` 所在轴，固定静态输入留空。损失在 `forward` 中计算，`loss` 字段标识其定义。
 3. **核对联合图**。只用 CPU 虚拟调用。核对有序端口、保存值、存储区间、各参数的梯度贡献和状态版本。检查重算恢复、共享权重归并及一次更新。用虚拟张量和独立的小规模算例核对工作量。无法证明的分支、原地修改或缺失的梯度需回到首个源算子处理。
 4. **补齐算子**。需要时补充分解，或用 `torch.library` 注册 Fake 和 Autograd。黑盒反向按真实输出与逆索引连接。另在运行时注册表声明算子版本、能力和工作量，并补全布局、内核与服务目录。缺少工作量时检查 `missing_work`，保留 `PENDING` 诊断。[算子扩展](../../../USAGE.md#复用或扩展算子)
-5. **发布并复查**。`model_name` 默认取模块类名，`model_version` 默认为 `v1`。工厂、结构或注册语义改变时建立新版本。同名同版本的多份签名须在同一次 `publish(bundles, Path("models"))` 中传入。需要默认结构时用 `defaults` 指定。该操作会覆盖此版本的清单和图文件。审核完临时目录中的两份文件后，用 `COSTMODEL_MODEL_PATH` 指向联合图发布库并在干净进程复核。
+5. **发布并复查**。`model_name` 默认取模块类名，`model_version` 默认为 `v1`。工厂、结构或注册语义改变时建立新版本。同名同版本的多份签名须在同一次 `publish(bundles, Path("bundles"))` 中传入。需要默认结构时用 `defaults` 指定。该操作会覆盖此版本的清单和图文件。审核完临时目录中的两份文件后，用 `COSTMODEL_MODEL_PATH` 指向联合图发布库并在干净进程复核。
 
 ### 核查局部形状和工作量
 
@@ -146,7 +146,7 @@ PY
 
 ### 专家容量与重算
 
-内置 `routed-rows/v1` 将两个专家的 top-1 路由声明在工厂的 `routing` 中。先对照联合图核定 `ports` 各节点的层、角色和有序端口。首输入为 8 列 BF16，另一输入是保留行索引。符号 `tokens` 与 `accepted.0` 分别表示原行数和容量裁决后保留的行数，两者都支持 2 至 8。按逻辑位置和槽号依次裁决，设置 `capacity=2` 和 `overflow="drop"` 时，每个专家保留前两行。前向选取和反向散回共用原槽号。检查用例对照均衡、热点和容量限制下的逆映射、逐卡行数及四向传输量。[工厂与公开入口用例](../../../tests/test_operator_reuse.py) · [结构清单](../../../models/routed-rows/v1/manifest.json)
+测试模型 `routed-rows/v1` 将两个专家的 top-1 路由声明在工厂的 `routing` 中。先对照联合图核定 `ports` 各节点的层、角色和有序端口。首输入为 8 列 BF16，另一输入是保留行索引。符号 `tokens` 与 `accepted.0` 分别表示原行数和容量裁决后保留的行数，两者都支持 2 至 8。按逻辑位置和槽号依次裁决，设置 `capacity=2` 和 `overflow="drop"` 时，每个专家保留前两行。前向选取和反向散回共用原槽号。检查用例对照均衡、热点和容量限制下的逆映射、逐卡行数及四向传输量。[工厂与公开入口用例](../../../tests/test_operator_reuse.py) · [模型结构](../../../tests/fixtures/models/routed-rows/v1/model.yaml)
 
 带随机源或可变缓冲区的联合图要检查 `graph.metadata["mutations"]`。逐项比对旧值、新值和版本号。重算指令应保留原随机键与原始状态输入，恢复端口见 `restore`，重算抑制的写入见 `suppress`。检查完成事件中每个状态仅由原计算触发一次 `Commit`。[状态接入](../../../costmodel/model/torch_capture.py) · [重算依赖](../../../costmodel/planning/recovery.py)
 
@@ -162,7 +162,7 @@ PY
 
 ## 审查文件和处理缺口
 
-`manifest.json` 记录包格式、模型名、版本、默认结构和图文件的 SHA-256。每个 `variants` 条目包含结构签名、来源摘要、算子版本信息、包指纹和根行号。`graph.jsonl` 用单元素数组引用从 0 开始编号的共享行。源码目录下的发布只更新所选目录，已安装的模型副本需重新安装才能更新。[读写实现](../../../costmodel/model/model.py) · [捕获实现](../../../costmodel/model/torch_capture.py)
+内置模型检查 `model.yaml` 和公共块引用。外部联合图包及本地缓存通过 `manifest.json` 记录版本、签名和图文件的 SHA-256，`graph.jsonl` 保存图数据。审查外部包时逐项核对来源、算子版本和包指纹。[读写实现](../../../costmodel/model/model.py) · [捕获实现](../../../costmodel/model/torch_capture.py)
 
 | 诊断 | 处理方法 |
 | --- | --- |
