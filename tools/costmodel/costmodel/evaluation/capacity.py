@@ -2,6 +2,8 @@
 
 from ..common.contracts import FrozenRecord
 from ..simulation.memory import Reservation
+from ..simulation.native_records import is_native
+from ..planning.columns import native
 
 
 class Capacity(FrozenRecord):
@@ -46,6 +48,17 @@ def assess_capacity(records, reference, *, complete=True):
             failed.setdefault(refused, (r.sequence, r.failure))
         for location in r.peaks:
             resources.setdefault(location, None)
+        if is_native(r):
+            selected = {}
+            for k, (value, ordinal) in r.changes.facts["peaks"].items():
+                if len(k) == 2 or (k[2:] == ("pinned",) and value):
+                    resources.setdefault(k, None)
+                observed.setdefault(k, set()).add(r.sequence)
+                if k not in peaks or peaks[k][0] < value:
+                    if ordinal not in selected:
+                        selected[ordinal] = native.peak_snapshot(r.changes.handle, ordinal)
+                    peaks[k] = value, r.sequence, selected[ordinal]
+            continue
         for change in r.select("memory"):
             snap = change.detail["snapshot"]
             key = snap.location

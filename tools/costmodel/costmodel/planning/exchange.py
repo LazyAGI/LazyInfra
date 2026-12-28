@@ -106,10 +106,6 @@ class Message(FrozenRecord):
     shard: int
     route: object = None
 
-    @property
-    def link_bytes(self):
-        return len(self.path) * self.wire
-
 
 class ExchangePlan(FrozenRecord):
     request: Request

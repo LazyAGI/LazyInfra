@@ -97,8 +97,10 @@ class KernelPlanner:
             hidden.update(p for p in entry.visible if p[0] != key and p not in exports)
             missing = hidden & needed
             require(not missing,"hidden_output",key,tuple(sorted(missing,key=sort_key)))
-            visible = [p for p in entry.visible if p not in hidden and (p not in optional or p in needed)]
-            entries[key] = replace(entry,visible=visible)
+            if hidden or optional:
+                visible = [p for p in entry.visible if p not in hidden and (p not in optional or p in needed)]
+                if len(visible) != len(entry.visible):
+                    entries[key] = replace(entry, visible=visible)
         return ReadSets(entries,leaders,s.source,s.fingerprint)
 
     @staticmethod

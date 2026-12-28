@@ -6,6 +6,7 @@ from ..common.contracts import AllocationId, ExecutionId, FrozenRecord, freeze, 
 from ..planning.lowering import total
 from ..simulation.run_record import ActivityMeter, activity_tags, signal_owner
 from .steady import divided
+from .facts import projected, template
 
 
 class Activity(FrozenRecord):
@@ -82,9 +83,9 @@ def composition(prediction, path, *, sequence=0, attempt=0, cycle=0, rank=None, 
     members.update(n.id.index for n in graph.calls if n.forward and n.forward.index in members)
     record = prediction.evaluation.records[sequence]
     instructions = prediction.plan.base.instructions
-    ends = {c.instance: c.time_ns for c in record.select("finish")}
+    ends = {c.instance: c.time_ns for c in projected(record, finish=())}
     intervals, shared = {}, []
-    for c in record.select("start"):
+    for c in projected(record, start=()):
         event = c.instance
         key = event.instruction
         if ((event.cycle, event.attempt) != (cycle, attempt) or rank is not None and key.rank != rank
@@ -107,15 +108,11 @@ def composition(prediction, path, *, sequence=0, attempt=0, cycle=0, rank=None, 
 
 
 def segments(plan, record):
-    intervals = record.select("interval")
-    if not intervals:
-        return
-    templates = plan.base.materialize().instructions
-    for c in intervals:
+    for c in projected(record, interval=("part", "phase")):
         part = c.detail["part"]
         if part.speed:
             yield Activity(c.instance, part.start_ns, part.end_ns,
-                           activity_tags(templates[c.instance.instruction], c.detail["phase"]))
+                           activity_tags(template(plan.base, c.instance.instruction), c.detail["phase"]))
 
 
 class Attribution(FrozenRecord):
@@ -135,13 +132,15 @@ def _critical(record, start_ns=0, end_ns=None):
     """Wait and slowdown are diagnostics, never additional terms in the step time."""
     if end_ns is None:
         end_ns = record.boundaries[-1].time_ns if record.boundaries else record.time_ns
-    finished = {c.instance: c for c in record.select("finish")}
-    submitted = {c.instance: c.time_ns for c in record.select("submitted")}
+    finished = {c.instance: c for c in projected(record, finish=())}
+    submitted = {c.instance: c.time_ns for c in projected(record, submitted=())}
     releases = defaultdict(list)
     prior, memory, last_thread = {}, {}, {}
     latest, causes, waits = {}, {}, {}
     previous = ()
-    for c in record.changes:
+    for c in projected(record, boundary=("terminals",), register=(), allocate=("allocation", "accesses"),
+                       submit=("thread",), wake=("signal", "port"), blocked=("holders", "admission"),
+                       start=("qualified",)):
         eid, d = c.instance, c.detail
         if c.kind == "boundary":
             previous = tuple(k.execution for k,t in d["terminals"].items() if t == c.time_ns)
@@ -168,7 +167,7 @@ def _critical(record, start_ns=0, end_ns=None):
             for label, time in (("ready", d["qualified"]), ("submission", submitted.get(eid)), ("admission", c.time_ns)):
                 if time is not None:
                     rows.append((time, label, None))
-    for c in record.select("start"):
+    for c in projected(record, start=()):
         eid, stop = c.instance, c.time_ns
         rows = causes[eid] = tuple(row for row in releases[eid] if row[0] <= stop)
         owners = {p for t, _, p in rows if t == stop and isinstance(p, ExecutionId)
@@ -190,7 +189,7 @@ def _critical(record, start_ns=0, end_ns=None):
 
 def critical_path(record, start_ns=0, end_ns=None):
     chain = _critical(record, start_ns, end_ns)[1]
-    return tuple(reversed(chain.values()))
+    return tuple(record.changes[row.ordinal] for row in reversed(chain.values()))
 
 
 def attribution(record, start_ns=0, end_ns=None):
@@ -200,7 +199,7 @@ def attribution(record, start_ns=0, end_ns=None):
     users = defaultdict(list)
     slowdown, contributions = Counter(), Counter()
     occupied = []
-    for c in record.select("interval"):
+    for c in projected(record, interval=("part",)):
         part = c.detail["part"]
         a, b = max(start_ns, part.start_ns), min(end_ns, part.end_ns)
         if a >= b:

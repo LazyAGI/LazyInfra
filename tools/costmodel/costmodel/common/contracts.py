@@ -87,11 +87,10 @@ def _positions(keys):
 
 
 _field_positions = lru_cache(maxsize=128)(_positions)
-_page_positions = lru_cache(maxsize=256)(_positions)
 
 
 class Fields(FrozenMap):
-    """Detach event and pool values while sharing an immutable hash index."""
+    """Detach event details while sharing an immutable hash index."""
     __slots__ = ("_values",)
 
     def __init__(self, data):
@@ -106,14 +105,6 @@ class Fields(FrozenMap):
         positions = _field_positions if shared else _positions
         object.__setattr__(self, "_data", positions(names))
         object.__setattr__(self, "_values", tuple(freeze(data[key]) for key in names))
-
-    @classmethod
-    def _from_pages(cls, pages):
-        """The snapshot builder supplies detached read-only pages in key order."""
-        result = cls.__new__(cls)
-        object.__setattr__(result, "_data", _page_positions(tuple(pages)))
-        object.__setattr__(result, "_values", tuple(pages.values()))
-        return result
 
     def __getitem__(self, key):
         return self._values[self._data[key]]
@@ -209,7 +200,15 @@ class FrozenRecord(Record, abstract=True):
             dataclass(cls, frozen=True)
 
 
+class SnapshotView:
+    """A compact internal projection with a canonical public wire representation."""
+    def snapshot(self):
+        raise NotImplementedError
+
+
 def _encode(value, references=None, intern=True):
+    if isinstance(value, SnapshotView):
+        value = value.snapshot()
     if type(value) in (int, str, bool, float) or value is None:
         return value
     if isinstance(value, bytes):
@@ -283,7 +282,15 @@ def record_digest(value):
         write(name)
         result.update(b',')
         field = getattr(value, name)
-        if isinstance(field, FrozenMap) and len(field) > 256:
+        if isinstance(field, tuple) and len(field) > 256:
+            result.update(b'["list",[')
+            for start in range(0, len(field), 256):
+                if start:
+                    result.update(b',')
+                write_page = [_encode(value) for value in field[start:start+256]]
+                result.update(_compact_json(write_page)[1:-1].encode())
+            result.update(b']]')
+        elif isinstance(field, FrozenMap) and len(field) > 256:
             result.update(b'["map",[')
             rows = iter(field._rows())
             for start in range(0, len(field), 256):
@@ -306,7 +313,8 @@ def journal_digest(changes, shared):
     for i in range(0, len(changes), 256):
         # Cache hits save encoding work only. The digest always hashes the
         # referenced content, so entries may expire between canonical pages.
-        if i and i % 65536 == 0:
+        # Detached decoded pages cannot lend Python object ids into the next page.
+        if i and (i % 65536 == 0 or isinstance(changes, SnapshotView)):
             for cache in references.values():
                 cache.clear()
         page = _encode(changes[i:i+256], references)

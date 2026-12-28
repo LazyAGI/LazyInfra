@@ -15,12 +15,12 @@ description: 在 tools/costmodel 离线接入或升级逻辑训练模型，审�
 
 ## 复现一次接入
 
-从仓库根目录执行。本例用 `uv` 和 Python 3.12 在临时副本中构建两个独立环境。接入环境额外安装 Torch 2.10.0。运行环境只安装默认依赖和模型库。下列命令在同一个 Bash 会话中依次执行。
+从仓库根目录执行。本例用 `uv` 和 Python 3.12 在临时副本中构建两个独立环境。两次安装都需要[原生扩展的构建工具](../../../README.md#运行第一个预测)。接入环境额外安装 Torch 2.10.0。运行环境只安装默认依赖和模型库。副本中的 `tests/` 用于下文的接入回归，完整源码测试的额外依赖见[源码测试](../../../USAGE.md#源码测试)。下列命令在同一个 Bash 会话中依次执行。
 
 ```bash
 cd tools/costmodel
 demo_dir=$(mktemp -d)
-cp -R costmodel models examples tests pyproject.toml "$demo_dir"
+cp -R costmodel models examples tests native setup.py pyproject.toml "$demo_dir"
 cd "$demo_dir"
 uv venv --python 3.12 .capture
 uv pip install --python .capture/bin/python '.[capture]'

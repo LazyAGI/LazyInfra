@@ -6,6 +6,12 @@ from fractions import Fraction
 from ..common.contracts import Failure, FrozenRecord, check, freeze
 from ..common.units import ratio
 from ..hardware.performance import lower_bound, primitive_duration
+from ..planning.columns import native
+from ..planning.projection import Items, row_ids
+
+# Shared with native/proofs.cpp. Conditions affect capacities differently
+# from expression costs and bitmap work.
+_DYNAMIC, _CONDITIONAL, _INITIALIZE, _TRAINING = 1, 2, 4, 8
 
 
 def coexist(cuts):
@@ -114,42 +120,57 @@ def _cuts(base):
                 witness(r, i, ((j, c.slots[j], True) for j in used if c.peer[j] == r))
     else:
         objects = base.storage.objects
+        flags = native.proof_flags(c.handle)
         for sid, item in objects.items():
             if (sid.domain == "device" and item.persistent and item.expression is None
-                    and (sid in initial or not base.instructions[item.acquire].attrs.get("schedule", {}).get("condition"))):
+                    and (sid in initial or not flags[c.profile[c.index[item.acquire]]] & _CONDITIONAL)):
                 resident[sid.device, "resident"].append((sid, item.size, True))
-        if any(t.cost.expression or t.attrs.get("bitmap") for t in base.instructions.values()):
+        if any(f & _DYNAMIC for f in flags):
             return resident
-        for key, t in base.instructions.items():
-            if t.phase != "initialize" and not t.attrs.get("schedule", {}).get("condition"):
-                used = set(t.allocate).union(t.release, (a.storage for a in t.cost.accesses)) - initial
+        order = c.ordered.rows
+        for start in range(0, len(order), 256):
+            rows = [i for i in order[start:start+256] if not flags[c.profile[i]] & (_INITIALIZE | _CONDITIONAL)]
+            for i, (allocate, release, accesses) in zip(rows, native.storage_uses(c.handle, rows), strict=True):
+                used = set(allocate).union(release, accesses) - initial
                 for r in {s.device for s in used if s.domain == "device"}:
-                    witness(r, key, ((s, objects[s].size, objects[s].expression is None) for s in used
-                                     if s.device == r and s.domain == "device"))
+                    witness(r, i, ((s, objects[s].size, objects[s].expression is None) for s in used
+                                   if s.device == r and s.domain == "device"))
     for rank in base.ranks:
         states = tuple(row for row in resident[rank, "resident"] if row[0] in initial)
         if (rank, "entry") in resident:
             resident[rank, "entry"].extend(states)
         if rank in peak:
             _, key, here = peak[rank]
-            resident[rank, key] = (*states, *here)
+            resident[rank, key if base.packed else c.keys[key]] = (*states, *here)
     return resident
 
 
 def _fixed_requirements(base, machine, updates):
     """Use mandatory serial-stage quantities only. Dynamic/optional work stays zero."""
-    if any(t.cost.expression or t.attrs.get("bitmap") or
-           t.attrs.get("schedule",{}).get("condition") for t in base.instructions.values()):
-        return ()
+    if base.packed:
+        if any(t.cost.expression or t.attrs.get("bitmap") or
+               t.attrs.get("schedule",{}).get("condition") for t in base.instructions.values()):
+            return ()
+    else:
+        c = base.columns
+        flags = native.proof_flags(c.handle)
+        if any(f & (_DYNAMIC | _CONDITIONAL) for f in flags):
+            return ()
     devices = tuple(machine.devices.values())
     demands, traffic = [], Counter()
     for rank, ir in base.ranks.items():
         amounts = Counter(FP32=base.work.get("static_execution", {}).get(rank, 0))
-        for t in ir.instructions:
-            if t.phase in ("forward", "backward"):
-                for stage in t.stages:
-                    for part in stage.get("essential", ()):
-                        amounts.update(part)
+        if base.packed:
+            stages = (t.stages for t in ir.instructions if t.phase in ("forward", "backward"))
+        else:
+            rows = ir.instructions.rows if isinstance(ir.instructions, Items) and ir.instructions.owner is c.handle else (
+                c.index[t.id] for t in ir.instructions)
+            stages = (native.stage_demands(c.handle, c.profile[i], False)
+                      for i in rows if flags[c.profile[i]] & _TRAINING)
+        for batch in stages:
+            for stage in batch:
+                for part in stage.get("essential", ()):
+                    amounts.update(part)
         hbm = devices[rank].get("hbm", {})
         peaks = dict(devices[rank].get("peaks", {}))
         peaks["HBM"] = hbm["read"] + hbm["write"] if hbm.get("read") and hbm.get("write") else None
@@ -172,6 +193,10 @@ def stream_loops(plan, machine, updates):
                    else lower_bound(s.get("essential", ()), peaks or {}) for s in stages)
     if base.packed:
         profiles = [floor(p["stages"]) for p in base.packed.profiles]
+    else:
+        c = base.columns
+        flags = native.proof_flags(c.handle)
+        floors = {}
     for rank, program in plan.ranks.items():
         peaks = devices[rank].get("peaks", {})
         for lane, instructions in program.streams.items():
@@ -179,10 +204,15 @@ def stream_loops(plan, machine, updates):
                 duration = sum(profiles[base.columns.profile[i]] for i in instructions)
             else:
                 duration = 0
-                for key in instructions:
-                    t = base.instructions[key]
-                    if key not in program.conditions and not t.cost.expression and not t.attrs.get("bitmap"):
-                        duration += floor(t.stages, peaks if t.phase in ("forward", "backward") else None)
+                rows = row_ids(c, instructions)
+                for i in rows:
+                    p = c.profile[i]
+                    if flags[p] & _DYNAMIC or program.conditions and c.keys[i] in program.conditions:
+                        continue
+                    if p not in floors:
+                        peaks_for_row = peaks if flags[p] & _TRAINING else {}
+                        floors[p] = floor(native.stage_demands(c.handle, p, True), peaks_for_row)
+                    duration += floors[p]
             if duration:
                 yield Demand("stream", (rank, lane), duration * updates, (1,))
 

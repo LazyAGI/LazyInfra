@@ -1,7 +1,8 @@
 """One configuration uses the same planning session as the outer search."""
 from .common.contracts import Failure, FrozenRecord, validate
 from .evaluation.replay import CandidateRunner, CostModel as ReplayModel
-from .task.prepare import ModelBundle, split_model
+from .model.model import ModelBundle
+from .task.prepare import split_model
 
 
 class Prediction(FrozenRecord):

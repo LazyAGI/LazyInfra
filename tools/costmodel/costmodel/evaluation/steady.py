@@ -7,6 +7,7 @@ from statistics import median
 from ..common.contracts import AllocationId, ExecutionId, Failure, FrozenRecord, check, digest, sort_key
 from ..common.units import NS_PER_SECOND, ratio
 from ..simulation.memory import Block, MemorySnapshot
+from ..simulation.native_records import is_native
 
 
 def normalize_boundary(boundary, period):
@@ -70,7 +71,11 @@ def normalize_boundary(boundary, period):
                 return value - index
         return value
 
-    return boundary.attempt, project(state)
+    try:
+        return boundary.attempt, project(state)
+    finally:
+        # Release the recursive closure and its boundary before the next sample.
+        del project
 
 
 class Window(FrozenRecord):
@@ -162,13 +167,18 @@ class Step(FrozenRecord):
 def steps(record):
     """The end of an attempt is independent of a later drain or early submit."""
     starts = dict(record.stats.get("first_starts", {}))
-    outcomes = {}
-    for c in record.changes:
-        if c.kind == "update":
-            outcomes[c.detail["number"]] = "skip" if c.detail.get("overflow") else "publish"
-        if c.kind == "start":
-            eid = c.instance
-            starts.setdefault((eid.cycle, eid.attempt, eid.instruction.rank), c.time_ns)
+    if is_native(record):
+        facts = record.changes.facts
+        starts = {**facts["first"], **starts}
+        outcomes = facts["outcomes"]
+    else:
+        outcomes = {}
+        for c in record.changes:
+            if c.kind == "update":
+                outcomes[c.detail["number"]] = "skip" if c.detail.get("overflow") else "publish"
+            if c.kind == "start":
+                eid = c.instance
+                starts.setdefault((eid.cycle, eid.attempt, eid.instruction.rank), c.time_ns)
     result = []
     origin = 0
     for n, b in enumerate(record.boundaries):

@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=77"]
+requires = ["setuptools>=77", "pybind11==3.0.4", "boost-headers==1.85.0.post1"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -13,6 +13,7 @@ costmodel = "costmodel.__main__:main"
 
 [project.optional-dependencies]
 capture = ["torch==2.10.0"]
+test = ["setuptools>=77", "pybind11==3.0.4", "boost-headers==1.85.0.post1"]
 
 [tool.setuptools]
 packages = [

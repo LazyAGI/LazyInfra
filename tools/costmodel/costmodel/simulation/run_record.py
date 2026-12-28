@@ -1,11 +1,10 @@
 """Run-local event journal, finite replay inputs and detached snapshots."""
 from collections import Counter, defaultdict
 from functools import cached_property
-from graphlib import CycleError, TopologicalSorter
 from dataclasses import field, replace
 from typing import Optional
 
-from ..common.contracts import Failure, Fields, FrozenRecord, SignalId, record_digest
+from ..common.contracts import FrozenRecord, SignalId, record_digest
 
 
 def signal_owner(signal, default=None):
@@ -84,6 +83,14 @@ class ReplaySequence(FrozenRecord):
             raise ValueError("empty sequence")
 
 
+def template_bytes(plan, sequence):
+    """D08 host_bytes charges the logical template, regardless of physical paging."""
+    from ..planning.archive import BLOCK, _wire
+
+    request = plan, replace(sequence, limits=Limits())
+    return sum(map(len, _wire(request, BLOCK)))
+
+
 class Change(FrozenRecord):
     time_ns: int
     ordinal: int
@@ -137,6 +144,8 @@ class RunRecord(FrozenRecord):
         return tuple(self.changes[i] for i in self.index[instance])
 
     def select(self, kind, instance=None):
+        if hasattr(self.changes, "select"):
+            return self.changes.select(kind, instance)
         rows = self.changes if instance is None else self.inspect(instance)
         return tuple(row for row in rows if row.kind == kind)
 
@@ -145,61 +154,3 @@ class StopRun(Exception):
     def __init__(self, failure):
         super().__init__(failure.reason)
         self.failure = failure
-
-
-class TraceRecorder:
-    def __init__(self, plan, sequence, source):
-        self.plan = plan
-        self.sequence = sequence
-        self.source = source
-        self.changes = []
-        self.index = {}
-        self.signals = {}
-        self.boundaries = []
-        self.bytes = 0
-
-    def record(self, time_ns, kind, instance=None, **detail):
-        change = Change(time_ns, len(self.changes), kind, instance, Fields(detail))
-        self.changes.append(change)
-        if instance is not None:
-            self.index.setdefault(instance, []).append(change.ordinal)
-        if kind == "publish":
-            self.signals[detail["signal"]] = time_ns
-        return change
-
-    def seal(self, time_ns, peaks, stats, failure=None):
-        return RunRecord(self.plan, self.sequence, self.source, self.changes, self.index,
-                         self.boundaries, self.signals, peaks, stats, time_ns, failure)
-
-
-class WaitAnalyzer:
-    """An open release path prevents proving a deadlock, even with a local cycle."""
-    @staticmethod
-    def analyze(edges):
-        graph = {k: tuple(dict.fromkeys(v)) for k, v in edges.items()}
-        # An actual missing producer has precedence over any disconnected cycle.
-        for task, parents in graph.items():
-            if not parents:
-                return Failure("PENDING", "unresolved", str(task), actual=graph, causes=(task,))
-            for parent in parents:
-                if not graph.get(parent):
-                    return Failure("PENDING", "unresolved", str(parent), actual=graph, causes=(task, parent))
-        try:
-            TopologicalSorter(graph).prepare()
-        except CycleError as exc:
-            # graphlib reports producer-to-consumer edges; waits point backwards.
-            cycle = tuple(reversed(exc.args[1]))
-            return Failure("REJECTED", "deadlock", str(cycle[0]), actual=graph, causes=cycle)
-        return Failure("PENDING", "unresolved", "run", actual=graph)
-
-    @staticmethod
-    def transition(initial, transitions, key):
-        chain = []
-        state = initial
-        while state in transitions:
-            if state in chain:
-                raise StopRun(Failure("REJECTED", "control_no_progress", str(key),
-                                      actual=state, causes=(*chain, state)))
-            chain.append(state)
-            state = transitions[state]
-        return state

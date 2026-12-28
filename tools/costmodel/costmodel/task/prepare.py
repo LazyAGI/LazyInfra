@@ -9,7 +9,7 @@ from ..common.contracts import (Failure, Incompatible, InputError, FrozenRecord,
 from ..hardware.hardware import HardwareModel, MachineSpec
 from ..hardware.performance import PerformanceModel
 from ..model.graph import TrainingGraph
-from ..model.model import (ModelAnalyzer, ModelBundle, contribution_plan, missing_buffer_evidence,
+from ..model.model import (ModelAnalyzer, contribution_plan, missing_buffer_evidence,
                            port_layouts, row_sources, symbolic_rows, tile_axes, validate_storage)
 from ..model.operators import OpRegistry, default_registry
 from ..model.workload import CountedUpdate, WorkloadBuilder, _training

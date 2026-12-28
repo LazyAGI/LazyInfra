@@ -6,6 +6,7 @@ import sys
 
 from costmodel.common.contracts import Failure, dumps, loads
 from costmodel.prediction import predict
+from costmodel.planning.archive import load_schedule
 from costmodel.report import readable, summary
 
 
@@ -30,7 +31,7 @@ def main():
     try:
         raw = json.loads(args.input.read_text(encoding="utf-8"), object_pairs_hook=_unique)
         bundle = loads(args.bundle.read_text(encoding="utf-8")) if args.bundle else None
-        schedule = loads(args.schedule.read_text(encoding="utf-8")) if args.schedule else None
+        schedule = load_schedule(args.schedule) if args.schedule else None
         result = predict(raw, bundle=bundle, schedule=schedule, allow_static=args.allow_static,
                          without_services=args.without_services)
         if args.export:

@@ -1,9 +1,15 @@
 """Immutable candidate evaluation, with provenance-gated ranking."""
 from collections import Counter, defaultdict
 from dataclasses import field
+from functools import cached_property
 
-from ..common.contracts import Failure, FrozenRecord, digest, sort_key
+from ..common.contracts import Failure, FrozenRecord, digest, freeze, sort_key
+from ..simulation.native_records import evaluation_digest, is_native
 from ..hardware.performance import lower_bound
+from ..planning.archive import signature
+from ..planning.columns import budget_options, native
+from ..planning.projection import RowMap
+from .facts import EventLower
 from .capacity import assess_capacity, failed_resource
 from .exposure import Exposure, overlap, segments, weighted_overlap
 from .steady import WindowTracker, metrics, steps
@@ -59,6 +65,13 @@ class Reference(FrozenRecord):
             return Failure("INVALID_INPUT", "simulation", "simulation", actual=str(exc))
 
 
+def summary_digest(evaluation, fingerprints):
+    e = evaluation
+    return signature((e.schema, e.plan, e.source, e.status, e.reasons, e.reference,
+                      e.work, e.capacity, e.metrics, e.windows, e.steps, e.overlap,
+                      tuple(fingerprints)), ordinary=bool(getattr(e.schedule, "ordinary", False)))
+
+
 class Evaluation(FrozenRecord):
     status: str
     reasons: tuple
@@ -88,23 +101,35 @@ class Evaluation(FrozenRecord):
     def formal(self):
         return self.status == "FEASIBLE" and self.source != "synthetic"
 
-    fingerprint = property(digest)
+    @cached_property
+    def fingerprint(self):
+        if self.records and all(map(is_native, self.records)):
+            shared = vars(self).get("_full_identity")
+            if shared is not None:
+                return shared.resolve(self, evaluation_digest)
+            return evaluation_digest(self, summary=False)
+        return signature(self, ordinary=bool(getattr(self.schedule, "ordinary", False)))
 
-    @property
+    @cached_property
     def summary(self):
-        return digest((self.schema, self.plan, self.source, self.status, self.reasons,
-                       self.reference, self.work, self.capacity, self.metrics, self.windows,
-                       self.steps, self.overlap, tuple(r.fingerprint for r in self.records)))
+        if self.records and all(map(is_native, self.records)):
+            return evaluation_digest(self, summary=True)
+        return summary_digest(self, (r.fingerprint for r in self.records))
 
     def traced_plan(self, plan):
         """Restore instruction metadata only for detailed journals."""
-        if plan.base.packed and any(r.select("register") for r in self.records):
+        if plan.base.packed and _has_register(self.records):
             return plan.materialize()
         return plan
 
     def timeline(self, plan):
         from .timeline import Timeline
         return Timeline(plan, self)
+
+
+def _has_register(records):
+    return any(r.changes.facts["counts"].get("register") if is_native(r)
+               else r.select("register") for r in records)
 
 
 def classify(reasons):
@@ -127,22 +152,32 @@ def ordering(rows):
 
 def work_snapshot(plan):
     """Static totals and individual service bounds, without any branch proof."""
-    if plan.base.packed is not None:
-        return plan.base.work
+    return base_work(plan.base)
+
+
+def base_work(base):
+    if base.packed is not None:
+        return base.work
+    if isinstance(base.instructions, RowMap):
+        if "_assessed_work" not in vars(base):
+            values = native.assessment_work(base.columns.handle, **budget_options(True))
+            values["event_lower_ns"] = EventLower(values["event_lower_ns"])
+            base.__dict__.setdefault("_assessed_work", freeze(dict(base.work, **values)))
+        return base._assessed_work
     sent = Counter()
     received = Counter()
     lower = {}
     executed = Counter()
-    for message in plan.messages.values():
+    for message in base.messages.values():
         sent[message.key.source] += message.wire
         received[message.key.destination] += message.wire
-    for eid, t in plan.base.instructions.items():
+    for eid, t in base.instructions.items():
         executed[eid.rank] += t.cost.executedWork.flops
         for i, spec in enumerate(t.stages):
             if spec.get("essential"):
                 lower[eid, i] = lower_bound(spec["essential"], spec.get("peaks", {}))
-    return dict(plan.base.work, sent=sent, received=received, event_lower_ns=lower,
-                static_execution=executed)
+    return freeze(dict(base.work, sent=sent, received=received, event_lower_ns=lower,
+                       static_execution=executed))
 
 
 def _sum_work(sequence, key, cycles):
@@ -244,7 +279,10 @@ class Evaluator:
                          _sum_work(seq, "tokens", window.cycles),
                          _sum_work(seq, "effective_flops", window.cycles)))
             parts = defaultdict(list)
-            if "exposure" not in r.stats:
+            activity = None
+            if "exposure" not in r.stats and is_native(r):
+                activity = r.changes.handle.overlap(window.start_ns, window.end_ns)
+            elif "exposure" not in r.stats:
                 for span in segments(plan, r):
                     parts[span.event.instruction.rank].append(span)
             for rank in plan.ranks:
@@ -252,6 +290,8 @@ class Evaluator:
                     tags = r.stats["exposure"].get(rank, {})
                     crossed = sum(t for names,t in tags.items() if "comm" in names and "compute" in names)
                     result = Exposure(tags, crossed, 0)
+                elif activity is not None:
+                    result = Exposure(*activity.get(rank, ({}, 0, 0)))
                 else:
                     result = overlap(parts[rank], window.start_ns, window.end_ns)
                 rank_exposures[rank].append((seq.weight, result))

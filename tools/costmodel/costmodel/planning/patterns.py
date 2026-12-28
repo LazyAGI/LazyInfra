@@ -3,11 +3,9 @@ from collections import Counter, defaultdict
 from dataclasses import field
 from collections.abc import Mapping
 from fractions import Fraction
-from math import prod
 
 from ..common.contracts import FrozenRecord, require
 from .exchange import Request
-from .mesh import split_axis
 
 
 class Pattern(FrozenRecord):
@@ -35,14 +33,6 @@ def _transpose(matrix):
     return {(j, i): size for (i, j), size in matrix.items()}
 
 
-def _row_exchange(owners, rows, width, prefix, forward, backward, statistics=None, **inverse):
-    seq = _Sequence(sorted(set(owners)), prefix)
-    matrix = {k:len(v)*width for k,v in rows.items()}
-    seq.step(forward, matrix)
-    seq.step(backward, _transpose(matrix), **inverse)
-    return Pattern(seq.requests, rows, statistics=statistics or {})
-
-
 def window_exchange(documents, owners, width, row_bytes, prefix=(0, 0)):
     """Maximal contiguous runs need a single backward halo each. Never cross a document."""
     rows = defaultdict(set)
@@ -57,106 +47,11 @@ def window_exchange(documents, owners, width, row_bytes, prefix=(0, 0)):
                 if src != dst:
                     rows[src, dst].add(j)
     indices = {k: tuple(sorted(v)) for k, v in rows.items()}
-    return _row_exchange(owners, indices, row_bytes, prefix, "window", "dKV", reduction="sum")
-
-
-def compression_exchange(documents, owners, ratio, row_bytes, prefix=(0, 0)):
-    """The first row's owner constructs each complete compression group."""
-    groups = []
-    rows = defaultdict(list)
-    for start, stop in documents:
-        count = (stop-start)//ratio
-        groups.append(count)
-        for i in range(start, start+count*ratio, ratio):
-            for j in range(i, i+ratio):
-                if owners[j] != owners[i]:
-                    rows[owners[j], owners[i]].append(j)
-    return _row_exchange(owners, rows, row_bytes, prefix, "complete", "unpack", {"groups":groups})
-
-
-def shared_kv(mesh, source, consumers, queries, size, prefix=(0, 0)):
-    """Send one shared library per destination stage. Fold gradients once per query."""
-    paths = {}
-    remote = {}
-    fanout = {}
-    gradients = defaultdict(list)
-    seen = set()
-    for rank, layer, query in queries:
-        require(layer in consumers, "consumer", layer)
-        src, dst = mesh.kv_path(rank, source, layer)
-        require((layer, query) not in seen, "duplicate_gradient", rank, query)
-        seen.add((layer, query))
-        gradients[src].append(query)
-        paths[layer, rank] = src, dst
-        if src != dst:
-            remote[src, dst] = size
-        if rank != dst:
-            fanout[dst, rank] = size
-    members = sorted({v for pair in (*remote, *fanout) for v in pair} | set(gradients))
-    seq = _Sequence(members, prefix)
-    for name, matrix in (("library", remote), ("fanout", fanout),
-                         ("dTP", _transpose(fanout)), ("dLibrary", _transpose(remote))):
-        if matrix:
-            seq.step(name, matrix, reduction="sum" if name.startswith("d") else None)
-    return Pattern(seq.requests, gradients, statistics={"paths": paths})
-
-
-def context(layout, members, rows, heads, kv_heads, width, byte=2, factors=None,
-            replicate=False, inverse=None, tail="equal", prefix=(0, 0), visible=None):
-    team = tuple(members)
-    p = len(team)
-    h, c = factors or ((p, 1) if layout == "ulysses" else (1, p))
-    require(prod((h, c)) == p and min(h, c) > 0, "cp_factors", team)
-    require(layout in ("gather","ring","ulysses","hierarchical"), "cp", layout)
-    if h > 1 and kv_heads == 1:
-        require(replicate and inverse == "sum", "single_kv_inverse", team)
-    head_sizes = [split_axis(heads, h, i, tail).valid for i in range(h)]
-    kv_sizes = ([1]*h if kv_heads == 1 else
-                [split_axis(kv_heads, h, i, tail).valid for i in range(h)])
-    seq = _Sequence(team, prefix)
-    stages = []
-    mapping = {}
-    heads_forward = {}
-    output = {}
-    if h > 1:
-        for j in range(c):
-            local = team[j*h:(j+1)*h]
-            for src in local:
-                for i, dst in enumerate(local):
-                    q = rows[src] * width * byte
-                    heads_forward[src,dst] = q*(head_sizes[i]+kv_sizes[i])
-                    output[dst,src] = q*head_sizes[i]
-                    mapping[src,dst] = (sum(head_sizes[:i]), head_sizes[i], kv_sizes[i])
-        seq.step("heads", heads_forward, "AllToAll", replicated=replicate)
-    collect = []
-    if c > 1:
-        for i in range(h):
-            group = team[i::h]
-            parts = tuple(sum(rows[r] for r in team[j*h:(j+1)*h])*kv_sizes[i]*width*byte
-                          for j in range(c))
-            position = (*prefix, len(seq.requests), "sequence", i)
-            prior = (seq.requests[0].position,) if heads_forward else ()
-            ring = layout in ("ring", "hierarchical")
-            collect.append(Request("AllGather", position, group, sum(parts), parts, inverse="ReduceScatter",
-                                   purpose="sequence", after=prior,
-                                   attributes={"consume_per_block": ring, "buffers": 2 if ring else 1}))
-            for j, dst in enumerate(group):
-                for step in range(c):
-                    src = group[(j-step) % c]
-                    pairs = None if visible is None else visible[src,dst]
-                    if pairs != 0:
-                        stages.append((dst, src, step if ring else c-1, pairs,
-                                       ("max","sum","weighted"), "dQ", "dKV"))
-        seq.requests.extend(collect)
-    if heads_forward:
-        seq.step("output", output, "AllToAll", wait_all=tuple(r.position for r in collect))
-        seq.step("dOutput", _transpose(output), "AllToAll")
-    for request in collect:
-        seq.step("dKV",mode="ReduceScatter",members=request.members,parts=request.parts,
-                 undo="AllGather",rebuild_mask=True)
-    if heads_forward:
-        seq.step("dHeads", _transpose(heads_forward), "AllToAll", reduction=inverse)
-    return Pattern(seq.requests, mapping, stages)
+    seq = _Sequence(sorted(set(owners)), prefix)
+    matrix = {pair: len(ids) * row_bytes for pair, ids in indices.items()}
+    seq.step("window", matrix)
+    seq.step("dKV", _transpose(matrix), reduction="sum")
+    return Pattern(seq.requests, indices)
 
 
 def table(mesh, name, references, frozen=False, dense=False, prefix=(0,0)):

@@ -10,9 +10,11 @@
 | 配置 Flash | [训练配置](#训练配置) · [变长打包](#变长打包) · [模型选项](#模型选项) · [读取结果](#读取结果) |
 | 核算计算量、资源和通信 | [混合精度与逐算子审计](#混合精度与逐算子审计) · [硬件、服务与调度](#硬件服务与调度) · [独立原语测量](#可选的独立原语测量) · [跨块依赖与分段通信](#跨块依赖与分段通信) |
 | 搜索、迁移和复现 | [搜索与比较](#搜索与比较) · [调度预算与回放](#调度预算与回放) · [旧配置迁移](#旧配置迁移) · [缓存与中断恢复](#缓存与中断恢复) · [导出与复现](#导出与复现) |
-| 解释原生结果和报错 | [读懂结果](#读懂结果) · [复核与排错](#复核与排错) |
+| 检查仿真与安装 | [读懂结果](#读懂结果) · [查询和保存仿真记录](#查询和保存仿真记录) · [复核与排错](#复核与排错) · [源码测试](#源码测试) |
 
 从仓库根目录执行下面的安装命令。后文以 `tools/costmodel` 为工作目录，使用 Python 3.12 及以上版本。安装时会一并安装 OR-Tools 9.15.6755 和内置模型。日常预测、搜索和回放均可在无 PyTorch 的进程内完成。
+
+源码安装会编译 C++20 扩展，构建依赖见[安装说明](README.md#运行第一个预测)。修改 `native/` 后重新安装，使 Python 源码与扩展匹配。已有匹配的 wheel 时，可将下方的 `pip install .` 换成 `pip install 路径/文件名.whl`。
 
 ```bash
 cd tools/costmodel
@@ -60,6 +62,8 @@ PY
 2. 编译物理指令与资源约束，检查 `result.plan.base`。调度决定设备流、提交顺序及等待，生成 `result.plan.schedule`，绑定后得到 `result.plan`。已有完整锁时，程序跳过首解生成和求解，直接校验并绑定该锁。
 3. 从 `result.evaluation.records` 检查仿真中的实际阻塞和完成时刻。[预测入口](costmodel/prediction.py) · [回放核对](tests/test_offline.py)
 
+普通算子图和行块图共用列式执行计划与 C++ 内核。先从评价中读取步时、峰值和计数，需要解释单个事件时再[查询运行记录](#查询和保存仿真记录)。跨进程续跑使用[事务存储](#缓存与中断恢复)。
+
 ### 按行切分矩形投影
 
 在安装了 `capture` 的环境中将以下代码保存到 Python 文件后执行。示例把 8 行输入分给 2 个 rank，每次发射处理 2 行。权重大小为 6×4，采用全重算和无动量 SGD。行块的服务声明需要与局部工作量吻合，例如前向投影的工作量为 96 FLOP，读写量为 176 B。[声明输入](examples/row-block.json)
@@ -90,7 +94,7 @@ assert result.evaluation.step_ns == explicit.step_ns
 print(result.status, result.evaluation.records[0].stats["events"])
 ```
 
-预期输出为 `ESTIMATED 44`。示例先评估列表示，再将同一物理计划展开成逐条指令，按原调度回放并核对步时。[回归测试](tests/test_stage_engine.py)
+预期输出为 `ESTIMATED 44`。`materialize()` 展开物理指令，便于检查各端口和依赖。按原调度回放时，展开的指令仍通过统一的列式计划执行。普通预测可直接用 `result.plan`，省去展开开销。[回归测试](tests/test_stage_engine.py)
 
 ## 单配置预测
 
@@ -389,7 +393,9 @@ print(lock.schema, len(lock.indices), replay.step_ns)
 PY
 ```
 
-部分锁用 Python 搜索接口的 `constraints["streams"]["locks"]` 传入。`counts` 指定每卡使用的流数，`placement` 把指令固定到某条流，`priority` 用 `(rank, lane)` 指定优先级。`order` 和 `submit` 都接受有序指令对，前者要求两条指令在同卡同流上依次执行，后者要求前一条提交完成后才开始下一条提交。单队列设备沿用同线程约束，多队列时允许跨线程显式提交边。物理发射序号从 0 开始，取值范围为 `range(len(base.columns.rank))`。普通图还可直接使用 `base.order` 中的指令标识。列式图按展开后的发射序号指定，`base.columns.rank[i]` 为第 i 次发射的设备。
+部分锁用 Python 搜索接口的 `constraints["streams"]["locks"]` 传入。`counts` 指定每卡使用的流数，`placement` 把指令固定到某条流，`priority` 用 `(rank, lane)` 指定优先级。`order` 和 `submit` 都接受有序指令对，前者要求两条指令在同卡同流上依次执行，后者要求前一条提交完成后才开始下一条提交。单队列设备沿用同线程约束，多队列时允许跨线程显式提交边。
+
+所有计划都可以按物理发射序号指定部分锁。序号从 0 开始，取值范围为 `range(len(base.columns.rank))`，`base.columns.rank[i]` 给出序号 i 对应的设备。行块图按实际发射编号，一份模板可能对应多次发射。普通算子图还可直接使用 `base.order` 中的指令标识。
 
 按行切分的配置在 `hardware.device.host_queues` 指定每卡提交队列数，设备预设在 `hardware.host_queues` 指定。两种入口按 `rank + 队列序号 × 参与排程的 rank 数` 分配线程 ID。例如两个 rank 各两条队列时，rank 0 使用 0、2，rank 1 使用 1、3。单队列默认以 rank 编号，允许显式共享逻辑线程。
 
@@ -453,6 +459,8 @@ with TemporaryDirectory() as folder:
         print(restored.evaluations[lease.key].step_ns)
 PY
 ```
+
+对独立调度，`store.run(workers=2)` 允许最多两个候选同时执行，`workers=1` 可用来串行复核。实际并发还受可发放的候选数、批次策略和主机内存预算限制。需要显式设置预算时，从 `costmodel.planning.columns` 导入 `memory_budget`，将构建和运行放在 `with memory_budget(1_024_000_000, reserve=8_388_608, pending=0):` 内。三个值分别是进程限额、安全余量和已承诺空间，单位均为 B。遇到 `host_memory` 时检查进程驻留量、保留的结果视图和在途数。模拟设备的显存峰值见评价中的 `capacity`。
 
 示例退出时会删除临时目录。实际续跑时把 `db` 改为持久路径，保持同一份准备结果、约束、预算、求解器版本和存储策略。进程内可用 `SearchSession.snapshot()` 和 `restore(state)` 保存、恢复 `D10.v2` 状态。日志版本为 `D11.v1`。搜索恢复还校验编译缓存键和调度策略。指定 `training.row_block` 的任务使用 `D05.v8` 和 `D10.v2-policy9`，其余任务使用 `D05.v7` 和 `D10.v2-policy8`。行块任务须按新常驻规则重新计算旧版计划的评价和容量。旧游标或事务日志版本不匹配时，请重新生成候选并另建日志。要在新配置中复核旧结果，可给新 `ResultStore` 传入 `previous=旧搜索结果`，程序重新检查可复用范围。[恢复测试](tests/test_offline.py) · [失效判定](costmodel/search/invalidation.py)
 
@@ -569,6 +577,39 @@ PY
 - `evaluations` 以选中计划的摘要为键，行内的 `schedule` 为调度摘要。样例的 `records[0].status` 为 `COMPLETE`，6 次更新共 42 ns，其中后 3 次计入 `metrics`，所以 `step_ns = 21 / 3 = 7`。JSON 中的分数字符串（如 `"9/350"`）保留精确值。
 - `capacity` 逐资源列出峰值、预算和修正。样例的设备峰值为 352 B。容量缺少校准修正，候选行仍为 `PENDING`，原因见 `missing_correction`。未提供独立测量记录时，`Q` 中的五项检查均为 `NOT_RUN`。可在 `missing` 和 `gaps` 中查原因。
 
+### 查询和保存仿真记录
+
+一次评价可能包含多条序列，每条序列有独立的 `RunRecord`。以下示例保存 F5 的第一条记录，按摘要校验并重新读取。目标路径必须尚未存在。将 `record` 换成 `result.evaluation` 可以保存该候选的完整评价。
+
+```bash
+python3 -B - <<'PY'
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from costmodel.prediction import predict
+from costmodel.evaluation.archive import load_result, save_result
+
+raw = json.loads(Path("examples/f5.json").read_text())
+result = predict(raw, allow_static=True)
+record = result.evaluation.records[0]
+with TemporaryDirectory() as folder:
+    path = Path(folder) / "run.json"
+    checksum = save_result(path, record)
+    restored = load_result(path, expected=checksum)
+    assert restored.fingerprint == record.fingerprint
+    print(restored.status, restored.time_ns, restored.stats["events"])
+    if restored.index:
+        instance = next(iter(restored.index))
+        print([event.kind for event in restored.inspect(instance)])
+PY
+```
+
+临时目录在示例结束时删除。长期保存时，把文件写入持久目录并单独保存返回的校验值。大记录可通过 `record.changes[i]` 读单条事件，用 `record.inspect(instance)` 查看一次发射的变化，或用 `record.select("publish", instance)` 筛选信号发布。直接遍历所有明细会逐条解码。分析完成后释放记录和派生视图，最后一个引用释放后系统才能回收相应的映射页。[结果存档](costmodel/evaluation/archive.py) · [记录查询](costmodel/simulation/run_record.py)
+
+直接使用 `Simulator.run` 或 `run_many` 调试多帧计划时，可传入 `recording={"detail": True, "journal": "extended", "destination": "mapped"}`，保留事件明细并按跨帧信号计算日志摘要。小记录可将 `destination` 设为 `"memory"`。常规预测由运行选项选择记录方式。已有摘要需要复核时，`CandidateRunner(prepared, plan).rebuild(plan, summary)` 会重新评价并核对摘要，匹配后返回时间线。[回放实现](costmodel/evaluation/replay.py)
+
+若要分析两份可比记录，`step_delta(baseline, variant)` 按相同尝试次数计算每次节省的纳秒数。比较保留激活和重算两份完整时间线时，`rematerialization(keep, replay, sequence, rank=None)` 返回两份资源用量和差值。登记验证数据时，`bind_prediction` 将选中的计划、设备峰值与预算关联到研究记录。[时间差](costmodel/evaluation/exposure.py) · [重算差异](costmodel/evaluation/remat_delta.py) · [验证记录](costmodel/validation/evidence.py)
+
 ### 导出与复现
 
 CLI 将可读报告写到标准输出，`--export` 将完整预测对象（包括计划和运行记录）或失败对象写到新文件。已有文件会被拒绝。重新读取快照时，先导入 `costmodel.prediction` 注册类型，再调用 `costmodel.common.contracts.loads`。
@@ -615,7 +656,7 @@ print(after.status, after.evaluation.step_ns, stats["evaluated"], stats["solves"
 PY
 ```
 
-`--schedule` 接受用 `dumps` 单独编码的完整调度。保留 `$work` 下的输入、模型、锁和原始预测，即可在相同版本的环境中复核。[快照编解码](costmodel/common/contracts.py) · [回放示例](tests/test_offline.py)
+`--schedule` 接受用 `dumps` 单独编码的完整调度。大型调度可用 `costmodel.planning.archive` 中的 `save_schedule(path, schedule)` 分块写入新文件，返回文件的 SHA-256 摘要。用 `load_schedule(path)` 读回调度。保留 `$work` 下的输入、模型、锁和原始预测，即可在相同版本的环境中复核。[调度读写](costmodel/planning/archive.py) · [快照编解码](costmodel/common/contracts.py) · [回放示例](tests/test_offline.py)
 
 `--records` 指向存放 `study.json`、`errors.json`、`blind.json` 的独立测量记录目录。CLI 在预测完成后核验适用范围、误差和盲测记录，资格结果单列于 `qualification` 和 `Q`。[证据检查逻辑](costmodel/validation/evidence.py)
 
@@ -626,15 +667,23 @@ CLI 退出码 0 表示生成了预测对象。先查看顶层 `status`，其中 
 | 现象 | 排查方法 |
 | --- | --- |
 | Python 找不到 `costmodel` 或样例文件 | 核对虚拟环境、已安装的包和工作目录。本文的相对路径从 `tools/costmodel` 起算。 |
+| 找不到 `_lazyinfra_costmodel` 或原生符号 | 用当前环境执行 `python3 -c "import _lazyinfra_costmodel as m; print(m.__file__)"` 核对加载路径。在工具目录用同一解释器运行 `python3 -m pip install .` 重新构建并安装。 |
 | `INVALID_INPUT`、`missing_bundle` 或 `ambiguous_version` | 从 `error.reason`、`location`、`actual` 和 `required` 核对输入层级、模型版本、结构参数、损失和输入签名。 |
 | `REJECTED` | 当前配置或调度不满足实现约束。例如 `mesh_size` 需核对设备数和并行度，`legacy_schedule` 需迁移旧策略。 |
 | `digest_mismatch`、`version` 或 `shape_guard` | 核对图文件与清单摘要、算子版本、模型支持的符号形状范围。回放和续跑还需检查锁、日志及求解器版本。 |
 | `step_ns` 为 `null` | 检查 `local_gaps` 和候选行的 `reasons`。遇到 `uncovered` 时补齐对应的计算或通信服务。工作量见 `work`。 |
 | `OOM` | 在 `capacity` 核对设备峰值、预留和预算，Flash 可按 `stages` 的 `peak_event` 查峰值时刻仍存活的缓冲。 |
+| `host_memory` | 检查运行进程的 RSS、在途候选和保留的结果视图。用 `workers=1` 复核单个候选的内存需求，核对 [主机内存预算](#缓存与中断恢复)。 |
+| `simulation_budget` | 紧凑回放超出时间或进程内存限额，查看失败对象的 `required` 和[预算规则](DESIGN.md#离散事件仿真器与性能评估器)。 |
 | `INCOMPLETE`、`no_feasible_plan` 或无可选计划 | 查看 `error.causes`、搜索的 `outcomes` 和 `history`。核对设备能力、顺序锁、依赖和预算。遇到 `deadlock`，检查等待边和释放资源所需的后续工作。 |
 
-用以下命令运行测试。接入测试需要 `.[capture]`，运行时环境会跳过可选的 torch 接入用例。持久化恢复依赖 POSIX 的 `fcntl` 文件锁，缺少该模块时会跳过对应测试。
+## 源码测试
+
+在 `tools/costmodel` 目录使用独立的开发环境。完整测试包含模型接入、原生内核和端到端预测，需安装两个可选依赖组。
 
 ```bash
+python3 -m pip install '.[capture,test]'
 python3 -B -m unittest discover -s tests
 ```
+
+只验证运行时可安装 `.[test]`，缺少 Torch 时会跳过接入用例。持久化恢复依赖 POSIX 的 `fcntl` 文件锁，缺少该模块时会跳过对应测试。首次导入 [tests.native](tests/native.py) 时，测试进程在临时目录编译独立的 C++ 探针，需要与[源码安装](README.md#运行第一个预测)相同的系统构建工具。正式 wheel 只包含运行所需的原生扩展。

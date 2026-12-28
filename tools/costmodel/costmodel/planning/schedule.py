@@ -1,7 +1,7 @@
 """Shared physical constraints, deterministic first dispatch and replay locks."""
 from collections import Counter, defaultdict
 from collections.abc import Mapping
-from functools import cached_property, lru_cache
+from functools import cached_property
 from dataclasses import dataclass, replace
 from math import ceil
 from array import array
@@ -11,6 +11,9 @@ from heapq import heappush, heappop
 from ..common.contracts import Incompatible, FrozenRecord, digest, freeze, require
 from .exchange import ordered as topology, prepare_graph, ready
 from .pipeline import fetches
+from .columns import admit
+from .projection import Items, PolicyRows, ordinals
+from .archive import signature
 
 
 STREAM_KEYS = {"threads", "locks", "movement", "distance", "fetch_position", "fetches", "readers",
@@ -111,6 +114,11 @@ class Schedule(FrozenRecord):
         return memoryview(self.order).cast("I")
 
     @property
+    def ordinary(self):
+        # Both graph forms can carry an order certificate. Only columns use byte queues.
+        return bool(self.queues) and all(not isinstance(q, bytes) for q in self.queues.values())
+
+    @property
     def fixed_submit(self):
         """Ordinal certificates and explicitly fixed queues prohibit host bypass."""
         return bool(self.order or self.policy.get("fixed_submit"))
@@ -135,7 +143,11 @@ class Schedule(FrozenRecord):
             if ranks is None:
                 if isinstance(row, bytes):
                     continue
-                members = {key.rank for key in row}
+                if isinstance(row, Items) and row.field == "id":
+                    devices = memoryview(row.owner.column("rank"))
+                    members = set(map(devices.__getitem__, row.rows))
+                else:
+                    members = {key.rank for key in row}
             else:
                 require(isinstance(row, bytes) and len(row) % 4 == 0, "coverage", "queues", thread)
                 try:
@@ -167,7 +179,7 @@ class Schedule(FrozenRecord):
         identity = (self.schema, self.base, self.devices, self.policy, self.priorities,
                     self.queues, self.lanes, self.gates)
         # Queues determine FIFO order only when a rank has a single issuer.
-        return digest((*identity, self.streams) if self.multiqueue else identity)
+        return signature((*identity, self.streams) if self.multiqueue else identity, ordinary=self.ordinary)
 
 
 def _threads(value):
@@ -234,6 +246,31 @@ def constrain(required, extra, name="schedule", *, machine=None):
 def cross_stream(c,i,lanes,gates):
     return (p for p in dict.fromkeys((*c.deps(i),*gates.get(i,())))
             if c.rank[p]!=c.rank[i] or lanes[p]!=lanes[i])
+
+
+class DispatchGraph:
+    """TopologicalSorter protocol over the existing reverse CSR."""
+    def __init__(self, columns):
+        self.columns = columns
+        offsets = columns.offset
+        self.pending = array("I", (offsets[i+1]-offsets[i] for i in columns.keys))
+        self.ready = array("I", (i for i in columns.keys if not self.pending[i]))
+        self.remaining = len(self.pending)
+
+    def is_active(self):
+        return self.remaining > 0
+
+    def get_ready(self):
+        ready, self.ready = self.ready, []
+        return ready
+
+    def done(self, item):
+        self.remaining -= 1
+        c = self.columns
+        for i in c.target[c.out_offset[item]:c.out_offset[item+1]]:
+            self.pending[i] -= 1
+            if not self.pending[i]:
+                self.ready.append(i)
 
 
 class Domain:
@@ -317,11 +354,11 @@ class Domain:
         self.by_id = {}
         self.atomic = {}
         self.calls = []
-        self._legal = lru_cache(None)(self._legal)
+        self._stream_choices = {}
         self.allowed = {}
         self.spec = {}
         self.leases = {}
-        self.instructions = base.instructions if self.index else {}
+        self.instructions = PolicyRows(c) if self.index else {}
         families = defaultdict(list)
         groups = defaultdict(list)
         for i, group in enumerate(c.group):
@@ -370,16 +407,25 @@ class Domain:
         return i
 
     def _metadata(self, families, groups):
-        ts, base = self.instructions, self.base
-        self.fetches = {r: fetches(ts, [t.id for t in ir.instructions], self.policy) for r, ir in base.ranks.items()}
+        # The host table already owns one key per instruction. Share that
+        # set of instances across this pass, including all predecessor reads.
+        keys = tuple(self.index)
+        ts, base = PolicyRows(self.columns, keys), self.base
+        self.fetches = {}
+        for r, ir in base.ranks.items():
+            if isinstance(ir.instructions, Items):
+                order = [keys[i] for i in ir.instructions.rows]
+            else:
+                order = [t.id for t in ir.instructions]
+            self.fetches[r] = fetches(ts, order, self.policy)
         joined = {(f.group, f.serial) for items in self.fetches.values() for f in items if f.group is not None}
         for items in self.fetches.values():
             for f in items:
                 self.optional.update((self.index[s.instruction], self.index[f.command]) for s in f.demand)
         self.host,self.joint,positions = {},{},{}
         channels = defaultdict(dict)
-        for k,i in self.index.items():
-            a = ts[k].attrs
+        for i,k in enumerate(keys):
+            a = self.columns.handle.policy(i)
             runtime = a.get("runtime", {})
             if "lease_until" in runtime:
                 resource = runtime["discrete"]
@@ -402,7 +448,7 @@ class Domain:
             if "atomic" in spec:
                 group = groups[k.rank, spec["atomic"]]
                 if group:
-                    previous = self.columns.keys[group[-1]]
+                    previous = keys[group[-1]]
                     self.atomic[previous] = k
                     self.host[k].add(previous)
                 group.append(i)
@@ -489,10 +535,14 @@ class Domain:
         return self.estimates.get(c.keys[i], c.duration[i]) if self.estimates else c.duration[i]
 
     def _legal(self, rank, kind, mask):
+        key = rank, kind, mask
+        if key in self._stream_choices:
+            return self._stream_choices[key]
         choices = {n: (self.priority[rank, n],) if (rank, n) in self.priority else stream.priorities
                    for n, stream in enumerate(self.devices[rank].streams)
                    if (not mask or mask & (1 << n)) and kind in stream.kinds}
-        require(choices, "stream", (rank, kind, mask))
+        require(choices, "stream", key)
+        self._stream_choices[key] = choices
         return choices
 
     def choices(self, i):
@@ -578,6 +628,7 @@ class Domain:
 
     def project(self, order, lanes, owners=None, gates=()):
         """Project one certificate onto both submitters and device FIFOs."""
+        admit("schedule.project", 12 * len(self.ids), ordinary=self.base.packed is None)
         if owners is None and self.multiqueue:
             owners = self._assign(order, lanes, gates)
         queues, streams = defaultdict(lambda: array("I")), defaultdict(lambda: array("I"))
@@ -599,8 +650,8 @@ class Domain:
                     levels.intersection_update(self.choices(i)[tag[1]])
                 priorities[tag] = min(levels, default=None)
         if self.index:
-            queues = {k:tuple(map(self.columns.keys.__getitem__, row)) for k,row in queues.items()}
-            streams = {k:tuple(map(self.columns.keys.__getitem__, row)) for k,row in streams.items()}
+            queues = {k: Items(self.columns.handle, ordinals(row)) for k, row in queues.items()}
+            streams = {k: Items(self.columns.handle, ordinals(row)) for k, row in streams.items()}
         else:
             streams = {k: seq.tobytes() for k, seq in streams.items()} if self.multiqueue else {}
             queues = {k: seq.tobytes() for k, seq in queues.items()}
@@ -798,6 +849,9 @@ class Domain:
             graph.done(current)
 
     def _graph(self, leader):
+        if hasattr(self.columns, "target") and not (leader or self.extra or self.submit):
+            return DispatchGraph(self.columns)
+        admit("initial.topology", 384 * len(self.ids), ordinary=self.base.packed is None)
         graph = TopologicalSorter()
         for i in self.ids:
             head = leader.get(i, i)
@@ -886,6 +940,7 @@ class Domain:
         return order, ends
 
     def initial(self, gates=(), *, relax=False):
+        admit("initial", 32 * len(self.ids), ordinary=self.base.packed is None)
         c = self.columns
         leader = {i: g[0] for i, g in self.group.items()}
         length = array("Q", [0]) * len(self.ids)
@@ -903,7 +958,7 @@ class Domain:
             sync = min(sum(c.rank[p] != rank or chosen[p] != lane for p in self.parents(i))
                        for lane in self.choices(i))
             critical = max(length[j] for j in self.group.get(i, (i,)))
-            return -critical, -c.released[i], sync, rank, getattr(c.keys[i], "call", i)
+            return -critical, -c.released[i], sync, rank, c.node[i] if self.index else i
 
         limits, pressure = self._limits(), set()
         heads = self._dispatch(self._graph(leader), prefer_head, limits, pressure)

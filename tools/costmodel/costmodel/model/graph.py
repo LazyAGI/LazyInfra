@@ -1,12 +1,12 @@
 """Logical graph. References identify immutable values, never physical allocations."""
 from collections.abc import Mapping
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from functools import cached_property
 from math import prod
 from operator import attrgetter
 import re
 from typing import Optional
-from ..common.contracts import FrozenRecord, InputError, NodeId, ValueId, count, digest, freeze, readiness, validate
+from ..common.contracts import FrozenRecord, InputError, NodeId, ValueId, count, freeze, readiness, record_digest, validate
 
 
 class Extent(FrozenRecord):
@@ -96,9 +96,6 @@ class TensorSpec(FrozenRecord):
         validate(self.dtype and type(self.differentiable) is bool, "spec", "tensor")
         if self.differentiable and self.dtype.startswith(("int", "uint", "bool")):
             raise InputError("discrete_gradient", "tensor", self.dtype)
-
-    def gradient(self):
-        return replace(self, parameter=None, differentiable=False)
 
 
 class TensorPlaceholder(FrozenRecord):
@@ -226,7 +223,14 @@ class TrainingGraph(FrozenRecord):
     attempts: Mapping
     schema: str = "D02.v1"
 
-    fingerprint = cached_property(digest)
+    @cached_property
+    def fingerprint(self):
+        try:
+            from _lazyinfra_costmodel import training_digest
+        except ImportError:
+            return record_digest(self)
+        return training_digest(self)
+
     status = property(readiness)
 
     @cached_property

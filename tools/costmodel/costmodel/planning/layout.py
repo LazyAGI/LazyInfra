@@ -10,11 +10,12 @@ from types import SimpleNamespace
 from typing import Optional
 
 from ..common.contracts import (Failure, Incompatible, FrozenRecord, ShardId, ValueVersion, ValueId, NodeId,
-                                digest, freeze, require, journal_digest)
+                                digest, freeze, require, _record_key)
 from ..common.encoding import BITS, byte_size, contiguous_strides
 from ..model.graph import DimExpr, WorkDomain
 from ..model.model import _bind, row_reductions
 from ..task.prepare import require_bindings
+from .columns import admit, native
 from .mesh import Index, Mesh, split_axis, split_positions
 
 
@@ -139,8 +140,9 @@ class ShardedGraph(FrozenRecord):
 
     @cached_property
     def fingerprint(self):
-        calls = journal_digest(tuple(self.calls.items()), (Block, ShardId, LayoutOptions, ValueVersion))
-        return digest(replace(self, graph=self.graph.fingerprint, calls=calls))
+        shared = tuple(map(_record_key, (Block, ShardId, LayoutOptions, ValueVersion)))
+        calls = tuple(native.training_digest(page, shared) for page in batched(self.calls.items(), 256))
+        return native.training_digest(replace(self, graph=self.graph.fingerprint, calls=calls))
 
     @property
     def demands(self):
@@ -1612,6 +1614,8 @@ class LayoutPlanner:
             participants = ranks if layer is None and node.phase=="update" else by_stage[stage[0]]
             for wave in waves:
                 for rank in participants:
+                    if not vector and len(calls) % 1024 == 0:
+                        admit("graph.partition", 2048 * 1024, ordinary=True)
                     p = mesh.coordinates[rank][0]
                     assigned = stage if vector else (p,stage[1])
                     ctx.bind(rank,wave,None if vector and node.id==objective else layer,assigned)

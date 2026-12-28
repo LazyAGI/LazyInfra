@@ -5,25 +5,52 @@ from collections import Counter, defaultdict
 from itertools import islice
 from math import ceil
 
-from ..common.contracts import InputError
+from ..common.contracts import FrozenRecord, InputError
+from ..simulation.native_records import is_native
 from ..hardware.performance import reserve_engines
+from .columns import holding
 
 VERSION = "9.15.6755"
 SEED = 42
 WINDOW = 64
 
 
+class Feedback(FrozenRecord):
+    critical: tuple
+    focus: tuple
+    failure: object
+    fingerprint: str
+
+
+def _focus(record):
+    if is_native(record):
+        return record.changes.facts["focus"]
+    blocked = [k for e in record.select("blocked") for k in (e.instance, *e.detail["holders"])]
+    starts = sorted(record.select("start"), key=lambda e: e.time_ns - e.detail["qualified"], reverse=True)
+    service = sorted(record.select("finish"), key=lambda e: e.time_ns - e.detail["start_ns"], reverse=True)
+    peaks = [p["snapshot"] for p in record.peaks.values() if p.get("snapshot")]
+    focus = [*blocked[:4], *(k for peak in peaks for k in peak.active[:2]),
+             *(e.instance for e in starts[:3]), *(e.instance for e in service[:WINDOW])]
+    return tuple(focus)
+
+
+def feedback_inputs(record):
+    if isinstance(record, Feedback):
+        return record
+    critical = record.stats.get("critical", ())
+    return Feedback(critical, _focus(record), record.failure, record.fingerprint)
+
+
 def feedback(domain, records):
-    """Prefer real wait owners, peak allocations and the longest observed queue delays."""
+    """Use the first nonempty focus, preserving repeated keys and their original order."""
     for record in records:
-        if record.stats.get("critical"):
-            return record.stats["critical"]
-        blocked = [k for e in record.select("blocked") for k in (e.instance, *e.detail["holders"])]
-        starts = sorted(record.select("start"), key=lambda e: e.time_ns - e.detail["qualified"], reverse=True)
-        service = sorted(record.select("finish"), key=lambda e: e.time_ns - e.detail["start_ns"], reverse=True)
-        peaks = [p["snapshot"] for p in record.peaks.values() if p.get("snapshot")]
-        focus = [*blocked[:4], *(k for peak in peaks for k in peak.active[:2]),
-                 *(e.instance for e in starts[:3]), *(e.instance for e in service[:WINDOW])]
+        if isinstance(record, Feedback):
+            critical, focus = record.critical, record.focus
+        else:
+            critical = record.stats.get("critical")
+            focus = () if critical else _focus(record)
+        if critical:
+            return critical
         ids = tuple(domain.index[k.instruction] for k in focus if getattr(k, "instruction", None) in domain.index)
         if ids:
             return ids
@@ -204,6 +231,11 @@ def _submission_order(m, domain, keys, point, execution, lane, finish, begin, is
 def propose(domain, schedule, seen, remaining, *, machine=None, turn=0, focus=(), limit=0.2, blocked=()):
     if remaining <= 0 or not schedule.order:
         return None, dict(reason="budget" if remaining <= 0 else "empty", calls=[])
+    with holding("cp.model", 16 * len(domain.ids) + 8_388_608, ordinary=domain.base.packed is None):
+        return _propose(domain, schedule, seen, remaining, machine, turn, focus, limit, blocked)
+
+
+def _propose(domain, schedule, seen, remaining, machine, turn, focus, limit, blocked):
     try:
         import ortools
         from ortools.sat.python import cp_model as cp
@@ -412,24 +444,32 @@ def propose(domain, schedule, seen, remaining, *, machine=None, turn=0, focus=()
                     owner, engine = token
                     usage[owner, engine, devices[owner]["dma"].get(engine)].append((interval, demand))
 
-        before = set(schedule.indices[:start])
-        before.update(p for terms in deps.values() for p in terms if p not in window)
+        before = bytearray(len(c.rank))
+        for i in schedule.indices[:start]:
+            before[i] = 1
+        for terms in deps.values():
+            for p in terms:
+                if p not in window:
+                    before[p] = 1
         initial = set(domain.base.storage.initial)
         if packed:
-            active = {i for i in before if c.persistent[i] or not before.issuperset(c.uses[c.ends[i]:c.ends[i+1]])}
-            active.update(sid.ordinal for sid in initial)
-            objects = (packed.object(i) for i in sorted(window | active) if c.slots[i])
+            # Scan ordinals in the original sorted order. Avoid two boxed
+            # sets proportional to the full prefix outside the CP window.
+            include = window.union(sid.ordinal for sid in initial)
+            objects = (packed.object(i) for i in c.keys if c.slots[i] and
+                       (i in include or before[i] and
+                        (c.persistent[i] or any(not before[j] for j in c.readers(i)))))
         else:
             objects = domain.base.storage.objects.values()
         lifetimes = Counter()
         for obj in objects:
             i = None if obj.id in initial else domain.ordinal(obj.acquire)
-            if obj.id.domain != "device" or i is not None and i not in window and i not in before:
+            if obj.id.domain != "device" or i is not None and i not in window and not before[i]:
                 continue
             if obj.persistent:
                 lifetimes[obj.id.device, i if i in window else None, ()] += obj.size
                 continue
-            release = set(map(domain.ordinal, obj.release or (obj.acquire,))) - before
+            release = {j for j in map(domain.ordinal, obj.release or (obj.acquire,)) if not before[j]}
             if release:
                 last = () if release - window else tuple(sorted(release))
                 lifetimes[obj.id.device, i if i in window else None, last] += obj.size
@@ -514,11 +554,12 @@ def propose(domain, schedule, seen, remaining, *, machine=None, turn=0, focus=()
     m.minimize(exit_time)
     candidate = None
     for objective in ("finish", "synchronization"):
-        solver = cp.CpSolver()
-        solver.parameters.num_workers = 1
-        solver.parameters.random_seed = SEED
-        solver.parameters.max_deterministic_time = limit
-        status = solver.solve(m)
+        with holding("cp.solve", 16_777_216, ordinary=domain.base.packed is None):
+            solver = cp.CpSolver()
+            solver.parameters.num_workers = 1
+            solver.parameters.random_seed = SEED
+            solver.parameters.max_deterministic_time = limit
+            status = solver.solve(m)
         info["calls"].append((objective, solver.status_name(status)))
         if status == cp.MODEL_INVALID:
             raise InputError("solver_model", f"window[{start}:{stop}]", m.validate())

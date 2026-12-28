@@ -46,10 +46,10 @@ def _check_work(node, work, bindings):
     aten = torch.ops.aten
     target = node.target.overloadpacket
     custom = {aten.sum: lambda shape, **_: max(0, prod(shape) - 1),
-              aten.add: lambda *args, out_shape, alpha=1, **kw: prod(out_shape) * (1 if alpha == 1 else 2),
-              aten.index_add: lambda _, axis, index, source, alpha=1, **kw: prod(source) * (1 if alpha == 1 else 2)}
+              aten.add: lambda *args, out_shape, alpha=1, **_: prod(out_shape) * (1 if alpha == 1 else 2),
+              aten.index_add: lambda _, axis, index, source, alpha=1, **_kwargs: prod(source) * (1 if alpha == 1 else 2)}
     for key in (aten.mul, aten.relu, aten.threshold_backward):
-        custom[key] = lambda *args, out_shape, **kw: prod(out_shape)
+        custom[key] = lambda *args, out_shape, **_: prod(out_shape)
     if target not in custom and target != aten.mm:
         return
 

@@ -193,16 +193,20 @@ def _first_use(recovery, requests):
             readers.append((unit,index))
         return min(readers,default=None)
 
-    for request in requests:
-        if request.kind not in ("Expand","H2D"):
-            continue
-        for output in request.outputs:
-            first = first_reader(output)
-            if first is None:
+    try:
+        for request in requests:
+            if request.kind not in ("Expand","H2D"):
                 continue
-            rank = output.shard.rank
-            groups[request.group,rank].append((first,request.position))
-            uses[request.position][rank] = first[1]
+            for output in request.outputs:
+                first = first_reader(output)
+                if first is None:
+                    continue
+                rank = output.shard.rank
+                groups[request.group,rank].append((first,request.position))
+                uses[request.position][rank] = first[1]
+    finally:
+        # The recursive cache otherwise holds its own closure and the recovery graph.
+        del first_reader
     for queue in groups.values():
         previous = ()
         for _, batch in groupby(sorted(queue, key=itemgetter(0)), key=itemgetter(0)):
@@ -315,18 +319,21 @@ class CommunicationPlanner:
                 deps += originals.get(key,())
             return tuple(dict.fromkeys(k for origin in deps for k in previous(origin)))
 
-        uses,submit_after = _first_use(recovery,requests)
-        result = []
-        for req in requests:
-            before = dict.fromkeys((*req.after,*(p for m in req.inputs for p in previous(m)),
-                                    *req.attributes.get("wait_all",())))
-            fields = dict(req.attributes)
-            if req.position in uses:
-                fields["first_use"] = uses[req.position]
-            if submit_after.get(req.position):
-                fields["submit_after"] = tuple(submit_after[req.position])
-            result.append(replace(req,after=tuple(before),attributes=fields))
-        return result
+        try:
+            uses,submit_after = _first_use(recovery,requests)
+            result = []
+            for req in requests:
+                before = dict.fromkeys((*req.after,*(p for m in req.inputs for p in previous(m)),
+                                        *req.attributes.get("wait_all",())))
+                fields = dict(req.attributes)
+                if req.position in uses:
+                    fields["first_use"] = uses[req.position]
+                if submit_after.get(req.position):
+                    fields["submit_after"] = tuple(submit_after[req.position])
+                result.append(replace(req,after=tuple(before),attributes=fields))
+            return result
+        finally:
+            del previous
 
     @staticmethod
     def _transfer(s, series, pos):

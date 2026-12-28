@@ -11,11 +11,12 @@ from costmodel.evaluation.exposure import critical_path
 from costmodel.hardware.performance import stages
 from costmodel.planning.exchange import ordered
 from costmodel.planning.ir import DependencyBuilder
-from costmodel.simulation.memory import MemoryPool, MemoryRequest, PoolPolicy
-from costmodel.simulation.run_record import TraceRecorder
+from costmodel.simulation.memory import MemoryRequest, PoolPolicy
 from costmodel.simulation.simulator import Simulator
 from tests import FieldChecks, config
+from tests.memory_fixture import MemoryPool
 from tests.test_traffic import PROBE_HW, THEORY, bind_probe, emit, execute, machine
+from tests.trace_fixture import TraceRecorder
 
 
 class StageEngineTests(FieldChecks):

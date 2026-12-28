@@ -8,10 +8,11 @@ from costmodel.evaluation.steady import WindowTracker
 from costmodel.prediction import gain, predict
 from costmodel.report import readable, summary
 from costmodel.simulation import simulator
-from costmodel.simulation.memory import MemoryPool, MemoryRequest, PoolPolicy
+from costmodel.simulation.memory import MemoryRequest, PoolPolicy
 from costmodel.simulation.run_record import Boundary
-from costmodel.simulation.simulator import SimulationRun
+from costmodel.simulation.simulator import RunBudget
 from tests import FieldChecks
+from tests.memory_fixture import MemoryPool
 from tests.test_traffic import f5
 
 
@@ -113,7 +114,7 @@ class ProjectionTests(FieldChecks):
     def test_budget_failure(self):
         self.raw["task"]["conditions"]["runtime"] = {"compact": True}
         for field in ("wall_seconds", "rss_bytes"):
-            with patch.object(SimulationRun, field, 0):
+            with patch.object(RunBudget, field, 0):
                 result = self.estimate()
             self.assertEqual(result.status, "PENDING")
             self.assertIsNone(result.evaluation.step_ns)
@@ -122,7 +123,7 @@ class ProjectionTests(FieldChecks):
     def test_budget_distinguishes_live_and_historical_memory(self):
         self.raw["task"]["conditions"]["runtime"] = {"compact": True}
         self.raw["budget"] = {"candidates": 1}
-        cap = SimulationRun.rss_bytes
+        cap = RunBudget.rss_bytes
         with patch.object(simulator, "_peak_rss", return_value=cap+10) as peak, \
                 patch.object(simulator, "_current_rss", return_value=cap) as current:
             self.assertEqual(self.estimate().evaluation.step_ns, 7)

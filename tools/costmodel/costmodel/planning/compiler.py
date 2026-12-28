@@ -8,6 +8,7 @@ from ..common.contracts import Failure, Incompatible, InputError, FrozenRecord, 
 from ..model.operators import default_registry
 from ..task.prepare import CostModel as Preparation, compatible_catalog
 from .communication import CommunicationPlanner, select
+from .columns import holding
 from .ir import DependencyBuilder, PlanVerifier
 from .layout import LayoutPlanner, selection
 from .lowering import KernelPlanner
@@ -82,7 +83,8 @@ class PlanCompiler:
 
     def preview(self,graph,branch):
         try:
-            result = self._preview(graph, freeze(branch))
+            with holding("graph.preview", 2048 * len(graph.calls), ordinary="row_block" not in branch):
+                result = self._preview(graph, freeze(branch))
             if isinstance(result, PlanPreview) and result.decisions and self._partitions is None:
                 # Branch-local caches belong to this compiler's fixed catalog, devices and registry.
                 self._partitions = _memoize(self.layout.partition, 4)
@@ -187,11 +189,13 @@ class PlanCompiler:
         if preview.decisions:
             return Failure("PENDING","unbound","compiler",work=graph.work,required=preview.decisions)
         try:
-            task = task_key(self.prepared.keys.prediction if self.prepared else self.catalog.fingerprint, graph)
-            builder = DependencyBuilder(self.communication.machine)
-            kernels = self.kernel.lower(preview.recovery, preview.exchanges)
-            base = builder.connect(preview.recovery, kernels, preview.exchanges, task, preview.training)
-            return PlanVerifier().checkBase(base)
+            ordinary = "row_block" not in preview.sharded.mesh.config
+            with holding("graph.lower", 4096 * len(preview.sharded.calls), ordinary=ordinary):
+                task = task_key(self.prepared.keys.prediction if self.prepared else self.catalog.fingerprint, graph)
+                builder = DependencyBuilder(self.communication.machine)
+                kernels = self.kernel.lower(preview.recovery, preview.exchanges)
+                base = builder.connect(preview.recovery, kernels, preview.exchanges, task, preview.training)
+                return PlanVerifier().checkBase(base)
         except (Incompatible, InputError) as exc:
             return replace(exc.failure,work=graph.work)
         except (KeyError,IndexError,ValueError,TypeError) as exc:

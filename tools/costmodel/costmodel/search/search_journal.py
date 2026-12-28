@@ -18,20 +18,27 @@ def _compare(left, right):
 class Journal:
     """Durable search state with a POSIX advisory lock for its single writer."""
 
-    def __init__(self, path):
-        import fcntl
-
-        path = Path(path).resolve()
-        # Keep the ownership lock separate from SQLite's file-region locks.
-        self.owner = path.with_name(path.name + ".owner").open("a+b")
+    def __init__(self, path, *, shared_reads=False):
+        self.path = Path(path).resolve() if path is not None else None
+        self.owner = None
         self.db = None
         try:
-            fcntl.flock(self.owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            self.db = sqlite3.connect(path, isolation_level=None, timeout=0)
+            if self.path is not None:
+                import fcntl
+
+                # Keep the ownership lock separate from SQLite's file-region locks.
+                self.owner = self.path.with_name(self.path.name + ".owner").open("a+b")
+                fcntl.flock(self.owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.db = sqlite3.connect(self.path or "", isolation_level=None, timeout=0,
+                                      check_same_thread=not shared_reads)
             self.db.create_collation("branch", _compare)
             self.db.execute("PRAGMA synchronous=FULL")
             self.db.execute("PRAGMA temp_store=MEMORY")
-            self.db.executescript("""
+            # Staged and durable copies are read sequentially. Bound the two
+            # independent page caches even when a result spans many blocks.
+            self.db.execute("PRAGMA cache_size=-384")
+            if not self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table'").fetchone():
+                self.db.executescript("""
                 CREATE TABLE IF NOT EXISTS objects (
                     key TEXT PRIMARY KEY, content BLOB NOT NULL
                 );
@@ -45,7 +52,7 @@ class Journal:
                 CREATE TABLE IF NOT EXISTS checkpoint (
                     singleton INTEGER PRIMARY KEY CHECK(singleton=1), tx INTEGER, refs TEXT
                 );
-            """)
+                """)
             self.tx = 0
             self.refs = {}
             self.replayed = []
@@ -56,31 +63,53 @@ class Journal:
     def close(self):
         if self.db is not None:
             self.db.close()
-        self.owner.close()
+            self.db = None
+        if self.owner is not None:
+            self.owner.close()
 
     @contextmanager
     def transaction(self):
+        if self.db.in_transaction:
+            # Stage a history entry inside the owner's larger transaction.
+            yield
+            return
         self.db.execute("BEGIN IMMEDIATE")
         with self.db:
             yield
 
     def put(self, value):
-        raw = dumps(value).encode()
+        return self.put_bytes(dumps(value).encode())
+
+    def put_bytes(self, raw):
         key = sha256(raw).hexdigest()
         if not self.db.execute("SELECT 1 FROM objects WHERE key=?", (key,)).fetchone():
             self.db.execute("INSERT INTO objects VALUES(?,?)", (key, zlib.compress(raw, 1)))
         return key
 
     def get(self, key):
-        row = self.db.execute("SELECT content FROM objects WHERE key=?", (key,)).fetchone()
-        check(row is not None, "missing journal object " + key)
-        raw = zlib.decompress(row[0])
-        check(sha256(raw).hexdigest() == key, "damaged journal object " + key)
-        return loads(raw.decode())
+        return loads(self.get_bytes(key))
 
-    def frontier_stamp(self):
+    def get_bytes(self, key, *, limit=0):
+        query = "SELECT content FROM objects WHERE key=?"
+        row = self.db.execute(query, (key,)).fetchone()
+        check(row is not None, "missing journal object " + key)
+        decoder = zlib.decompressobj()
+        try:
+            raw = decoder.decompress(row[0], limit)
+        except zlib.error as exc:
+            raise ValueError("damaged journal object " + key) from exc
+        check(decoder.eof and not decoder.unused_data and sha256(raw).hexdigest() == key,
+              "damaged journal object " + key)
+        return raw
+
+    def frontier_stamp(self, candidate=None):
         stamp = sha256()
-        for row in self.db.execute("SELECT id, priority, key FROM frontier ORDER BY id"):
+        if candidate is None:
+            rows = self.db.execute("SELECT id, priority, key FROM frontier ORDER BY id")
+        else:
+            rows = self.db.execute("SELECT id, priority, key FROM saved_frontier WHERE candidate=? ORDER BY id",
+                                   (candidate,))
+        for row in rows:
             stamp.update(dumps(row).encode())
         return stamp.hexdigest()
 
@@ -98,23 +127,59 @@ class Journal:
                         (self.tx, dumps(self.refs)))
         return self.tx
 
+    def before_settle(self, key):
+        """Pin the last good prefix. Copy queue references inside SQLite only."""
+        # Opening an older journal for inspection must not upgrade its schema.
+        self.db.execute("""CREATE TABLE IF NOT EXISTS settlement (
+            candidate TEXT PRIMARY KEY, tx INTEGER, refs TEXT)""")
+        self.db.execute("""CREATE TABLE IF NOT EXISTS saved_frontier (
+            candidate TEXT, id INTEGER, priority TEXT, key TEXT, PRIMARY KEY(candidate, id))""")
+        self.db.execute("INSERT OR REPLACE INTO settlement VALUES(?,?,?)",
+                        (key, self.tx, dumps(self.refs)))
+        self.db.execute("DELETE FROM saved_frontier WHERE candidate=?", (key,))
+        self.db.execute("INSERT INTO saved_frontier SELECT ?,id,priority,key FROM frontier", (key,))
+
+    def boundary(self, key):
+        row = self.db.execute("SELECT tx,refs FROM settlement WHERE candidate=?", (key,)).fetchone()
+        check(row is not None, "missing settlement boundary")
+        tx, raw = row
+        refs = loads(raw)
+        seal = self.db.execute("SELECT seal FROM log WHERE tx=?", (tx,)).fetchone()
+        check(seal == (digest((tx, refs)),), "invalid settlement boundary")
+        check(self.frontier_stamp(key) == refs["frontier_stamp"], "damaged settlement frontier")
+        return refs
+
+    def dispute(self, key):
+        """Restore controller data without truncating the append-only audit log."""
+        refs = self.boundary(key)
+        self.db.execute("DELETE FROM frontier")
+        self.db.execute("INSERT INTO frontier SELECT id,priority,key FROM saved_frontier WHERE candidate=?", (key,))
+        return {name: self.get(value) for name, value in refs.items() if name != "frontier_stamp"}
+
     def restore(self):
         checkpoint = self.db.execute("SELECT tx, refs FROM checkpoint").fetchone()
         if checkpoint is None:
-            check(not self.db.execute("SELECT 1 FROM log LIMIT 1").fetchone(), "missing checkpoint")
+            check(not self.db.execute("""SELECT 1 FROM log UNION ALL SELECT 1 FROM frontier
+                                         UNION ALL SELECT 1 FROM objects LIMIT 1""").fetchone(),
+                  "missing checkpoint")
             return None
-        tx, raw = checkpoint
-        refs = dict(loads(raw))
-        seal = self.db.execute("SELECT seal FROM log WHERE tx=?", (tx,)).fetchone()
-        check(seal == (digest((tx, refs)),), "invalid checkpoint")
+        boundary, raw = checkpoint
+        refs = {}
+        tx = 0
         self.replayed = []
         for number, delta, seal in self.db.execute(
-                "SELECT tx, delta, seal FROM log WHERE tx>? ORDER BY tx", (tx,)):
+                "SELECT tx, delta, seal FROM log ORDER BY tx"):
             refs.update(loads(delta))
             check(number == tx + 1 and digest((number, refs)) == seal, "invalid committed transaction")
-            self.replayed.append(number)
+            if number == boundary:
+                check(refs == loads(raw), "invalid checkpoint")
+            if number > boundary:
+                self.replayed.append(number)
             tx = number
+        check(0 < boundary <= tx, "missing checkpoint transaction")
         check(self.frontier_stamp() == refs["frontier_stamp"], "frontier does not match committed transactions")
+        for key, in self.db.execute("SELECT DISTINCT key FROM frontier"):
+            self.get_bytes(key)
         self.tx, self.refs = tx, refs
         return {name: self.get(key) for name, key in refs.items() if name != "frontier_stamp"}
 

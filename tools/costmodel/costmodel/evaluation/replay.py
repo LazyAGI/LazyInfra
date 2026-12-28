@@ -4,6 +4,7 @@ from dataclasses import replace
 from ..common.contracts import Failure, InputError, validate
 from ..model.graph import EffectRef
 from ..planning.compiler import CostModel as Compiler
+from ..planning.projection import RowMap
 from ..planning.executable import PlanCompiler, validate_binding
 from ..simulation.memory import PoolPolicy
 from ..simulation.run_record import Limits, ReplaySequence
@@ -33,8 +34,13 @@ def precision_gap(prepared, base):
 
 
 def _rules(base, catalog):
-    for t in base.instructions.values():
-        key = t.attrs.get("implementation")
+    instructions = base.instructions
+    if isinstance(instructions, RowMap):
+        keys = instructions.keys_view
+        implementations = (keys.owner.attribute(i, "implementation") for i in keys.rows)
+    else:
+        implementations = (t.attrs.get("implementation") for t in instructions.values())
+    for key in implementations:
         if key in catalog.rules:
             yield catalog.rules[key]
     for exchange in base.exchanges.calls:
@@ -207,12 +213,13 @@ class CandidateRunner:
             error = next((issue for issue in ref.issues if issue.status == "REJECTED"), None)
         if error:
             return self.evaluator.evaluate(plan, (), ref, issue=error)
-        records = []
+        stops = []
         for sequence in ref.sequences:
             stop = None
             if not sequence.pressure and ref.simulation.get("mode") != "drain":
                 stop = WindowTracker(len(sequence.updates), **ref.simulation).observe
-            records.append(self.simulator.run(plan, sequence, stop_at=stop))
+            stops.append(stop)
+        records = self.simulator.run_many(plan, ref.sequences, stop_at=tuple(stops))
         return self.evaluator.evaluate(plan, records, ref)
 
     def validate(self, base, schedule):

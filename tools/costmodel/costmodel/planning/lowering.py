@@ -52,15 +52,21 @@ class CostExpr(FrozenRecord):
         return tuple(dict.fromkeys(result))
 
     def evaluate(self, bindings=None, registry=None):
+        required = tuple(r for r in self.symbols if r not in (bindings or {}))
+        require(not required,"unbound",self.op,required=required,pending=True)
+
         def resolve(v):
             if isinstance(v, DimExpr):
                 return v.evaluate(bindings or {})
             if isinstance(v, tuple):
                 return tuple(map(resolve,v))
             return v
-        required = tuple(r for r in self.symbols if r not in (bindings or {}))
-        require(not required,"unbound",self.op,required=required,pending=True)
-        dims = {k:resolve(v) for k,v in self.domain.dims.items()}
+
+        try:
+            dims = {k:resolve(v) for k,v in self.domain.dims.items()}
+        finally:
+            # Do not keep runtime bindings alive through the recursive cell.
+            del resolve
         spec = dict(self.emission)
         selected = None
         if self.branches:

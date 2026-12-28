@@ -1,60 +1,11 @@
-"""Signal-scoped dynamic shapes, physical cache visibility and launch services."""
-from collections import OrderedDict, defaultdict
+"""Late-bound shapes and service lookup for the native run."""
 from dataclasses import replace
 
-from ..common.contracts import Failure, Incompatible, InputError, FrozenRecord, count
+from ..common.contracts import Failure, Incompatible, InputError, FrozenRecord
 from ..common.encoding import contiguous_strides
 from ..model.workload import RandomKey
 from ..planning.mesh import Mesh
-from .run_record import StopRun, WaitAnalyzer
-
-
-class ShapeEnv:
-    def __init__(self, tracker):
-        self.tracker = tracker
-        self.values = {}
-
-    def bind(self, instance, scalarRef, value, signal):
-        if signal not in self.tracker.published or getattr(signal, "execution", instance) != instance:
-            raise StopRun(Failure("PENDING", "unpublished", str(instance), actual=scalarRef,
-                                  required=signal))
-        key = instance, scalarRef
-        count(value, "count")
-        if self.values.setdefault(key, value) != value:
-            raise StopRun(Failure("INVALID_INPUT", "rebinding", str(instance), actual=value,
-                                  required=self.values[key]))
-        return value
-
-
-class LineCache:
-    """Partitions hold (allocation with generation, data version, line) in LRU order."""
-    def __init__(self, initial=None):
-        self.partitions = defaultdict(OrderedDict)
-        for partition, lines in (initial or {}).items():
-            self.partitions[partition].update((line, None) for line in lines)
-
-    def ordered(self, partition):
-        return tuple(self.partitions[partition])
-
-    def invalidate(self, allocations, partition=None):
-        domains = self.partitions if partition is None else (partition,)
-        for name in domains:
-            lines = self.partitions[name]
-            for key in tuple(lines):
-                if key[0] in allocations:
-                    del lines[key]
-
-    def complete(self, partition, accesses, capacity):
-        lines = self.partitions[partition]
-        for action, key in accesses:
-            if action == "write":
-                for stale in tuple(lines):
-                    if stale[0] == key[0] and stale[2] == key[2]:
-                        del lines[stale]
-            lines[key] = None
-            lines.move_to_end(key)
-            while len(lines) > count(capacity, "cache capacity"):
-                lines.popitem(last=False)
+from .run_record import StopRun
 
 
 class BoundInstruction(FrozenRecord):
@@ -107,6 +58,18 @@ def lookup_service(model, primitives, stage, state):
     return primitives[id(stage)]
 
 
+def _transition(initial, transitions, key):
+    chain = []
+    state = initial
+    while state in transitions:
+        if state in chain:
+            raise StopRun(Failure("REJECTED", "control_no_progress", str(key),
+                                  actual=state, causes=(*chain, state)))
+        chain.append(state)
+        state = transitions[state]
+    return state
+
+
 class RuntimeBinder:
     def __init__(self, performance=None, *, catalog=None):
         self.performance = performance
@@ -140,7 +103,7 @@ class RuntimeBinder:
                                       required=condition.alternatives, causes=(instance,)))
             branch, retained = choices[0]["id"], choices[0].get("retain", ())
         if "transitions" in options:
-            branch = WaitAnalyzer.transition(options["initial"], options["transitions"], instance)
+            branch = _transition(options["initial"], options["transitions"], instance)
         random = template.attrs.get("random_key")
         if template.attrs.get("traits", {}).get("rng_stream"):
             random = instance.sequence, instance.cycle, instance.attempt, random
@@ -185,30 +148,3 @@ class RuntimeBinder:
             raise StopRun(replace(profile.failure, reason=reason, location=str(instance),
                                   required=profile.key, causes=(instance, *profile.failure.causes)))
         return profile
-
-
-class MessageMatcher:
-    """Post receives independently of submission. Arrival and unpack can differ."""
-    def __init__(self, plan):
-        self.plan = plan
-        self.posted = {m: k for prog in plan.ranks.values() for m, k in prog.receives.items()}
-        self.sent = {}
-        self.received = set()
-
-    def match(self, endpoints, payload=None, wire=None):
-        key, send, receive = endpoints
-        channel = self.plan.channels[key]
-        if (key in self.sent or self.posted.get(key) != receive or
-                send != channel.send or receive != channel.receive):
-            raise StopRun(Failure("REJECTED", "match", str(key), actual=endpoints))
-        msg = self.plan.messages[key]
-        if payload is not None:
-            msg = replace(msg, payload=count(payload), wire=count(payload if wire is None else wire))
-        self.sent[key] = msg
-        return msg
-
-    def arrive(self, key):
-        if key in self.received or key not in self.sent:
-            raise StopRun(Failure("REJECTED", "arrival", str(key)))
-        self.received.add(key)
-        return self.sent[key]

@@ -2,6 +2,7 @@
 from array import array
 from collections import Counter, defaultdict
 from collections.abc import Mapping
+from copy import copy
 from dataclasses import dataclass, field, replace
 from math import ceil, prod
 from graphlib import TopologicalSorter
@@ -9,15 +10,23 @@ from typing import Optional
 from functools import cache, cached_property
 
 from ..common.contracts import (FrozenRecord, Incompatible, InstructionId, MessageKey, SignalId, StorageId,
-                                digest, freeze, require, journal_digest, legacy_record_digest)
+                                digest, freeze, require, journal_digest, legacy_record_digest,
+                                record_digest, FrozenMap, sort_key)
 from ..common.encoding import byte_size, contiguous_strides
 from ..model.graph import MathWork
 from ..hardware.performance import primitive_duration, stages
 from .exchange import prepare_graph, ExchangeRule, Message, Request, ordered
 from .layout import parameter_storage
 from .schedule import Schedule
+from .columns import (PackedData, Projection, RowBatch, admit, certified, certify,
+                      seal_legacy, view)
+from .extension import seal_graph
+from .projection import GeneratedKeys, Items, NamedRows, RowMap, ordinals
 from .storage_plan import OpCost, StorageObject, StoragePlan, StoragePlanner, measure
 from .symbol_precision import enabled, lower_precision
+
+
+_EMPTY_COST = OpCost()
 
 
 class InstructionTemplate(FrozenRecord):
@@ -63,6 +72,9 @@ class Columns:
     def deps(self, i):
         return self.parents[self.offset[i]:self.offset[i+1]]
 
+    def readers(self, i):
+        return self.uses[self.ends[i]:self.ends[i+1]]
+
     def append(self, rank, kind, ns, deps, released=0, allowed=0, group=-1, demand=0, slots=0):
         for name,value in zip(self.headers,(rank,kind,ns,released,allowed,group,demand,slots)):
             getattr(self,name).append(value)
@@ -79,7 +91,8 @@ class Columns:
         return ceil(ns),sms
 
     @classmethod
-    def project(cls, base):
+    def project(cls, base, *, consume=False):
+        admit("graph.columns", 320 * len(base.order), ordinary=base.packed is None)
         columns = cls(base.order)
         indices = columns.index
         groups = {}
@@ -98,7 +111,44 @@ class Columns:
                            sum(memory[s].size for s in t.release), 0 if fixed is None else 1 << fixed,
                            joint, sms, sum(memory[s].size for s in t.allocate))
             columns.optional.extend((indices[parent], i) for parent in spec.get("optional", ()))
+        if base.packed is None:
+            seal_graph(base, columns, consume=consume)
         return columns
+
+
+class SealedColumns(Columns):
+    def __init__(self, data, profiles):
+        self.data = data
+        self.handle = handle = data.handle
+        self.keys = range(len(handle))
+        self.index = {}
+        self.optional = ()
+        for key in ("rank", "peer", "layer", "wave", "block", "node", "persistent",
+                    "profile", "reads", "parents", "offset", "out_offset", "target", "read_count"):
+            setattr(self, key, view(handle, key))
+        for key, name in (("slots", "size"), ("duration", "duration"), ("demand", "demand")):
+            values = view(handle, "profile_" + name)
+            setattr(self, key, Projection(self.profile, values.__getitem__))
+        self.kind = Projection(self.profile, tuple(p["kind"] for p in profiles).__getitem__)
+        self.allowed = Projection(self.keys, lambda _: 0)
+        self.group = Projection(self.keys, lambda _: -1)
+        self.released = Projection(self.keys, self.release_bytes)
+
+    def release_bytes(self, i):
+        start = self.offset[i]
+        return self.slots[i] + sum(map(self.slots.__getitem__, self.parents[start:start+self.reads[i]]))
+
+    def readers(self, i):
+        start = self.out_offset[i]
+        return self.target[start:start+self.read_count[i]]
+
+    @cached_property
+    def ends(self):
+        return memoryview(self.data["ends"][1]).cast("I")
+
+    @cached_property
+    def uses(self):
+        return memoryview(self.data["uses"][1]).cast("I")
 
 
 class Packed(FrozenRecord):
@@ -113,16 +163,23 @@ class Packed(FrozenRecord):
     @cached_property
     def fingerprint(self):
         from hashlib import sha256
-        columns = {key:(code,sha256(blob).hexdigest()) for key,(code,blob) in self.data.items()}
-        return digest(replace(self, data=columns))
+        admit("signature.packed", 2**20)
+        if isinstance(self.data, PackedData):
+            columns = self.data.signatures()
+        else:
+            columns = {key:(code,sha256(blob).hexdigest()) for key,(code,blob) in self.data.items()}
+        return record_digest(replace(self, data=columns))
 
     @cached_property
     def columns(self):
+        if isinstance(self.data, PackedData):
+            return SealedColumns(self.data, self.profiles)
         c = Columns(())
         for name,(code,blob) in self.data.items():
             setattr(c, name, memoryview(blob).cast(code))
         c.keys = range(len(c.rank))
         c.kind = tuple(self.profiles[i]["kind"] for i in c.profile)
+        c.handle = seal_legacy(c, self.profiles, dict(hardware=self.hardware, terminals=self.terminals))
         return c
 
     def key(self, i):
@@ -167,6 +224,10 @@ class Packed(FrozenRecord):
                       for i, profile in enumerate(c.profile) if weights[profile])
         return tuple(sorted(owners, key=lambda sid: (sid.device, sid.domain, sid.ordinal)))
 
+    def has_object(self, i):
+        c = self.columns
+        return bool(c.slots[i] or c.persistent[i] or self.profiles[c.profile[i]]["role"] == "W")
+
     def object(self,i):
         c = self.columns
         return self.objects[StorageId(c.peer[i],"device",i)]
@@ -174,33 +235,39 @@ class Packed(FrozenRecord):
     def validate(self,base):
         require(self.templates is not None and isinstance(self.owners,tuple), "recompile","columns")
         c = self.columns
+        sealed = isinstance(self.data, PackedData)
         require(all(len(getattr(c,k))==len(c.rank) for k in self.data if k not in
                     ("offset","parents","ends","uses")), "coverage","columns")
-        require(len(c.rank)+1==len(c.offset)==len(c.ends) and not c.offset[0] and not c.ends[0] and
-                c.offset[-1]==len(c.parents) and c.ends[-1]==len(c.uses),"coverage","columns")
+        if not sealed:
+            require(len(c.rank)+1==len(c.offset)==len(c.ends) and not c.offset[0] and not c.ends[0] and
+                    c.offset[-1]==len(c.parents) and c.ends[-1]==len(c.uses),"coverage","columns")
         require(set(c.rank)==set(base.ranks)==set(c.peer), "rank","columns")
-        messages = {m.call:m for m in base.messages}
-        require(len(messages)==len(base.messages),"message","ordinal")
-        expected = array("I",c.ends[:-1])
+        direct = isinstance(base.messages, DirectMessages) and base.messages.packed.data is self.data and base.messages.packed.profiles is self.profiles
+        messages = {} if direct else {m.call:m for m in base.messages}
+        remaining = len(base.messages)
+        require(direct or len(messages)==remaining, "message", "ordinal")
+        expected = None if sealed else array("I", c.ends[:-1])
         for i in c.keys:
             first,last = c.offset[i],c.offset[i+1]
-            require(first+c.reads[i]<=last and c.ends[i]<=c.ends[i+1],"region",i)
+            require(first+c.reads[i]<=last and (sealed or c.ends[i]<=c.ends[i+1]),"region",i)
             require(c.slots[i]==self.profiles[c.profile[i]]["size"],"storage",i)
             for j in range(first,last):
                 p = c.parents[j]
                 require(p<i,"cycle",i,p)
                 if j-first < c.reads[i]:
-                    require(c.peer[p] in (c.rank[i],c.peer[i]) and c.slots[p] and
-                            expected[p]<c.ends[p+1] and c.uses[expected[p]]==i,"no_producer",i,p)
-                    expected[p] += 1
+                    require(c.peer[p] in (c.rank[i],c.peer[i]) and c.slots[p], "no_producer", i, p)
+                    if not sealed:
+                        require(expected[p]<c.ends[p+1] and c.uses[expected[p]]==i, "no_producer", i, p)
+                        expected[p] += 1
             if c.rank[i]!=c.peer[i]:
-                key = messages.pop(i,None)
+                remaining -= 1
+                key = base.messages.key(i) if direct else messages.pop(i,None)
                 require(key and key.source==c.rank[i] and key.destination==c.peer[i] and
                         key.block==c.block[i] and key.microbatch==c.wave[i],"missing_receive",i,key)
                 msg = base.messages[key]
                 require(msg.key==key and msg.payload==msg.wire==c.slots[i]==c.slots[c.parents[first]],
                         "message",i,key)
-        require(not messages and expected==c.ends[1:],"coverage","publication")
+        require(not remaining and not messages and (sealed or expected==c.ends[1:]),"coverage","publication")
         require(Counter(s.instruction.rank for s in self.terminals)==Counter(base.ranks.keys()),"terminal","ranks")
         for terminal in self.terminals:
             key = terminal.instruction
@@ -225,7 +292,7 @@ class RowObjects(Mapping):
         i = sid.ordinal
         if sid.domain!="device" or i not in c.keys or sid.device!=c.peer[i]:
             raise KeyError(sid)
-        users = c.uses[c.ends[i]:c.ends[i+1]]
+        users = c.readers(i)
         return StorageObject(sid,self.packed.profiles[c.profile[i]]["role"],c.slots[i],i,(i,*users),
                              bool(c.persistent[i]))
 
@@ -378,21 +445,21 @@ def _row_join(streams, routed, rows, index, block, tiles, invocations):
     return {slot*tiles+j: value for slot in sorted(groups) for j, value in enumerate(groups[slot])}
 
 
-class Blocks(Columns):
+class Blocks:
     """Publish a distinct value version per launch. A DMA's output lives at its peer."""
     def __init__(self, hardware):
-        super().__init__(())
         self.hardware = hardware
         self.profiles = []
+        self.estimates = []
         self.describe = cache(self.describe)
-        self.allowed = array("Q")
-        self.details = ("profile","peer","layer","wave","block","node","users","reads","persistent")
-        for name in self.details:
-            setattr(self,name,array("I"))
+        self.batch_rows = RowBatch()
+        self.destinations = array("I")
+        self.peer = Projection(self.batch_rows.profile, self.destinations.__getitem__)
+        self.slots = Projection(self.batch_rows.profile, lambda index, profiles=self.profiles: profiles[index]["size"])
         self.sent = Counter()
         self.received = Counter()
         self.executed = Counter()
-        self.messages = {}
+        self.messages = array("I")
         self.current = self.batch = self.tile = 0
         self.ready = {}
 
@@ -404,36 +471,32 @@ class Blocks(Columns):
         op = dict(name=service,destination=peer,bytes=size)
         specs = stages(rank,(op,),self.training,self.hardware,role)
         kind = "p2p" if peer!=rank else "compute" if specs else "control"
-        ns,sm = self.resources(specs)
+        ns,sm = Columns.resources(specs)
         flops = sum(spec["key"]["primitive"].get("flops",0) for spec in specs)
         traits = dict(direction=direction, publish=role=="publish")
         self.profiles.append(dict(role=role,kind=kind,stages=specs,flops=flops,size=size,service=service,
                                   phase=phase,purpose=purpose,traits=traits))
         if buffers:
             self.profiles[-1]["buffers"] = buffers
-        return len(self.profiles)-1,kind,ns,sm,flops
+        self.estimates.append((ns, sm))
+        self.destinations.append(peer)
+        return len(self.profiles)-1, flops
 
     def emit(self, role, rank, service, size, *deps, peer=None, node=0, after=(), keep=False,
              direction=None, demand=None, buffers=()):
-        i = len(self.rank)
+        i = len(self.batch_rows.profile)
         dest = rank if peer is None else peer
         if ready := self.ready.get(dest):
             parents = (*deps,*after)
             if not any(self.peer[p] == dest and p >= self.first_work for p in parents):
                 after = (*after, *(p for p in ready if p not in parents))
-        index,kind,ns,sm,flops = self.describe(role,service,rank,dest,size,*self.origin,direction,demand,buffers)
-        released = size + sum(map(self.slots.__getitem__, deps))
-        self.append(rank, kind, ns, (*deps,*after), released, demand=sm, slots=size)
-        for name,value in zip(self.details,(index,dest,self.current,self.batch,self.tile,node,0,len(deps),int(keep))):
-            getattr(self,name).append(value)
+        index, flops = self.describe(role,service,rank,dest,size,*self.origin,direction,demand,buffers)
+        self.batch_rows.append(rank, dest, index, keep, self.current, self.batch, self.tile, node, deps, after)
         self.executed[rank] += flops
-        for p in deps:
-            self.users[p] += 1
         if rank != dest:
             self.sent[rank] += size
             self.received[dest] += size
-            packet = MessageKey((role,rank,dest),0,self.batch,role,i,0,0,rank,dest,"data",self.tile)
-            self.messages[packet] = Message(packet,size,size,(),False,(),None,"dma",0,0)
+            self.messages.append(i)
         return i
 
     def move(self, role, dest, value, *metadata):
@@ -465,19 +528,11 @@ class Blocks(Columns):
             values[dest] = moved
 
     def pack(self, terminals, owners):
-        from itertools import accumulate
-        self.ends = array("I",accumulate(self.users,initial=0))
-        self.uses = array("I",[0])*self.ends[-1]
-        cursor = self.ends[:-1]
-        for i,first in enumerate(self.offset[:-1]):
-            for p in self.parents[first:first+self.reads[i]]:
-                self.uses[cursor[p]] = i
-                cursor[p] += 1
-        del self.users  # The immutable CSR offset table also encodes the reader counts.
-        data = {key:(a.typecode,a.tobytes()) for key,a in vars(self).items() if isinstance(a,array)}
-        del self.describe  # Release the instance-local service cache with its mutable arrays.
-        return Packed(data, self.profiles, terminals, self.hardware, owners)
-
+        del self.describe, self.peer, self.slots
+        data = self.batch_rows.seal(self.profiles, self.estimates, dict(hardware=self.hardware, terminals=terminals))
+        packed = Packed(data, self.profiles, terminals, self.hardware, owners)
+        self.messages = DirectMessages(packed, self.messages)
+        return packed
 
     def map_ports(self, sharded, templates):
         """Vectorize independent materializations. Logical port and version order
@@ -523,7 +578,7 @@ class Blocks(Columns):
             if self.peer[value] == rank:
                 return value
             if ref in partial_views:
-                raise Incompatible("row_layout",("buffer",self.node[value]),(self.peer[value],rank),
+                raise Incompatible("row_layout",("buffer",self.batch_rows.node[value]),(self.peer[value],rank),
                                    "DMA for a resident row view",pending=True)
             pair = value,rank,meta,scope
             if pair not in packets:
@@ -582,7 +637,7 @@ class Blocks(Columns):
                     weight(value, rank)
         for (_,rank),source in source_storage.items():
             self.ready.setdefault(rank, []).append(source)
-        self.first_work = len(self.rank)
+        self.first_work = len(self.batch_rows.profile)
 
         for t in templates:
             self.current = t.id.layer or 0
@@ -807,7 +862,7 @@ class Blocks(Columns):
             spec = graph.values[param].spec
             width = byte_size(spec.shape,spec.dtype)
             elements = prod(spec.shape)
-            self.current = self.layer[next(iter(replicas.values()))]
+            self.current = self.batch_rows.layer[next(iter(replicas.values()))]
             self.reduce(replicas,"add",elements)
             for r,total in replicas.items():
                 # The old allocation survives through this read. The independent
@@ -819,14 +874,149 @@ class Blocks(Columns):
                           after=readers[old],node=param.node.index,keep=True,demand=(ops*elements,(2*writes+1)*width))
         # Drain every terminal version, including input gradients without a downstream reader.
         terminals, outputs = [], defaultdict(list)
-        for i, readers in enumerate(self.users):
-            if not readers:
+        for i, used in enumerate(self.batch_rows.users):
+            if not used:
                 outputs[self.peer[i]].append(i)
         for r in mesh.physical:
             i = self.emit("publish",r,"control",0,after=outputs[r])
             key = InstructionId(r,"update",None,"publish",i,None,"control")
             terminals.append(SignalId(key,"publish",None,"complete"))
+        values.clear()
+        readers.clear()
+        packets.clear()
         return self.pack(terminals,tuple(totals))
+
+
+class DirectMessages(FrozenMap):
+    """Project the original direct DMA declarations in D01 key order."""
+    __slots__ = ("packed", "order")
+
+    def __init__(self, packed, calls):
+        c = packed.columns
+        names = tuple(p["role"] for p in packed.profiles)
+
+        def order(i):
+            return names[c.profile[i]], c.rank[i], c.peer[i], c.wave[i], i
+
+        admit("graph.messages", 160 * len(calls))
+        ids = array("I", sorted(calls, key=order))
+        object.__setattr__(self, "order", memoryview(ids.tobytes()).cast("I"))
+        object.__setattr__(self, "packed", packed)
+
+    @classmethod
+    def project(cls, messages, order=None):
+        obj = cls.__new__(cls)
+        object.__setattr__(obj, "packed", messages.packed)
+        object.__setattr__(obj, "order", messages.order if order is None else order)
+        return obj
+
+    def key(self, i):
+        c = self.packed.columns
+        rank, dest = c.rank[i], c.peer[i]
+        role = self.packed.profiles[c.profile[i]]["role"]
+        return MessageKey((role,rank,dest),0,c.wave[i],role,i,0,0,rank,dest,"data",c.block[i])
+
+    def __getitem__(self, key):
+        c = self.packed.columns
+        if (not isinstance(key, MessageKey) or key.call not in c.keys or key.source == key.destination
+                or key != self.key(key.call)):
+            raise KeyError(key)
+        size = c.slots[key.call]
+        return Message(key, size, size, (), False, (), None, "dma", 0, 0)
+
+    def __iter__(self):
+        return map(self.key, self.order)
+
+    def __len__(self):
+        return len(self.order)
+
+    def __eq__(self, other):
+        # Mapping.__eq__ constructs two dictionaries. Recovery compares every
+        # projected key and value in wire order with only one pair live.
+        if not isinstance(other, Mapping):
+            return NotImplemented
+        if type(self) is type(other) and self.packed is other.packed:
+            return self.order == other.order
+        return len(self) == len(other) and all(a == b for a, b in zip(self.items(), other.items()))
+
+    __hash__ = FrozenMap.__hash__
+
+    def _rows(self):
+        return self.items()
+
+
+class DirectEndpoints(DirectMessages):
+    def __getitem__(self, key):
+        super().__getitem__(key)
+        return self.packed.key(key.call)
+
+
+def _named_object(obj, keys):
+    return replace(obj, acquire=keys[obj.acquire], release=tuple(keys[p] for p in obj.release))
+
+
+class NamedObjects(FrozenMap):
+    """Index storage in physical order; stream records in D01 key order."""
+    __slots__ = ("packed", "anchors", "ids", "ordered")
+
+    def __init__(self, packed, keys):
+        c = packed.columns
+        ids = ordinals(i for i in c.keys if packed.has_object(i))
+        object.__setattr__(self, "packed", packed)
+        object.__setattr__(self, "anchors", keys)
+        object.__setattr__(self, "ids", ids)
+        object.__setattr__(self, "ordered", ordinals(sorted(ids, key=c.peer.__getitem__)))
+
+    def __len__(self):
+        return len(self.ids)
+
+    def _key(self, i):
+        return StorageId(self.packed.columns.peer[i], "device", i)
+
+    def __iter__(self):
+        return map(self._key, self.ids)
+
+    def __getitem__(self, key):
+        obj = self.packed.objects[key]
+        if not self.packed.has_object(obj.id.ordinal):
+            raise KeyError(key)
+        return _named_object(obj, self.anchors)
+
+    def _rows(self):
+        for i in self.ordered:
+            key = self._key(i)
+            yield key, self[key]
+
+
+@dataclass(frozen=True)
+class NamedTemplates:
+    packed: Packed
+    keys: object
+    storage: StoragePlan
+    messages: object
+    publication: object
+
+    @property
+    def schedule(self):
+        return {"submit_ns": self.packed.hardware["device"]["host_issue_ns"]}
+
+    def output(self, key):
+        return self.publication.get(key, complete(key))
+
+    def __call__(self, i):
+        rows, storage = self.packed, self.storage
+        c, k = rows.columns, self.keys[i]
+        prototype = rows.prototypes[c.profile[i]]
+        attrs = dict(prototype.attrs, ordinal=i, estimate_ns=c.duration[i], schedule=self.schedule)
+        if isinstance(self.messages, DirectMessages):
+            if c.rank[i] != c.peer[i]:
+                attrs["direct"] = self.messages.key(i)
+        elif i in self.messages:
+            attrs["direct"] = self.messages[i]
+        return replace(prototype, id=k, wave=c.wave[i],
+                       requires=tuple(complete(self.keys[p]) for p in c.deps(i)),
+                       provides=(self.output(k),), attrs=attrs,
+                       allocate=storage.acquire.get(k, ()), release=storage.release.get(k, ()))
 
 
 class BasePlan(FrozenRecord):
@@ -851,33 +1041,86 @@ class BasePlan(FrozenRecord):
     def instructions(self):
         return freeze({t.id:t for rank in self.ranks.values() for t in rank.instructions})
 
+    def sealed(self):
+        if self.packed or isinstance(self.order, Items) and self.order.owner is self.columns.handle:
+            return self
+        columns = self.columns
+        ranks = {r: ordinals(columns.index[t.id] for t in ir.instructions)
+                 for r, ir in self.ranks.items()}
+        return self._project(columns, ranks, self.endpoints, certified(self))
+
+    def _project(self, columns, ranks, endpoints, verified):
+        programs = {r: RankIR(r, Items(columns.handle, ids, "instruction")) for r, ids in ranks.items()}
+        plan = replace(self, ranks=programs, order=columns.keys)
+        object.__setattr__(plan, "columns", columns)
+        object.__setattr__(plan, "instructions", columns.instructions)
+        object.__setattr__(plan, "endpoints", endpoints)
+        if verified:
+            certify(plan)
+        return plan
+
+    def _named_rows(self, keys, objects):
+        rows = self.packed
+        storage = StoragePlan.indexed(objects, {}, {}, (), rows.states)
+        messages = self.messages
+        if not isinstance(messages, DirectMessages):
+            messages = freeze({m.call: m for m in messages})
+        publication = freeze({s.instruction: s for s in rows.terminals})
+        return NamedTemplates(rows, keys, storage, messages, publication)
+
     def materialize(self):
         """Expose the same launches as explicit rank IR for detailed replay."""
         if not self.packed:
             return self
-        c, rows = self.columns,self.packed
-        keys = tuple(map(rows.key,c.keys))
-        messages = {m.call:m for m in self.messages}
-        objects = {obj.id:replace(obj,acquire=keys[obj.acquire],release=tuple(keys[p] for p in obj.release))
-                   for obj in rows.objects.values() if obj.size or obj.persistent or obj.category == "W"}
-        storage = StoragePlan.indexed(objects,{}, {}, (), rows.states)
+        c, rows = self.columns, self.packed
+        admit("graph.materialize", 2048 * len(c.keys))
+        keys = tuple(map(rows.key, c.keys))
+        objects = {obj.id: _named_object(obj, keys) for obj in rows.objects.values()
+                   if rows.has_object(obj.id.ordinal)}
+        template = self._named_rows(keys, objects)
         ranks = defaultdict(list)
-        publish = {s.instruction:s for s in rows.terminals}
-        for i,k in enumerate(keys):
-            prototype = rows.prototypes[c.profile[i]]
-            attrs = dict(prototype.attrs,ordinal=i,estimate_ns=c.duration[i],
-                         schedule={"submit_ns":rows.hardware["device"]["host_issue_ns"]})
-            if i in messages:
-                attrs["direct"] = messages[i]
-            ranks[k.rank].append(replace(prototype,id=k,wave=c.wave[i],
-                requires=tuple(complete(keys[p]) for p in c.deps(i)),
-                provides=(publish.get(k,complete(k)),),attrs=attrs,allocate=storage.acquire.get(k,()),
-                release=storage.release.get(k,())))
-        return replace(self,ranks={r:RankIR(r,v) for r,v in ranks.items()},order=keys,
-                       packed=None,storage=storage)
+        for i, k in enumerate(keys):
+            ranks[k.rank].append(template(i))
+        return replace(self, ranks={r: RankIR(r, v) for r, v in ranks.items()}, order=keys,
+                       packed=None, storage=template.storage, messages=dict(self.messages))
+
+    def _named_view(self):
+        """Read the expanded D01 fields over the original physical columns."""
+        rows = self.packed
+        c = copy(self.columns)
+        admit("graph.named", 2048 * len(c.keys) + 8 * len(c.parents))
+        ids = c.keys
+        keys = Projection(ids, rows.key)
+        templates = self._named_rows(keys, NamedObjects(rows, keys))
+        ordered = ordinals(sorted(ids, key=lambda i: sort_key(keys[i])))
+        positions = array("I", [0]) * len(ids)
+        for rank, i in enumerate(ordered):
+            positions[i] = rank
+        c.handle = NamedRows(templates, ordinals(positions))
+        c.keys = Items(c.handle, ids)
+        c.index = GeneratedKeys(rows)
+        c.ordered = Items(c.handle, ordered)
+        c.instructions = RowMap(c.ordered, c.index, templates)
+        c.allowed = Projection(ids, lambda _: 0)
+        c.group = Projection(ids, lambda _: -1)
+        c.optional = c.conditional = ()
+        c.publications = tuple(templates.output(keys[i]) for i in ordered
+                               if rows.prototypes[c.profile[i]].attrs["traits"].get("publish"))
+        ranks = defaultdict(lambda: array("I"))
+        for i in ids:
+            ranks[c.rank[i]].append(i)
+        programs = {r: RankIR(r, Items(c.handle, ordinals(indices), "instruction"))
+                    for r, indices in ranks.items()}
+        result = replace(self, ranks=programs, order=c.keys, packed=None, storage=templates.storage)
+        object.__setattr__(result, "columns", c)
+        object.__setattr__(result, "instructions", c.instructions)
+        return result
 
     @cached_property
     def endpoints(self):
+        if isinstance(self.messages, DirectMessages):
+            endpoints = DirectEndpoints.project(self.messages)
+            return freeze(dict(send=endpoints, receive=endpoints))
         direct = {m:self.packed.key(m.call) for m in self.messages} if self.packed else {}
         pairs = {"send":direct.copy(),"receive":direct.copy()}
         for key, template in self.instructions.items():
@@ -903,10 +1146,20 @@ class BasePlan(FrozenRecord):
 
     @cached_property
     def fingerprint(self):
-        pages = {r:journal_digest(ir.instructions,(InstructionId,SignalId))
-                 for r,ir in self.ranks.items()}
+        admit("signature.ranks", 2**20, ordinary=self.packed is None)
+        if isinstance(self.order, Items) and isinstance(self.order.owner, NamedRows):
+            from .archive import signature
+            pages = {r: journal_digest(ir.instructions, (InstructionId, SignalId)) for r, ir in self.ranks.items()}
+            return signature(replace(self, ranks=pages), ordinary=True)
+        pages = {r: tuple(ir.instructions.owner.pages(ir.instructions.rows))
+                 if isinstance(ir.instructions, Items) else journal_digest(ir.instructions, (InstructionId, SignalId))
+                 for r, ir in self.ranks.items()}
         packed = self.packed.fingerprint if self.packed else None
-        return digest(replace(self,ranks=pages,packed=packed,storage=packed or self.storage))
+        admit("signature.base", 2**20, ordinary=self.packed is None)
+        if not packed and isinstance(self.order, Items) and "columns" in self.__dict__:
+            header = replace(self, ranks=pages, order=(), storage=None, messages={}, exchanges=None)
+            return self.columns.handle.plan_digest(header)
+        return record_digest(replace(self,ranks=pages,packed=packed,storage=packed or self.storage))
 
     def matches_lock(self, schedule, prepared=None):
         if not isinstance(schedule, Schedule) or schedule.schema not in ("Schedule.v2", "D06.v1"):
@@ -968,9 +1221,10 @@ class BasePlan(FrozenRecord):
                 return True
         return False
 
-    @cached_property
+    @property
     def verified(self):
-        return PlanVerifier().validate(self)
+        result = PlanVerifier().checkBase(self)
+        return None if result is self else result
 
 
 def complete(key):
@@ -981,6 +1235,7 @@ class DependencyBuilder:
     def __init__(self,machine=None):
         self.machine = machine
         self.packed = None
+        self.vector = False
         self.leases = {}
         self.templates = {}
         self.producer = {}
@@ -998,6 +1253,8 @@ class DependencyBuilder:
     def connect(self,recovery,kernels,exchanges,task,training, *, assembled=False):
         self.s = s = recovery.sharded
         self.ex = exchanges
+        self.vector = any(k.implementation.get("vector") for k in kernels)
+        admit("graph.templates", 4096 * len(recovery.calls), ordinary=not self.vector)
         self._kernels(recovery,kernels)
         for i, exchange in enumerate(exchanges.calls):
             self._exchange(i,exchange)
@@ -1016,12 +1273,14 @@ class DependencyBuilder:
         if enabled(s.graph):
             lower_precision(self, recovery, linear)
         templates = {k:self.templates[k] for k in linear}
-        if any(k.implementation.get("vector") for k in kernels):
+        if self.vector:
             blocks = Blocks(s.mesh.config["hardware"])
             self.packed = blocks.map_ports(s,templates.values())
             self.work = dict(sent=blocks.sent,received=blocks.received,static_execution=blocks.executed)
             self.messages = blocks.messages
+        admit("graph.storage", 1024 * len(templates), ordinary=not self.vector)
         storage = StoragePlanner().plan(recovery,templates,self.scratch)
+        del templates
         if storage.aliases:
             for before,after,sid in storage.aliases:
                 self.edges[after][before] = "alias"
@@ -1034,9 +1293,10 @@ class DependencyBuilder:
         return self.finish(task, training, storage, exchanges, s.graph, recovery.source, linear, sharded=s)
 
     def finish(self, task, training, storage, exchanges, graph, source, order, *, sharded=None):
+        admit("graph.instructions", 2048 * len(order), ordinary=self.packed is None)
         ranks = defaultdict(list)
         for key in order:
-            template = self.templates[key]
+            template = self.templates.pop(key) if sharded else self.templates[key]
             requires = tuple(complete(k) for k in self.edges[key])
             attrs = dict(template.attrs,edges=tuple(self.edges[key].values()))
             cost = measure(sharded,template,self.kernels.get(key),exchanges,storage) if sharded else template.cost
@@ -1048,10 +1308,24 @@ class DependencyBuilder:
             self.packed = replace(self.packed,templates=storage)
             for r in self.s.mesh.physical:
                 records.setdefault(r,RankIR(r,()))
-        messages = getattr(self,"messages",{m.key:m for m in exchanges.messages})
-        return BasePlan(task,digest((task,training)),records,messages,
+        messages = self.messages if self.packed else {m.key:m for m in exchanges.messages}
+        base = BasePlan(task,digest((task,training)),records,messages,
                         self.packed or storage,exchanges,training,dict(graph.work,**getattr(self,"work",{})),order,source,
                         packed=self.packed)
+        if self.packed or PlanVerifier().checkBase(base) is not base:
+            return base
+        # These dictionaries belong only to this just-verified draft. Release
+        # each batch's IR before importing the next batch into native memory.
+        by_rank = defaultdict(lambda: array("I"))
+        for i, key in enumerate(base.order):
+            by_rank[key.rank].append(i)
+        ids = {rank: ordinals(rows) for rank, rows in by_rank.items()}
+        header = replace(base, ranks={})
+        endpoints = base.endpoints
+        object.__setattr__(header, "instructions", dict(base.instructions))
+        del base, records, ranks
+        columns = Columns.project(header, consume=True)
+        return header._project(columns, ids, endpoints, True)
 
     def _reader_order(self):
         # Linearize local readers consistently with the call cursor, without
@@ -1071,11 +1345,13 @@ class DependencyBuilder:
 
     def _add(self,rank,operation,purpose,meta,kind,layer=None,block=None,reads=None,writes=None,
              stages=(),attrs=None,work=None):
+        if len(self.templates) % 1024 == 0:
+            admit("graph.expand", 4096 * 1024, ordinary=not self.vector)
         phase,wave,stage = meta
         ident = InstructionId(rank,phase,layer,operation,self.counts[rank],block,purpose)
         self.counts[rank] += 1
         t = InstructionTemplate(ident,phase,wave,stage,kind,reads or {},writes or {},
-                                OpCost(executedWork=work or MathWork()),stages,
+                                OpCost(executedWork=work) if work else _EMPTY_COST,stages,
                                 provides=(complete(ident),),attrs=attrs or {})
         for material in t.writes.values():
             require(material not in self.producer,"duplicate_source",ident,material)
@@ -1630,7 +1906,13 @@ class DependencyBuilder:
 
 class PlanVerifier:
     def checkBase(self,base):
-        return base.verified or base
+        if certified(base):
+            return base
+        failure = self.validate(base)
+        if failure is not None:
+            return failure
+        certify(base)
+        return base
 
     def validate(self,base):
         try:
@@ -1655,15 +1937,19 @@ class PlanVerifier:
                 for sig in t.requires:
                     require(sig in signals,"signal",key,sig)
             prepare_graph(TopologicalSorter({key:t.predecessors for key,t in seq.items()}),"dependencies")
-            for msg in base.messages:
-                require(msg in endpoints["send"] and msg in endpoints["receive"],"missing_receive",
-                        (msg.group,msg.call,msg.round,msg.block),msg)
+            if not isinstance(base.messages, DirectMessages):
+                for msg in base.messages:
+                    require(msg in endpoints["send"] and msg in endpoints["receive"],"missing_receive",
+                            (msg.group,msg.call,msg.round,msg.block),msg)
             for key,t in seq.items():
+                # A many-input reduction needs one membership index, not a
+                # fresh traversal of every prerequisite at every input port.
+                parents = {s.instruction for s in t.requires}
                 for port,mat in t.reads.items():
                     if mat not in produced:
                         same = [x for x in produced if x.shard.version.value==mat.shard.version.value]
                         raise Incompatible("version" if same else "no_producer",key,port,mat)
-                    require(produced[mat] in t.predecessors,"no_producer",key,port)
+                    require(produced[mat] in parents,"no_producer",key,port)
                     require(mat.shard.reduction!="sum" or key.purpose=="submit","partial",key,port)
                 for _, mode, mat, signal, lo, hi in t.attrs.get("regions", ()):
                     require(mat in produced and 0 <= lo <= hi, "region", key, mat)

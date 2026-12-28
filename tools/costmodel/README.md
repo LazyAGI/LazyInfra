@@ -2,15 +2,17 @@
 
 Cost Model 在 CPU 上估算训练步时、吞吐和显存占用。日常使用从模型库读包，给出训练配置、负载和硬件即可。只有接入新结构时才需要 PyTorch。
 
-**[源码导读 · 从 F5 输入到预测报告](DESIGN.md#从-f5-输入到预测报告)**　沿调用链核对步时、显存峰值和调度锁回放。
+[使用说明](USAGE.md) · [架构与源码导读](DESIGN.md#从-f5-输入到预测报告) · [查询和保存仿真记录](USAGE.md#查询和保存仿真记录) · [源码测试](USAGE.md#源码测试)
 
 1. **接入模型**。开发者用虚拟张量捕获前向与反向联合图，审核后发布 `ModelBundle.v2`。安装包已包含内置模型。
 2. **编译和调度**。编译器按配置生成各卡的计算、通信和存储依赖。规划器先给出可执行的调度，再用 OR-Tools 在预算内搜索其他候选。
-3. **仿真和比较**。离散事件仿真器计算每个候选的完成时间和显存峰值。比较时核对有效工作量、统计窗口和证据等级。
+3. **仿真和比较**。普通算子图和行块图都编译成列式执行计划。C++ 事件内核计算每个候选的完成时间和显存峰值。比较时核对有效工作量、统计窗口和证据等级。
 
 ## 运行第一个预测
 
 从仓库根目录执行。项目要求 Python 3.12 及以上版本。默认安装包含 OR-Tools 9.15.6755，无需安装 Torch、训练框架或 GPU 驱动。
+
+从源码安装时需要支持 C++20 的编译器和 Python 开发头文件。macOS 使用 Xcode 命令行工具，Linux 还需要 OpenSSL 开发包。pip 在构建环境中安装 pybind11 和 Boost 头文件。使用预编译 wheel 时，选择与操作系统、CPU 架构和 Python 版本匹配的文件。
 
 ```bash
 cd tools/costmodel
@@ -21,6 +23,8 @@ python3 -B -m costmodel predict --input examples/f5.json --allow-static > f5-res
 ```
 
 示例将标准输出保存为 `f5-result.json`。进入工具目录后，`python3 -m costmodel` 优先使用当前源码和同级的 `models/`。安装的 `costmodel predict` 使用安装包内的模型库。下面的命令都在 `tools/costmodel` 目录执行。
+
+如需在同平台的其他环境复用构建结果，运行 `python3 -m pip wheel --no-deps --wheel-dir dist .`，将生成的 wheel 复制到目标机器，用目标解释器执行 `python3 -m pip install 路径/文件名.whl`。示例输入在仓库的 [examples](examples/) 目录，运行命令时传入实际文件路径。修改 C++ 源码或头文件后，重新构建并安装扩展，再启动新的 Python 进程。
 
 `evaluations` 用计划指纹作键。单次预测只返回所选计划的评价。读取步时和显存峰值时直接取这个值，无需手填指纹。
 
@@ -59,6 +63,8 @@ python3 -B -m costmodel predict --input examples/precision.json --allow-static >
 
 - [多卡示例](examples/absolute.json) 配置 256 张 H200，计算、显存和网络效率默认均为 90%。先看 `step_ms`、`effective_tokens_per_second_per_gpu` 和 `peak_memory_bytes`，再查 `stages` 中各卡的 `budget_bytes`。报告的 `limiting_resource` 给出决定步时下界的资源或依赖。若该字段为 `dependency`，表示依赖路径决定下界。显存预算按卡计算，设备容量用十进制 GB，预留量用 GiB，报告中的峰值和预算单位为 B。[单配置预测](USAGE.md#单配置预测)
 - [混合精度示例](examples/precision.json) 在 `precision_audit` 中列出分片形状、转换和缓存。按 `services` 核对各原语的资源需求和计时依据。[混合精度与逐算子审计](USAGE.md#混合精度与逐算子审计)
+
+复核同一调度时，保存输入、模型版本和完整调度锁。需要核对单次仿真的事件与峰值时，保存运行记录或评价。计划跨进程继续搜索时，使用事务数据库保存候选和预算进度。[调度锁回放](USAGE.md#导出与复现) · [结果归档](USAGE.md#查询和保存仿真记录) · [搜索恢复](USAGE.md#缓存与中断恢复)
 
 ## 复用、接入和迁移
 

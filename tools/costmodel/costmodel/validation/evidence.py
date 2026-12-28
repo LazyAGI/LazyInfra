@@ -1,13 +1,18 @@
 """Bind validation records to simulator traces and the search prediction identity."""
-from collections import defaultdict
+from collections import defaultdict, deque
 from dataclasses import replace
 from fractions import Fraction
 import json
 from pathlib import Path
 
-from ..common.contracts import FrozenRecord, check, digest, freeze
+from ..common.contracts import FrozenRecord, check, digest, freeze, sort_key
 from ..common.units import NS_PER_MS
+from ..evaluation.evaluation import _has_register
+from ..planning.columns import holding, native
+from ..planning.projection import GeneratedKeys, RowMap
 from ..search.invalidation import reuse_keys
+from ..simulation.native_records import _read as read_result, is_native
+from ..simulation.result_pages import PAGE
 from ..simulation.runtime_binding import lookup_service
 from .qualification import QUERIES, evaluate, scope_issues, seal
 from .validation import Issue, verdict
@@ -22,30 +27,92 @@ MISSING_EVIDENCE = {
 }
 
 
-def _overlap(record, plan, sequence, model, loads):
-    """Reconstruct the measured combination for each common arbitration interval."""
-    intervals = defaultdict(dict)
-    service = defaultdict(list)
-    active = {}
-    templates = plan.base.instructions
+def _stages(base, records):
+    if base.packed and _has_register(records):
+        packed = base.packed
+        # Only the final spec per canonical shape survives registration.
+        # Repeated rows in one profile carry exactly the same stages.
+        with holding("report.profiles", 2048 * len(packed.profiles)):
+            publish = [p["role"] == "publish" for p in packed.profiles]
+            rows = native.report_last_rows(base.columns.handle, publish)
+            for i in sorted(rows, key=lambda row: sort_key(packed.key(row))):
+                yield packed.profiles[base.columns.profile[i]]["stages"]
+    elif isinstance(base.instructions, RowMap):
+        rows = base.instructions.keys_view.rows
+        for start in range(0, len(rows), PAGE):
+            yield from native.report_stages(base.columns.handle, rows[start:start+PAGE])
+    else:
+        for item in base.instructions.values():
+            yield item.stages
+
+
+def _bindings(record):
+    if not is_native(record):
+        for change in record.select("bind"):
+            yield change.detail["instruction"].stages
+    elif record.changes.facts["counts"].get("bind"):
+        handle = record.changes.handle
+        for page in range(handle.pages):
+            yield from read_result(native.report_bindings, handle, page)
+
+
+def _events(record, domains):
+    if is_native(record):
+        handle = record.changes.handle
+        for page in range(handle.pages):
+            yield from read_result(native.report_services, handle, page, domains)
+        return
     for change in record.changes:
-        eid = change.instance
         if change.kind == "service":
-            service[eid].append(change.detail["profile"])
-        elif change.kind == "phase" and change.detail["name"] == "body" and service[eid]:
-            active[eid] = service[eid].pop(0)
-        elif change.kind == "interval" and change.detail["phase"] == "body" and eid in active:
+            yield change.instance, change.detail["profile"], change.detail["state"]
+        elif change.kind == "phase" and change.detail["name"] == "body":
+            yield change.instance, None, None
+        elif change.kind == "interval" and change.detail["phase"] == "body":
             part = change.detail["part"]
-            options = templates[eid.instruction].attrs.get("runtime", {})
-            override = sequence.updates[eid.attempt].get("bindings", {}).get(eid.instruction, {})
+            yield change.instance, None, (part.start_ns, part.end_ns)
+
+
+def _services(record, base, sequence, intervals):
+    """Associate body progress with service profiles in journal order, including across pages."""
+    sealed = isinstance(base.instructions, RowMap)
+    packed_keys = GeneratedKeys(base.packed) if base.packed else None
+    # Packed prototypes carry traits only. Domains can still be bound per attempt.
+    domains = any("domain" in patch for update in sequence.updates
+                  for patch in update.get("bindings", {}).values())
+    if packed_keys is None:
+        domains = domains or not sealed or native.report_domains(base.columns.handle)
+    pending, active = defaultdict(deque), {}
+    for eid, profile, data in _events(record, domains):
+        if profile is not None:
+            if domains:
+                pending[eid].append(profile)
+            yield eid, profile, data
+        elif data is None:
+            if pending[eid]:
+                active[eid] = pending[eid].popleft()
+        elif eid in active:
+            key = eid.instruction
+            if packed_keys is not None:
+                _ = packed_keys[key]  # Reject a foreign name even when the call ordinal matches.
+                options = {}
+            elif sealed:
+                options = base.columns.handle.attribute(base.columns.index[key], "runtime") or {}
+            else:
+                options = base.instructions[key].attrs.get("runtime", {})
+            override = sequence.updates[eid.attempt].get("bindings", {}).get(key, {})
             domain = override.get("domain", options.get("domain"))
             if domain is not None:
-                intervals[part.start_ns, part.end_ns, domain][eid] = active[eid]
+                intervals[*data, domain][eid] = active[eid]
+
+
+def _overlap(intervals, plan, model, loads):
     for (_, _, domain), entries in intervals.items():
         if len(entries)<2:
             continue
         profiles = tuple(entries.values())
-        priorities = tuple(plan.ranks[e.instruction.rank].launches[e.instruction].priority for e in entries)
+        keys = (e.instruction for e in entries)
+        priorities = tuple(plan.ranks[k.rank].launches[k.call if plan.base.packed else k].priority
+                           for k in keys)
         channels = tuple(p.key.get("channels", 1) for p in profiles)
         identity = (domain, tuple(p.key for p in profiles), priorities, channels, loads.get(domain))
         if domain in loads:
@@ -73,6 +140,10 @@ class LocalAudit(FrozenRecord):
 
 def local_audit(model, branches, *, loads=None):
     """Caller supplies still-competitive branches, each (executable, evaluation)."""
+    return _local_audit(model, branches, loads)
+
+
+def _local_audit(model, branches, loads, report=None):
     shapes, bindings, messages, combinations = {}, {}, {}, {}
     disabled = dict(model.disabled)
     gaps = defaultdict(dict)
@@ -81,17 +152,19 @@ def local_audit(model, branches, *, loads=None):
         check(evaluation.plan == plan.fingerprint, "foreign trace")
         if evaluation.source != "measured" or plan.source != "measured":
             source = "synthetic"
-        plan = evaluation.traced_plan(plan)
-        specs, tokens, prices = {}, {}, {}
-        def register(instructions):
-            for instruction in instructions:
-                for stage in instruction.stages:
+        specs = {}
+        def register(groups, static=False):
+            for group in groups:
+                for stage in group:
+                    if static and report is not None:
+                        report.stage(stage)
                     shape = stage["key"]
-                    if id(shape) not in tokens:
-                        token = tokens[id(shape)] = digest(shape)
-                        specs[token], shapes[token] = stage, shape
+                    # A page owns temporary shapes. Reused Python addresses have
+                    # no identity across pages, only the canonical key is stable.
+                    token = digest(shape)
+                    specs[token], shapes[token] = stage, shape
 
-        register(plan.base.instructions.values())
+        register(_stages(plan.base, evaluation.records), static=plan.base.packed is None)
         for message in plan.messages.values():
             shape = (message.key.kind, message.payload, message.wire, message.path)
             messages[digest(shape)] = shape
@@ -102,12 +175,14 @@ def local_audit(model, branches, *, loads=None):
         for record in evaluation.records:
             if record.failure:
                 gaps[key][record.failure.location] = record.failure
-            register(change.detail["instruction"] for change in record.select("bind"))
-            for change in record.select("service"):
+            register(_bindings(record))
+            prices = {}
+            intervals = defaultdict(dict)
+            for eid, profile, state in _services(record, plan.base, sequences[record.sequence], intervals):
                 has_services = True
-                profile = change.detail["profile"]
-                state = change.detail["state"]
-                identity = tokens.get(id(profile.key)) or digest(profile.key)
+                if report is not None:
+                    report.service(eid, profile)
+                identity = digest(profile.key)
                 stage = specs.get(identity, {})
                 if "totals" not in stage:
                     stage = dict(key=profile.key, discrete=profile.discrete, workspace=profile.workspace)
@@ -117,7 +192,7 @@ def local_audit(model, branches, *, loads=None):
                     gaps[key][identity] = current.failure or "stale_service"
                 else:
                     bindings[identity] = (current.key, current.basis.id)
-            for group, ident, failure in _overlap(record,plan,sequences[record.sequence],model,loads or {}):
+            for group, ident, failure in _overlap(intervals,plan,model,loads or {}):
                 token = digest(group)
                 combinations[token] = (group,ident)
                 if failure:

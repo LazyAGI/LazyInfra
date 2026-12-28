@@ -6,7 +6,7 @@
 
 ## 总体架构
 
-R4.2 将这个问题分成三步。模型接入者确定训练图的语义，编译器和规划器确定每张卡能做什么、按什么顺序提交，仿真器根据资源争用算出实际起止时间。
+R4.3 将这个问题分成三步。模型接入者确定训练图的语义，编译器和规划器确定每张卡能做什么、按什么顺序提交，仿真器根据资源争用算出实际起止时间。
 
 1. [离线接入模型](#离线接入模型)保存前向、损失、反向和参数归属，发布可复用的 `ModelBundle.v2`。
 2. [绑定与编译](#执行计划编译器)将一次任务转换为 `BasePlan`。[调度规划](#调度规划)选择流、提交顺序与可选等待，绑定后得到 `ExecutablePlan`。
@@ -18,14 +18,17 @@ flowchart TB
     Library --> Load["日常读取已发布包"]
     Load --> Compile["② 绑定负载、编译基础计划"]
     Inputs["训练配置、硬件、实现目录"] --> Compile
-    Compile --> Base["BasePlan"]
+    Compile --> Base["BasePlan · 共享基础列 BaseRows"]
     Base --> Initial["确定性首解"]
     Initial --> Bind["绑定并校验完整调度"]
     Base -->|校验计划指纹| Bind
     Lock["已有完整锁 Schedule.v2"] --> Bind
-    Bind --> Run["③ 整份计划仿真与评估"]
-    Run --> Result["按步时、峰值和锁指纹择优"]
-    Run -->|阻塞与峰值反馈| CP["预算内局部 CP-SAT 提案"]
+    Bind --> Bound["ExecutablePlan · 调度绑定列 BoundRows"]
+    Bound --> Run["③ C++ 离散事件仿真"]
+    Run --> Record["运行记录 RunRecord"]
+    Record --> Evaluate["按窗口评估步时、容量和覆盖范围"]
+    Evaluate --> Result["按步时、峰值和锁指纹择优"]
+    Evaluate -->|阻塞与峰值反馈| CP["预算内局部 CP-SAT 提案"]
     CP --> Bind
 ```
 
@@ -44,11 +47,11 @@ flowchart TB
 | ① 复用接入结果 | [`ModelAnalyzer.load`](costmodel/model/model.py) 按 `F5` 和 `sum` 匹配[清单](models/F5/v1/manifest.json)，校验并读取[训练图](models/F5/v1/graph.jsonl)。 | `ModelBundle.v2` 保存符号图。加载时无需导入 PyTorch。 |
 | ② 编译 | `CostModel.predict` 调用 [`prepare`](costmodel/task/prepare.py) 绑定 2 个 token，再经 `optimize` 进入 [`SearchSession._outer`](costmodel/search/search.py)。[`PlanCompiler.lower`](costmodel/planning/compiler.py) 编译计算、通信和存储依赖。 | `PreparedTask` 固定本次输入。`BasePlan` 可供多份调度共用。 |
 | ② 调度 | `SearchSession._plan` 先取 [`SchedulePlanner.initial`](costmodel/planning/schedule.py) 的首解，后续依据仿真反馈调用 [`propose`](costmodel/planning/cp_sat.py)。`_job` 将每份锁交给 [`StreamBinder.bind`](costmodel/planning/executable.py)。 | `ExecutablePlan` 同时保留基础计划 `base` 和完整锁 `schedule`。 |
-| ③ 仿真与评估 | [`CandidateRunner.evaluate`](costmodel/evaluation/replay.py) 对每条序列执行 [`Simulator.run`](costmodel/simulation/simulator.py)，再由 [`Evaluator.evaluate`](costmodel/evaluation/evaluation.py) 汇总记录。 | 默认共评估 8 份调度。所选计划的 `Evaluation` 给出步时 7 ns、设备 0 显存峰值 352 B。 |
+| ③ 仿真与评估 | [`CandidateRunner.evaluate`](costmodel/evaluation/replay.py) 把同一计划的序列交给 [`Simulator.run_many`](costmodel/simulation/simulator.py)，再由 [`Evaluator.evaluate`](costmodel/evaluation/evaluation.py) 汇总记录。 | 默认共评估 8 份调度。所选计划的 `Evaluation` 给出步时 7 ns、设备 0 显存峰值 352 B。 |
 
 **报告与回放。** `CostModel.predict` 用 `SearchResult.best_key` 取出计划和评价，组成 `Prediction`。[`summary`](costmodel/report.py) 将所选评价按计划指纹写入 `evaluations`，`main` 将搜索覆盖统计写入 `planning`。用 `--schedule` 指定完整锁后，`_plan` 直接返回该锁，仍要绑定并仿真。此时 `planning.evaluated` 为 1，`planning.solves` 为 0，`evaluations` 应与原报告一致。[导出与复现](USAGE.md#导出与复现) · [快照与回放回归](tests/test_offline.py#L404)
 
-**权重容量边界。** [单卡行块回归](tests/test_stage_engine.py#L1036) 在接入环境中用 PyTorch 构造两层投影。[`Packed.initial`](costmodel/planning/ir.py) 和展开后的 [`StoragePlan.initial`](costmodel/planning/storage_plan.py) 都将两份权重列为初始存储。[`Resources.enter`](costmodel/simulation/simulation_resources.py) 在首次提交前一起申请 1,024 B 和 8,192 B。第二层的参数视图只有 64 B，但整块底层存储都要驻留。
+**权重容量边界。** [单卡行块回归](tests/test_stage_engine.py#L1036) 在接入环境中用 PyTorch 构造两层投影。[`Packed.initial`](costmodel/planning/ir.py) 和展开后的 [`StoragePlan.initial`](costmodel/planning/storage_plan.py) 都将两份权重列为初始存储。[原生执行器](native/execution.cpp)在首次提交前一起申请 1,024 B 和 8,192 B。第二层的参数视图只有 64 B，但整块底层存储都要驻留。
 
 首层输入和输出同时占用 32,768 B 和 2,048 B，加上两份权重，峰值为 44,032 B。预留量为零时，物理容量从 44,031 B 增至 44,032 B，预测结果由 `OOM` 变为 `ESTIMATED`。该用例还对照展开计划的回放结果，检查步时、峰值和权重分配时刻。
 
@@ -77,7 +80,8 @@ flowchart TB
 | [model/operators](costmodel/model/operators/) | 按功能组织算子与组合逻辑，复用形状和工作量规则 | [默认注册表](costmodel/model/operators/__init__.py) · [注册接口](costmodel/model/operators/registry.py) · [公共规则](costmodel/model/operators/common.py) |
 | [hardware](costmodel/hardware/) | 描述设备与拓扑，查询单事件时长和资源需求 | [hardware.py](costmodel/hardware/hardware.py) · [performance.py](costmodel/hardware/performance.py) |
 | [planning](costmodel/planning/) | 推导逐卡操作与依赖，绑定执行流和同步信号 | [compiler.py](costmodel/planning/compiler.py) · [executable.py](costmodel/planning/executable.py) |
-| [simulation](costmodel/simulation/) | 推进全局时钟，处理共享资源争用与内存分配 | [simulator.py](costmodel/simulation/simulator.py) |
+| [simulation](costmodel/simulation/) | 校验执行输入，绑定服务与运行选项，提供只读结果视图 | [simulator.py](costmodel/simulation/simulator.py) |
+| [native](native/) | 持有计划列，推进全局时钟，处理共享资源、内存分配与结果分页 | [simulation.cpp](native/simulation.cpp) · [execution.cpp](native/execution.cpp) |
 | [evaluation](costmodel/evaluation/) | 回放候选，计算稳态指标与容量，生成时间线 | [replay.py](costmodel/evaluation/replay.py) · [evaluation.py](costmodel/evaluation/evaluation.py) |
 | [search](costmodel/search/) | 按预算探索配置和调度，计算下界，记录覆盖范围与排名 | [search.py](costmodel/search/search.py) · [bounds.py](costmodel/search/bounds.py) |
 | [validation](costmodel/validation/) | 核对服务覆盖、盲测和版本适用范围 | [evidence.py](costmodel/validation/evidence.py) |
@@ -164,11 +168,13 @@ D03 的 `state_slots` 将每个缓冲区或随机流的源、写值及提交信�
 
 ### 基础计划与列表示
 
+算子图和行块图决定如何划分工作。两者最终都用 [`BaseRows` 和 `BoundRows`](native/sealed.hpp) 表示可执行计划。前者按物理发射编号组织设备、共享服务模板和约束，用 CSR 偏移表定位变长的前驱和读取端口。可选扩展表保存指令字段、输出、版本和别名等信息。后者绑定队列、流、同步与调度顺序。更换调度时可共享只读基础列，每个候选单独持有绑定和运行状态。[列的构建与预算](costmodel/planning/columns.py) · [按需读取指令](costmodel/planning/projection.py)
+
 普通路由图按层、微批波次和实际发送卡逐槽分派。即使每个副本都持有全部专家，每卡也只计算本波分给它的行。局部填充、求和和专家计算分别使用分片后的输出、输入和实际接收行数。窗口交换可以与专家通信共存。显式派发必须匹配位置、逆映射、字节矩阵和加权方式。混合本地与远端结果时，读者等待返回通信完成。[路由与事件回归](tests/test_chunks.py)
 
 `DependencyBuilder.connect` 汇集局部计算、通信、存储和版本依赖，`PlanVerifier.checkBase` 校验基础计划。`BasePlan.columns` 用整数编号索引发射指令，记录 rank、操作种类、时长估计、前驱、允许的流、联合启动组和资源需求。规划器按这些列访问依赖。
 
-普通图的指令、读写端口和信号经 `Columns.project` 映射到列。Flash 的分组放置由 `LayoutPlanner` 展开为本地调用、版本化依赖、传输和缓冲区声明，交给同一编译流程。已经融合的局部服务按声明顺序运行，工作区随使用者的完成信号释放。[布局与数据依赖](costmodel/planning/layout.py)
+普通算子图通过 [`Columns.project`](costmodel/planning/ir.py) 给指令分配稠密序号，`seal_graph` 将读写端口、信号等信息封存到原生列。Flash 的分组放置由 `LayoutPlanner` 展开为本地调用、版本化依赖、传输和缓冲区声明，交给同一编译流程。已经融合的局部服务按声明顺序运行，工作区随使用者的完成信号释放。[布局与数据依赖](costmodel/planning/layout.py)
 
 指定计数型输入的 `training.row_block` 时，编译器从算子分块规则和包里的端口关系生成模板。每条读取引用前向原件或恢复所得的具体版本。展开时按流水段、微批波次和行块寻找持有数据的 rank，跨卡读取生成独立 DMA，规约按通信树逐边生成传输和累加。每次发射都保留独立编号、资源、前驱、读者和存储。列表示 `Packed` 用偏移表保存变长的依赖和末读关系，保留验证模板端口和别名所需的存储计划。执行计划可用 `materialize()` 展开成逐条指令，沿用原队列和流分配，逐事件核对时间和峰值。[物理表示](costmodel/planning/ir.py) · [矩形投影示例](USAGE.md#按行切分矩形投影)
 
@@ -182,6 +188,13 @@ D03 的 `state_slots` 将每个缓冲区或随机流的源、写值及提交信�
 - 普通图也可在单项计算实现中指定 `row_block`，其分块、尾块和相邻行读取条件见[跨块依赖与分段通信](USAGE.md#跨块依赖与分段通信)。
 
 ### 复用边界
+
+| 变化 | 需要重做的工作 | 可以复用的内容 |
+| --- | --- | --- |
+| 改变算子切分或行块大小 | 生成物理发射、端口和存储依赖，校验新计划 | 适用范围内的模型包 |
+| 只改变队列、流或可选等待 | 校验调度并生成绑定列，重新仿真 | 基础列与共享模板 |
+| 同一计划回放多条负载序列 | 为每条序列初始化运行状态，按帧绑定路由、溢出和信号 | 已验证的执行计划 |
+| 改变记录的存储位置 | 选择内存页或映射文件 | 同一物理计划、调度和事件规则 |
 
 同一基础计划可以试不同的流分配、顺序和等待。改动重算、放置或通信算法可能改变指令与依赖，需要重新编译。实现选择出现分支后，同一个编译器可按输入摘要复用局部切分、读集合、服务描述和通信结果。缓存的作用域限于当前实现目录、硬件和算子注册表。[编译缓存](costmodel/planning/compiler.py)
 
@@ -225,11 +238,13 @@ D03 的 `state_slots` 将每个缓冲区或随机流的源、写值及提交信�
 
 *图 3　设备指令的事件推进过程。每条回放序列中的所有 rank 共用一条时间轴。完成信号解除等待，资源与内存决定下一条指令何时能启动。*
 
-`CandidateRunner` 把计划和候选的内存池、取回并发等设置交给 `Simulator.run`。每条序列独立创建 `SimulationRun`。每份执行计划按锁定的主机队列取指，经过提交、依赖解除、资源与容量准入、分阶段服务和完成信号发布。列表示按编号查询只读依赖和服务，竞争与等待由同一事件内核与资源仲裁器处理。摘要记录保留事件计数与指纹、耗时、峰值和阻塞统计，逐事件排查需要完整记录。[回放入口](costmodel/evaluation/replay.py) · [队列推进](costmodel/simulation/simulation_window.py) · [仿真器](costmodel/simulation/simulator.py)
+`Simulator.run` 将单条序列交给 `run_many`。Python 校验绑定、准备服务和停止条件，通过 pybind11 向 C++ 提交一批序列。每条序列有独立的队列、时钟、信号、内存池与动态绑定状态。执行器在释放 GIL 后按同一套规则处理主机提交、依赖解除、资源与容量准入、分阶段服务和信号发布。自定义停止条件可在边界取回 GIL。[回放入口](costmodel/evaluation/replay.py) · [批量接口](costmodel/simulation/native_run.py) · [执行循环](native/execution.cpp)
+
+记录粒度和存储位置由运行选项决定。`compact` 保留旧调用的记录约定。C++ 在推进时生成事件、更新统计并构建索引。完整记录采用二进制分页，可以驻留内存或通过只读映射按需读取。摘要保留规定的计数、指纹、耗时、峰值和等待信息。Python 通过 `RunRecord` 查询结果，读取明细时才将对应事件转成 Python 对象。显式遍历全部事件或导出完整快照会产生相应的解码成本。[记录写入](native/records.cpp) · [分页与映射寿命](native/result_blocks.cpp) · [只读视图](costmodel/simulation/native_records.py)
 
 紧凑回放（`runtime.compact`）在事件推进中和结束时检查本次运行的 1,800 秒与进程 RSS 8 GiB 限额。任一超限会返回 `PENDING(simulation_budget)`。进程峰值在本次运行中首次越界或再创新高会触发内存限制。若启动时进程已留下超限的历史峰值，且峰值未再增长，则在每个检查点核对当前进程的绝对 RSS。读取失败时按原峰值判定。规模冷测另从读包到输出全程计峰。
 
-事件内核先按上一时间段的速率结算工作，再处理同一时刻的完成、释放与启动。离散资源决定能否准入，连续资源的可用份额决定推进速度。两者对并发的影响不同。[事件内核](costmodel/simulation/event_kernel.py) · [资源仲裁](costmodel/simulation/arbiter.py)
+事件内核先按上一时间段的速率结算工作，再处理同一时刻的完成、释放与启动。离散资源决定能否准入，连续资源的可用份额决定推进速度。两者对并发的影响不同。[事件时钟](native/clock.hpp) · [资源仲裁](native/arbiter.cpp) · [精确速率](native/rates.cpp)
 
 - 一张虚拟卡有 8 个可用 SM。其他资源充足时，分别需要 6 和 2 个 SM 的任务可以同时启动。后者改为 3 个 SM 后，其中一个任务必须等待。
 - 两次相同权重的传输同时共享 10 B/ns 带宽，分别搬运 20 B 和 40 B。前 4 ns 各得 5 B/ns，第一项完成。第二项用满带宽再运行 2 ns，在第 6 ns 完成。[传输竞争测试](tests/test_traffic.py)
@@ -250,9 +265,15 @@ D03 的 `state_slots` 将每个缓冲区或随机流的源、写值及提交信�
 
 容量和传输量用 B，带宽用 B/ns。设备可用预算等于物理容量减去预留量。仿真器记录分配器保留的空间，分别检查设备、主机和锁页内存等资源。原始峰值超预算可以排除候选，峰值在预算内还要检查轨迹完整性和同版本的误差修正。[容量判定](costmodel/evaluation/capacity.py)
 
-完整记录中的内存快照可直接按键查询块和段，哈希索引平均查找开销为常数。相邻快照共享未变的只读页，每份快照直接指向自己的页。字段布局可在两类键中共享，一类是原生字符串，另一类是仅含原生字符串或整数的元组。内部分页地址独立建索引。池名保留原类型与编码，包括嵌套键和带符号零。读取新快照或生成报告时，`delayed` 按块顺序列出已失去所有者、仍在等待释放的块，旧快照保留记录的元组。[内存池与快照](costmodel/simulation/memory.py) · [报告字段](costmodel/report.py)
+原生内存池按设备、存储域和池名管理块与段。成组申请需要同时满足容量与池策略，释放时需核对分配代次和未完成的访问。快照中的 `delayed` 列出已失去所有者、仍在等待释放的块。只读快照保留原始池名与键类型，可按分配标识查询具体的块，再通过事件定位峰值时仍持有它的读者。[分配与释放](native/memory.cpp) · [Python 快照类型](costmodel/simulation/memory.py) · [报告字段](costmodel/report.py)
 
-同一执行帧内的事件共享标准执行标识与信号标识。遇到旧输入中编码不同但值相等的异形标识时，逐次保留原始字段。计算运行摘要时按字段顺序分批编码索引，每 65,536 条变更清理一次临时引用缓存。事件内容、快照和索引均可从完整记录查询，摘要沿用 `D08.v1` 的编码顺序。[记录摘要](costmodel/common/contracts.py) · [快照回归](tests/test_projection.py)
+### 记录的读取与寿命
+
+执行时，C++ 在写入事件的同时更新计数、等待和内存峰值。记录按 `D08.v1` 语义保留执行标识与信号标识。明细采用分块二进制布局，查询单条指令只需定位索引和相应数据块。Python 的 `RunRecord` 持有记录句柄，评价与报告可以直接使用原生统计。需要逐事件分析时再读取明细。[原生统计](native/records.cpp) · [结果查询](native/result.cpp) · [评价](costmodel/evaluation/evaluation.py)
+
+文件模式下，读取者共享已封存的临时文件，各自持有只读映射窗口。映射前按系统页大小核算预算，首次访问期间跟踪已承诺的空间。切换窗口后，仍被借用的页由最后一个引用负责释放。存档时，单次评价可以导出规范快照，持续搜索则将评分与记录页分开保存。[映射与释放](native/result_blocks.cpp) · [结果存档](costmodel/evaluation/archive.py) · [搜索历史](costmodel/search/history.py)
+
+正式扩展只编译 [native](native/) 的实现。源码测试通过[独立测试模块](tests/native.py)访问原生内存池、记录页等内部接口。测试进程在临时目录中构建探针，运行包只依赖正式扩展。[构建配置](setup.py) · [测试命令](USAGE.md#源码测试)
 
 ## 配置搜索器
 
@@ -272,6 +293,8 @@ D03 的 `state_slots` 将每个缓冲区或随机流的源、写值及提交信�
 
 ### 故障恢复
 
+单份计划内按一个时钟串行执行。`ResultStore.run(workers=...)` 可并发评估多份独立计划，按提交顺序消费反馈。派发前检查进程驻留量、尚未触及的承诺页、构建增量和在途结果，容量不足时缩小批次。搜索历史将评分和记录页分开存取，恢复时按需读取计划和明细。[准入控制](costmodel/search/admission.py) · [历史记录](costmodel/search/history.py) · [主机预算](native/host_budget.hpp)
+
 `SearchSession.snapshot` 保存待展开队列、在途工作、计划、结果和预算进度。`restore` 核对搜索版本，以及每份评价对应的计划指纹、调度和摘要。需要跨进程恢复时，`ResultStore` 用事务日志持久化状态，按发放顺序提交结果，提前返回的评价先进入缓冲。[搜索事务](costmodel/search/transactions.py) · [中断恢复测试](tests/test_offline.py)
 
 生成评估报告时，在途任务、被预算截断的配置及候选结果各自按键排序。这样即使快照恢复改变了字典插入顺序，步时相同的多个待判定候选在 `assessment.unresolved` 中也能保持相同次序。
@@ -288,7 +311,7 @@ D03 的 `state_slots` 将每个缓冲区或随机流的源、写值及提交信�
 | 配置搜索 | `CostModel.optimize(prepared, constraints, budget)` 按给定约束探索候选。 | `SearchResult`，可按候选键查计划与评价 |
 | 完整锁回放 | `CostModel.replay(prepared, base, schedule)` 校验任务与注册表，重新绑定给定锁并运行。 | `Evaluation`，含记录、指标与诊断 |
 
-三个入口共用绑定、`CandidateRunner`、`Simulator.run` 与 `Evaluator`。在 `predict` 或 `optimize` 中指定完整的 `schedule` 时，仍需得到与锁匹配的基础计划，求解调用数为零。若同一回放序列的更新改变了执行拓扑，已有锁无法覆盖，返回 `PENDING / topology_change`。[统一入口](costmodel/prediction.py) · [回放校验](costmodel/evaluation/replay.py) · [入口一致性测试](tests/test_offline.py)
+三个入口共用绑定、`CandidateRunner`、`Simulator.run_many` 与 `Evaluator`。在 `predict` 或 `optimize` 中指定完整的 `schedule` 时，仍需得到与锁匹配的基础计划，求解调用数为零。若同一回放序列的更新改变了执行拓扑，已有锁无法覆盖，返回 `PENDING / topology_change`。[统一入口](costmodel/prediction.py) · [回放校验](costmodel/evaluation/replay.py) · [入口一致性测试](tests/test_offline.py)
 
 ### 快照与锁的兼容性
 
@@ -321,6 +344,8 @@ D03 的 `state_slots` 将每个缓冲区或随机流的源、写值及提交信�
 - **正式可行**。`Evaluation.formal` 要求来源为非合成且状态为 `FEASIBLE`。资格检查覆盖局部服务（Q1）、参考片段（Q2）、盲测误差（Q3）、候选域（Q4）和版本适用范围（Q5）。未提供证据时五项均为 `NOT_RUN`。[评价逻辑](costmodel/evaluation/evaluation.py) · [证据检查](costmodel/validation/evidence.py)
 
 ### 大图验收示例
+
+衡量单个候选时，从读取输入到结果可用记录总耗时，并分项记录建图与编译、调度生成与绑定、输入准备、物理仿真、结果转换、评价和持久化。需要恢复时另记读取、校验和首次查询耗时。单个候选端到端超过 300 秒时，优先定位最耗时的阶段，再继续规模回归。该值是性能排查阈值。执行预算、仿真精度、日志完整性与峰值内存分别验收。
 
 R4.2 的 CPU 合成验收使用 [64 层投影模型](models/synthetic-projection-64/v1/manifest.json)，256 个逻辑 rank，流水并行度 2，数据并行度 8，CP 与专家并行度均为 16。每次更新含 4 波微批，序列长 262,144，按 1,024 行分块，采用全重算。各层的 128×128 独立投影权重采用 FP32，层 0 和 32 将行块按 `(cp 坐标 + 本地行块编号) % 16` 路由到 16 个专家。优化器为动量 0.9、学习率 0.001 的 SGD。每份计划的前向、重算、输入梯度与权重梯度共需 2,097,152 次投影发射。
 

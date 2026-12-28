@@ -3,7 +3,6 @@ from collections import Counter
 from collections.abc import Mapping
 from fractions import Fraction
 from functools import cached_property
-from math import gcd
 
 from ..common.contracts import Failure, InputError, FrozenRecord, count, digest, freeze, normalize, readiness, sort_key, validate
 from ..common.encoding import align
@@ -46,22 +45,6 @@ class Residency(FrozenRecord):
     failure: object = None
 
     status = property(service_status)
-
-    def waves(self, timing, peak=None):
-        """Compressed (blocks concurrently resident, repetitions) for one launch."""
-        if self.failure:
-            return self.failure
-        total = self.full_waves * self.wave_capacity + self.tail
-        if timing == "grid":
-            if peak is None:
-                return Failure("PENDING", "grid_peak", "residency", work=total)
-            if not 0 < peak <= min(total, self.wave_capacity):
-                return Failure("REJECTED", "grid_peak", "residency", work=total, actual=peak)
-            return ((peak, 1),)
-        if timing != "wave":
-            return Failure("PENDING", "timing", "residency", work=total)
-        return tuple(pair for pair in ((self.wave_capacity, self.full_waves), (self.tail, 1))
-                     if pair[0] and pair[1])
 
 
 def residency(device, kernel, grid):
@@ -112,30 +95,6 @@ class Route(FrozenRecord):
         for hop in self.hops:
             usage.update(hop.resources)
         return freeze(usage)
-
-
-def round_robin(quotas):
-    """Visit each eligible physical lane once per round in stable index order."""
-    for turn in range(max(quotas, default=0)):
-        yield from (i for i, limit in enumerate(quotas) if turn < limit)
-
-
-def stripe(size, quantum, ratios):
-    """Integer rail weights. Complete cycles by ratio, leftovers in rail order."""
-    count(size, "size")
-    if not ratios or not count(quantum, "quantum") or not all(count(x) for x in ratios):
-        raise InputError("striping", "routes", ratios)
-    unit = gcd(*ratios)
-    weights = [w // unit for w in ratios]
-    cycles, tail = divmod(size, quantum * sum(weights))
-    parts = [cycles * w * quantum for w in weights]
-    for i in round_robin(weights):
-        if not tail:
-            break
-        amount = min(quantum, tail)
-        parts[i] += amount
-        tail -= amount
-    return tuple(parts)
 
 
 class MachineSpec(FrozenRecord):

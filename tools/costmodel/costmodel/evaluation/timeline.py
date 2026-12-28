@@ -1,11 +1,15 @@
 """Reconstruct semantic event, stream, CPU and allocation tracks from run journals."""
 from collections import Counter, defaultdict
+from functools import cached_property
 from hashlib import sha256
 import json
 
 from ..common.contracts import FrozenRecord, digest, dumps, sort_key
 from .exposure import activity_tags, attribution, intensities, union_ns
 from .steady import Window
+from ..planning.columns import native
+from ..simulation.native_records import is_native
+from .facts import physical_stages, projected, template
 
 
 def semantic(template):
@@ -69,23 +73,26 @@ def _traffic(message, nodes):
 
 
 def _memory_actions(record):
-    allocations = {c.detail["allocation"]:c.instance for c in record.select("allocate")}
+    allocations = {c.detail["allocation"]:c.instance for c in projected(record, allocate=("allocation",))}
     before = {}
-    for c in record.select("memory"):
+    for c in projected(record, memory=("snapshot",)):
         for aid in sorted(c.detail["snapshot"].retired(before), key=sort_key):
             if aid in allocations:
                 yield Span(allocations[aid],c.ordinal,"memory","release",c.time_ns,c.time_ns,
                            related=(aid,))
 
 
-def _tracks(record, templates, path):
+def _tracks(record, base, path):
     lanes = {}
     starts = {}
-    for c in record.changes:
+    dependencies = ("publish", "wake", "transfer", "receive", "pause", "restore", "finish",
+                    "reserve", "fallback", "bind", "blocked", "ready", "cancel", "post", "scalar")
+    for c in projected(record, register=("stream",), interval=("part", "phase"), submit=(),
+                       submitted=("thread",), start=(), allocate=("allocation",),
+                       **dict.fromkeys(dependencies, ("receive", "signal"))):
         eid = c.instance
         if eid is None:
             continue
-        t = templates[eid.instruction]
         d = c.detail
         ns = c.time_ns
         if c.kind == "register":
@@ -95,6 +102,7 @@ def _tracks(record, templates, path):
             part = d["part"]
             phase = d["phase"]
             if part.speed:
+                t = template(base, eid.instruction)
                 tags = activity_tags(t,phase)
                 name = t.id.operation if phase == "body" else phase
                 yield Span(eid,c.ordinal,lane,name,part.start_ns,part.end_ns,tags)
@@ -110,8 +118,7 @@ def _tracks(record, templates, path):
             yield Span(eid,c.ordinal,lane,"start",ns,ns,related=path.latest.get(eid,()))
         elif c.kind == "allocate":
             yield Span(eid,c.ordinal,"memory","allocate",ns,ns,related=(d["allocation"],))
-        elif c.kind in ("publish","wake","transfer","receive","pause","restore","finish",
-                        "reserve","fallback","bind","blocked","ready","cancel","post","scalar"):
+        elif c.kind in dependencies:
             other = d.get("receive") or d.get("signal")
             yield Span(eid,c.ordinal,"dependency",c.kind,ns,ns,related=(other,) if other else ())
     yield from _memory_actions(record)
@@ -122,8 +129,8 @@ def _event_cost(t, history, nodes):
     traffic, durations, demand = Counter(), Counter(), Counter()
     active, rates, bandwidth = [], [], []
     for c in history:
-        if c.kind == "bind" and c.detail["instruction"].cost:
-            executed = c.detail["instruction"].cost.executed
+        if c.kind == "bind" and c.detail["bound_cost"]:
+            executed = c.detail["bound_cost"].executed
         elif c.kind == "transfer":
             msg = c.detail["message"]
             traffic[_traffic(msg,nodes)] += msg.wire
@@ -151,8 +158,7 @@ class Timeline:
     def __init__(self, plan, evaluation):
         if plan.fingerprint != evaluation.plan:
             raise ValueError("timeline plan mismatch")
-        self.plan = evaluation.traced_plan(plan)
-        self.templates = self.plan.base.instructions
+        self._plan = plan
         self.evaluation = evaluation
         self.records = {r.sequence:r for r in evaluation.records}
         self.paths = {}
@@ -165,18 +171,45 @@ class Timeline:
             # Full tracks remain available for cold start and pressure drilldown.
             end = record.boundaries[-1].time_ns if record.boundaries else record.time_ns
             full = attribution(record) if bounds and bounds != (0, end) else path
-            self.tracks[index] = tuple(_tracks(record,self.templates,full))
-            for c in record.select("start"):
-                eid = c.instance
-                t = self.templates[eid.instruction]
-                data = _event_cost(t,record.inspect(eid),evaluation.reference.nodes)
+            self.tracks[index] = tuple(_tracks(record,plan.base,full))
+            histories = defaultdict(list)
+
+            def complete(eid):
+                t = template(plan.base, eid.instruction, cost=True)
+                data = _event_cost(t,histories.pop(eid, ()),evaluation.reference.nodes)
                 a,b = full.waits.get(eid,(0,0))
                 self.events[eid] = dict(data,wait_ns=b-a,critical_ns=path.contributions.get(eid,0),
                                         latest=full.latest.get(eid,()),constraint=full.causes.get(eid,()),
                                         changes={i:full.rate_changes[i] for i,_ in data["rates"]
                                                  if i in full.rate_changes},
                                         slowdown=full.slowdown.get(eid,0),peers=full.peers.get(eid,()))
+
+            # Preserve start order, retaining service rows only until completion.
+            active = set()
+            for row in projected(record, start=(), finish=(), bind=("bound_cost",),
+                                 transfer=("message",), phase=("duration", "name", "demands"),
+                                 interval=("phase", "part")):
+                eid = row.instance
+                if row.kind == "start":
+                    active.add(eid)
+                    self.events[eid] = None
+                elif row.kind == "finish":
+                    if eid in active:
+                        complete(eid)
+                        active.remove(eid)
+                else:
+                    histories[eid].append(row)
+            for eid in active:
+                complete(eid)
         self.ranks = self._select()
+
+    @cached_property
+    def plan(self):
+        return self.evaluation.traced_plan(self._plan)
+
+    @property
+    def templates(self):
+        return self.plan.base.instructions
 
     def dispatch(self):
         """Frozen schedule and counterpart links for individual timing records."""
@@ -195,7 +228,7 @@ class Timeline:
 
     def _select(self):
         ref = self.evaluation.reference
-        physical = {t.id.rank:t.stage[0] for t in self.templates.values() if t.stage}
+        physical = physical_stages(self._plan.base, bool(self.events))
         slow, peak, expert, exits = {}, {}, {}, Counter()
         for steps in self.evaluation.steps.values():
             for step in steps:
@@ -205,12 +238,12 @@ class Timeline:
             for (device,domain), stats in record.peaks.items():
                 if domain == "device":
                     peak[device] = max(peak.get(device,0),stats["total"])
-            for c in record.select("transfer"):
+            for c in projected(record, transfer=("message",)):
                 msg = c.detail["message"]
                 if _traffic(msg,ref.nodes) == "inter":
                     exits[msg.key.source] += msg.wire
-            for c in record.select("bind"):
-                cost = c.detail["instruction"].cost
+            for c in projected(record, bind=("bound_cost",)):
+                cost = c.detail["bound_cost"]
                 if cost and isinstance(cost.valid.dims.get("rows"), tuple):
                     rank = c.instance.instruction.rank
                     expert[rank] = max(expert.get(rank,0), max(cost.valid.dims["rows"], default=0))
@@ -248,7 +281,7 @@ class Timeline:
             raise ValueError("window outside journal")
         ranks = self.ranks if ranks is None else ranks
         memory = {}
-        for c in record.select("memory"):
+        for c in projected(record, memory=("snapshot",)):
             snap = c.detail["snapshot"]
             if c.time_ns < start_ns or (c.time_ns == start_ns and snap.location not in memory):
                 memory[snap.location] = snap
@@ -264,14 +297,18 @@ class Timeline:
     def chrome(self, span):
         eid = span.instance
         key = eid.instruction
-        change = self.records[eid.sequence].changes[span.ordinal]
         args = dict(start_ns=span.start_ns,end_ns=span.end_ns,event=dumps(eid),ordinal=span.ordinal,
-                    task=self.plan.base.task,candidate=eid.config,sequence=eid.sequence,
+                    task=self._plan.base.task,candidate=eid.config,sequence=eid.sequence,
                     cycle=eid.cycle,attempt=eid.attempt,microbatch=eid.microbatch,layer=key.layer,
-                    stage=semantic(self.templates[key]),operation=key.operation,
+                    stage=semantic(template(self._plan.base, key)),operation=key.operation,
                     related=dumps(span.related),activity=span.tags)
-        if change.kind == "interval":
-            p = change.detail["part"]
+        record = self.records[eid.sequence]
+        if is_native(record):
+            p = native.timeline_interval(record.changes.handle, span.ordinal)
+        else:
+            change = record.changes[span.ordinal]
+            p = change.detail["part"] if change.kind == "interval" else None
+        if p is not None:
             args.update(rates=dumps(p.rates),speed=str(p.speed),original_ns=(p.start_ns,p.end_ns))
         return dict(name=span.name,pid=key.rank,tid=span.track,ts=span.start_ns/1000,
                     dur=(span.end_ns-span.start_ns)/1000,ph="X",args=args)
