@@ -2,6 +2,7 @@
 from collections import defaultdict
 from contextlib import nullcontext
 from dataclasses import replace
+from importlib.metadata import version
 from inspect import getclosurevars, getsource, isclass, isfunction
 from math import prod
 from operator import getitem
@@ -17,7 +18,8 @@ from torch.utils.flop_counter import FlopCounterMode
 
 from ..common.contracts import InputError, digest, validate
 from .builder import GraphBuilder
-from .graph import Contribution, Extent, MathWork, ParameterRef, PortKey, ReplayRule, TensorSpec, WorkDomain
+from .capture.emit import aten, project
+from .graph import Contribution, Extent, ParameterRef, PortKey, TensorSpec
 from .model import ModelBundle, _bind, adjoint_readers, input_rows, validate_storage
 
 _capture_lock = RLock()  # Torch's tracing hooks and the real-execution guards are process-wide.
@@ -34,6 +36,11 @@ def _source(factory, module):
         if obj.__module__.startswith("torch."):
             continue
         sources[obj] = getsource(obj)
+        if obj.__module__.startswith("transformers."):
+            # Stop at the framework boundary, just as for torch. Mixin bases can
+            # include generated extension types without Python source.
+            sources[obj] += version("transformers")
+            continue
         if isclass(obj):
             pending.extend((*obj.__bases__, *vars(obj).values()))
         else:
@@ -48,6 +55,8 @@ def _check_work(node, work, bindings):
     custom = {aten.sum: lambda shape, **_: max(0, prod(shape) - 1),
               aten.add: lambda *args, out_shape, alpha=1, **_: prod(out_shape) * (1 if alpha == 1 else 2),
               aten.index_add: lambda _, axis, index, source, alpha=1, **_kwargs: prod(source) * (1 if alpha == 1 else 2)}
+    if node.target == aten.sum.dim_IntList:
+        custom[aten.sum] = lambda shape, *args, out_shape, **_: max(0, prod(shape) - prod(out_shape))
     for key in (aten.mul, aten.relu, aten.threshold_backward):
         custom[key] = lambda *args, out_shape, **_: prod(out_shape)
     if target not in custom and target != aten.mm:
@@ -236,43 +245,6 @@ def _products(graph, inputs, grads, forward):
     return products
 
 
-def _project(builder, product, refs, calls, layers):
-    op, origin, name, left, right = product
-    x, w = origin.args
-    parameter, transpose = _weight(w)
-    weight = refs[parameter]
-    m, k = refs[x].spec.shape
-    n = weight.spec.shape[int(not transpose)]
-    attrs = dict(transpose_w=transpose)
-    if name in layers:
-        attrs["layer"] = layers[name]
-    definition = builder.registry.resolve("Linear")
-    if op == "Linear":
-        inputs = dict(x=refs[x], w=weight, bias=None)
-        traits = definition.traits
-        dim, port, axes = (m, k, n), "y", ("row", "column")
-        shape = (m, n)
-    else:
-        dx = op == "LinearDX"
-        inputs = {"dy": refs[left], "w" if dx else "x": refs[right]}
-        dim = (m, n, k) if dx else (k, m, n)
-        shape = (m, k) if dx else weight.spec.shape
-        port, axes = "grad", ()
-        traits = dict(matrix=True, projection="x" if dx else "w", work_key=("Linear", 1),
-                      direction="dx" if dx else "dw", partial="column" if dx else None,
-                      partition=(dict(axis="m", inputs=("dy",)) if dx else
-                                 dict(axis="k", inputs=("dy", "x"), reduce=True)))
-    domain = WorkDomain(dict(zip("mkn", dim)))
-    out = TensorSpec(shape, weight.spec.dtype, op == "Linear", axes)
-    value = builder.append(op, inputs, attrs, {port: out}, domain, definition.work(domain, attrs),
-                           forward=calls.get(origin), traits=traits, module=name.rpartition(".")[0] or "root")[port]
-    if op != "Linear":
-        builder.metadata.setdefault("precision_gradients", {})[value.value_id.node] = traits["direction"]
-        if dx and not refs[x].spec.parameter:
-            builder.contributions[refs[x].value_id].append(Contribution(calls[origin], PortKey("x"), value))
-    return value
-
-
 def _adjoint_sources(builder, calls, forward):
     """Keep a saved operand's actual primal reader, never its enumeration order."""
     origins = defaultdict(set)
@@ -385,14 +357,17 @@ def _import(module, args, joint, sig, registry, symbols, ranges, guards):
                 if node.name in sig.inputs_to_buffers:
                     buffers[name] = refs[node].value_id
         elif node in products:
-            refs[node] = _project(b, products[node], refs, calls, layers)
+            op, origin, name, left, right = products[node]
+            x, w = origin.args
+            parameter, transpose = _weight(w)
+            refs[node] = project(b, op, refs[x], refs[parameter], name, transpose, layers.get(name),
+                                 calls.get(origin), refs[left], refs[right])
         else:
             target = str(node.target)
             ordered = []
             torch.fx.node.map_arg((node.args, node.kwargs), ordered.append)
             inputs = {f"arg{i}": refs[n] for i, n in enumerate(ordered) if n in refs}
             outputs = {f"out{i}": spec(v, node in forward and v.is_floating_point()) for i, v in enumerate(values)}
-            size = prod(outputs["out0"].shape)
             sizes = [prod(ref.spec.shape) for ref in inputs.values()]
             writes, restore = [], []
             if torch.Tag.nondeterministic_seeded in node.target.tags:
@@ -417,39 +392,16 @@ def _import(module, args, joint, sig, registry, symbols, ranges, guards):
                 outputs["out0"] = replace(outputs["out0"], version=1)
                 writes.append(name)
             alias = all(v.untyped_storage() in storage for v in values)
-            traits = dict(captured=True, alias=alias, atomic=len(outputs) > 1)
-            if "rng" in outputs:
-                traits["rng_stream"] = True
-            dims_work = dict(size=size, input=sizes[0] if sizes else 0, source=sizes[-1] if sizes else 0)
             attrs = dict(target=target, arguments=str((node.args, node.kwargs)))
             if node.kwargs.get("alpha", 1) != 1:
                 attrs["alpha"] = node.kwargs["alpha"]
-            if node.name in annotations:
-                layer, role, ports = annotations.pop(node.name)
-                inputs = dict(zip(ports, inputs.values(), strict=True))
-                attrs["layer"] = layer
-                traits.update(route_port=role, router=role == "expert_input")
-                dims_work["e"], dims_work["k"] = routing["layers"][layer]
-            for layer in routing.get("layers", {}):
-                specs = {k: ref.spec for k, ref in inputs.items()} | outputs
-                ports = tuple(k for k, t in specs.items() if len(t.shape) > 1
-                              and t.shape[0] == Extent(f"accepted.{layer}"))
-                if ports:
-                    attrs["layer"] = layer
-                    traits["expert_ports"] = ports
-                    dims_work.update(rows=Extent(f"route.{layer}"), width=prod(specs[ports[0]].shape[1:]))
             if alias:
                 base = next(iter(inputs.values()))
                 views = {port: dict(offset=dim(v.storage_offset()) - tensors[base.value_id]["offset"],
                                     strides=dims(v.stride())) for port, v in zip(outputs, values, strict=True)}
                 attrs.update(views["out0"] if len(views) == 1 else dict(views=views))
-            domain = WorkDomain(dims_work)
-            definition = registry.definitions.get((target, 1))
-            if not definition:
-                traits["missing_work"] = True
-            work = definition.work(domain, attrs) if definition else MathWork(expression="PENDING")
-            replay = ReplayRule(True, restore, writes)
-            packet = b.append(target, inputs, attrs, outputs, domain, work, replay, traits=traits)
+            packet = aten(b, inputs, outputs, attrs, alias, routing, annotations.pop(node.name, None),
+                          sizes, restore, writes)
             rng = packet.get("rng", rng)
             for name in writes:
                 stream = name == "rng" and "rng" in outputs
@@ -597,7 +549,7 @@ def capture(factory, tensors, loss, registry):
         if graph.routers:
             validate(graph.routers == module.routing["layers"], "routing", "capture")
             structure["routing"] = module.routing
-        coverage = dict(mode="training", source_version=source, capture=torch.__version__,
+        coverage = dict(mode="training", source_version=source, capture=str(torch.__version__),
                         inputs=sig.user_inputs, owners=sig.inputs_to_parameters)
         return ModelBundle.seal(name, version, graph, structure, coverage, registry)
     except (RuntimeError, KeyError, OSError, AssertionError, OverflowError) as error:

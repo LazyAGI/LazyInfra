@@ -329,6 +329,11 @@ class _Context:
         self.mesh, self.graph, self.update, self.devices = mesh,graph,update,devices
         self.tokens = graph.metadata.get("tokens")
         self.row_axes = graph.metadata.get("row_axes", {})
+        self.routed_calls = set()
+        for value, (_, name) in self.row_axes.items():
+            if name.startswith("accepted."):
+                self.routed_calls.add(value.node)
+                self.routed_calls.update(use.node for use in graph.uses(value))
         self.row_dims = graph.metadata.get("row_dims", {})
         self.row_work = graph.metadata.get("row_work", {})
         self.reductions, self.once, self.tp_sums = {}, set(), set()
@@ -413,6 +418,8 @@ class _Context:
                 self.positions[key] = Index.gather(tokens)
                 self.supervised[key] = Index.gather(labels)
         self.row_sets = {"tokens": self.positions[key], "supervised": self.supervised[key]}
+        if route := self.routing.get((layer, wave, rank)):
+            self.row_sets[f"accepted.{layer}"] = route.accepted
         self.extents = {name:index.valid for name,index in self.row_sets.items()}
 
     def cut(self,size,group,decl):
@@ -491,7 +498,8 @@ class _Context:
         route = self.routing.get((self.layer, self.wave, self.rank))
         role = call.traits.get("route_port")
         experts = None
-        if (decl.get("expert") or call.traits.get("expert_ports")) and isinstance(domain.get("rows"),tuple):
+        if isinstance(domain.get("rows"), tuple) and (
+                decl.get("expert") or call.traits.get("expert_ports") or call.id in self.routed_calls):
             rows = domain["rows"]
             require(len(rows)==self.mesh.expert_count(self.layer),"expert_rows",self.layer,len(rows))
             experts = self.mesh.expert_ids(rank,self.layer)
@@ -534,6 +542,8 @@ class _Context:
             unit = (*axes[:axis], Index.full(1), *axes[axis+1:])
             require(outputs["y"].indices in (kept, unit), "row_layout", call.id,
                     outputs["y"].indices, kept, pending=True)
+        weighted = role in ("weighted_output", "gate_gradient", "expert_gradient")
+        at_source = route and (role == "token_gradient" or weighted and route.weighting == "source")
         if self.wave is not None and (call.id in self.row_dims or call.id in self.row_work):
             local_rows = {}
             for port, block in (*inputs.items(), *outputs.items()):
@@ -544,6 +554,8 @@ class _Context:
                     require(local_rows.setdefault(name, size) == size,
                             "row_layout", call.id, size, local_rows[name], pending=True)
             extents = {**self.extents, **local_rows}
+            if at_source:
+                extents[f"accepted.{self.layer}"] = sum(route.source_rows)
             if dims := self.row_dims.get(call.id):
                 domain.update(_bind(dims, extents))
             if work := self.row_work.get(call.id):
@@ -558,8 +570,7 @@ class _Context:
             domain.update(tensor_dimensions(call, inputs, outputs, "shape"))
             # A returned slot is combined at its weighting owner. The tensor
             # shard at the other end of the exchange can have a different size.
-            weighted = role in ("weighted_output", "gate_gradient", "expert_gradient")
-            if route and (role == "token_gradient" or weighted and route.weighting == "source"):
+            if at_source:
                 domain["rows"] = route.source_rows
         if "projection" in call.traits:
             x = inputs.get("x") or outputs.get("grad")
@@ -597,7 +608,8 @@ class _Context:
         if (row and self.wave is not None and name not in decl.get("static",())
                 and name not in call.traits.get("expert_ports",())):
             row_axis, source = row
-            selected = self.row_sets[source]
+            # The first pass establishes senders. Only the second pass knows the accepted slots.
+            selected = axes[row_axis] if source.startswith("accepted.") and not self.routing else self.row_sets[source]
             sp = decl.get("sp",self.mesh.config.get("SP",False) and call.traits.get("sp"))
             if sp and self.mesh.dims["T"]>1 and (axis is None or axis % len(shape) != row_axis):
                 team = self.mesh.group(self.rank,"TP")
@@ -620,7 +632,7 @@ class _Context:
             rows = call.domain["rows"]
             if len(shape)==3 and shape[0]==len(rows):
                 axes[0],state = Index.gather(experts),"shard"
-            elif shape[0]==sum(rows):
+            elif call.id not in self.routed_calls and shape[0]==sum(rows):
                 route = self.routing.get((self.layer, self.wave, self.rank))
                 if route:
                     axes[0] = route.accepted
@@ -1484,7 +1496,8 @@ class LayoutPlanner:
             config.setdefault("random_key",digest((self.workload.seed,self.workload.draws)))
         for node in nodes:
             if node.traits.get("context") and node.forward is None:
-                config.setdefault("kv_heads",node.inputs["kv"].spec.shape[1]//node.attrs["d"])
+                keys = node.inputs[node.traits["context"][0]]
+                config.setdefault("kv_heads",keys.spec.shape[1]//node.attrs["d"])
                 config.setdefault("heads",node.attrs["heads"])
         layers_with_routes = {n.layer for n in nodes if n.traits.get("router")}
         routers = {k:v for k,v in graph.routers.items() if k in layers_with_routes}
@@ -1520,7 +1533,8 @@ class LayoutPlanner:
                     expanded[slot.key] = slot
             calls = expanded
         for key, local in calls.items():
-            if routed and ("rows" in local.node.domain.dims or local.node.traits.get("per_wave")):
+            if routed and (local.node.id in ctx.routed_calls or "rows" in local.node.domain.dims
+                           or local.node.traits.get("per_wave")):
                 ctx.bind(local.rank, local.wave, local.layer, local.stage)
                 local = ctx.partition(local.node, local.choice)
             calls[key] = _connect(ctx,local,calls,producers,parameters)

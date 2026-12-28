@@ -1,0 +1,44 @@
+schema: ModelIR.v1
+model: routed-rows
+version: v1
+loss: sum
+evidence:
+  source_version: 45e4f40a09f72257dc1022391554fb99a8c2c10bf6e358a1fcf8e7c95b44bda8
+  capture: '2.10.0'
+  fingerprint: 230e6781e1a447b56ca04384aec67a594563c0d61e3627518cf267a93cce40ac
+symbols: {accepted.0: [2, 8], tokens: [2, 8]}
+inputs:
+  - {shape: [$tokens, 8], dtype: BF16, differentiable: true}
+  - {shape: [$accepted.0], dtype: int64, differentiable: false}
+config: {layers: 1, experts: 2, choices: 1}
+routing:
+  inverse: slot
+  merge: sum
+  order: position/slot
+  overflow: drop
+  padding: 0
+  ports:
+    index_add: [0, weighted_output, [base, ids, x]]
+    index_add_1: [0, token_gradient, [base, ids, dy]]
+    index_select: [0, expert_input, [x, ids]]
+    index_select_1: [0, expert_gradient, [dy, ids]]
+    relu: [0, expert, [x]]
+    threshold_backward: [0, expert, [dy, x]]
+trace:
+  objective: 7
+  gradients: [[0, 15]]
+network:
+  - {id: 2, call: aten.index_select.default, in: [0, 1], shape: [$accepted.0, 8], route: index_select, args: '((arg0_1, 0, arg1_1), {})'}
+  - {id: 3, call: aten.relu.default, in: [2], shape: [$accepted.0, 8], route: relu, args: '((index_select,), {})'}
+  - {id: 4, call: aten.detach.default, in: [3], shape: [$accepted.0, 8], backward: true, view: {stride: [8, 1]}, args: '((relu,), {})'}
+  - {id: 5, call: aten.new_zeros.default, in: [0], shape: [$tokens, 8], args: '((arg0_1, [sym_size_int, 8]), {''pin_memory'': False})'}
+  - {id: 6, call: aten.index_add.default, in: [5, 1, 3], shape: [$tokens, 8], route: index_add, args: '((new_zeros, 0, arg1_1, relu), {})'}
+  - {id: 7, call: aten.sum.default, in: [6], shape: [], args: '((index_add,), {})'}
+  - {id: 8, call: aten.ones_like.default, in: [7], shape: [], backward: true, args: '((sum_1,), {''pin_memory'': False, ''memory_format'': torch.preserve_format})'}
+  - {id: 9, call: aten.expand.default, in: [8], shape: [$tokens, 8], backward: true, view: {stride: [0, 0]}, args: '((ones_like, [sym_size_int, 8]), {})'}
+  - {id: 10, call: aten.index_select.default, in: [9, 1], shape: [$accepted.0, 8], backward: true, route: index_select_1, args: '((expand, 0, arg1_1), {})'}
+  - {id: 11, call: aten.expand.default, in: [10], shape: [$accepted.0, 8], backward: true, view: {stride: [8, 1]}, args: '((index_select_1, [sym_size_int_1, 8]), {})'}
+  - {id: 12, call: aten.detach.default, in: [4], shape: [$accepted.0, 8], backward: true, view: {stride: [8, 1]}, args: '((detach_1,), {})'}
+  - {id: 13, call: aten.threshold_backward.default, in: [11, 12], shape: [$accepted.0, 8], backward: true, route: threshold_backward, args: '((expand_1, detach_2, 0), {})'}
+  - {id: 14, call: aten.new_zeros.default, in: [13], shape: [$tokens, 8], backward: true, args: '((threshold_backward, [sym_size_int, 8]), {''dtype'': torch.bfloat16, ''layout'': torch.strided, ''device'': device(type=''cpu'')})'}
+  - {id: 15, call: aten.index_add.default, in: [14, 1, 13], shape: [$tokens, 8], backward: true, route: index_add_1, args: '((new_zeros_1, 0, arg1_1, threshold_backward), {})'}

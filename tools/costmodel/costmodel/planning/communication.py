@@ -177,6 +177,17 @@ def _first_use(recovery, requests):
                 "call",position,constraints)
         before[position].update(dict.fromkeys(constraints))
 
+    # Repeated expert layers share a communication cursor. Number returns in
+    # backward order so the first layer cannot reserve DMA ahead of its own dY.
+    for pattern in sharded.mesh.config.get("patterns", ()):
+        if "weighting" not in pattern.statistics:
+            continue
+        # dispatch() emits one inverse per forward exchange, in reverse order.
+        for request in pattern.requests[len(pattern.requests) // 2:]:
+            if len(request.position) == 5:
+                attempt, wave, layer, _, _ = request.position
+                groups[request.group, attempt, wave].append((-layer, request.position))
+
     @cache
     def first_reader(material):
         readers = []

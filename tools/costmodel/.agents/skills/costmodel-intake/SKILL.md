@@ -1,17 +1,24 @@
 ---
 name: costmodel-intake
-description: 在 tools/costmodel 离线接入或升级逻辑训练模型，审核 PyTorch 联合图并发布 ModelBundle.v2。预测、搜索与回放直接使用已发布包。
+description: 在 tools/costmodel 离线接入或升级逻辑训练模型，从 Transformers、MS-Swift 或 TorchTitan 提取 Model IR，核对公共算子与性能语义，复核 PyTorch 联合图。
 ---
 
 # 离线接入模型
 
-先查模型库。已发布的结构可以直接绑定负载、设备、并行方式、精度和调度配置。只有新增结构、扩展形状范围或改变算子语义时，才需在单独的环境中捕获和审核联合图。日常预测、搜索和锁回放无需 Torch。
+先查模型库。已发布的结构可以直接绑定负载、设备、并行方式、精度和调度配置。新增结构优先复用公共映射，在独立环境内完成提取和审核。日常预测、搜索和锁回放无需 Torch。
 
 ## 核对结构和版本
 
 用 `costmodel.prediction.CostModel().load({"name": "F5", "version": "v1"})` 读取已有包。`v1` 表示模型版本，`ModelBundle.v2` 表示文件格式。先检查返回值是否为 `Failure`，再读取 `bundle.structure` 中的 `model`、`loss` 和 `symbols`。其中 `symbols` 记录绑定时检查的形状约束。新捕获的联合图还会记录输入声明 `inputs`。[模型库用法](../../../USAGE.md#接入和复用模型包)
 
 清单的 `defaults` 与请求中的结构字段合并后，应与一个结构签名匹配。若只给名称和版本仍有多个候选，补充 `kind`、层定义等结构字段，必要时为 `load` 指定 `loss` 和 `tensors`。例如，`projection/v1` 的共享权重版本使用 `{"kind": "projection", "version": "v1", "layers": [{"width": 3, "weight": "W"}, {"width": 3, "weight": "W"}]}`。[投影清单](../../../models/projection/v1/manifest.json)
+
+## 提取与审核 Model IR
+
+1. 从本地配置和训练源码确认完整未切分的模型、损失、精度、路由和动态形状。选用 [框架适配器](../../../USAGE.md#生成-model-ir) 生成新版本 `<库>/<模型>/<版本>/model.yaml`。通过 `capture_ir` 返回的 `source_map` 和 `counts` 核对模块对应关系、重复层及例外。
+2. 对 `PENDING` 按首个模块路径查 PyTorch 实现和实际依赖。能复用的变体在 [公共块](../../../models/operators/) 补 `match`、`requires`、`config`，通过 `extends` 和 `replace` 更换核心算子。全新语义在 [公共注册表](../../../costmodel/model/operators/) 定义端口、形状、存储别名、工作量、反向与切分。将共享逻辑留在公共层，模型文件只描述模型事实。补齐后复捕。
+3. 用小输入独立核对参数量、前反向 FLOP、保存与重算、梯度归并、实际访存和通信。检查 Attention 的头宽、掩码和位置上限，MoE 的容量、空专家、逆槽和溢出。记录缺失的布局、内核和服务。静态覆盖显式启用 `allow_static=True`。涉及 ATen 状态、别名或特殊梯度时，可用下节联合图逐项查证。
+4. 在无 Torch 的独立进程指定 `COSTMODEL_MODEL_PATH`，复核冷编译与缓存命中的指纹，执行小规模预测和锁回放。正式模型放在 `models/ir/`，样例放在 `tests/fixtures/ir/`。Git 保存审核后的 YAML，展开图留在本地缓存。迁移存量模型时按签名另对照原包。[验证用例](../../../tests/test_model_ir.py)
 
 ## 复现一次接入
 
@@ -77,12 +84,12 @@ PY
 
 ### 在独立进程读包和回放
 
-发布后再安装运行环境。`-I` 隔离当前目录和 `PYTHONPATH`，确保读取安装包内的副本。示例复用 F5 的两行输入和硬件，为新增的 ATen 操作补布局和内核规则，给每个内核设置同一份合成服务数据。这里用这些数据核对调用和回放，实际接入时应提供相应硬件和实现的服务依据。
+发布后再安装运行环境。`-I` 隔离当前目录和 `PYTHONPATH`，用 `COSTMODEL_MODEL_PATH` 显式指定临时发布库。示例复用 F5 的两行输入和硬件，为新增的 ATen 操作补布局和内核规则，给每个内核设置同一份合成服务数据。这里用这些数据核对调用和回放，实际接入时应提供相应硬件和实现的服务依据。
 
 ```bash
 uv venv --python 3.12 .runtime
 uv pip install --python .runtime/bin/python .
-.runtime/bin/python -IB - <<'PY'
+COSTMODEL_MODEL_PATH="$PWD/models" .runtime/bin/python -IB - <<'PY'
 import json
 from importlib.util import find_spec
 from pathlib import Path
@@ -127,7 +134,7 @@ PY
 2. **声明输入与损失**。按 `forward` 的参数顺序给出 `TensorSpec(shape, dtype, differentiable)`。索引等离散输入关闭求导。固定维度用整数，动态维度用 `Extent`，在模块的 `shape_ranges` 中声明对应范围，输入符号下界至少为 2。首个输入默认以固定首维约束 `tokens`。转置输入可声明 `TensorSpec((6, 4), axes=("feature", "tokens"))`，表示 4 行、6 个特征。其余输入逐项标明 `tokens` 或 `supervised` 所在轴，固定静态输入留空。损失在 `forward` 中计算，`loss` 字段标识其定义。
 3. **核对联合图**。只用 CPU 虚拟调用。核对有序端口、保存值、存储区间、各参数的梯度贡献和状态版本。检查重算恢复、共享权重归并及一次更新。用虚拟张量和独立的小规模算例核对工作量。无法证明的分支、原地修改或缺失的梯度需回到首个源算子处理。
 4. **补齐算子**。需要时补充分解，或用 `torch.library` 注册 Fake 和 Autograd。黑盒反向按真实输出与逆索引连接。另在运行时注册表声明算子版本、能力和工作量，并补全布局、内核与服务目录。缺少工作量时检查 `missing_work`，保留 `PENDING` 诊断。[算子扩展](../../../USAGE.md#复用或扩展算子)
-5. **发布并复查**。`model_name` 默认取模块类名，`model_version` 默认为 `v1`。工厂、结构或注册语义改变时建立新版本。同名同版本的多份签名须在同一次 `publish(bundles, Path("models"))` 中传入。需要默认结构时用 `defaults` 指定。该操作会覆盖此版本的清单和图文件。审核完临时目录中的两份文件后，一起更新源码树中的对应版本，再重新构建安装包，用干净进程复核。
+5. **发布并复查**。`model_name` 默认取模块类名，`model_version` 默认为 `v1`。工厂、结构或注册语义改变时建立新版本。同名同版本的多份签名须在同一次 `publish(bundles, Path("models"))` 中传入。需要默认结构时用 `defaults` 指定。该操作会覆盖此版本的清单和图文件。审核完临时目录中的两份文件后，用 `COSTMODEL_MODEL_PATH` 指向联合图发布库并在干净进程复核。
 
 ### 核查局部形状和工作量
 

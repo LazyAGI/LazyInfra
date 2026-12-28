@@ -493,7 +493,7 @@ def packed_task(raw, structure=None, declaration=None, *, bundle=None):
     else:
         if declaration is None:
             from .model import ModelAnalyzer
-            structure = structure or ModelAnalyzer().load("flash").graph.metadata["structure"]
+            structure = structure or ModelAnalyzer().structure("flash")
         else:
             controls = {key: declaration.get(key, default) for key, default in _STRUCTURAL.items()}
             validate(structure is not None and all(overrides.get(k,v)==v for k,v in controls.items()),

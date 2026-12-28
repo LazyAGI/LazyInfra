@@ -1,13 +1,35 @@
 """Table lookups and grouped n-gram embeddings."""
+from math import prod
+
 from ...common.contracts import InputError
 from ..graph import MathWork
+from .common import OpSchema, Port, derived, discrete, require, result
 from .registry import OpDef
 
 
 class EmbeddingOp(OpDef):
+    signature = OpSchema((Port("table"), discrete("ids")), (Port("y"),),
+                         {"indices": "tuple", "repeats": "count"})
+
+    def infer(self, specs, attrs):
+        table, ids = specs["table"], specs["ids"]
+        total, width = table.shape
+        refs = prod(ids.shape)
+        rows = attrs.get("indices")
+        if rows is not None:
+            require(len(rows) == refs and all(type(i) is int and 0 <= i < total for i in rows),
+                    "Embedding.ids", len(rows), refs)
+        return result({"y": derived((refs, width), table)}, refs=refs, width=width,
+                      unique=len(set(rows)) if rows is not None else None, table_rows=total)
 
     def work(self, domain, attrs):
         return MathWork(counts={"lookup": domain["refs"], "read_elements": domain["refs"]*domain["width"]})
+
+    def vjp(self, ctx, output_grads, requested):
+        domain = ctx.call.domain
+        work = MathWork(counts={"scatter": domain["refs"]*domain["width"], "references": domain["refs"]})
+        return {k: ctx.grad(k, "EmbeddingGrad", {"dy": output_grads["y"], "ids": ctx.primal("ids")},
+                           work, {"sparse": True}, static_output=True) for k in requested}
 
 
 def engram_rows(builder, entries, positions, layer, length, gram, heads):

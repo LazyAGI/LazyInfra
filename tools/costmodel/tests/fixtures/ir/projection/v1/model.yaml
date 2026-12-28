@@ -1,0 +1,25 @@
+schema: ModelIR.v1
+model: projection
+version: v1
+defaults: {}
+loss: sum
+evidence:
+  source: ProjectionModel
+  source_version: 7a33f5af92c4ed41c51884c7aba41dec5b1c1abed973f08951f831d2fa418505
+  capture: 1bf25ee/D02.v1
+bind: {input: 3, rows: 3, columns: 3, transpose: false, second: false, shared: null}
+variants:
+  - model: {kind: projection, layers: [{weight: W, width: 3}, {weight: W, width: 3}]}
+    bind: {second: true, shared: W, output: 3}
+  - model: {kind: projection, width: 20480, layers: [{width: 24}]}
+    bind: {input: 20480, rows: 20480, columns: 24}
+  - {model: {kind: projection, layers: [{width: 3}, {width: 3}]}, bind: {second: true, output: 3}}
+  - {model: {kind: projection, layers: [{width: 3}, {width: 5}]}, bind: {second: true, output: 5}}
+  - {model: {kind: projection, layers: [{transpose: true, width: 5}]}, bind: {rows: 5, transpose: true}}
+parameters:
+  W0: {shape: [$rows, $columns], shared: $shared}
+  W1: {shape: [$columns, $output], shared: $shared}
+network:
+  - {call: Input, attrs: {name: X, shape: [$tokens, $input], dtype: parameter, differentiable: true}, out: x}
+  - {call: Linear, module: projection.0, in: {x: x, w: "@W0"}, attrs: {transpose_w: $transpose}, out: y}
+  - {call: Linear, module: projection.1, when: $second, in: {x: y, w: "@W1"}, attrs: {transpose_w: false}, out: y}

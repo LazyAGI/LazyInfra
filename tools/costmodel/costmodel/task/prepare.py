@@ -11,7 +11,7 @@ from ..hardware.performance import PerformanceModel
 from ..model.graph import TrainingGraph
 from ..model.model import (ModelAnalyzer, contribution_plan, missing_buffer_evidence,
                            port_layouts, row_sources, symbolic_rows, tile_axes, validate_storage)
-from ..model.operators import OpRegistry, default_registry
+from ..model.operators import IR_OPERATORS, OpRegistry, default_registry
 from ..model.workload import CountedUpdate, WorkloadBuilder, _training
 from .catalog import RuleCatalog
 
@@ -49,9 +49,11 @@ def reject_timings(value, path="input"):
             reject_timings(child, f"{path}[{i}]")
 
 
-def _operation_manifest(registry):
+def _operation_manifest(registry, required):
+    # Preserve the original registry signature for saved tasks. Always pin custom definitions.
     return freeze({key: (snapshot_module(type(op)), type(op).__qualname__, op.capabilities)
-                   for key, op in registry.definitions.items()})
+                   for key, op in registry.definitions.items()
+                   if key in required or type(op) is not IR_OPERATORS.get(key)})
 
 
 def compatible_catalog(catalog, registry, calls=()):
@@ -229,7 +231,7 @@ class PreparedTask(FrozenRecord):
             self.require_current()
         except Incompatible as error:
             return replace(error.failure, work=self.work)
-        if self.operations != _operation_manifest(registry):
+        if self.operations != _operation_manifest(registry, self.operations):
             return Failure("REJECTED", "version", "operations", work=self.graph.work)
         return registry
 
@@ -292,7 +294,7 @@ class CostModel:
         rules = RuleCatalog.build(catalogs.get("rules", catalogs))
         rules = compatible_catalog(rules, self.registry, bundle.graph.calls)
         performance = PerformanceModel.build(catalogs.get("performance", {"version": "empty"}))
-        operations = _operation_manifest(self.registry)
+        operations = _operation_manifest(self.registry, bundle.manifest["operations"])
         existing = conditions.get("calibration")
         validate(existing in (None,performance.version), "version", "conditions.calibration", existing, performance.version)
         conditions["calibration"] = performance.version

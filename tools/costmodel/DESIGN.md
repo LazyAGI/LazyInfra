@@ -14,8 +14,12 @@ R4.3 将这个问题分成三步。模型接入者确定训练图的语义，编
 
 ```mermaid
 flowchart TB
-    Capture["① 离线捕获与校验"] --> Library["模型库"]
-    Library --> Load["日常读取已发布包"]
+    Capture["① Transformers · MS-Swift · TorchTitan"] --> FX["PyTorch FX 捕获与映射"]
+    FX --> IR["ModelIR.v1 · model.yaml"]
+    IR --> Expand["按签名展开公共算子与反向"]
+    Expand --> Load["ModelBundle.v2 · TrainingGraph"]
+    Load <--> Cache["本地缓存 · manifest.json + graph.jsonl"]
+    Library["已有模型包"] --> Load
     Load --> Compile["② 绑定负载、编译基础计划"]
     Inputs["训练配置、硬件、实现目录"] --> Compile
     Compile --> Base["BasePlan · 共享基础列 BaseRows"]
@@ -57,7 +61,17 @@ flowchart TB
 
 ## 离线接入模型
 
-接入新模型时，将模型工厂、损失和输入声明交给 `CostModel.extract`。捕获环境使用 PyTorch 2.10.0，在 CPU 上借助 FakeTensor 和 AOTAutograd 取得联合图。捕获器按实际端口核对算子、视图、共享存储、符号范围以及每个参数的梯度贡献。模型需输出单个标量损失，形状约束应可证明，算子应有对应实现。依赖张量数值的控制流、修改参数或用户输入等会阻止捕获。[捕获实现](costmodel/model/torch_capture.py) · [接入说明](USAGE.md#接入和复用模型包)
+### 结构与性能语义
+
+三个适配器用本地配置构造 `nn.Module`。FX 沿残差流识别公共模块、共享位置表与重复层，编译后核对参数形状、可训练性和共享投影。每个模型版本用一份 `model.yaml` 保存配置、网络、参数引用和例外。加载器按 `defaults`、`matrix` 与 `variants` 枚举带类型的签名，选中后才应用 `bind` 并构图。Flash 的 24 个配置组合和 `synthetic-v1` 共用一份网络。[捕获](costmodel/model/capture/) · [结构与签名](costmodel/model/ir.py) · [Flash 结构](models/ir/DeepSeek-V4.1-Flash/v1/model.yaml)
+
+编译器将 `repeat`、`residual` 和公共块展开为有序调用。`infer` 声明端口、形状、类型与别名，`work` 计算工作量，`vjp` 关联保存值与梯度贡献。反向按消费者顺序归并共享参数梯度。专家路由在负载绑定时确定接收槽和逆映射，切分和调度继续使用 `TrainingGraph`。新模型核对工作量、读写与生命周期、梯度、切分和通信。旧模型迁移另核对原图、签名和指纹。两个联合图样例保留带摘要的 ATen 片段。[编译器](costmodel/model/compiler.py) · [算子展开](costmodel/model/operators/expand.py) · [片段加载](costmodel/model/capture/trace.py)
+
+缓存键包含模型内容、公共块、选中签名、编译实现与注册表版本。进程内按目录和键复用，磁盘命中时校验摘要、版本及签名。未命中时按键加锁，在临时目录调用 `publish` 后整体重命名。缓存损坏时重新生成，目录不可写时可直接使用编译结果。旧任务继续校验原算子清单，新增内置算子按模型依赖写入任务快照。[缓存](costmodel/model/cache.py) · [任务快照](costmodel/task/prepare.py)
+
+### PyTorch 联合图
+
+需要保留 ATen 细节时，将模型工厂、损失和输入声明交给 `CostModel.extract`。捕获环境使用 PyTorch 2.10.0，在 CPU 上借助 FakeTensor 和 AOTAutograd 取得联合图。捕获器按实际端口核对算子、视图、共享存储、符号范围以及每个参数的梯度贡献。模型需输出单个标量损失，形状约束应可证明，算子应有对应实现。依赖张量数值的控制流、修改参数或用户输入等会阻止捕获。[捕获实现](costmodel/model/torch_capture.py) · [接入说明](USAGE.md#接入和复用模型包)
 
 `publish` 将结构签名、版本、算子清单和内容摘要写入 `manifest.json`，训练图保存在同目录的 `graph.jsonl`。例如 [Flash 的 v1](models/flash/v1/manifest.json) 中，`v1` 标识这次模型发布，`ModelBundle.v2` 标识包格式。日常运行只需已发布的模型包和运行时依赖，可以在未安装 PyTorch 的环境中完成预测、搜索和回放。[模型库](models/) · [发布与装载](costmodel/model/model.py)
 

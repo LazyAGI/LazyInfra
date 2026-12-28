@@ -4,7 +4,7 @@ Cost Model 在 CPU 上估算训练步时、吞吐和显存占用。日常使用�
 
 [使用说明](USAGE.md) · [架构与源码导读](DESIGN.md#从-f5-输入到预测报告) · [查询和保存仿真记录](USAGE.md#查询和保存仿真记录) · [源码测试](USAGE.md#源码测试)
 
-1. **接入模型**。开发者用虚拟张量捕获前向与反向联合图，审核后发布 `ModelBundle.v2`。安装包已包含内置模型。
+1. **接入模型**。从本地框架配置提取 `model.yaml`。公共算子展开前反向图，生成可复用的 `ModelBundle.v2`。安装包已包含内置模型。
 2. **编译和调度**。编译器按配置生成各卡的计算、通信和存储依赖。规划器先给出可执行的调度，再用 OR-Tools 在预算内搜索其他候选。
 3. **仿真和比较**。普通算子图和行块图都编译成列式执行计划。C++ 事件内核计算每个候选的完成时间和显存峰值。比较时核对有效工作量、统计窗口和证据等级。
 
@@ -68,7 +68,9 @@ python3 -B -m costmodel predict --input examples/precision.json --allow-static >
 
 ## 复用、接入和迁移
 
-`CostModel.load` 按模型名、版本和结构从库中选择模型包。支持范围内的批量、序列长度、并行方式、精度和硬件变化在编译时绑定。遇到缺包、版本歧义或形状越界，先核对清单及错误位置。需要新结构时，在独立环境安装 `.[capture]`，用 PyTorch 2.10.0 显式接入。[模型包用法](USAGE.md#接入和复用模型包) · [接入 Skill](.agents/skills/costmodel-intake/SKILL.md)
+候选 wheel 收录 Flash 和公共块的 YAML。源码默认读取原模型包。在 `tools/costmodel` 下执行 `export COSTMODEL_MODEL_PATH="$PWD/models/ir"` 可试用 Flash 候选库，设置为 `"$PWD/tests/fixtures/ir"` 可试用 F5、Llama、Mistral 和 Mixtral 等样例。首次加载会在本地编译并缓存训练图，日常使用只需基础依赖和 C++ 扩展。[Flash 结构](models/ir/DeepSeek-V4.1-Flash/v1/model.yaml) · [生成 Model IR](USAGE.md#生成-model-ir)
+
+`CostModel.load` 按模型名、版本和结构从库中选择模型包。支持范围内的批量、序列长度、并行方式、精度和硬件变化在编译时绑定。遇到缺包、版本歧义或形状越界，先核对清单及错误位置。接入新结构时，按来源安装 `.[transformers]`、`.[ms-swift]` 或 `.[torchtitan]`。[模型包用法](USAGE.md#接入和复用模型包) · [接入 Skill](.agents/skills/costmodel-intake/SKILL.md)
 
 跨行求和的通信取决于结果的用途。例如 `s = y.sum()` 作为可加损失时，各分片可保留局部和。计算 `s*s` 时，乘法要读完整的 `s`。多波执行时需为本地累加显式配置 `Accumulate`，跨卡执行时还需提供 `AllReduce` 服务。检查 `plan.base.exchanges.calls` 中带 `row_sum` 标记的请求，可逐项核对前向和反向的归约。
 

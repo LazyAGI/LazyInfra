@@ -9,6 +9,7 @@ import json
 from itertools import product
 from math import gcd, prod
 from operator import add, mul, sub
+import os
 from pathlib import Path
 import re
 
@@ -80,7 +81,40 @@ def _operations(graph, registry):
 
 
 _PACKAGE = Path(__file__).resolve().parents[1]
-LIBRARY = (_PACKAGE if (_PACKAGE / "models").is_dir() else _PACKAGE.parent) / "models"
+BUILTINS = (_PACKAGE if (_PACKAGE / "models").is_dir() else _PACKAGE.parent) / "models"
+LIBRARY = BUILTINS
+
+
+def _manifests(name, version):
+    """The first library providing the model or its sealed alias owns all versions."""
+    extra = os.environ.get("COSTMODEL_MODEL_PATH", "").split(os.pathsep)
+    for library in [Path(entry).expanduser().resolve() for entry in extra if entry] + [LIBRARY]:
+        root = library / name
+        # Keep model names case-sensitive even on a case-insensitive volume.
+        exact = root.is_dir() and root in library.iterdir()
+        found = exact
+        for folder in sorted(root.glob("*") if exact else library.glob("*/*")):
+            if exact and version is not None and folder.name != version:
+                continue
+            source, index = folder / "model.yaml", folder / "manifest.json"
+            path = source if source.is_file() else index
+            if not path.is_file():
+                continue
+            data = path.read_bytes()
+            if not exact and b"bundle_name" not in data:
+                continue
+            if path == source:
+                from .ir import parse
+                validate(not index.exists(), "conflict", str(folder))
+                manifest = parse(data, path)
+            else:
+                manifest = json.loads(data)
+            if exact or manifest.get("bundle_name") == name:
+                found = True
+                if version is None or folder.name == version:
+                    yield path, manifest
+        if found:
+            return
 
 
 def _injective(shape, stride):
@@ -365,10 +399,10 @@ def _bind(value, bindings, values=None):
 _ROWS = {"tokens", "supervised"}
 
 
-def _row_expression(value):
+def _row_expression(value, names):
     if not isinstance(value, Extent):
         return type(value) is int
-    return all(map(_row_expression, value.args)) if value.args else value.name in _ROWS
+    return all(_row_expression(v, names) for v in value.args) if value.args else value.name in names
 
 
 def input_rows(tensors):
@@ -884,11 +918,14 @@ def port_layouts(calls, axes):
 
 def _row_metadata(bundle):
     def expressions(mapping):
-        return {k: v for k, v in mapping.items() if isinstance(v, Extent) and _row_expression(v)}
+        return {k: v for k, v in mapping.items() if isinstance(v, Extent) and _row_expression(v, names)}
 
     graph = bundle.graph
+    names = _ROWS
+    if "tensors" not in graph.metadata:
+        names = names | {f"accepted.{layer}" for layer in graph.routers}
     axes = {key: (i, size.name) for key, ref in graph.values.refs.items() if hasattr(ref, "spec")
-            for i, size in enumerate(ref.spec.shape) if isinstance(size, Extent) and size.name in _ROWS}
+            for i, size in enumerate(ref.spec.shape) if isinstance(size, Extent) and size.name in names}
     dims, work, gaps = {}, {}, {}
     if bundle.coverage.get("inputs"):
         _captured_rows(bundle, axes, gaps)
@@ -928,6 +965,38 @@ class ModelAnalyzer:
             return capture(model, tensors, loss, self.registry)
         return self.load(model, loss, tensors)
 
+    @staticmethod
+    def _select(spec, loss=None, tensors=()):
+        version = spec.pop("version", None)
+        name = spec.pop("name", None) or spec.get("kind")
+        location = f"{name}/{version or '*'}"
+        matches, available = [], []
+        if name and Path(name).name == name and name != "..":
+            for path, manifest in _manifests(name, version):
+                identity = manifest["name"], manifest["version"], manifest["schema"]
+                validate(identity == (path.parent.parent.name, path.parent.name, "ModelBundle.v2"), "version", location)
+                params = dict(manifest.get("defaults", {}), **spec)
+                if "bundle_name" in manifest and params.get("kind") == manifest["name"]:
+                    params["kind"] = manifest["bundle_name"]
+                requested = freeze(params)
+                for entry in manifest["variants"]:
+                    signature = loads(entry["signature"])
+                    available.append((manifest["version"], signature))
+                    if ((not requested or dumps(requested) == dumps(signature["model"]))
+                            and (loss is None or dumps(loss) == dumps(signature["loss"]))
+                            and (not tensors or dumps(tensors) == dumps(signature.get("inputs")))):
+                        matches.append((path, manifest, entry))
+        validate(len(matches)==1, "ambiguous_version" if matches else "missing_bundle", location, spec, available)
+        return matches[0]
+
+    def structure(self, name):
+        _, manifest, _ = self._select({"kind": name})
+        if "ir" in manifest:
+            ir = manifest["ir"]
+            sources = {k + "_sources": s["at"] for k, s in ir.get("sources", {}).items() if "when" not in s}
+            return freeze(dict(ir.get("config", {}), **sources))
+        return self.load(name).graph.metadata["structure"]
+
     def load(self, model, loss=None, tensors=()):
         if isinstance(model, ModelBundle):
             model.validate(self.registry)
@@ -936,31 +1005,19 @@ class ModelAnalyzer:
             return model
         spec = dict(model) if isinstance(model, Mapping) else {"kind": model}
         groups = spec.pop("compositions", ())
-        version = spec.pop("version", None)
-        name = spec.pop("name", None) or spec.get("kind")
-        location = f"{name}/{version or '*'}"
-        matches, available = [], []
-        if name and Path(name).name == name and name != "..":
-            for path in sorted((LIBRARY / name).glob("*/manifest.json")):
-                if version is not None and path.parent.name != version:
-                    continue
-                manifest = json.loads(path.read_text())
-                identity = manifest["name"], manifest["version"], manifest["schema"]
-                validate(identity == (name, path.parent.name, "ModelBundle.v2"), "version", location)
-                requested = freeze(dict(manifest.get("defaults", {}), **spec))
-                for entry in manifest["variants"]:
-                    signature = loads(entry["signature"])
-                    available.append((manifest["version"], signature))
-                    if ((not requested or dumps(requested) == dumps(signature["model"]))
-                            and (loss is None or dumps(loss) == dumps(signature["loss"]))
-                            and (not tensors or dumps(tensors) == dumps(signature.get("inputs")))):
-                        matches.append((path.with_name("graph.jsonl"), manifest, entry))
-        validate(len(matches)==1, "ambiguous_version" if matches else "missing_bundle", location, spec, available)
-        (path, manifest, entry), = matches
-        validate(path.is_file(), "missing_bundle", location, required=entry["digest"])
-        bundle = _read(path, path.stat().st_ctime_ns, manifest["sha256"], entry["root"])
-        validate(dumps(entry) == dumps(bundle.variant(entry["root"])) and bundle.manifest["name"] == name
-                 and bundle.manifest["version"] == manifest["version"], "digest_mismatch", location)
+        path, manifest, entry = self._select(spec, loss, tensors)
+        sealed_name = manifest.get("bundle_name", manifest["name"])
+        if "ir" in manifest:
+            from .cache import cached_bundle
+            selected = dict(manifest, ir=entry["ir"], variants=[dict(signature=entry["signature"])])
+            bundle = cached_bundle(path, selected, self.registry)
+        else:
+            path = path.with_name("graph.jsonl")
+            location = f"{manifest['name']}/{manifest['version']}"
+            validate(path.is_file(), "missing_bundle", location, required=entry["digest"])
+            bundle = _read(path, path.stat().st_ctime_ns, manifest["sha256"], entry["root"])
+            validate(dumps(entry) == dumps(bundle.variant(entry["root"])) and bundle.manifest["name"] == sealed_name
+                     and bundle.manifest["version"] == manifest["version"], "digest_mismatch", location)
         bundle.validate(self.registry)
         if groups:
             b = GraphBuilder(self.registry)
@@ -969,7 +1026,7 @@ class ModelAnalyzer:
             for group in groups:
                 b.composition(**group)
             graph = replace(bundle.graph, metadata=b.metadata)
-            return ModelBundle.seal(name, manifest["version"], graph, bundle.structure, bundle.coverage, self.registry)
+            return ModelBundle.seal(sealed_name, manifest["version"], graph, bundle.structure, bundle.coverage, self.registry)
         return bundle
 
     @staticmethod
@@ -1071,6 +1128,10 @@ class ModelAnalyzer:
                     "input_key": digest((update.positions, update.packs)),
                 })
                 template = bundle.graph
+                if any(n.traits.get("context") and "length" in n.domain.dims for n in template.calls):
+                    b.metadata["length"] = workload.length
+                    if any(len(pack.valid) != workload.length for pack in update.packs):
+                        b.pending("attention_padding", "load", "dense packs with length valid positions")
                 for layer in template.routers:
                     if layer in update.routes:
                         routes = update.routes[layer]

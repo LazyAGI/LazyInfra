@@ -1,6 +1,6 @@
 """Logical graph. References identify immutable values, never physical allocations."""
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cached_property
 from math import prod
 from operator import attrgetter
@@ -96,6 +96,9 @@ class TensorSpec(FrozenRecord):
         validate(self.dtype and type(self.differentiable) is bool, "spec", "tensor")
         if self.differentiable and self.dtype.startswith(("int", "uint", "bool")):
             raise InputError("discrete_gradient", "tensor", self.dtype)
+
+    def gradient(self):
+        return replace(self, parameter=None, differentiable=False)
 
 
 class TensorPlaceholder(FrozenRecord):

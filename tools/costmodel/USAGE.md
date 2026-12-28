@@ -26,8 +26,61 @@ python3 -m pip install .
 ## 接入和复用模型包
 
 1. **读取已有模型**。调用 `CostModel().load({"name": "F5", "version": "v1"})`。这里 `v1` 是模型版本，`ModelBundle.v2` 是包格式。读取时，程序将清单默认值和请求参数合并，结合损失和输入签名匹配结构。只写 `"F5"` 时也须唯一匹配。出现 `ambiguous_version` 时补上版本和结构参数。日常使用只读模型库。[F5 清单](models/F5/v1/manifest.json)
-2. **接入新结构**。在独立源码环境用 `python3 -m pip install '.[capture]'` 安装 torch 2.10.0。将模型工厂定义在可读取的源码文件中，按[接入指南](.agents/skills/costmodel-intake/SKILL.md)用 CPU 虚拟张量和 AOTAutograd 提取联合图，核对梯度、端口、共享关系、别名、状态及算子覆盖后发布新版本。运行 `python3 -B -m unittest tests.test_operator_reuse.CaptureTests.test_joint_to_daily_prediction` 可复现发布、读包、绑定和预测。[接入示例](tests/test_operator_reuse.py)
-3. **验证发布物**。版本目录中 `manifest.json` 记录结构签名、版本、摘要和图索引，`graph.jsonl` 存放图数据。发布后在日常环境重新安装含新模型的包，核对加载的模型摘要。旧 `ModelBundle.v1` 需要经过审核的 v2 发布物，或从原源码重新接入。CLI 只接受当前格式。
+2. **接入新结构**。按[生成 Model IR](#生成-model-ir)提取结构并核对公共算子映射。需要捕获原始联合图时，在独立源码环境用 `python3 -m pip install '.[capture]'` 安装 torch 2.10.0。将模型工厂定义在可读取的源码文件中，按[接入指南](.agents/skills/costmodel-intake/SKILL.md)用 CPU 虚拟张量和 AOTAutograd 提取联合图，核对梯度、端口、共享关系、别名、状态及算子覆盖后发布新版本。运行 `python3 -B -m unittest tests.test_operator_reuse.CaptureTests.test_joint_to_daily_prediction` 可复现发布、读包、绑定和预测。[接入示例](tests/test_operator_reuse.py)
+3. **验证发布物**。新结构在独立进程重载 YAML，核对包指纹与性能语义。使用已有联合图包时，版本目录中 `manifest.json` 记录结构签名、版本、摘要和图索引，`graph.jsonl` 存放图数据。通过 `COSTMODEL_MODEL_PATH` 指定联合图发布库，在日常环境核对模型摘要。旧 `ModelBundle.v1` 需要经过审核的 v2 发布物，或从原源码重新接入。CLI 只接受当前格式。
+
+### 生成 Model IR
+
+候选 wheel 携带 [Flash 结构](models/ir/DeepSeek-V4.1-Flash/v1/model.yaml) 和 [公共块](models/operators/)。源码默认使用原包。从 `tools/costmodel` 目录运行下面的命令可独立验证候选库。
+
+```bash
+COSTMODEL_MODEL_PATH="$PWD/models/ir" python3 -B - <<'PY'
+from costmodel.prediction import CostModel
+
+cm = CostModel()
+bundle = cm.load("flash")
+assert bundle.fingerprint == cm.load("DeepSeek-V4.1-Flash").fingerprint
+print(len(bundle.graph.calls), len(bundle.graph.parameters), len(bundle.graph.values.aliases))
+PY
+```
+
+默认 Flash 输出 `3899 586 161`。`COSTMODEL_MODEL_PATH` 按系统路径分隔符列出库根目录，首个匹配名称或别名的库负责该模型的全部版本。测试模型可指定 `"$PWD/tests/fixtures/ir"`。同一版本目录只选一种格式。首次加载把图写入 `~/.cache/costmodel/<指纹>/`，可用 `COSTMODEL_CACHE_DIR` 指定目录。模型、公共块、算子实现或编译器更新会触发重新编译。
+
+按来源选择下面一组安装和捕获命令，将输入路径替换为本地文件。输出路径的模型名和版本写入 YAML，已有版本会被拒绝。
+
+```bash
+python3 -m pip install '.[transformers]'
+python3 -m costmodel.model.capture transformers /path/to/config.json library/MyLlama/v1/model.yaml
+
+python3 -m pip install '.[ms-swift]'
+python3 -m costmodel.model.capture ms-swift /path/to/local-model library/SwiftLlama/v1/model.yaml --model-type llama
+
+python3 -m pip install '.[torchtitan]'
+python3 -m costmodel.model.capture torchtitan /path/to/args.json library/TitanLlama/v1/model.yaml
+```
+
+- Transformers 4.57.6 读取本地配置。MS-Swift 4.1.0 还需本地分词器，`--model-type` 用来指定注册类型。两者使用空权重。Transformers 已验证 BF16、eager、无滑窗和无 dropout 的三种解码器样例，MS-Swift 已验证 Llama。[Llama](tests/fixtures/ir/Llama/v1/model.yaml) · [Mistral](tests/fixtures/ir/Mistral/v1/model.yaml) · [Mixtral](tests/fixtures/ir/Mixtral/v1/model.yaml)
+- TorchTitan 0.1.0 读取 Llama 3 的 `TransformerModelArgs`，例如 `{"dim":16,"n_layers":2,"n_heads":2,"n_kv_heads":1,"vocab_size":32,"multiple_of":8,"max_seq_len":16}`。因果 SDPA 按三角区域核算，保留 FP32 逐行统计量，反向重算得分。样本长度受旋转位置表容量约束。
+
+生成后用 `COSTMODEL_MODEL_PATH="$PWD/library"` 指定输出库，在独立进程复核 `CostModel().load("MyLlama").fingerprint`。静态预测需 `allow_static=True`、满长样本及匹配的布局、内核和硬件服务。MoE 还需提供路由负载。遇到 `PENDING` 时按首个缺口补齐语义并复捕。
+
+### 扩展 Attention 和 MoE
+
+优先在 `models/operators/*.yaml` 或自建库的 `operators/*.yaml` 声明公共映射。`match` 匹配模块类，`requires` 限制适用配置，`config` 读取上游字段。`extends` 复用现有结构，`replace` 可以替换算子、输入和属性。模型侧只需引用块名，例如 `residual: [RMSNorm, TrackedMoE]`。[Attention](models/operators/transformer.yaml) · [MoE](models/operators/ffn.yaml)
+
+```yaml
+blocks:
+  TrackedMoE:
+    extends: MoE
+    match: [TrackedMoE]
+    config: {track: router_statistics}
+    replace:
+      SoftmaxRouter: {call: SoftmaxRouter, attrs: {statistics: $track}}
+```
+
+新核心计算在[公共算子注册表](costmodel/model/operators/__init__.py)登记版本、端口、`infer`、`work`、`vjp` 和切分能力。以 `CausalAttention` 为例，替换 `DenseAttention` 后沿用四个投影，保存张量和反向规则由 `CausalSDPA` 提供。检查方法见[接入技能](.agents/skills/costmodel-intake/SKILL.md)及[小模型用例](tests/test_model_ir.py)。
+
+### 传递模型快照
 
 示例给 F5 的前向投影命名为 `unit`，用内存中的文本演示跨进程传递的快照格式。
 
