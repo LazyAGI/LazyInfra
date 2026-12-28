@@ -10,8 +10,8 @@ from setuptools import setup
 setup(ext_modules=[
     Pybind11Extension(
         "_lazyinfra_costmodel",
-        sorted(str(path) for path in Path("native").glob("*.cpp")),
-        depends=sorted(str(path) for path in Path("native").glob("*.hpp")),
+        sorted(str(path) for path in Path("native").rglob("*.cpp")),
+        depends=sorted(str(path) for path in Path("native").rglob("*.hpp")),
         include_dirs=["native", str(boost_headers.get_include())],
         libraries=[] if sys.platform == 'darwin' else ['crypto'],
         cxx_std=20,

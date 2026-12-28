@@ -1,8 +1,10 @@
+// With Boost headers on the include path, compile from tools/costmodel.
+// c++ -std=c++20 -Inative tests/rates.cpp native/simulation/rates.cpp -o rates
 // CPU-only rate and clock regression checks. Optional stdin drives batch replay.
 #include <iostream>
 #include <map>
 
-#include "rates.hpp"
+#include "simulation/rates.hpp"
 
 using namespace costmodel;
 using namespace costmodel::sim;

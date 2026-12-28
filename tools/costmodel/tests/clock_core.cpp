@@ -1,10 +1,11 @@
-// Standalone C++20 tests. Compile with -Inative and Boost headers.
+// With Boost headers on the include path, compile from tools/costmodel.
+// c++ -std=c++20 -Inative tests/clock_core.cpp -o clock_core
 #include <iostream>
 #include <numeric>
 #include <random>
 #include <sstream>
 
-#include "dispatch.hpp"
+#include "simulation/dispatch.hpp"
 
 using namespace costmodel::sim;
 using costmodel::columns::Dense;

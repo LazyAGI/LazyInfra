@@ -3,14 +3,14 @@
 #include <condition_variable>
 #include <mutex>
 
-#include "column.hpp"
-#include "exact_io.hpp"
+#include "bindings/column.hpp"
+#include "bindings/exact_io.hpp"
 #include <pybind11/stl.h>
 
-#include "execution.hpp"
-#include "facts.hpp"
-#include "result.hpp"
-#include "value_io.hpp"
+#include "simulation/execution.hpp"
+#include "records/facts.hpp"
+#include "records/result.hpp"
+#include "bindings/value_io.hpp"
 #include "memory_probe.hpp"
 
 namespace costmodel {

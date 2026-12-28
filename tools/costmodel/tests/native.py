@@ -13,7 +13,13 @@ def build():
 
     tests = Path(__file__).resolve().parent
     native = tests.parent / "native"
-    sources = ["memory.cpp", "record_values.cpp", "records.cpp", "result.cpp", "result_blocks.cpp"]
+    sources = [
+        "simulation/memory.cpp",
+        "records/record_values.cpp",
+        "records/records.cpp",
+        "records/result.cpp",
+        "records/result_blocks.cpp",
+    ]
     setup(
         name="costmodel-probes",
         ext_modules=[Pybind11Extension(

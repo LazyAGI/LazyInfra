@@ -55,7 +55,7 @@ flowchart TB
 
 **报告与回放。** `CostModel.predict` 用 `SearchResult.best_key` 取出计划和评价，组成 `Prediction`。[`summary`](costmodel/report.py) 将所选评价按计划指纹写入 `evaluations`，`main` 将搜索覆盖统计写入 `planning`。用 `--schedule` 指定完整锁后，`_plan` 直接返回该锁，仍要绑定并仿真。此时 `planning.evaluated` 为 1，`planning.solves` 为 0，`evaluations` 应与原报告一致。[导出与复现](USAGE.md#导出与复现) · [快照与回放回归](tests/test_offline.py#L404)
 
-**权重容量边界。** [单卡行块回归](tests/test_stage_engine.py#L1036) 在接入环境中用 PyTorch 构造两层投影。[`Packed.initial`](costmodel/planning/ir.py) 和展开后的 [`StoragePlan.initial`](costmodel/planning/storage_plan.py) 都将两份权重列为初始存储。[原生执行器](native/execution.cpp)在首次提交前一起申请 1,024 B 和 8,192 B。第二层的参数视图只有 64 B，但整块底层存储都要驻留。
+**权重容量边界。** [单卡行块回归](tests/test_stage_engine.py#L1036) 在接入环境中用 PyTorch 构造两层投影。[`Packed.initial`](costmodel/planning/ir.py) 和展开后的 [`StoragePlan.initial`](costmodel/planning/storage_plan.py) 都将两份权重列为初始存储。[原生执行器](native/simulation/execution.cpp)在首次提交前一起申请 1,024 B 和 8,192 B。第二层的参数视图只有 64 B，但整块底层存储都要驻留。
 
 首层输入和输出同时占用 32,768 B 和 2,048 B，加上两份权重，峰值为 44,032 B。预留量为零时，物理容量从 44,031 B 增至 44,032 B，预测结果由 `OOM` 变为 `ESTIMATED`。该用例还对照展开计划的回放结果，检查步时、峰值和权重分配时刻。
 
@@ -95,10 +95,20 @@ flowchart TB
 | [hardware](costmodel/hardware/) | 描述设备与拓扑，查询单事件时长和资源需求 | [hardware.py](costmodel/hardware/hardware.py) · [performance.py](costmodel/hardware/performance.py) |
 | [planning](costmodel/planning/) | 推导逐卡操作与依赖，绑定执行流和同步信号 | [compiler.py](costmodel/planning/compiler.py) · [executable.py](costmodel/planning/executable.py) |
 | [simulation](costmodel/simulation/) | 校验执行输入，绑定服务与运行选项，提供只读结果视图 | [simulator.py](costmodel/simulation/simulator.py) |
-| [native](native/) | 持有计划列，推进全局时钟，处理共享资源、内存分配与结果分页 | [simulation.cpp](native/simulation.cpp) · [execution.cpp](native/execution.cpp) |
+| [native](native/) | 持有计划列，推进全局时钟，处理共享资源、内存分配与结果分页 | [simulation.cpp](native/bindings/simulation.cpp) · [execution.cpp](native/simulation/execution.cpp) |
 | [evaluation](costmodel/evaluation/) | 回放候选，计算稳态指标与容量，生成时间线 | [replay.py](costmodel/evaluation/replay.py) · [evaluation.py](costmodel/evaluation/evaluation.py) |
 | [search](costmodel/search/) | 按预算探索配置和调度，计算下界，记录覆盖范围与排名 | [search.py](costmodel/search/search.py) · [bounds.py](costmodel/search/bounds.py) |
 | [validation](costmodel/validation/) | 核对服务覆盖、盲测和版本适用范围 | [evidence.py](costmodel/validation/evidence.py) |
+
+### 原生扩展的目录
+
+| 目录 | 主要职责 |
+| --- | --- |
+| [common](native/common/) | 定义连续列、精确数值、依赖索引、编码和进程内存预算。 |
+| [planning](native/planning/) | 接收分批输入，封存基础列和绑定列，维护指令标识与调度索引。 |
+| [simulation](native/simulation/) | 推进事件时钟，处理依赖、资源仲裁、内存分配与共享速率。 |
+| [records](native/records/) | 将状态变化写成事件，累计统计、建立索引并管理结果页。 |
+| [bindings](native/bindings/) | 通过 pybind11 接收计划与服务，提交仿真并向 Python 提供查询、评价和报告接口。 |
 
 ## 按功能查找算子
 
@@ -182,7 +192,7 @@ D03 的 `state_slots` 将每个缓冲区或随机流的源、写值及提交信�
 
 ### 基础计划与列表示
 
-算子图和行块图决定如何划分工作。两者最终都用 [`BaseRows` 和 `BoundRows`](native/sealed.hpp) 表示可执行计划。前者按物理发射编号组织设备、共享服务模板和约束，用 CSR 偏移表定位变长的前驱和读取端口。可选扩展表保存指令字段、输出、版本和别名等信息。后者绑定队列、流、同步与调度顺序。更换调度时可共享只读基础列，每个候选单独持有绑定和运行状态。[列的构建与预算](costmodel/planning/columns.py) · [按需读取指令](costmodel/planning/projection.py)
+算子图和行块图决定如何划分工作。两者最终都用 [`BaseRows` 和 `BoundRows`](native/planning/sealed.hpp) 表示可执行计划。前者按物理发射编号组织设备、共享服务模板和约束，用 CSR 偏移表定位变长的前驱和读取端口。可选扩展表保存指令字段、输出、版本和别名等信息。后者绑定队列、流、同步与调度顺序。更换调度时可共享只读基础列，每个候选单独持有绑定和运行状态。[列的构建与预算](costmodel/planning/columns.py) · [按需读取指令](costmodel/planning/projection.py)
 
 普通路由图按层、微批波次和实际发送卡逐槽分派。即使每个副本都持有全部专家，每卡也只计算本波分给它的行。局部填充、求和和专家计算分别使用分片后的输出、输入和实际接收行数。窗口交换可以与专家通信共存。显式派发必须匹配位置、逆映射、字节矩阵和加权方式。混合本地与远端结果时，读者等待返回通信完成。[路由与事件回归](tests/test_chunks.py)
 
@@ -252,13 +262,13 @@ D03 的 `state_slots` 将每个缓冲区或随机流的源、写值及提交信�
 
 *图 3　设备指令的事件推进过程。每条回放序列中的所有 rank 共用一条时间轴。完成信号解除等待，资源与内存决定下一条指令何时能启动。*
 
-`Simulator.run` 将单条序列交给 `run_many`。Python 校验绑定、准备服务和停止条件，通过 pybind11 向 C++ 提交一批序列。每条序列有独立的队列、时钟、信号、内存池与动态绑定状态。执行器在释放 GIL 后按同一套规则处理主机提交、依赖解除、资源与容量准入、分阶段服务和信号发布。自定义停止条件可在边界取回 GIL。[回放入口](costmodel/evaluation/replay.py) · [批量接口](costmodel/simulation/native_run.py) · [执行循环](native/execution.cpp)
+`Simulator.run` 将单条序列交给 `run_many`。Python 校验绑定、准备服务和停止条件，通过 pybind11 向 C++ 提交一批序列。每条序列有独立的队列、时钟、信号、内存池与动态绑定状态。执行器在释放 GIL 后按同一套规则处理主机提交、依赖解除、资源与容量准入、分阶段服务和信号发布。自定义停止条件可在边界取回 GIL。[回放入口](costmodel/evaluation/replay.py) · [批量接口](costmodel/simulation/native_run.py) · [执行循环](native/simulation/execution.cpp)
 
-记录粒度和存储位置由运行选项决定。`compact` 保留旧调用的记录约定。C++ 在推进时生成事件、更新统计并构建索引。完整记录采用二进制分页，可以驻留内存或通过只读映射按需读取。摘要保留规定的计数、指纹、耗时、峰值和等待信息。Python 通过 `RunRecord` 查询结果，读取明细时才将对应事件转成 Python 对象。显式遍历全部事件或导出完整快照会产生相应的解码成本。[记录写入](native/records.cpp) · [分页与映射寿命](native/result_blocks.cpp) · [只读视图](costmodel/simulation/native_records.py)
+记录粒度和存储位置由运行选项决定。`compact` 保留旧调用的记录约定。C++ 在推进时生成事件、更新统计并构建索引。完整记录采用二进制分页，可以驻留内存或通过只读映射按需读取。摘要保留规定的计数、指纹、耗时、峰值和等待信息。Python 通过 `RunRecord` 查询结果，读取明细时才将对应事件转成 Python 对象。显式遍历全部事件或导出完整快照会产生相应的解码成本。[记录写入](native/records/records.cpp) · [分页与映射寿命](native/records/result_blocks.cpp) · [只读视图](costmodel/simulation/native_records.py)
 
 紧凑回放（`runtime.compact`）在事件推进中和结束时检查本次运行的 1,800 秒与进程 RSS 8 GiB 限额。任一超限会返回 `PENDING(simulation_budget)`。进程峰值在本次运行中首次越界或再创新高会触发内存限制。若启动时进程已留下超限的历史峰值，且峰值未再增长，则在每个检查点核对当前进程的绝对 RSS。读取失败时按原峰值判定。规模冷测另从读包到输出全程计峰。
 
-事件内核先按上一时间段的速率结算工作，再处理同一时刻的完成、释放与启动。离散资源决定能否准入，连续资源的可用份额决定推进速度。两者对并发的影响不同。[事件时钟](native/clock.hpp) · [资源仲裁](native/arbiter.cpp) · [精确速率](native/rates.cpp)
+事件内核先按上一时间段的速率结算工作，再处理同一时刻的完成、释放与启动。离散资源决定能否准入，连续资源的可用份额决定推进速度。两者对并发的影响不同。[事件时钟](native/simulation/clock.hpp) · [资源仲裁](native/simulation/arbiter.cpp) · [精确速率](native/simulation/rates.cpp)
 
 - 一张虚拟卡有 8 个可用 SM。其他资源充足时，分别需要 6 和 2 个 SM 的任务可以同时启动。后者改为 3 个 SM 后，其中一个任务必须等待。
 - 两次相同权重的传输同时共享 10 B/ns 带宽，分别搬运 20 B 和 40 B。前 4 ns 各得 5 B/ns，第一项完成。第二项用满带宽再运行 2 ns，在第 6 ns 完成。[传输竞争测试](tests/test_traffic.py)
@@ -279,13 +289,13 @@ D03 的 `state_slots` 将每个缓冲区或随机流的源、写值及提交信�
 
 容量和传输量用 B，带宽用 B/ns。设备可用预算等于物理容量减去预留量。仿真器记录分配器保留的空间，分别检查设备、主机和锁页内存等资源。原始峰值超预算可以排除候选，峰值在预算内还要检查轨迹完整性和同版本的误差修正。[容量判定](costmodel/evaluation/capacity.py)
 
-原生内存池按设备、存储域和池名管理块与段。成组申请需要同时满足容量与池策略，释放时需核对分配代次和未完成的访问。快照中的 `delayed` 列出已失去所有者、仍在等待释放的块。只读快照保留原始池名与键类型，可按分配标识查询具体的块，再通过事件定位峰值时仍持有它的读者。[分配与释放](native/memory.cpp) · [Python 快照类型](costmodel/simulation/memory.py) · [报告字段](costmodel/report.py)
+原生内存池按设备、存储域和池名管理块与段。成组申请需要同时满足容量与池策略，释放时需核对分配代次和未完成的访问。快照中的 `delayed` 列出已失去所有者、仍在等待释放的块。只读快照保留原始池名与键类型，可按分配标识查询具体的块，再通过事件定位峰值时仍持有它的读者。[分配与释放](native/simulation/memory.cpp) · [Python 快照类型](costmodel/simulation/memory.py) · [报告字段](costmodel/report.py)
 
 ### 记录的读取与寿命
 
-执行时，C++ 在写入事件的同时更新计数、等待和内存峰值。记录按 `D08.v1` 语义保留执行标识与信号标识。明细采用分块二进制布局，查询单条指令只需定位索引和相应数据块。Python 的 `RunRecord` 持有记录句柄，评价与报告可以直接使用原生统计。需要逐事件分析时再读取明细。[原生统计](native/records.cpp) · [结果查询](native/result.cpp) · [评价](costmodel/evaluation/evaluation.py)
+执行时，C++ 在写入事件的同时更新计数、等待和内存峰值。记录按 `D08.v1` 语义保留执行标识与信号标识。明细采用分块二进制布局，查询单条指令只需定位索引和相应数据块。Python 的 `RunRecord` 持有记录句柄，评价与报告可以直接使用原生统计。需要逐事件分析时再读取明细。[原生统计](native/records/records.cpp) · [结果查询](native/records/result.cpp) · [评价](costmodel/evaluation/evaluation.py)
 
-文件模式下，读取者共享已封存的临时文件，各自持有只读映射窗口。映射前按系统页大小核算预算，首次访问期间跟踪已承诺的空间。切换窗口后，仍被借用的页由最后一个引用负责释放。存档时，单次评价可以导出规范快照，持续搜索则将评分与记录页分开保存。[映射与释放](native/result_blocks.cpp) · [结果存档](costmodel/evaluation/archive.py) · [搜索历史](costmodel/search/history.py)
+文件模式下，读取者共享已封存的临时文件，各自持有只读映射窗口。映射前按系统页大小核算预算，首次访问期间跟踪已承诺的空间。切换窗口后，仍被借用的页由最后一个引用负责释放。存档时，单次评价可以导出规范快照，持续搜索则将评分与记录页分开保存。[映射与释放](native/records/result_blocks.cpp) · [结果存档](costmodel/evaluation/archive.py) · [搜索历史](costmodel/search/history.py)
 
 正式扩展只编译 [native](native/) 的实现。源码测试通过[独立测试模块](tests/native.py)访问原生内存池、记录页等内部接口。测试进程在临时目录中构建探针，运行包只依赖正式扩展。[构建配置](setup.py) · [测试命令](USAGE.md#源码测试)
 
@@ -307,7 +317,7 @@ D03 的 `state_slots` 将每个缓冲区或随机流的源、写值及提交信�
 
 ### 故障恢复
 
-单份计划内按一个时钟串行执行。`ResultStore.run(workers=...)` 可并发评估多份独立计划，按提交顺序消费反馈。派发前检查进程驻留量、尚未触及的承诺页、构建增量和在途结果，容量不足时缩小批次。搜索历史将评分和记录页分开存取，恢复时按需读取计划和明细。[准入控制](costmodel/search/admission.py) · [历史记录](costmodel/search/history.py) · [主机预算](native/host_budget.hpp)
+单份计划内按一个时钟串行执行。`ResultStore.run(workers=...)` 可并发评估多份独立计划，按提交顺序消费反馈。派发前检查进程驻留量、尚未触及的承诺页、构建增量和在途结果，容量不足时缩小批次。搜索历史将评分和记录页分开存取，恢复时按需读取计划和明细。[准入控制](costmodel/search/admission.py) · [历史记录](costmodel/search/history.py) · [主机预算](native/common/host_budget.hpp)
 
 `SearchSession.snapshot` 保存待展开队列、在途工作、计划、结果和预算进度。`restore` 核对搜索版本，以及每份评价对应的计划指纹、调度和摘要。需要跨进程恢复时，`ResultStore` 用事务日志持久化状态，按发放顺序提交结果，提前返回的评价先进入缓冲。[搜索事务](costmodel/search/transactions.py) · [中断恢复测试](tests/test_offline.py)
 

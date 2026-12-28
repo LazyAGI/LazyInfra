@@ -9,7 +9,7 @@ from ..hardware.performance import lower_bound, primitive_duration
 from ..planning.columns import native
 from ..planning.projection import Items, row_ids
 
-# Shared with native/proofs.cpp. Conditions affect capacities differently
+# Shared with native/bindings/proofs.cpp. Conditions affect capacities differently
 # from expression costs and bitmap work.
 _DYNAMIC, _CONDITIONAL, _INITIALIZE, _TRAINING = 1, 2, 4, 8
 

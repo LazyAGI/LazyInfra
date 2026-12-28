@@ -1,7 +1,7 @@
 #pragma once
 
-#include "projection_values.hpp"
-#include "value_io.hpp"
+#include "records/projection_values.hpp"
+#include "bindings/value_io.hpp"
 
 namespace costmodel::sim {
 

@@ -1,5 +1,7 @@
+// With Boost headers on the include path, compile from tools/costmodel in Bash or Zsh.
+// c++ -std=c++20 -Inative tests/physical.cpp native/simulation/{arbiter,memory,physics,rates}.cpp -o physical
 // Closed plans exercise the same reactor with component and whole-graph rates.
-#include "physics.hpp"
+#include "simulation/physics.hpp"
 
 #include <iostream>
 #include <sstream>

@@ -1,7 +1,8 @@
-// Compile tests/memory.cpp and native/memory.cpp with -DCOSTMODEL_CHECK_INDICES -Inative -Itests.
+// With Boost headers on the include path, compile from tools/costmodel.
+// c++ -std=c++20 -Inative -Itests -DCOSTMODEL_CHECK_INDICES tests/memory.cpp native/simulation/memory.cpp -o memory
 #include <iostream>
 
-#include "memory.hpp"
+#include "simulation/memory.hpp"
 
 using namespace costmodel::sim;
 
