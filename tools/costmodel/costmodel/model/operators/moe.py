@@ -111,6 +111,55 @@ class CompactDispatchOp(DispatchOp):
         return MathWork(counts={"scatter": size, "add": size, "fill": d["m"] * d["h"]})
 
 
+class RouteScaleOp(OpDef):
+    """Apply the selected probabilities to expert rows before the down projection."""
+    signature = OpSchema((Port("x"), Port("gates"), discrete("inverse")), (Port("y"),), {})
+
+    def infer(self, specs, attrs):
+        x, gates = specs["x"], specs["gates"]
+        slots, width = x.shape
+        require(len(gates.shape) == 2 and slots == prod(gates.shape) and
+                specs["inverse"].shape == (slots, 3), "RouteScale.slots")
+        return result({"y": derived(x.shape, x, gates)}, slots=slots, width=width)
+
+    def work(self, domain, attrs):
+        return MathWork(counts={"mul": domain["slots"] * domain["width"]})
+
+    def vjp(self, ctx, output_grads, requested):
+        slots, width = ctx.call.domain["slots"], ctx.call.domain["width"]
+        grads = {}
+        for key in requested:
+            gate_grad = key.name == "gates"
+            other = "x" if gate_grad else "gates"
+            reads = {other: ctx.primal(other), "inverse": ctx.primal("inverse"), "dy": output_grads["y"]}
+            counts = {"mul": slots * width}
+            if gate_grad:
+                counts["add"] = slots * (width - 1)
+            grads[key] = ctx.grad(key, "GateGrad" if gate_grad else "RouteScaleGrad", reads, MathWork(counts=counts))
+        return grads
+
+
+class RouteSumOp(OpDef):
+    """Sum already weighted expert rows. Its derivative needs only the routing map."""
+    traits = dict(route_port="weighted_output")
+    signature = OpSchema((Port("x"), discrete("ids"), discrete("inverse")), (Port("y"),), {})
+
+    def infer(self, specs, attrs):
+        x = specs["x"]
+        m, k = specs["ids"].shape
+        slots, h = x.shape
+        require(k and slots == m*k and specs["inverse"].shape == (slots, 3), "RouteSum.slots")
+        return result({"y": derived((m, h), x)}, m=m, k=k, h=h)
+
+    def work(self, domain, attrs):
+        return MathWork(counts={"add": domain["m"] * (domain["k"] - 1) * domain["h"]})
+
+    def vjp(self, ctx, output_grads, requested):
+        reads = {"dy": output_grads["y"], "inverse": ctx.primal("inverse")}
+        work = MathWork(counts={"gather": prod(ctx.spec("x").shape)})
+        return {key: ctx.grad(key, "ExpertGrad", reads, work, route_port="expert_gradient") for key in requested}
+
+
 class CombineOp(OpDef):
     traits = dict(route_port="weighted_output")
     signature = OpSchema((Port("x"), Port("gates"), discrete("inverse")), (Port("y"),),

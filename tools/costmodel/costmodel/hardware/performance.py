@@ -721,7 +721,14 @@ def stages(device, operations, training, hardware, phase="body", *, participants
             cp = op.get("cp_size", training.get("cp", 1))
             traffic_by_link = traffic(op, device, 1 if expanded else width, hw["gpus_per_node"], cp,
                                       members=members if expanded else ())
-            if not traffic_by_link:
+            endpoints = op.get("endpoint_bytes")
+            if endpoints:
+                local_tx, local_rx, remote_tx, remote_rx, copied = endpoints
+                validate(op["collective"] == "all_to_all" and min(endpoints) >= 0,
+                         "invalid variable-split exchange", op["name"])
+                traffic_by_link = {link: (tx, rx) for link, tx, rx in (
+                    ("nvlink", local_tx, local_rx), ("nic", remote_tx, remote_rx)) if tx or rx}
+            if not traffic_by_link and not endpoints:
                 continue
             key.update(kind="communication", links=tuple(traffic_by_link),
                        topology=(width, hw["gpus_per_node"], cp))
@@ -731,15 +738,19 @@ def stages(device, operations, training, hardware, phase="body", *, participants
             duplex = op["collective"] not in ("p2p", "Send") or (
                 op["domain"] == "cp" and "destination" not in op and cp > 2)
             engine = op.get("direction", "").upper() if op["domain"] == "host" else "transfer"
-            for link, amount in traffic_by_link.items():
-                if engine != "H2D":
-                    add(device, link + ".tx", amount, links[link], "network")
-                if duplex or destination != device or engine == "H2D":
-                    add(destination, link + ".rx", amount, links[link], "network")
-            amount = sum(traffic_by_link.values())
-            if destination != device:
-                add(destination, "hbm", amount, hw["hbm_GBps"], "memory")
-            amount = op.get("hbm_bytes", amount * (2 if duplex else 1))
+            for link, load in traffic_by_link.items():
+                tx, rx = load if endpoints else (load, load)
+                if engine != "H2D" and tx:
+                    add(device, link + ".tx", tx, links[link], "network")
+                if (duplex or destination != device or engine == "H2D") and rx:
+                    add(destination, link + ".rx", rx, links[link], "network")
+            if endpoints:
+                amount = local_tx + local_rx + remote_tx + remote_rx + 2*copied
+            else:
+                amount = sum(traffic_by_link.values())
+                if destination != device:
+                    add(destination, "hbm", amount, hw["hbm_GBps"], "memory")
+                amount = op.get("hbm_bytes", amount * (2 if duplex else 1))
             discrete = _implementation(hw, op, engine)
         else:
             dtype, accumulator = op["dtype"].lower(), op.get("accumulate", "fp32").lower()

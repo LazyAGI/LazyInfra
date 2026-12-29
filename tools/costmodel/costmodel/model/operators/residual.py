@@ -59,29 +59,38 @@ class MixOp(OpDef):
 class StreamFactorsOp(OpDef):
     """RMS-scale the projected logits and normalize the stream routing matrix."""
     check_bound = True
-    signature = OpSchema((Port("state"), Port("coeff")), (Port("mix"),), {"iterations": "count"})
+    signature = OpSchema((Port("state"), Port("coeff"), Port("base", optional=True),
+                          Port("scale", optional=True)), (Port("mix"),), {"iterations": "count"})
 
     def infer(self, specs, attrs):
         state, coeff = specs["state"], specs["coeff"]
         rows, streams, hidden = state.shape
         require(streams > 0 and coeff.shape == (rows, streams*(streams+2)), "StreamFactors.coeff")
-        return result({"mix": derived(coeff.shape, state, coeff, dtype="FP32")},
-                      m=rows, s=streams, h=hidden, rounds=attrs["iterations"])
+        base, scale = specs["base"], specs["scale"]
+        require((base is None and scale is None) or
+                (base and scale and base.shape == (coeff.shape[1],) and scale.shape == (3,)), "StreamFactors.affine")
+        return result({"mix": derived(coeff.shape, state, coeff, base, scale, dtype="FP32")},
+                      m=rows, s=streams, h=hidden, rounds=attrs["iterations"], affine=int(base is not None))
 
     def work(self, domain, attrs):
         m, s = domain["m"], domain["s"]
-        return MathWork(counts={"rms": 2*m*s*domain["h"] + m, "scale": m*s*(s+2),
+        return MathWork(counts={"rms": 2*m*s*domain["h"] + m, "scale": (1+2*domain["affine"])*m*s*(s+2),
                                 "sinkhorn": 2*domain["rounds"]*m*s*(2*s-1)})
 
     def vjp(self, ctx, output_grads, requested):
         d = ctx.call.domain
         m, s = d["m"], d["s"]
         reads = dict(dmix=output_grads["mix"], coeff=ctx.primal("coeff"), state=ctx.primal("state"))
+        if d["affine"]:
+            reads["scale"] = ctx.primal("scale")
+            reads["base"] = ctx.primal("base")
         # Share the adjoint of the normalization across dlogits and the RMS correction.
         work = 2*d["rounds"]*m*s*(4*s-1)
         grads = {}
         for key in requested:
-            size = m*s*(d["h"] if key.name == "state" else s+2)
+            terms = m*s*(s+2)
+            size = {"state": m*s*d["h"], "coeff": terms*(1+d["affine"]),
+                    "scale": 2*terms-3, "base": terms-s*(s+2)}[key.name]
             grads[key] = ctx.grad(key, "StreamFactorsGrad", reads,
                                   MathWork(counts={"scale": size, "sinkhorn": work}), {"target": key.name})
             work = 0

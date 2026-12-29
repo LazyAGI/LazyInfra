@@ -49,3 +49,48 @@ def engram_rows(builder, entries, positions, layer, length, gram, heads):
         rows.extend(indices)
         nonempty += bool(indices)
     return tuple(rows), nonempty
+
+
+class MemoryGateOp(OpDef):
+    """Add a shared value to each stream through a signed-root cosine gate.
+
+    The projection contains S keys and one shared value. The dot product
+    uses learned elementwise Q/K weights and unweighted RMS statistics.
+    """
+    check_bound = True
+    signature = OpSchema((Port("state"), Port("kv"), Port("q_weight"), Port("k_weight")), (Port("y"),), {})
+
+    def infer(self, specs, attrs):
+        state, kv = specs["state"], specs["kv"]
+        rows, streams, width = state.shape
+        require(kv.shape == (rows, (streams+1)*width), "MemoryGate.kv")
+        require(specs["q_weight"].shape == specs["k_weight"].shape == (streams, width), "MemoryGate.weights")
+        return result({"y": derived(state.shape, state, kv, specs["q_weight"], specs["k_weight"])},
+                      rows=rows, streams=streams, width=width)
+
+    def work(self, domain, attrs):
+        streams, width = domain["streams"], domain["width"]
+        groups = domain["rows"]*streams
+        # Two sums of squares, weighted dot, normalization and residual FMA.
+        return MathWork(counts={"weights": streams*width, "rms": 2*groups*(2*width+2),
+                                "dot": groups*(3*width+2), "gate": 7*groups, "residual": 2*groups*width})
+
+    def vjp(self, ctx, output_grads, requested):
+        d = ctx.call.domain
+        rows, streams, width = d["rows"], d["streams"], d["width"]
+        groups = rows*streams
+        size = groups*width
+        reads = {key: ctx.primal(key) for key, _ in ctx.call.inputs.items()}
+        reads["dy"] = output_grads["y"]
+        # Shared adjoint: reduce dY * V and differentiate the signed-root sigmoid.
+        shared = groups*(2*width-1+6)
+        work = {"state": 6*size, "kv": 5*size + rows*width*(2*streams-1),
+                "q_weight": 3*size, "k_weight": streams*width}
+        if not any(k.name == "q_weight" for k in requested):
+            work["k_weight"] = 3*size
+        grads = {}
+        for key in requested:
+            cost = work[key.name]
+            grads[key] = ctx.grad(key, "MemoryGateGrad", reads, MathWork(cost+shared), {"target": key.name})
+            shared = 0
+        return grads

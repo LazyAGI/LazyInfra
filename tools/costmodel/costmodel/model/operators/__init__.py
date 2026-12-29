@@ -1,11 +1,12 @@
 """Built-in definitions and the shared, versioned operator registry."""
 from .activation import GELUOp, SwiGLUOp
 from .attention import (CausalSDPAOp, ChannelPoolOp, DenseAttentionOp, IndexOp,
-                        PackedAttentionOp, RotaryTableOp, SparseAttentionOp)
-from .embedding import EmbeddingOp
+                        PackedAttentionOp, RotaryTableOp, SparseAttentionOp, SparseAttentionWithSinkOp)
+from .embedding import EmbeddingOp, MemoryGateOp
 from .linear import GroupedMatmulOp, LinearOp
 from .loss import LossOp
-from .moe import CombineOp, CompactCombineOp, CompactDispatchOp, DispatchOp, RouterOp, SoftmaxRouterOp
+from .moe import (CombineOp, CompactCombineOp, CompactDispatchOp, DispatchOp, RouteScaleOp,
+                  RouteSumOp, RouterOp, SoftmaxRouterOp)
 from .normalization import RMSNormOp
 from .registry import MissingOperation, OpDef, OpRegistry
 from .residual import AddOp, MixOp, StreamCollapseOp, StreamExpandOp, StreamFactorsOp
@@ -17,6 +18,9 @@ __all__ = ["MissingOperation", "OpDef", "OpRegistry", "default_registry"]
 IR_OPERATORS = {
     ("SegmentWithMarkers", 1): SegmentWithMarkersOp,
     ("ChannelPool", 1): ChannelPoolOp,
+    ("MemoryGate", 1): MemoryGateOp,
+    ("SparseAttentionWithSink", 1): SparseAttentionWithSinkOp,
+    ("RouteScale", 1): RouteScaleOp, ("RouteSum", 1): RouteSumOp,
     ("PackedAttention", 1): PackedAttentionOp, ("GELU", 1): GELUOp,
     ("StreamFactors", 1): StreamFactorsOp, ("StreamCollapse", 1): StreamCollapseOp,
     ("StreamExpand", 1): StreamExpandOp,

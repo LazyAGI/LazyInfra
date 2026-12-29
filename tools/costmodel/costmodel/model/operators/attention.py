@@ -207,7 +207,9 @@ class SparseAttentionOp(OpDef):
         require(comp is None or len(comp.shape) == 2 and comp.shape[1] == d, "SparseAttention.compressed")
         require(comp is not None or not concrete(cp) or not cp, "SparseAttention.compressed")
         require(not concrete(cp, pairs) or cp <= pairs, "SparseAttention.compressed")
-        return result({"y": derived(q.shape, q, kv, comp),
+        sink = specs.get("sink")
+        require(sink is None or sink.shape == (heads,), "SparseAttention.sink")
+        return result({"y": derived(q.shape, q, kv, comp, sink),
                        "stats": TensorSpec((q.shape[0], heads), "FP32", False)},
                       d=d, pairs=pairs, compressed_pairs=cp, scanned=_scan(attrs, "SparseAttention"),
                       kv_rows=attrs.get("kv_rows"), rows=q.shape[0]*heads,
@@ -232,6 +234,12 @@ class SparseAttentionOp(OpDef):
         # dP is common to dQ and dK. Charge it once, even if Q is frozen.
         need_dp = True
         for key in requested:
+            if key.name == "sink":
+                # dS_h = -sum_i exp(s_h - lse_ih) * dot(dO_ih, O_ih).
+                inputs = dict(sink=ctx.primal("sink"), stats=ctx.result("stats"),
+                              y=ctx.result("y"), dy=output_grads["y"])
+                grads[key] = ctx.grad(key, "AttentionSinkGrad", inputs, MathWork(d["rows"]*(2*width+3)))
+                continue
             cost = (2 if key.name == "q" else 4)*width*pairs[key.name]
             counts = {"pairs": pairs[key.name]}
             if need_dp:
@@ -242,6 +250,12 @@ class SparseAttentionOp(OpDef):
             grads[key] = ctx.grad(key, "SparseGrad", reads, work, {"target": key.name},
                                   context=self.traits["context"])
         return grads
+
+
+class SparseAttentionWithSinkOp(SparseAttentionOp):
+    """A separate signature preserves the serialized input ports of legacy attention."""
+    base = SparseAttentionOp.signature
+    signature = OpSchema((*base.inputs, Port("sink")), base.outputs, base.attrs)
 
 
 class IndexOp(OpDef):

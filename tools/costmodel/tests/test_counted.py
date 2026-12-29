@@ -47,6 +47,121 @@ def audit(meta, layer, name, phase="forward"):
 
 
 class CountedTests(FieldChecks):
+    def test_routed_activation_is_weighted_before_down(self):
+        graph = bundle(freeze(dict(kind="flash", dual_mhc=True))).graph
+        scale = next(node for node in graph.calls if node.op == "RouteScale")
+        total = next(node for node in graph.calls if node.op == "RouteSum")
+        down = graph.calls[total.inputs["x"].value_id.node.index]
+        self.assertEqual(down.inputs["x"].value_id, scale.outputs["y"].value_id)
+        grad = next(node for node in graph.calls if node.op == "GateGrad" and node.forward == scale.id)
+        self.assertEqual(grad.inputs["x"].value_id, scale.inputs["x"].value_id)
+        self.assertEqual(grad.inputs["x"].spec.shape[-1], 2304)
+        self.assertIsNone(total.inputs.get("gates"))
+
+    def test_rank_head_rows_match_independently_priced_loss_and_gemms(self):
+        options = dict(joint_ce=True, head_chunk_rows=64, fsdp=4, output_precision="fp32",
+                       output_forward_precision="fp32", gradient_dtype="fp32")
+        train = dict(sequence_length=1024)
+        meta = workload(train, head_source_rows=[150, 245, 122, 182, 155, 147, 148, 160]*8, **options)
+        reference = workload(train, head_source_rows=[153]*64, **options)
+        self.assertEqual(meta["head_balance"]["targets"][:8], (175, 175, 175, 174, 153, 153, 152, 152))
+        for phase in ("forward", "backward"):
+            for (_, lane), (_, exact) in zip(records(meta, 40, phase), records(reference, 40, phase), strict=True):
+                if lane["audit"]["name"] not in ("head.output", "loss.grad", "loss.cross_entropy"):
+                    continue
+                for op, expected in zip(lane["ops"], exact["ops"], strict=True):
+                    member = op.get("member_work")
+                    actual = member[4][:2] if member else (op["flops"], op["bytes"])
+                    self.assertEqual(actual, (expected["flops"], expected["bytes"]))
+        self.assertEqual(move(meta, 40, "forward", "head.hidden")["row_width"], 4*5120)
+
+    def test_dense_owners_keep_blocks_and_return_the_original_shards(self):
+        from costmodel.model.graph import NodeId
+        from costmodel.planning.dense_update import dense_packet
+        from costmodel.planning.vocabulary import member_costs
+        keys = [NodeId(i) for i in range(3)]
+        items = [(keys[0], "wide", (11, 9)), (keys[1], "narrow", (3, 2)), (keys[2], "groups", (3, 6, 2))]
+        policy = dict(fsdp=4, muon_steps=2, dense_muon_owners={"wide": dict(blocks=3, compute="bf16x9")})
+        prices = {}
+        anchor = dense_packet(prices, items, policy, 8, 2, 4)
+        price = prices[anchor]
+        self.assertEqual(price["audit"]["elements"], 141)
+        self.assertEqual(price["audit"]["owned"], [[0], [2], [1], []])
+        for i in range(4):
+            ops = member_costs(price, i, 4, True)["ops"]
+            send, recv = [o["endpoint_bytes"] for o in ops if o.get("member_links") is None and "endpoint_bytes" in o]
+            self.assertEqual(recv, (send[1], send[0], send[3], send[2], send[4]))
+            self.assertEqual(send[1]+send[3]+send[4], 4*[99, 36, 6, 0][i])
+            gram = [o for o in ops if o["name"]=="dense.muon.gram"]
+            self.assertEqual(len(gram), 2)
+            self.assertEqual(gram[0]["flops"], 2*3*3*11*3*9 if not i else 0)
+            self.assertEqual(gram[0]["vector_flops"], [0, 2*2*2*6*3, 2*2*2*3, 0][i])
+
+    def test_owner_packets_preserve_expert_projections_and_wire_formats(self):
+        from costmodel.model.graph import NodeId
+        from costmodel.planning.expert_update import expert_packets
+        banks = {(0, layer, "gate_up"): [(NodeId(2*layer+i), role, (12, 5, 7))
+                                        for i, role in enumerate(("gate", "up"))] for layer in range(5)}
+        prices = {}
+        expert_packets(prices, banks, width=4, owners=3, stride=2, iterations=3, grad_width=4)
+        full, tail = prices[NodeId(0)], prices[NodeId(8)]
+        self.assertEqual(tail["packet_after"], NodeId(0))
+        self.assertEqual(sum("fused_into" in p for p in prices.values()), 8)
+        self.assertEqual([p["audit"]["matrices"] for p in (full, tail)], [32, 8])
+        for packet in (full, tail):
+            amount = packet["audit"]["elements"]
+            self.assertEqual([op["bytes"] for op in packet["ops"] if "collective" in op], [4*amount, 2*amount])
+            work = sum(op["flops"] for op in packet["ops"] if op.get("dtype") == "bf16")
+            self.assertEqual(work, packet["audit"]["matrices"]*3*2*5*5*(7+5+7))
+
+    def test_table_optimizer_handles_owner_padding_and_global_reductions(self):
+        from costmodel.planning.table_update import sinkhorn_update
+        policy = dict(optimizer_chunk_rows=4, sinkhorn_block_rows=2, sinkhorn_steps=5)
+        price = sinkhorn_update("scale", (17, 8), 3, 6, policy, fused=True, master=False, gradient_bytes=2)
+        self.assertEqual(price["audit"]["valid_rows"], [6, 6, 5]*2)
+        rows = [op for op in price["ops"] if op["name"] == "scale.rows"]
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(rows[0]["member_work"][2][1], (2+2)*5*8 + 8*5 + 4*8)
+        self.assertEqual([op["bytes"] for op in price["ops"] if "collective" in op], [4, 32, 32])
+        self.assertRaises(ValueError, workload, optimizer="muon", sinkhorn_steps=4)
+
+    def test_equal_split_request_and_gradient_preserve_compact_replies(self):
+        meta = workload(dict(sequence_length=1024), dual_mhc=True, recompute="full",
+                        optimizer="muon", sinkhorn_steps=3, engram_projection="concat",
+                        engram_row_comm="fp8", engram_route_cache_bytes=MIB, engram_peer_rows=[151, 0])
+        for layer, capacity in ((1, 151), (14, 96)):
+            slots = capacity*64
+            self.assertEqual(move(meta, layer, "forward", "engram.counts")["bytes"], 8*64*64)
+            self.assertEqual(move(meta, layer, "forward", "engram.request")["bytes"], slots*8)
+            self.assertEqual(move(meta, layer, "forward", "engram.reply")["bytes"], 256*24*264)
+            msg = move(meta, layer, "backward", "engram.grad")
+            self.assertEqual(msg["bytes"], slots*256*2)
+            self.assertEqual(msg["timing"], "before")
+            self.assertEqual(msg["after"][0]["bytes"], 2*256*24*256*2)
+            self.assertEqual(msg["before"][0]["bytes"], 2*msg["bytes"] + msg["after"][0]["bytes"])
+
+    def test_replayed_table_fetch_reuses_routes_and_repacks_owners(self):
+        meta = workload(dict(sequence_length=1024), dual_mhc=True, recompute="full",
+                        engram_projection="concat", engram_row_comm="fp8", engram_route_cache_bytes=MIB)
+        cost = next(p for _, p in records(meta, 1, "forward") if "saved_route" in p)
+        self.assertEqual(cost["saved_route"][0], 3*8*256*24)
+        self.assertTrue(cost["recompute"]["fresh_rows"])
+        send = move(meta, 1, "forward", "engram.reply")
+        self.assertTrue(send["repeat_lookup"])
+        self.assertEqual(send["bytes"], 256*24*264)
+        pack, gather = send["before"]
+        self.assertEqual(pack["shape"], ((384006168+63)//64, 256))
+        self.assertEqual(gather["bytes"], 256*24*(8+2*264))
+        self.assertFalse(move(meta, 1, "forward", "engram.request").get("repeat_lookup", False))
+
+    def test_projection_tiles_are_charged_per_chunk_and_direction(self):
+        from costmodel.model.placement import _projection_work
+        # Two chunks of 5 rows and one of 3. dW reduces over those rows.
+        kernel = (4, 8, 2)
+        self.assertEqual(_projection_work("forward", 13, 18, 9, 5, kernel), 2*20*16*18)
+        self.assertEqual(_projection_work("dx", 13, 18, 9, 5, kernel), 2*20*24*10)
+        self.assertEqual(_projection_work("dw", 13, 18, 9, 5, kernel), 2*12*24*16)
+
     def test_causal_query_tiles_respect_document_boundaries(self):
         from costmodel.planning.attention import index_tiles
         # The second rank starts inside a document. Padding after it issues
@@ -58,6 +173,21 @@ class CountedTests(FieldChecks):
         self.assertEqual(sum(s[1] for s in stats), 8*128*(3+16+2))
         self.assertEqual(sum(s[6] for s in stats), 2+4+5)
         self.assertEqual(stats[0][-1], 16*(5*136+28*4))
+
+    def test_index_score_precision_is_independent_of_accumulators(self):
+        from costmodel.planning.attention import index_tiles
+        args = ((24, 136), 1, 2, 0, 16, 4, 8, 1, 176)
+        narrow = index_tiles(*args, score_bytes=2)
+        self.assertEqual(narrow[:-1], index_tiles(*args)[:-1])
+        self.assertEqual(narrow[-1], 16*(3*136+26*4))
+        meta = workload(dict(sequence_length=1024), index_query_tile_rows=128, index_score_dtype="bf16")
+        index, = [v for _, v in records(meta, 2, "forward") if "context_prices" in v]
+        for lane in index["context_prices"]:
+            mask, score, topk, order, remap = lane["ops"][-5:]
+            self.assertEqual(topk["radix_passes"], 2)
+            self.assertEqual(mask["bytes"], 3*score["score_elements"])
+            self.assertEqual(order["bytes"], 56*order["shape"][0])
+            self.assertEqual(remap["bytes"], 58*order["shape"][0]+index["material_bytes"])
 
     def test_checkpoint_exponent_allocation(self):
         from costmodel.planning.stream_checkpoint import exponent_packet
@@ -71,6 +201,14 @@ class CountedTests(FieldChecks):
         projections = [name for name in model.graph.parameters if name.endswith("_hc.projection")]
         depth = model.graph.metadata["structure"]["num_hidden_layers"]
         self.assertEqual(len(projections), 2*depth)
+        for name in projections:
+            prefix = name.removesuffix("projection")
+            self.assertEqual(model.graph.parameters[prefix+"base"].shape, (24,))
+            self.assertEqual(model.graph.parameters[prefix+"scale"].shape, (3,))
+        sinks = [param for name, param in model.graph.parameters.items() if name.endswith("attention.sink")]
+        self.assertEqual(len(sinks), depth)
+        self.assertTrue(all(p.shape == (64,) for p in sinks))
+        self.assertEqual(sum(n.op == "AttentionSinkGrad" for n in model.graph.calls), depth)
         nodes = [n for n in model.graph.calls if n.op == "StreamCollapse"]
         self.assertEqual(len(nodes), 2*depth+1)
         previous = model.graph.calls[nodes[2].inputs["mix"].value_id.node.index]
@@ -158,6 +296,17 @@ class CountedTests(FieldChecks):
                     if cost.get("audit")}
             self.assertEqual(bank["expert.combine"]["material_bytes"], 33*5120*2)
             self.assertEqual(bank["expert.permute"]["material_bytes"], meta["experts"]["padded"]*(5120*2+4))
+            self.assertTrue(move(meta, layer, "backward", "expert.dispatch.grad"))
+
+    def test_checkpointed_return_can_redispatch_without_rebuilding_routes(self):
+        meta = workload(dict(sequence_length=132), hybrid_ep_metadata=True, compact_ep_metadata=True,
+                        reuse_dispatch_handle=True, recompute="full", expert_checkpoint_tail=3,
+                        dispatch_checkpoint_tail=1, moe_output_in_fp32=True, ep_dispatch="fp8")
+        for layer in (37, 38, 39):
+            replay = [m["name"] for m in moves(meta, layer, "recompute")]
+            self.assertNotIn("expert.combine", replay)
+            self.assertNotIn("expert.routing_ids", replay)
+            self.assertEqual(replay.count("expert.dispatch"), int(layer != 39))
             self.assertTrue(move(meta, layer, "backward", "expert.dispatch.grad"))
 
     def test_mailbox_return_uses_complete_assignment_payload_and_short_final_tile(self):
@@ -256,16 +405,70 @@ class CountedTests(FieldChecks):
         self.assertEqual(move(meta, 2, "forward", "index.keys")["bytes"], 511*128*2)
         self.assertFalse(any(t["name"] == "index.keys" for t in moves(meta, 24, "forward")))
         self.assertEqual(meta["refs.1"], 256*24)
+        dual = workload(dict(sequence_length=1024), engram_projection="concat", dual_mhc=True)
+        gate = audit(dual, 1, "engram.MemoryGate")
+        self.assertEqual(gate["inputs"]["kv"]["shape"], (256, 5*5120))
+        for name in ("q_weight", "k_weight"):
+            self.assertEqual(gate["inputs"][name]["shape"], (4, 5120))
+        grads = [price for _, price in records(dual, 1, "backward")
+                 if price.get("audit", {}).get("name") == "engram.MemoryGate"]
+        self.assertEqual(len(grads), 4)
         for phase in ("forward", "recompute", "dx"):
             self.assertEqual(audit(meta, 1, "engram.gate", phase)["flops"], 2*256*6144*25600)
 
+    def test_dispatch_source_quantization_and_receiver_have_distinct_extents(self):
+        rule = {"forward": {"compute": "fp8"}}
+        opts = dict(ep_protocol="rank", expert_gate_up=True, expert_alignment=16, ep_dispatch="fp8",
+                    recompute="full", precision_policy={"operators": {"expert.gate": rule, "expert.up": rule}})
+        train = dict(sequence_length=1028)
+        old = workload(train, **opts)
+        meta = workload(train, **opts, reuse_dispatch_fp8=True)
+        packet = move(meta, 0, "forward", "expert.dispatch")
+        self.assertEqual(packet["bytes"], move(old, 0, "forward", "expert.dispatch")["bytes"])
+        self.assertEqual(packet["before"][0]["shape"][0], 257)
+        self.assertEqual(packet["after"][0]["shape"][0], meta["experts"]["padded"])
+        self.assertEqual(packet["before"][0]["temporary_bytes"], 257*(5120+160))
+        for phase in ("forward", "recompute"):
+            projected = audit(meta, 0, "expert.gate_up", phase)
+            self.assertEqual(projected["inputs"]["x"]["source"], "fp8")
+            self.assertFalse(any(op["name"].endswith(".x.Quantize") for op in projected["conversions"]))
+            layout, = [c["scale_layout"] for _,c in records(meta, 0, phase) if c.get("scale_layout")]
+            self.assertEqual(layout[1]["temporary_bytes"], meta["experts"]["padded"]*4)
+        self.assertEqual(audit(meta, 0, "expert.gate_up", "dw")["inputs"]["x"]["source"], "bf16")
+
+    def test_shared_gate_up_charges_one_input_and_one_dx(self):
+        train = dict(sequence_length=1024)
+        opts = dict(recompute="full", dual_mhc=True, precision_policy={"operators": {
+            "shared.gate": {"forward": {"compute": "fp8"}},
+            "shared.up": {"forward": {"compute": "fp8"}}}})
+        plain = workload(train, **opts)
+        packed = workload(train, **opts, shared_gate_up=True)
+        self.assertEqual(plain["effective_flops"], packed["effective_flops"])
+        for phase in ("forward", "recompute", "dx", "dw"):
+            logical = audit(plain, 0, "shared.gate", phase)
+            actual = audit(packed, 0, "shared.gate_up", phase)
+            self.assertEqual(actual["flops"], 2*logical["flops"])
+            self.assertEqual(actual["output_shape"][-1], 5120 if phase == "dx" else 4608)
+            if phase in ("forward", "recompute"):
+                self.assertEqual(sum(x["name"].endswith(".x.Quantize") for x in actual["conversions"]), 1)
+                weights = [x["pack_weights"] for _, x in records(packed, 0, phase) if "pack_weights" in x]
+                self.assertEqual([x["bytes"] for x in weights], [4*5120*4608])
+        self.assertEqual(audit(plain, 0, "ffn_norm.GradSum", "backward")["flops"]
+                         - audit(packed, 0, "ffn_norm.GradSum", "backward")["flops"], 256*5120)
+
     def test_expert_gate_up_combines_gemms_but_preserves_muon_partitions(self):
-        opts = dict(recompute="full", optimizer="muon", expert_alignment=64)
+        opts = dict(recompute="full", optimizer="muon", expert_alignment=64, dual_mhc=True,
+                    ordered_sublayers=True, stream_projection_tile_bytes=2**28)
         plain, fused = workload(**opts), workload(**opts, expert_gate_up=True)
         self.assertEqual(plain["effective_flops"], fused["effective_flops"])
         for phase in ("forward", "recompute", "dx", "dw"):
             pair = sum(audit(plain, 0, "expert."+name, phase)["flops"] for name in ("gate", "up"))
             self.assertEqual(audit(fused, 0, "expert.gate_up", phase)["flops"], pair)
+        dx = audit(fused, 0, "expert.gate_up", "dx")
+        self.assertEqual(dx["output_shape"], audit(plain, 0, "expert.gate", "dx")["output_shape"])
+        backward = [op["name"] for _, price in records(fused, 0, "backward") for op in price["ops"]]
+        self.assertNotIn("expert.GradSum", backward)
+        self.assertEqual(backward.count("expert.swiglu.grad"), 1)
         for name in ("gate", "up"):
             self.assertEqual(audit(plain,0,f"expert.{name}.muon.gram","optimizer")["flops"],
                              audit(fused,0,f"expert.{name}.muon.gram","optimizer")["flops"])

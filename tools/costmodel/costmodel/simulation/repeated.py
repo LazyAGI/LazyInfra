@@ -98,7 +98,7 @@ def native_input(prepared, plan, world):
     rows, storage = [], []
     teams = defaultdict(dict)
     static = Counter()
-    replica_rows, workspace, sizes = [], {}, []
+    replica_rows, workspace, material, sizes = [], {}, {}, []
     adjustment = Counter()
     keys = tuple(c.keys)
     for i, key in enumerate(keys):
@@ -113,15 +113,21 @@ def native_input(prepared, plan, world):
             scalar = primitive.get("vector_flops", 0)
             nominal = primitive.get("flops", 0)+scalar
             static[rank] += nominal
+            if buffers := primitive.get("replica_material"):
+                material[i] = buffers
             if variants := primitive.get("replica_work"):
                 ids = []
                 validate(len(variants) == world//width, "replica_count", key)
                 for copy, (flops, volume, vector) in enumerate(variants):
-                    if not volume and primitive.get("domain") == "host":
-                        # A member with no payload has no DMA reservation.
+                    if not (flops or volume or vector) and not primitive.get("replica_endpoints"):
+                        # Empty owner slots and absent transfers reserve no engines.
+                        # A zero-byte endpoint still joins a collective rendezvous.
                         ids.append(0)
+                        adjustment[copy*width+rank] -= nominal
                         continue
                     op = dict(primitive, flops=flops, bytes=volume, vector_flops=vector)
+                    if endpoints := primitive.get("replica_endpoints"):
+                        op["endpoint_bytes"] = endpoints[copy]
                     service, = stages(rank, (op,), prepared.task["placement"], prepared.task["hardware"],
                                       stage["key"]["stage"])
                     ids.append(profiles.price(rank, service))
@@ -158,6 +164,10 @@ def native_input(prepared, plan, world):
         if acquire in workspace and obj.category == "workspace":
             actual = workspace[acquire]
             validate(max(actual) == obj.size, "replica_workspace", acquire)
+            sizes.append((len(storage), actual))
+        if acquire in material and obj.category in ("activation", "adjoint", "ce"):
+            actual = material[acquire]
+            validate(max(actual) == obj.size, "replica_material", acquire)
             sizes.append((len(storage), actual))
         storage.append((sid.device, obj.size, acquire, [c.index[x] for x in obj.release]))
     return dict(width=width, repeat=world//width, depth=schedule.devices[0].depth,

@@ -162,7 +162,7 @@ class UpdateBuilder:
             algorithm = group.get("kind", "elementwise")
             ref = value.spec.parameter
             if algorithm == "muon":
-                matrix = len(ref.shape) >= 2 and ref.category not in ("engram", "embedding", "output")
+                matrix = len(ref.shape) >= 2 and ref.category not in ("engram", "embedding", "output", "normalization")
                 algorithm = "muon_matrix" if matrix else "elementwise"
             if algorithm == "matrix":
                 inputs["matrix"] = self._matrix(builder, name, ref, group, clip, version)

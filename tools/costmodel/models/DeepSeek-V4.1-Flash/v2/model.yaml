@@ -75,17 +75,18 @@ roles:
   attention.index_weights: index.weights
   attention.RMSNorm: attention.norm
   attention.Index: index.scan
-  attention.SparseAttention: attention.sparse
+  attention.SparseAttentionWithSink: attention.sparse
   moe.SwiGLU: expert.swiglu
   shared.SwiGLU: shared.swiglu
   moe.Dispatch: expert.permute
-  moe.Combine: expert.combine
+  moe.RouteSum: expert.combine
+  moe.RouteScale: expert.scale
   loss.Loss: loss.cross_entropy
   engram.Embedding: engram.lookup
 
 parameters:
   input: {shape: [$vocab_size, $hidden_size], category: embedding}
-  output: {shape: [$hidden_size, $vocab_size], category: output}
+  output: {shape: [$hidden_size, $vocab_size], category: output, dtype: FP32}
 
 blocks:
   Vision:
@@ -160,10 +161,15 @@ blocks:
     out: [x, mix]
     parameters:
       projection: {shape: [$stream_width, $mix_terms]}
+      base: {shape: [$mix_terms], dtype: FP32}
+      scale: {shape: [3], dtype: FP32}
     body:
       - {call: View, in: {x: state}, attrs: {shape: [$tokens, $stream_width]}, out: flat}
       - {call: Linear, in: {x: flat, w: "@projection"}, role: projection, out: coeff}
-      - {call: StreamFactors, in: {state: state, coeff: coeff}, attrs: {iterations: $iterations}, out: mix}
+      - call: StreamFactors
+        in: {state: state, coeff: coeff, base: "@base", scale: "@scale"}
+        attrs: {iterations: $iterations}
+        out: mix
       - {call: StreamCollapse, in: {state: state, mix: previous}, out: x}
 
   Engram:
@@ -172,6 +178,8 @@ blocks:
     parameters:
       table: {shape: [$table_rows, $table_width], category: engram, frozen: $frozen_table}
       gate: {shape: [$gate_in, $gate_out]}
+      q_weight: {shape: [$streams, $hidden_size], category: normalization}
+      k_weight: {shape: [$streams, $hidden_size], category: normalization}
     body:
       - {call: Parameter, in: {value: "@table"}, out: table}
       - {call: Input, attrs: {name: engram_ids, shape: [$refs]}, out: ids}
@@ -184,22 +192,22 @@ blocks:
         out: summed
       - {call: View, when: {engram_projection: concat}, in: {x: values}, attrs: {shape: [$tokens, $gate_in]}, out: summed}
       - {call: Linear, in: {x: summed, w: "@gate"}, role: gate, out: gates}
-      - call: View
+      - call: MemoryGate
         when: {engram_projection: concat}
-        in: {x: gates}
-        attrs: {shape: [$tokens, $streams, $hidden_size]}
-        out: gates
+        in: {state: x, kv: gates, q_weight: "@q_weight", k_weight: "@k_weight"}
+        out: y
       - call: View
         when: {engram_projection: sum}
         in: {x: gates}
         attrs: {shape: [$tokens, $streams, $hidden_size], strides: [$hidden_size, 0, 1]}
         out: gates
-      - {call: Add, in: {left: x, right: gates}, out: y}
+      - {call: Add, when: {engram_projection: sum}, in: {left: x, right: gates}, out: y}
 
   Attention:
     in: [x, mask]
     out: y
     parameters:
+      sink: {shape: [$heads], dtype: FP32}
       q1: {shape: [$hidden_size, $q_rank]}
       gamma: {shape: [$q_rank]}
       q2: {shape: [$q_rank, $q_width]}
@@ -286,8 +294,8 @@ blocks:
         attrs: {pairs: $index_pairs, scan: $scan, heads: $index_heads, width: $index_width, k: $topk, layer: $layer}
         out: index
       - {call: Input, when: $sliding, attrs: {name: sliding, shape: [$tokens, 0]}, out: index}
-      - call: SparseAttention
-        in: {q: q, kv: local, index: index, mask: mask, compressed: kv}
+      - call: SparseAttentionWithSink
+        in: {q: q, kv: local, index: index, mask: mask, compressed: kv, sink: "@sink"}
         attrs:
           d: $head_width
           heads: $heads
@@ -332,7 +340,7 @@ network:
       - {call: PreNorm, module: ffn_norm, in: {x: x}, out: x}
       - use: TopKMoE
         module: moe
-        with: {shared_expert: true, statistics: true}
+        with: {shared_expert: true, statistics: true, gate_before_down: true}
         in: {x: x, mask: mask}
         out: y
       - {call: StreamExpand, module: ffn_hc, in: {state: middle, mix: previous, x: y}, out: state}

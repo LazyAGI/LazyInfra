@@ -1385,7 +1385,9 @@ class DependencyBuilder:
                         cursor = position, members, local.rank
                         serial = (*position, occurrences[cursor])
                         occurrences[cursor] += 1
-                        endpoints[members,serial,op].add(local.rank)
+                        # Split sizes are a property of the group. A donor and
+                        # receiver have different local port and buffer demands.
+                        endpoints[members, serial, op.get("collective_plan", op)].add(local.rank)
                         details = dict(attrs, group=("region", members), serial=serial, runtime=dict(joint=True))
                     if impl["traits"].get("gradient_stream"):
                         details = dict(details, runtime=dict(details.get("runtime", {}), gradient_stream=True))

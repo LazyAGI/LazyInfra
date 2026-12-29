@@ -80,6 +80,27 @@ class RepeatTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "replica storage"):
             execute(data)
 
+    def test_variable_head_splits_use_directed_ports_and_local_copies(self):
+        from costmodel.planning.vocabulary import balance_rows, endpoint_rows
+        sources = [10, 2, 3, 5, 1, 8, 2, 3]
+        targets, peers = balance_rows(sources, 4)
+        self.assertEqual(targets, [5, 5, 5, 5, 4, 4, 3, 3])
+        self.assertEqual(peers[0], [(1, 3), (2, 2)])
+        self.assertEqual(peers[5], [(4, 3), (6, 1)])
+        loads = endpoint_rows(sources, targets, peers, 2)
+        self.assertEqual(loads[0], (3, 0, 2, 0, 5))
+        totals = list(map(sum, zip(*loads)))
+        self.assertEqual(totals[::2][:2], totals[1::2])
+        self.assertEqual(sum(totals[::2]), sum(sources))
+        train = dict(world_size=8, pp=1, expand_replicas=True)
+        hw = dict(gpu="H200", gpus_per_node=2, node_nic_gbps=400, shared_node_nic=True,
+                  nic_gbps=400, network_efficiency=1)
+        op = dict(name="redistribute", collective="all_to_all", domain="dp", bytes=10,
+                  stride=1, group_size=4, endpoint_bytes=loads[0])
+        stage, = stages(0, [op], train, hw)
+        self.assertEqual(stage["totals"], {"g0.nvlink.tx": 3, "g0.nic.tx": 2,
+                                           "n0.uplink.send": 2, "g0.hbm": 15})
+
     def test_shared_duplex_ports_span_copies_and_release_unused_bandwidth(self):
         train = dict(world_size=4, pp=1, expand_replicas=True)
         hw = dict(gpu="H200", gpus_per_node=2, node_nic_gbps=400, shared_node_nic=True,

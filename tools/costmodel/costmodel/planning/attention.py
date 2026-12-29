@@ -11,13 +11,14 @@ def ceildiv(n, d):
 
 
 @lru_cache(maxsize=512)
-def index_tiles(documents, ratio, cp, lane, tile_rows, topk, block_width, blocks, physical=None):
+def index_tiles(documents, ratio, cp, lane, tile_rows, topk, block_width, blocks, physical=None, score_bytes=4):
     """Intersect contiguous CP intervals with documents. Keys keep the full document width.
 
     A query CTA takes the maximum causal bound over eight queries. The vector
     scorer rounds the bound up to 128 keys, even when a later mask rejects
     most candidates. The last CTA still issues a complete matrix product.
     """
+    check(score_bytes in (2, 4), "unsupported index score format")
     length = sum(documents)
     check(physical is None or length <= physical, "invalid document lengths")
     shard, remainder = divmod(length if physical is None else physical, cp)
@@ -40,7 +41,8 @@ def index_tiles(documents, ratio, cp, lane, tile_rows, topk, block_width, blocks
             block_scores += rows*groups
             selected_blocks += rows*min(blocks, groups)
             scratch = max(scratch, rows*width)
-            sort_scratch = max(sort_scratch, rows*(5*width+28*min(topk, width)))
+            live_bytes = (1+score_bytes)*width + (24+score_bytes)*min(topk, width)
+            sort_scratch = max(sort_scratch, rows*live_bytes)
             for q in range(start, end, 8):
                 stop = min(q+8, end)
                 limit = ((stop-left)//ratio)
@@ -50,8 +52,8 @@ def index_tiles(documents, ratio, cp, lane, tile_rows, topk, block_width, blocks
     return slots, issued, live, chosen, block_scores, selected_blocks, tiles, scratch, key_rows, sort_scratch
 
 
-def vector_index(price, node, meta, structure, ratio, candidate, tile_rows, batch):
-    """Mask and fill, tiled scorer, then FP32 radix selection.
+def vector_index(price, node, meta, structure, ratio, candidate, tile_rows, batch, *, score_dtype="fp32"):
+    """Mask, fill and select in the stored score format, independent of accumulation.
 
     The scorer streams K once per query tile under ideal intra-tile reuse.
     The packed flags are a post-score filter. A multiblock radix selector
@@ -61,6 +63,12 @@ def vector_index(price, node, meta, structure, ratio, candidate, tile_rows, batc
     check(at == price["write_index"], "index selection requires native integer output")
     main = price["ops"][at]
     heads, dim, topk = (node.attrs[k] for k in ("heads", "width", "k"))
+    score_bytes = {"bf16": 2, "fp32": 4}[score_dtype]
+    # One radix digit per byte, then one final gather of the winners.
+    passes = score_bytes
+    scan_bytes = (passes+1)*score_bytes
+    pair_bytes = score_bytes+8
+    price["audit"].update(score_dtype=score_dtype, radix_passes=passes)
     # The logical index is int32. The selector actually stores a padded
     # int64 packet until the sparse slot builder narrows its addresses.
     width = min(topk, meta[f"global_groups.{node.attrs['layer']}"])
@@ -73,33 +81,34 @@ def vector_index(price, node, meta, structure, ratio, candidate, tile_rows, batc
     for member in range(cp*len(packs)):
         replica, lane = divmod(member, cp)
         stats = index_tiles(tuple(packs[replica]), ratio, cp, lane, tile_rows, topk,
-                            structure["block_size"], structure["blocks"], meta["tokens"]*cp//batch)
+                            structure["block_size"], structure["blocks"], meta["tokens"]*cp//batch, score_bytes)
         slots, issued, visible, chosen, groups, kept, tiles, scratch, keys, sort_scratch = stats
-        # Causal bool mask and -inf initialization. FP32 scores are written
+        # Causal bool mask and -inf initialization. Computed scores are written
         # only for CTAs below the bound. Unpack/pack uses eight flags per byte.
         mask = dict(name=main["name"]+".mask", shape=(batch*slots,), dtype="fp32",
-                    flops=batch*slots, bytes=5*batch*slots, tiles=batch*tiles)
+                    flops=batch*slots, bytes=(1+score_bytes)*batch*slots, tiles=batch*tiles)
         operands = 2*(meta["tokens"]*heads*(dim+1) + batch*keys*node.inputs["keys"].spec.shape[1])
-        scan = dict(main, flops=2*batch*issued*heads*dim, bytes=operands+5*batch*visible,
+        scan = dict(main, flops=2*batch*issued*heads*dim, bytes=operands+(1+score_bytes)*batch*visible,
                     issued_pairs=batch*issued, score_elements=batch*slots, tiles=batch*tiles,
                     vector_flops=batch*issued*(3*heads-1))
-        # Radix selection returns FP32 scores and int64 indices.
-        selection = (4+1)*4*slots + 12*chosen
+        # Each selected score is paired with one int64 index.
+        selection = scan_bytes*slots + pair_bytes*chosen
         if candidate == "source":
             # Block maxima, block selection and scatter to packed flags.
-            selection += 4*slots + (4+20)*groups + 24*kept + slots + ceildiv(slots, 8)
+            selection += (score_bytes*slots + (score_bytes+scan_bytes)*groups +
+                          2*pair_bytes*kept + slots + ceildiv(slots, 8))
         elif candidate == "reuse":
-            # Unpack a byte mask and masked_fill a new FP32 scores tensor.
-            selection += ceildiv(slots, 8) + (1+1+4+4)*slots
+            # Unpack a byte mask and masked_fill a new scores tensor.
+            selection += ceildiv(slots, 8) + (2+2*score_bytes)*slots
         select = dict(name=main["name"]+".topk", shape=(batch*slots, topk), dtype="fp32",
                       flops=0, bytes=batch*selection, tiles=batch*tiles,
-                      candidate=candidate, radix_passes=4)
+                      candidate=candidate, score_dtype=score_dtype, radix_passes=passes)
         # Sorted key order is required even though topk is unsorted.
         # Minimum sort traffic: input, sorted values and permutation.
         # Gather a score, test finiteness, replace invalid indices by -1.
         winners = batch*chosen
         order = dict(name=main["name"]+".order", shape=(winners,), dtype="fp32",
-                     flops=0, bytes=winners*(24 + 16 + 5 + 17), tiles=batch*tiles)
+                     flops=0, bytes=winners*(24 + 8+2*score_bytes + 1+score_bytes + 17), tiles=batch*tiles)
         # Initialize the destination (including pad), test sign, add the
         # document offset, select the sentinel and copy into the slice.
         remap = dict(name=main["name"]+".rebase", shape=(winners,), dtype="fp32",
@@ -109,7 +118,8 @@ def vector_index(price, node, meta, structure, ratio, candidate, tile_rows, batc
         # lane. Its zero-byte physical reservation is bound per replica.
         # During the sort the mask and score tile are still live, as
         # are both topk outputs and the two int64 sort outputs.
-        work = max(scratch*(9 if candidate == "reuse" else 5), sort_scratch)
+        score_buffers = 2 if candidate == "reuse" else 1
+        work = max(scratch*(1+score_buffers*score_bytes), sort_scratch)
         ops = [*price["ops"][:at], mask, scan, select, order, remap]
         spans = [(kind, size, start, end+1 if end == at else end)
                  for kind, size, start, end in price["spans"]]

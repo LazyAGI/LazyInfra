@@ -1,11 +1,16 @@
 """Local tensor, storage and communication demands for symmetric, counted workloads."""
 from collections import defaultdict
+from copy import copy
 from dataclasses import replace
 from math import comb, prod
 
 from ..common.contracts import InputError, check, count, require, validate, validate_fields as fields
 from ..common.encoding import byte_size
 from ..planning.attention import packed_attention, rotary_passes, sparse_mqa, vector_index
+from ..planning.dense_update import dense_packet
+from ..planning.expert_update import expert_packets
+from ..planning.table_update import sinkhorn_update
+from ..planning.vocabulary import attach_row_costs, balance_rows, endpoint_rows, head_geometry, select_rows
 from .operators.optimizer import muon_products, norm_work
 from .precision import BITS, PrecisionCompiler, conversion_cost, layout, validate_policy, workspace_peak
 
@@ -65,12 +70,69 @@ def _tensor(ref, values, ep):
     return dict(shape=shape, dtype=spec.dtype.lower(), id=ref.value_id, weight=bool(spec.parameter))
 
 
-def _compute(compiler, values, node, role, phase, policy, ep, meta, caps, reduction=None):
+def _packed_experts(compiler):
+    """Separate codecs, cached parameter casts and encoded epilogues need split storage."""
+    for phase in ("forward", "recompute", "dx", "dw"):
+        rule = compiler.resolve("expert.gate", phase)
+        if rule != compiler.resolve("expert.up", phase) or rule.get("cache_weights"):
+            return False
+        if rule.get("output", {}).get("format") in ("fp4", "fp8", "e4m3", "e5m2", "e2m1"):
+            return False
+    return True
+
+
+def _paired_view(node, first, values, phase):
+    """Bind the other logical output to a slice of the same physical launch."""
+    ref = first.outputs.entries[0][1]
+    other = node.outputs.entries[0][1]
+    check(ref.spec.shape == other.spec.shape, "incompatible paired outputs")
+    if phase in ("forward", "dw"):
+        check(first.inputs["x"].value_id == node.inputs["x"].value_id, "paired projections require the same input")
+    values[other.value_id] = dict(values[ref.value_id], id=other.value_id, folded_dx=phase == "dx")
+
+
+_DISPATCH_FP8 = dict(format="e4m3", group=32, scale_dtype="ue8m0")
+
+
+def _scale_layout(rows, width, experts):
+    """Rearrange 1x32 scale bytes into independently aligned 128-row expert tiles."""
+    blocks = (_ceil(rows, 128)+experts-1)*_ceil(width, 128)*512
+    groups = rows*(width//32)
+    search = experts.bit_length()
+    # One int32 location per row, obtained by searching the expert offsets.
+    # Positions are reused for all channels of the same row.
+    return (
+        dict(name="expert.dispatch.scale_clear", shape=(blocks,), dtype="fp32", flops=0,
+             bytes=blocks, temporary_bytes=blocks),
+        dict(name="expert.dispatch.scale_rows", shape=(rows,), dtype="fp32", flops=rows*search,
+             bytes=4*(rows+experts+1), temporary_bytes=4*rows),
+        dict(name="expert.dispatch.scale_map", shape=(rows, width//32), dtype="fp32",
+             flops=groups, bytes=4*rows+2*groups))
+
+
+def _paired_shape(inputs, shape, phase):
+    # X is shared, weights and upstream gradients are concatenated on N.
+    # dX contracts over 2N, producing just one tensor of the original width.
+    if phase == "backward":
+        return (*shape[:-1], 2*shape[-1])
+    for port in ("w", "dy"):
+        if port in inputs:
+            arg = inputs[port]
+            *prefix, width = arg["shape"]
+            inputs[port] = dict(arg, shape=(*prefix, 2*width), id=None)
+    return shape if phase == "dx" else (*shape[:-1], 2*shape[-1])
+
+
+def _compute(compiler, values, node, role, phase, policy, ep, meta, caps, reduction=None, *, head_rows=None):
     inputs, refs = {}, {}
     discrete = []
+    folded = 0
     extra = 0
     for key, ref in node.inputs.items():
         if not hasattr(ref, "spec"):
+            continue
+        if node.op == "GradSum" and values.get(ref.value_id, {}).get("folded_dx"):
+            folded += 1
             continue
         if ref.spec.dtype.lower() not in BITS:
             storage = values.get(ref.value_id, {})
@@ -120,7 +182,16 @@ def _compute(compiler, values, node, role, phase, policy, ep, meta, caps, reduct
             shape = (shape[0] // ep, *shape[1:])
         elif len(shape) == 2 and shape[0] == rows:
             shape = (padded, shape[1])
-    if caps["view"] and not node.attrs.get("strides"):
+    logical_shape = shape
+    pair = caps.get("paired_projection")
+    if pair:
+        shape = _paired_shape(inputs, shape, phase)
+        cost *= 2
+        if pair == "expert" and phase in ("forward", "recompute") and policy.get("reuse_dispatch_fp8"):
+            inputs["x"] = dict(inputs["x"], dtype="fp8", encoding=_DISPATCH_FP8, id=None)
+    if folded:
+        cost = (len(inputs)-1)*prod(shape)
+    if (caps["view"] and not node.attrs.get("strides")) or (folded and len(inputs) == 1):
         port, source = next(iter(inputs.items()))
         result = compiler.convert(role, phase, dict(source, shape=shape), source.get("encoding", source["dtype"]),
                                   output_id=output.value_id)
@@ -135,9 +206,13 @@ def _compute(compiler, values, node, role, phase, policy, ep, meta, caps, reduct
         cost = cost * slots * meta["heads"] // domain["pairs"]
     if caps["sparse"]:
         cost += node.work.counts.get("rotary", 0)
+    if head_rows is not None:
+        shape, cost, extra = head_geometry(caps, phase, inputs, shape, cost, extra, meta["supervised"], head_rows)
     if caps["ce"] and policy["joint_ce"] and "x" in inputs:
         extra += layout(inputs["x"]["shape"], inputs["x"]["dtype"])["bytes"]
-    dtype = policy["gradient_dtype"] if phase == "dw" else "bf16"
+    owner_grad = policy.get("engram_peer_rows") and caps["lookup"] and caps["layer"] >= 0
+    gradient = "bf16" if owner_grad else policy["gradient_dtype"]
+    dtype = gradient if phase == "dw" else "bf16"
     compute = policy["precision"] if matrix else "fp32"
     if caps["score"]:
         compute = policy["router_precision"]
@@ -150,7 +225,10 @@ def _compute(compiler, values, node, role, phase, policy, ep, meta, caps, reduct
         compute = "bf16"
     if output.spec.dtype == "FP32" and node.op.startswith("Stream"):
         dtype = "fp32"
-    if caps["score"] or caps["ce"] or (caps["combine"] and policy["moe_output_in_fp32"]):
+    weighted = caps["combine"] and (node.phase == "forward" or "gates" in inputs)
+    if policy.get("head_source_rows") and node.op == "Segment" and node.attrs["kind"] == "supervised":
+        dtype = policy["output_precision"]
+    if caps["score"] or caps["ce"] or node.op == "GateGrad" or (weighted and policy["moe_output_in_fp32"]):
         dtype = "fp32"
     if (caps["combine"] and node.phase == "forward" and
             (caps["layer"] < policy.get("combine_host_layers", 0) or caps.get("resident_return"))):
@@ -203,8 +281,8 @@ def _compute(compiler, values, node, role, phase, policy, ep, meta, caps, reduct
             result["input_reads"][ref.value_id].append(reader)
     if packed:
         packed_attention(node, result)
-    if floating and phase == "dw" and result["output"]["dtype"] != policy["gradient_dtype"]:
-        correction = compiler.convert(role + ".dw.accumulate", phase, result["output"], policy["gradient_dtype"],
+    if floating and phase == "dw" and result["output"]["dtype"] != gradient:
+        correction = compiler.convert(role + ".dw.accumulate", phase, result["output"], gradient,
                                       output_id=output.value_id)
         initial = layout(shape, result["output"]["dtype"], result["output"]["encoding"])["bytes"]
         start = result["write_index"]
@@ -219,14 +297,52 @@ def _compute(compiler, values, node, role, phase, policy, ep, meta, caps, reduct
     values[output.value_id] = stored = result["output"]
     result["material_bytes"] = (layout(shape, stored["dtype"], stored["encoding"])["bytes"]
                                 if floating else fixed_bytes)
+    if pair:
+        # Expose the original tensor view to downstream logical consumers.
+        # Physical byte counts and output shape in the audit span both views.
+        stored["shape"] = logical_shape
+        name = pair + (".swiglu.grad" if phase == "backward" else ".gate_up")
+        result["audit"]["name"] = name
+        for op in result["ops"]:
+            op["name"] = name + op["name"][len(role):]
+        if pair == "expert" and phase in ("forward", "recompute") and policy.get("reuse_dispatch_fp8"):
+            check(result["audit"]["compute"] == "fp8" and result["reads"]["x"] == result["compute_index"],
+                  "FP8 dispatch requires direct consumption of the received FP8 activation")
+            result["scale_layout"] = _scale_layout(*inputs["x"]["shape"], inputs["w"]["shape"][0])
+            result["encoded_input"] = refs["x"].value_id.node
+        if pair == "shared" and phase in ("forward", "recompute"):
+            result["weight_reads"].clear()
+            weight = inputs["w"]
+            size = layout(weight["shape"], weight["dtype"], weight.get("encoding"))["bytes"]
+            result["pack_weights"] = dict(name=name+".pack", shape=weight["shape"], dtype=weight["dtype"],
+                                          flops=0, bytes=2*size, temporary_bytes=size)
+        if pair == "shared" and phase == "dx":
+            result["packed_from"] = caps["packed_from"]
+            result["weight_reads"].clear()
     if caps.get("tiled_projection"):
-        _stream_projection(result, phase, policy["stream_projection_tile_bytes"])
+        kernel = policy["stream_projection_tiles"].get("forward" if phase == "recompute" else phase)
+        _stream_projection(result, phase, policy["stream_projection_tile_bytes"], kernel)
     elif policy.get("stream_projection_tile_bytes") and node.op in ("StreamFactors", "StreamFactorsGrad"):
         _stream_factors(result, node)
     return result
 
 
-def _stream_projection(price, phase, budget):
+def _projection_work(phase, rows, width, coefficients, chunk, kernel):
+    """Charge full issued tiles per GEMM call, keeping masked lanes out of storage."""
+    def issued(size):
+        if phase == "dw":
+            shape = (coefficients, width, size)
+        elif phase == "dx":
+            shape = (size, width, coefficients)
+        else:
+            shape = (size, coefficients, width)
+        return 2 * prod(_ceil(n, t)*t for n, t in zip(shape, kernel))
+
+    full, tail = divmod(rows, chunk)
+    return full*issued(chunk) + (issued(tail) if tail else 0)
+
+
+def _stream_projection(price, phase, budget, kernel):
     """Bound FP32 cast/direct storage. Count every row, including the last partial tile."""
     audit = price["audit"]
     main = price["ops"][price["compute_index"]]
@@ -237,6 +353,12 @@ def _stream_projection(price, phase, budget):
     tile = min(rows, budget//(4*width))
     chunks = _ceil(rows, tile)
     main.update(chunks=chunks, chunk_rows=tile)
+    if kernel:
+        useful = main["flops"]
+        coefficients, remainder = divmod(useful, 2*rows*width)
+        check(not remainder and coefficients, "invalid projection work")
+        main["flops"] = _projection_work(phase, rows, width, coefficients, tile, kernel)
+        audit.update(useful_flops=useful, flops=main["flops"], kernel_tile=kernel)
     spans = price["spans"]
     if phase != "dx":
         index = price["reads"]["x"]
@@ -268,6 +390,34 @@ def _stream_projection(price, phase, budget):
     price["spans"] = spans
     price["workspace_bytes"] = workspace_peak(spans)
     audit.update(chunks=chunks, chunk_rows=tile, bytes=main["bytes"], workspace_bytes=price["workspace_bytes"])
+
+
+def _padded_rows(name, references, capacity, row_bytes):
+    """Two equal-split buffers are filled, populated and compacted around an all-to-all."""
+    active = references * row_bytes
+    total = capacity * row_bytes
+    pack = dict(name=name+".pad", shape=(capacity,), dtype="fp32", flops=0, bytes=2*total+2*active)
+    unpack = dict(name=name+".compact", shape=(references,), dtype="fp32", flops=0, bytes=2*active)
+    return dict(before=[pack], after=[unpack], send_buffer_bytes=total, receive_buffer_bytes=total,
+                exchange_scratch=active)
+
+
+def _owner_packets(move, reply, memory, elements, width, references):
+    """Repack the owner shard, then gather and exchange only the selected rows."""
+    encoding = reply["audit"]["wire"]["encoding"]
+    check(encoding["format"] == "e4m3" and len(move["before"]) == 1,
+          "owner packets require an explicit FP8 conversion")
+    table = (elements//width, width)
+    slab = layout(table, "fp8", encoding)["bytes"]
+    memory["parameter_bytes"] += slab
+    selected = move["before"][0]
+    # The encoded table remains resident between invocations. The indexed
+    # send buffer only survives until the variable-split all-to-all drains.
+    pack = dict(selected, name="engram.pack_table", shape=table, bytes=2*elements+slab,
+                flops=selected["flops"]*elements//(references*width), temporary_bytes=0)
+    gather = dict(name="engram.packet_select", shape=(references, width), dtype="fp32",
+                  bytes=8*references+2*move["bytes"], flops=0)
+    move.update(before=[pack, gather], repeat_lookup=True)
 
 
 def _stream_factors(price, node):
@@ -542,12 +692,28 @@ def place(builder, task, template, counts):
     compiler = PrecisionCompiler(policy["precision_policy"])
     values, replay_values, owners, buckets = {}, {}, {}, defaultdict(list)
     boundaries, pairs, attention = defaultdict(list), defaultdict(list), {}
+    paired = {}
+    packed_roles = {}
+    if policy.get("shared_gate_up"):
+        packed_roles.update(dict.fromkeys(("shared.gate", "shared.up", "shared.swiglu.grad"), "shared"))
+    if policy["expert_gate_up"] and _packed_experts(compiler):
+        packed_roles.update(dict.fromkeys(("expert.gate", "expert.up", "expert.swiglu.grad"), "expert"))
+    check(not policy.get("reuse_dispatch_fp8") or "expert.gate" in packed_roles,
+          "FP8 dispatch requires compatible packed expert projections")
     calls = []
     grad_width = BITS[policy["gradient_dtype"]]//8
     routes = None
     extent_stages = set()
     return_tile = policy.get("expert_return_tile_columns", 0)
     tiled_returns = set()
+    head_sources = policy.get("head_source_rows")
+    if head_sources:
+        head_group = policy["fsdp"]
+        check(policy["output_precision"] in ("fp32", "bf16"), "head redistribution needs dense rows")
+        head_width = BITS[policy["output_precision"]]//8
+        head_targets, head_peers = balance_rows(head_sources, head_group)
+        head_links = endpoint_rows(head_sources, head_targets, head_peers, train["gpus_per_node"])
+        meta["head_balance"] = dict(sources=head_sources, targets=head_targets, peers=head_peers)
     compact_routes = policy.get("compact_ep_metadata") and ep > 1
     # The compact protocol pads the token extent to four rows. IDs are
     # signed 16-bit (including the dropped-slot sentinel), gradients FP32.
@@ -583,7 +749,7 @@ def place(builder, task, template, counts):
         return active
 
     def packet(key, name, domain, kind, shape, group, codec, stride=1, timing="after", metadata=0,
-               source="bf16", cached=False, collect=None, material=None, **attrs):
+               source="bf16", cached=False, collect=None, material=None, source_packets=None, **attrs):
         phase = placements[key]["phase"]
         if group <= 1:
             calls.append((name, phase, ()))
@@ -592,10 +758,22 @@ def place(builder, task, template, counts):
         if collect is not None:
             material = values[collect]
         tensor = dict(material or {"dtype":source}, shape=shape, id=None)
+        send = () if cached else piece if kind == "all_gather" else shape
+        receive = piece if kind == "reduce_scatter" else shape
+        if source_packets:
+            # The wire carries one vector per distinct destination rank.
+            # Both endpoint conversions operate on their own local extents.
+            send = (rows, hidden)
+            receive = (meta["experts"]["padded"], hidden)
         result = compiler.transfer(name, phase, tensor,
                                    defaults=dict(communication=codec, output=source),
-                                   send_shape=() if cached else piece if kind == "all_gather" else shape,
-                                   receive_shape=piece if kind == "reduce_scatter" else shape)
+                                   send_shape=send, receive_shape=receive)
+        if source_packets:
+            check(result["audit"]["wire"]["encoding"]["group"] == 32
+                  and result["audit"]["wire"]["encoding"]["scale_dtype"] == "ue8m0"
+                  and len(result["before"]) == len(result["after"]) == 1,
+                  "source dispatch requires explicit FP8 packet conversion")
+            attrs.update(source_packets=source_packets)
         if domain == "host":
             # Conversion runs at the endpoint which owns the unencoded row.
             for op in result["before" if attrs["direction"] == "H2D" else "after"]:
@@ -639,6 +817,8 @@ def place(builder, task, template, counts):
             continue
         base = builder.calls[node.forward.index] if node.forward is not None else node
         caps = template.metadata["regions"][base.id]
+        if node.op == "AttentionSinkGrad":
+            caps = dict(caps, sparse=False, role="attention.sink")
         if base.id in projections:
             caps = dict(caps, tiled_projection=True)
         layer, role = caps["layer"], caps["role"]
@@ -648,10 +828,12 @@ def place(builder, task, template, counts):
             role = caps["grad"]
         replay = node.phase == "forward" and 0 <= layer < depth and (
             policy["recompute"] == "full" or policy["recompute"] == "selective" and caps["attention"])
-        # The checkpoint owns a detached alias of the *received* BF16
-        # activations and probabilities, plus the final BF16 expert return.
-        # Readers in replay therefore extend the original buffers' lifetimes.
-        resident = (node.phase == "forward" and depth-policy.get("expert_checkpoint_tail", 0) <= layer < depth
+        # Saving a combine result says nothing about the lifetime of the
+        # dispatched inputs. A replay can reuse the handle and rerun the transfer.
+        tail = policy.get("expert_checkpoint_tail", 0)
+        if caps["dispatch"]:
+            tail = policy.get("dispatch_checkpoint_tail", tail)
+        resident = (node.phase == "forward" and depth-tail <= layer < depth
                     and (caps["dispatch"] or caps["combine"]))
         if resident:
             replay = False
@@ -664,7 +846,7 @@ def place(builder, task, template, counts):
             attention.setdefault((layer,node.phase,caps["scan"]),node.id)
         if caps["sparse"] and node.op == "SparseGrad" and policy.get("fused_sparse_backward"):
             sparse_gradients[base.id].append(node)
-        if caps["pair"] and policy["expert_gate_up"]:
+        if caps["pair"] and policy["expert_gate_up"] and role not in packed_roles:
             pairs[layer,phase].append(node.id)
         for value in node.inputs.parameters():
             ref = value.spec.parameter
@@ -679,11 +861,39 @@ def place(builder, task, template, counts):
                         target[value.value_id] = dict(_tensor(value, {}, ep), dtype=spec["format"], encoding=spec)
         mem = storage[layer]
         source = values if node.phase == "forward" else replay_values
+        if branch := packed_roles.get(role):
+            key = layer, branch, phase
+            if first := paired.get(key):
+                original, first_role = first
+                check(compiler.resolve(first_role, phase) == compiler.resolve(role, phase),
+                      "incompatible gate/up precision")
+                _paired_view(node, original, source, phase)
+                if phase == "forward":
+                    check(compiler.resolve(first_role, "recompute") == compiler.resolve(role, "recompute"),
+                          "incompatible gate/up replay")
+                    _paired_view(node, original, replay_values, phase)
+                calls.append((role, phase, precision[original.id]["audit"]["inputs"]))
+                precision[node.id] = dict(ops=[], fused_into=original.id)
+                continue
+            paired[key] = node, role
+            caps = dict(caps, paired_projection=branch)
+            if branch == "shared" and phase == "dx":
+                caps["packed_from"] = paired[layer, branch, "forward"][0].id
         if cp > 1 and node.phase == "forward" and caps["sparse"] and (bank := node.inputs.get("compressed")):
             value = bank.value_id
             require(value in builder.gradients, "missing_payload_gradient", value, pending=True)
             grad = builder.gradients[value].value_id.node
             reductions[grad] = meta["attention"][caps["ratio"]]["groups"], meta["head_width"]
+        # Price each distinct local shape against the same conversion-cache
+        # snapshot. Only the common graph advances the shared compiler state.
+        alternatives = {}
+        if head_sources and (caps["head"] or caps["ce"]):
+            for count in sorted(set(head_targets) - {meta["supervised"]}):
+                local = copy(compiler)
+                local.cache = compiler.cache.copy()
+                lane = _compute(local, dict(source), node, role, phase, policy, ep, meta, caps, head_rows=count)
+                _chunk_head(lane, count, policy["head_chunk_rows"], caps["head"], phase)
+                alternatives[count] = lane
         result = _compute(compiler, source, node, role, phase, policy, ep, meta, caps, reductions.get(node.id))
         if projections and node.phase == "backward":
             if node.op == "StreamFactorsGrad" and len(result["output"]["shape"]) == 3:
@@ -694,7 +904,7 @@ def place(builder, task, template, counts):
                 value = corrections[base.id]
                 result["correction_from"] = value.node
                 result["input_reads"][value].append(result["write_index"])
-            if node.op == "GradSum":
+            if node.op == "GradSum" and not result.get("alias"):
                 # The direct contribution already includes the correction.
                 for value in tuple(result["input_reads"]):
                     if source.get(value, {}).get("row_correction"):
@@ -707,9 +917,33 @@ def place(builder, task, template, counts):
             source = template.metadata["sources"][layer][3]
             candidate = "none" if source is None else "source" if layer == source else "reuse"
             vector_index(result, node, meta, structure, caps["ratio"], candidate,
-                         policy["index_query_tile_rows"], train["micro_batch_size"])
+                         policy["index_query_tile_rows"], train["micro_batch_size"],
+                         score_dtype=policy.get("index_score_dtype", "fp32"))
         if caps["head"] or caps["ce"]:
             _chunk_head(result, meta["supervised"], policy.get("head_chunk_rows", 0), caps["head"], phase)
+            if alternatives:
+                alternatives[meta["supervised"]] = result
+                attach_row_costs(result, alternatives, head_targets)
+                result["member_prices"] = True
+        if head_sources and base.op == "Segment" and base.attrs["kind"] == "supervised":
+            forward_rows = node.phase == "forward"
+            select_rows(result, head_sources, head_targets, hidden, forward_rows, rows, head_width)
+            result["member_prices"] = True
+            meta.setdefault("row_exchanges", []).append(node.id)
+            if forward_rows:
+                move(node.id, "head.counts", "dp", "all_gather", 8*head_group, head_group, timing="before")
+            if any(head_peers):
+                if forward_rows:
+                    move(node.id, "head.hidden", "dp", "all_to_all", head_width*hidden*max(head_targets), head_group,
+                         member_links=head_links, row_width=head_width*hidden)
+                    move(node.id, "head.labels", "dp", "all_to_all", 8*max(head_targets), head_group,
+                         member_links=head_links, row_width=8)
+                else:
+                    back = [(b,a,d,c,keep) for a,b,c,d,keep in head_links]
+                    move(node.id, "head.restore", "dp", "all_to_all", head_width*hidden*max(head_targets), head_group,
+                         member_links=back, row_width=head_width*hidden, timing="before")
+        if head_sources and caps["ce"] and node.phase == "forward" and any(head_peers):
+            move(node.id, "head.home_loss", "dp", "all_to_all", 8*head_group, head_group)
         mem["activation_bytes"] += result["cache_bytes"]
         mem["retained_weight_bytes"] += result["weight_cache_bytes"]
         calls.append((role, phase, result["audit"]["inputs"]))
@@ -722,7 +956,8 @@ def place(builder, task, template, counts):
                 result["recompute"] = _compute(compiler, replay_values, node, role, "recompute", policy, ep, meta, caps)
                 if caps["scan"] and policy.get("index_query_tile_rows"):
                     vector_index(result["recompute"], node, meta, structure, caps["ratio"], candidate,
-                                 policy["index_query_tile_rows"], train["micro_batch_size"])
+                                 policy["index_query_tile_rows"], train["micro_batch_size"],
+                                 score_dtype=policy.get("index_score_dtype", "fp32"))
                 mem["backward_workspace_bytes"] = max(mem["backward_workspace_bytes"],
                                                       result["recompute"]["workspace_bytes"])
             else:
@@ -789,7 +1024,7 @@ def place(builder, task, template, counts):
         elif caps["dispatch"] or caps["combine"]:
             dispatch = caps["dispatch"]
             backward = node.phase == "backward"
-            if backward and not dispatch and not node.inputs.get("gates"):
+            if backward and not dispatch and node.op == "GateGrad":
                 continue
             name = ("expert.dispatch" if dispatch else "expert.combine") + (".grad" if backward else "")
             if routes is None:
@@ -802,10 +1037,15 @@ def place(builder, task, template, counts):
                 operand = node.inputs[port].value_id if incoming else None
                 tensor = source[operand] if incoming else result["output"]
                 codec = policy["ep_dispatch"] if dispatch and not backward else "bf16"
+                dispatch_input = None
+                if dispatch and not backward and policy.get("reuse_dispatch_fp8"):
+                    codec = _DISPATCH_FP8
+                    dispatch_input = node.inputs["x"].value_id
                 overhead = 8*meta["experts"]["assignments"] if dispatch and not backward else 0
                 for suffix, group, stride, vectors in (routes if dispatch or backward else reversed(routes)):
                     wire = packet(node.id, name+suffix, "ep", "all_to_all", (vectors, hidden), group, codec, stride,
-                                  "before" if incoming else "after", overhead, material=tensor)
+                                  "before" if incoming else "after", overhead, material=tensor,
+                                  source_packets=dispatch_input)
                     tensor = wire["output"]
                 if decoded(node.id, first):
                     for price in (result, result.get("recompute")):
@@ -821,6 +1061,14 @@ def place(builder, task, template, counts):
                         else:
                             desc = price["output"]
                             price["send_bytes"] = price["material_bytes"]
+                            if dispatch_input:
+                                # Hybrid dispatch scatters directly into the quantized receive buffer.
+                                # Only the index map is materialized before source quantization.
+                                main = price["ops"][price["compute_index"]]
+                                main["bytes"] -= price["material_bytes"] + price["audit"]["inputs"]["x"]["source_bytes"]
+                                main["flops"] = node.work.counts["bucket"]
+                                price["audit"].update(bytes=main["bytes"], flops=main["flops"])
+                                price["send_bytes"] = 0
                             price["material_bytes"] = layout(desc["shape"], tensor["dtype"], tensor["encoding"])["bytes"]
                             price["material_transfer"] = len(transfers[node.id])-1
                             for target in (source,) if backward else (values, replay_values):
@@ -911,6 +1159,11 @@ def place(builder, task, template, counts):
                 sizes.append(size)
             else:
                 sizes.insert(0, size)
+    packet_layers = policy.get("expert_muon_packet_layers", 0)
+    expert_banks = defaultdict(list)
+    dense_banks = defaultdict(list)
+    route_budget = policy.get("engram_route_cache_bytes", 0)
+    peer_rows = {k: n for (k, _), n in zip(structure["engram"], policy.get("engram_peer_rows", ()))}
     for (layer, group), refs in reversed(tuple(buckets.items())):
         forward = boundaries[layer, "forward"][0]
         backward = boundaries[layer, "backward"][0]
@@ -940,8 +1193,18 @@ def place(builder, task, template, counts):
                 continue
             key = updates[name]
             opts = builder.calls[key.index].attrs["group"]
+            table = policy.get("sinkhorn_steps") and ref.category in ("engram", "embedding", "output")
             muon = "shape" in opts
             state_bytes = 8 if muon else 12
+            if muon and (packet_layers if expert else policy.get("dense_muon_owners")):
+                state_bytes = 6  # FP32 master plus BF16 momentum
+            if table:
+                # Linear stores [hidden, vocab], while owners shard vocabulary rows.
+                table_shape = ref.shape[::-1] if ref.category == "output" else ref.shape
+                master = ref.dtype.lower() == "fp32"
+                state_bytes = 4 if master else 6
+                allocated = _ceil(table_shape[0], owners_count)*table_shape[1]
+                mem["parameter_bytes"] += (4 if master else 2)*(_ceil(table_shape[0], shards)*table_shape[1])-2*full
             local = _ceil(elements, owners_count)
             if sparse:
                 maximum = max(shape[f"refs.{layer}"] for shape in counts)
@@ -951,6 +1214,10 @@ def place(builder, task, template, counts):
                 unique = elements if accumulate else full
             offload = sparse and policy["engram_offload"] != "none"
             grad_bytes = unique * grad_width + (8*(unique // ref.shape[1]) if sparse else 0)
+            if table:
+                local = allocated
+                if sparse:
+                    grad_bytes = 2*local
             mem["host_bytes" if offload else "gradient_bytes"] += grad_bytes
             mem["host_bytes" if offload else "optimizer_bytes"] += local*state_bytes
             if inactive:
@@ -971,7 +1238,22 @@ def place(builder, task, template, counts):
                         flops=(8 if muon else 16)*local, bytes=(2*state_bytes+grad_width+2)*local, dtype="fp32")]
             precision[key] = dict(ops=[dict(ops[0], host=True)] if offload else ops, matrices=[],
                                   audit=dict(ops[0], phase="optimizer", output_shape=shape, host=offload))
-            if muon:
+            if table:
+                prefix = "engram" if sparse else role
+                record = sinkhorn_update(prefix+".sinkhorn", table_shape, owners_count, ranks, policy,
+                                         fused=sparse, master=master, gradient_bytes=2 if sparse else grad_width)
+                precision[key] = record
+                mem["optimizer_workspace_bytes"] = max(mem["optimizer_workspace_bytes"], record["workspace_bytes"])
+                if sparse:
+                    owned[placements[forward]["pp"]] += max(0, elements - unique*shards)
+            if muon and expert and packet_layers:
+                stage = placements[key]["pp"]
+                shape = (ref.shape[0]//stride, *sorted(ref.shape[-2:]))
+                layout_name = "gate_up" if role in ("expert.gate", "expert.up") else role
+                expert_banks[stage, layer, layout_name].append((key, role, shape))
+            elif muon and not expert and policy.get("dense_muon_owners"):
+                dense_banks[placements[key]["pp"]].append((key, role, ref.shape))
+            elif muon:
                 shape = (ref.shape[0]//stride, *ref.shape[1:]) if expert else ref.shape
                 matrix_elements += elements
                 a, b = sorted(shape[-2:])
@@ -997,8 +1279,24 @@ def place(builder, task, template, counts):
             references = meta[f"refs.{layer}"]
             width = structure["table_width"]
             touched = unique // width if trainable else 0
-            mem["parameter_groups"][group].update(references=references, touched_rows=touched, owner_rows=full//width)
-            move(forward, "engram.request", "dp", "all_to_all", references*8, shards, timing="before")
+            # Owner sharding pads whole rows. Padding occupies storage without
+            # becoming a logical embedding or receiving a gradient.
+            mem["parameter_groups"][group].update(references=references, touched_rows=touched,
+                                                   owner_rows=full//width, allocated_elements=full*shards,
+                                                   padding_elements=full*shards-count)
+            padded = layer in peer_rows and references > 0
+            if padded:
+                # The global maximum source→owner count sets the stride. A zero
+                # capacity requests the smallest possible stride, never padding
+                # inferred from elapsed times or from a different input.
+                capacity = (peer_rows[layer] or _ceil(references, shards))*shards
+                check(capacity >= references, "Engram peer capacity below the reference count")
+                mem["parameter_groups"][group].update(exchange_rows=capacity, balanced=not peer_rows[layer])
+                move(forward, "engram.counts", "dp", "all_gather", 8*shards*shards, shards, timing="before")
+                move(forward, "engram.request", "dp", "all_to_all", capacity*8, shards, timing="before",
+                     **_padded_rows("engram.request", references, capacity, 8))
+            else:
+                move(forward, "engram.request", "dp", "all_to_all", references*8, shards, timing="before")
             rows_packet = None
             if policy["engram_offload"] == "full":
                 move(forward, "engram.ids", "host", "p2p", references*8, 2, timing="before", direction="D2H")
@@ -1007,15 +1305,31 @@ def place(builder, task, template, counts):
             if rows_packet and shards > 1 and references:
                 i = len(transfers[forward])-1
                 precision[forward].setdefault("handoffs", {})[i] = i+1
-            reply = packet(forward, "engram.reply", "dp", "all_to_all", (references,width), shards,
+            lookup = lookups[layer]
+            # A route cache retains IDs and permutations, not the remote values.
+            # Recompute must re-fetch fresh packets at the actual lookup site.
+            cached_route = bool(policy.get("engram_route_cache_bytes") and references)
+            sender = lookup if cached_route else forward
+            if cached_route:
+                size = 3*references*8  # ID snapshot, local indices, inverse order
+                check(size <= route_budget, "Engram route cache cannot hold all requested routes")
+                route_budget -= size
+                mem["activation_bytes"] += size
+                move(sender, "engram.route_match", "dp", "all_reduce", 4, shards,
+                     timing="before", repeat_lookup=True)
+                precision[sender]["saved_route"] = size, last
+            reply = packet(sender, "engram.reply", "dp", "all_to_all", (references,width), shards,
                            policy["engram_row_comm"], timing="before", material=rows_packet and rows_packet["output"])
             if (rows_packet or shards > 1) and references:
-                lookup = lookups[layer]
-                precision[forward].setdefault("row_packets", {})[len(transfers[forward])-1] = lookup
+                index = len(transfers[sender])-1
+                precision[sender].setdefault("row_packets", {})[index] = lookup
+                if cached_route:
+                    _owner_packets(transfers[sender][index], reply, mem, full, width, references)
                 received = reply["output"] if shards > 1 else rows_packet["output"]
                 for price in (precision[lookup], precision[lookup].get("recompute")):
                     if price:
                         price["row_read"] = price["reads"]["table"]
+                        price["fresh_rows"] = cached_route
                         trace = price["audit"]["inputs"]["table"]
                         if received["dtype"] != trace["source"]:
                             change = compiler.convert("engram.reply", price["audit"]["phase"], received, trace["source"])
@@ -1025,8 +1339,18 @@ def place(builder, task, template, counts):
                 assign(sync, layer, "sync", "engram.replicas")
                 fmt = policy["gradient_dtype"]
                 first = len(transfers[last])
-                grad = packet(last, "engram.grad", "dp", "all_to_all", (references,width), shards, fmt,
-                              metadata=8*references, source=fmt)
+                if padded:
+                    # Owner indices survive the forward. Return only dY, before
+                    # embedding_dense_backward scatters into a zeroed shard.
+                    move(producer, "engram.grad", "dp", "all_to_all", capacity*width*2, shards, timing="before",
+                         **_padded_rows("engram.grad", references, capacity, width*2))
+                    price = precision[producer]
+                    check(price["audit"]["inputs"]["dy"]["source"] == "bf16", "expected BF16 table adjoints")
+                    price["ops"][price["compute_index"]]["bytes"] += full*2
+                    price["audit"]["bytes"] += full*2
+                else:
+                    grad = packet(last, "engram.grad", "dp", "all_to_all", (references,width), shards, fmt,
+                                  metadata=8*references, source=fmt)
                 packet(sync, "engram.replicas", "dp", "all_reduce", (touched,width), ranks//shards, fmt,
                        stride=shards, metadata=8*touched, source=fmt)
                 if offload:
@@ -1141,6 +1465,13 @@ def place(builder, task, template, counts):
             if policy["optimizer_shard"]:
                 move(updates[owner], group+".publish", domain, "all_gather", 2*_ceil(trainable,shards),
                      replicas, stride*shards)
+
+    anchors = {}
+    for stage, weights in dense_banks.items():
+        anchors[stage] = dense_packet(precision, weights, policy, ranks, train["gpus_per_node"], grad_width)
+    if expert_banks:
+        expert_packets(precision, expert_banks, packet_layers, policy["expert_fsdp"], ep,
+                       policy["muon_steps"], grad_width, previous=anchors)
 
     # FSDP wraps modules, not necessarily decoder layers. Each parameter is
     # sharded along dim 0 *before* the local shards are packed into a bucket.
@@ -1299,6 +1630,13 @@ def place(builder, task, template, counts):
         for phase in ("forward",) if frozen_vision else ("forward", "backward"):
             name = "vision.features" if phase == "forward" else "vision.features.grad"
             packet(boundaries[-1, phase][-1], name, "cp", "all_reduce", (total, hidden), cp, "bf16")
+    if head_sources:
+        # The shared graph spans the largest target. Effective FLOPs use
+        # the number of actually supervised rows, including both adjoints.
+        products = sum(node.work.flops for node in builder.calls
+                       if node.phase in ("forward", "backward") and placements[node.id]["role"] == "head.output")
+        extra = ranks*meta["supervised"] - sum(head_sources)
+        meta["group_flops"] = meta.get("group_flops", 0) - extra*(products//meta["supervised"])
     # Decode scratch expires before gradient reduction consumes the bucket.
     for mem in storage.values():
         mem["forward_workspace_bytes"] += mem["forward_expanded_bytes"]

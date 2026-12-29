@@ -1,6 +1,6 @@
 blocks:
   TopKMoE:
-    defaults: {shared_expert: false, statistics: false}
+    defaults: {shared_expert: false, statistics: false, gate_before_down: false}
     in: [x, mask]
     out: y
     composition: true
@@ -30,12 +30,14 @@ blocks:
         role: up
         out: up
       - {call: SwiGLU, in: {gate: gate, up: up}, out: hidden}
+      - {call: RouteScale, when: $gate_before_down, in: {x: hidden, gates: gates, inverse: inverse}, out: hidden}
       - call: GroupedMatmul
         in: {x: hidden, weights: ["@down"], offsets: offsets}
         attrs: {rows: $route}
         role: down
         out: down
-      - {call: Combine, in: {x: down, gates: gates, inverse: inverse}, out: y}
+      - {call: RouteSum, when: $gate_before_down, in: {x: down, ids: ids, inverse: inverse}, out: y}
+      - {call: Combine, when: {gate_before_down: false}, in: {x: down, gates: gates, inverse: inverse}, out: y}
       - {use: MLP, module: shared, when: $shared_expert, in: {x: x}, out: shared}
       - {call: Add, when: $shared_expert, in: {left: y, right: shared}, out: y}
 
