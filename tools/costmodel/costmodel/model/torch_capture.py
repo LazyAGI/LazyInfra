@@ -18,13 +18,20 @@ from torch.utils.flop_counter import FlopCounterMode
 
 from ..common.contracts import Incompatible, InputError, digest, require, validate
 from .builder import GraphBuilder
-from .capture.emit import aten, project, saved_tensors
+from .capture.emit import accepted_layers, aten, project, saved_tensors
 from .graph import Contribution, Extent, ParameterRef, PortKey, TensorSpec
 from .model import ModelBundle, _bind, adjoint_readers, input_rows, validate_bundle_name, validate_storage
 
 _capture_lock = RLock()  # Torch's tracing hooks and the real-execution guards are process-wide.
 _DTYPES = {torch.float16: "FP16", torch.bfloat16: "BF16", torch.float32: "FP32", torch.float64: "FP64"}
 _TORCH_DTYPES = {name: dtype for dtype, name in _DTYPES.items()}
+_ATEN = torch.ops.aten
+_WORK = {
+    _ATEN.sum: lambda shape, *args, out_shape, **_: max(0, prod(shape) - prod(out_shape)),
+    _ATEN.add: lambda *args, out_shape, alpha=1, **_: prod(out_shape) * (1 if alpha == 1 else 2),
+    _ATEN.index_add: lambda _, axis, index, source, alpha=1, **kwargs: prod(source) * (1 if alpha == 1 else 2),
+    **dict.fromkeys((_ATEN.mul, _ATEN.relu, _ATEN.threshold_backward), lambda *args, out_shape, **_: prod(out_shape)),
+}
 
 
 def _source(factory, module):
@@ -52,16 +59,8 @@ def _source(factory, module):
 
 
 def _check_work(node, work, bindings):
-    aten = torch.ops.aten
     target = node.target.overloadpacket
-    custom = {aten.sum: lambda shape, **_: max(0, prod(shape) - 1),
-              aten.add: lambda *args, out_shape, alpha=1, **_: prod(out_shape) * (1 if alpha == 1 else 2),
-              aten.index_add: lambda _, axis, index, source, alpha=1, **_kwargs: prod(source) * (1 if alpha == 1 else 2)}
-    if node.target == aten.sum.dim_IntList:
-        custom[aten.sum] = lambda shape, *args, out_shape, **_: max(0, prod(shape) - prod(out_shape))
-    for key in (aten.mul, aten.relu, aten.threshold_backward):
-        custom[key] = lambda *args, out_shape, **_: prod(out_shape)
-    if target not in custom and target != aten.mm:
+    if target not in _WORK and target != _ATEN.mm:
         return
 
     def sample(ref):
@@ -70,9 +69,9 @@ def _check_work(node, work, bindings):
                            dtype=tensor.dtype)
 
     args, kwargs = torch.fx.node.map_arg((node.args, node.kwargs), sample)
-    with FlopCounterMode(display=False, custom_mapping=custom) as counter:
+    with FlopCounterMode(display=False, custom_mapping=_WORK) as counter:
         node.target(*args, **kwargs)
-    expected = work.flops if target == aten.mm else sum(v for k, v in work.counts.items() if k != "scatter")
+    expected = work.flops if target == _ATEN.mm else sum(v for k, v in work.counts.items() if k != "scatter")
     observed = counter.get_flop_counts()["Global"].get(target)
     validate(observed == _bind(expected, bindings), "work", node.name, observed, expected)
     if kwargs.get("alpha", 1) != 1:
@@ -129,63 +128,52 @@ def _export(module, args):
     capture = patch.object(module, "forward", trace.forward) if next(module.buffers(), None) is not None else nullcontext()
     with capture, patch.object(aot_autograd, "_aot_export_function", tagged), torch.fx.traceback.preserve_node_meta():
         joint, signature = aot_autograd.aot_export_module(module, args, trace_joint=True, output_loss_index=0)
+    # W.T, W.transpose(...) and W.t() can select the same two-dimensional view.
     for node in joint.graph.nodes:
         call = node.meta.get("custom", {}).get("buffer_call")
         if call in trace.writes:
             node.meta["buffer_write"] = trace.writes[call]
-
-    # W.T, W.transpose(...) and W.t() can select the same two-dimensional view.
-    aten = torch.ops.aten
-    for node in joint.graph.nodes:
-        if node.target not in (aten.permute.default, aten.transpose.int) or node.meta["val"].ndim != 2:
+        if node.target not in (_ATEN.permute.default, _ATEN.transpose.int) or node.meta["val"].ndim != 2:
             continue
-        axes = node.args[1] if node.target == aten.permute.default else node.args[1:]
+        axes = node.args[1] if node.target == _ATEN.permute.default else node.args[1:]
         first, second = (i % 2 for i in axes)
-        if first != second and (node.target == aten.transpose.int or first == 1):
-            node.target, node.args = aten.t.default, (node.args[0],)
+        if first != second and (node.target == _ATEN.transpose.int or first == 1):
+            node.target, node.args = _ATEN.t.default, (node.args[0],)
     return joint, signature
 
 
 def _weight(node):
     transpose = False
-    while node.target == torch.ops.aten.t.default:
+    while node.target == _ATEN.t.default:
         node = node.args[0]
         transpose = not transpose
     return node, transpose
 
 
-def _gradient(node, transpose=False):
+def _gradient(node, terms, transpose=False):
     """Expose contributions in owner coordinates, including T(add(T(a), T(b)))."""
-    aten = torch.ops.aten
-    if node.target == aten.t.default:
+    if node.target == _ATEN.t.default:
         source = node.args[0]
-        if transpose or source.target in (aten.t.default, aten.add.Tensor):
-            return _gradient(source, not transpose)
-    if node.target == aten.add.Tensor:
-        args = tuple(_gradient(part, transpose) for part in node.args)
+        if transpose or source.target in (_ATEN.t.default, _ATEN.add.Tensor):
+            return _gradient(source, terms, not transpose)
+    if node.target == _ATEN.add.Tensor:
+        args = tuple(_gradient(part, terms, transpose) for part in node.args)
         if args == node.args:
             return node
         result = node.graph.call_function(node.target, args, node.kwargs)
-    elif transpose:
-        result = node.graph.call_function(aten.t.default, (node,))
     else:
-        return node
+        result = node.graph.call_function(_ATEN.t.default, (node,)) if transpose else node
+        terms.append(result)
+        if not transpose:
+            return node
     args = tuple(part.meta["val"] for part in result.args)
     result.meta["val"] = result.target(*args, **result.kwargs)
     return result
 
 
-def _terms(node):
-    if node.target == torch.ops.aten.add.Tensor:
-        for part in node.args:
-            yield from _terms(part)
-    else:
-        yield node
-
-
 def _derivative(node, origin, terms):
     """AOT may compute a transposed product and transpose the result for a strided input."""
-    t = torch.ops.aten.t.default
+    t = _ATEN.t.default
     x, w = origin.args
     weight, transpose = _weight(w)
     a, b = node.args
@@ -215,7 +203,7 @@ def _derivative(node, origin, terms):
 def _products(graph, inputs, grads, forward):
     """Match joint derivatives by autograd identity, then prove their exact input ports."""
     products = {}
-    matrices = graph.find_nodes(op="call_function", target=torch.ops.aten.mm.default)
+    matrices = graph.find_nodes(op="call_function", target=_ATEN.mm.default)
     origins = defaultdict(list)
     derivatives = {}
     for node in matrices:
@@ -247,21 +235,15 @@ def _products(graph, inputs, grads, forward):
     return products
 
 
-def _adjoint_sources(builder, calls, forward):
+def _adjoint_sources(builder, calls):
     """Keep a saved operand's actual primal reader, never its enumeration order."""
-    origins = defaultdict(set)
-    derivatives = []
     active = adjoint_readers(builder.calls, builder.metadata["objective"])
-    for node, node_id in calls.items():
-        sequence = node.meta.get("custom", {}).get("joint_seq")
-        call = builder.calls[node_id.index]
-        if call.op != "aten.mul.Tensor":
+    sequences = {key: node.meta.get("custom", {}).get("joint_seq") for node, key in calls.items()
+                 if builder.calls[key.index].op == "aten.mul.Tensor"}
+    for key, sequence in sequences.items():
+        adjoint = builder.calls[key.index]
+        if adjoint.phase != "backward":
             continue
-        if node in forward and node_id in active and sequence is not None:
-            origins[sequence].add(node_id)
-        elif call.phase == "backward":
-            derivatives.append((call, sequence))
-    for adjoint, sequence in derivatives:
         for port, operand in adjoint.inputs.items():
             if not operand:
                 continue
@@ -269,44 +251,44 @@ def _adjoint_sources(builder, calls, forward):
             # or pure computation. Only a matching saved port can identify
             # a live primal. Do not infer identity from call order.
             readers = {use.node for use in builder.readers[operand.value_id]
-                       if builder.calls[use.node.index].phase == "forward"
-                       and builder.calls[use.node.index].op == adjoint.op}
+                       if use.node in sequences and builder.calls[use.node.index].phase == "forward"}
             if len(readers) < 2:
                 continue
-            matches = origins[sequence] & readers
-            key = adjoint.outputs.entries[0][1].value_id, port.name
+            live = readers & active
+            matches = [node for node in live if sequence is not None and sequences[node] == sequence]
+            source = adjoint.outputs.entries[0][1].value_id, port.name
             if len(matches) == 1:
                 primal, = matches
-                yield key, builder.calls[primal.index].outputs.entries[0][1].value_id
-            elif len(readers & active) > 1:
-                yield key, None
+                yield source, builder.calls[primal.index].outputs.entries[0][1].value_id
+            elif len(live) > 1:
+                yield source, None
 
 
 def _import(module, args, joint, sig, registry, symbols, ranges, guards):
     nodes = {n.name: n for n in joint.graph.nodes}
     backward = sig.backward_signature
     output, = joint.graph.find_nodes(op="output")
+    grads = defaultdict(list)
     with joint.graph.inserting_before(output):
-        gradients = {owner: _gradient(nodes[n]) for n, owner in backward.gradients_to_parameters.items()}
-    nodes = {n.name: n for n in joint.graph.nodes}
+        gradients = {owner: _gradient(nodes[n], grads[owner]) for n, owner in backward.gradients_to_parameters.items()}
     # AOT prepends mutated buffers to the returned tuple. Only user_outputs excludes that prefix.
     loss = nodes[sig.user_outputs[0]]
 
     def ancestors(*roots, products=None):
         needed = set(roots)
-        for node in reversed(tuple(nodes.values())):
+        for node in reversed(joint.graph.nodes):
             if node in needed:
                 needed.update(products[node][3:] if products and node in products else node.all_input_nodes)
         return needed
 
     outputs = [loss, *(nodes[key] for key in sig.buffers_to_mutate)]
     forward = ancestors(*outputs)
-    grads = {owner: tuple(_terms(node)) for owner, node in gradients.items()}
     products = _products(joint.graph, sig.inputs_to_parameters, grads, forward)
     needed = ancestors(*outputs, *gradients.values(), *(nodes[k] for k in backward.gradients_to_user_inputs),
                        products=products)
     partitions = getattr(module, "partitions", ())
     routing = getattr(module, "routing", {})
+    accepted = accepted_layers(routing)
     annotations = dict(routing.get("ports", {}))
     layers = {p["owner"]: layer["layer"] for layer in partitions for p in layer["projections"]}
     require(len(layers) == sum(len(layer["projections"]) for layer in partitions),
@@ -320,13 +302,16 @@ def _import(module, args, joint, sig, registry, symbols, ranges, guards):
     buffers, mutations = {}, {}
     history = defaultdict(list)
     rng = None
+    bindings = {}
 
     def dim(v):
         if type(v) is int:
             return v
-        value = symbols.get(str(v), Extent(str(v)))
-        bounds = ranges[str(v)]
+        key = str(v)
+        value = symbols.get(key) or Extent(key)
+        bounds = ranges[key]
         guards[value.name] = (int(bounds.lower), int(bounds.upper))
+        bindings[value.name] = bindings[key] = guards[value.name][0]
         return value
 
     def dims(shape):
@@ -337,7 +322,7 @@ def _import(module, args, joint, sig, registry, symbols, ranges, guards):
         dtype = _DTYPES.get(t.dtype)
         return TensorSpec(dims(t.shape), dtype or str(t.dtype).split(".")[-1], differentiable)
 
-    for node in nodes.values():
+    for node in joint.graph.nodes:
         if node.op == "output" or node not in needed and node.op != "placeholder":
             continue
         if node.target == getitem:
@@ -361,18 +346,17 @@ def _import(module, args, joint, sig, registry, symbols, ranges, guards):
                 if node.name in sig.inputs_to_buffers:
                     buffers[name] = refs[node].value_id
         elif node in products:
-            op, origin, name, left, right = products[node]
+            op, origin, name, left, _ = products[node]
             x, w = origin.args
             parameter, transpose = _weight(w)
             refs[node] = project(b, op, refs[x], refs[parameter], name, transpose, layers.get(name),
-                                 calls.get(origin), refs[left], refs[right])
+                                 calls.get(origin), refs[left])
         else:
             target = str(node.target)
             ordered = []
             torch.fx.node.map_arg((node.args, node.kwargs), ordered.append)
             inputs = {f"arg{i}": refs[n] for i, n in enumerate(ordered) if n in refs}
             outputs = {f"out{i}": spec(v, node in forward and v.is_floating_point()) for i, v in enumerate(values)}
-            sizes = [prod(ref.spec.shape) for ref in inputs.values()]
             writes, restore = [], []
             if torch.Tag.nondeterministic_seeded in node.target.tags:
                 if rng is None:
@@ -404,8 +388,8 @@ def _import(module, args, joint, sig, registry, symbols, ranges, guards):
                 views = {port: dict(offset=dim(v.storage_offset()) - tensors[base.value_id]["offset"],
                                     strides=dims(v.stride())) for port, v in zip(outputs, values, strict=True)}
                 attrs.update(views["out0"] if len(views) == 1 else dict(views=views))
-            packet = aten(b, inputs, outputs, attrs, alias, routing, annotations.pop(node.name, None),
-                          sizes, restore, writes)
+            packet = aten(b, inputs, outputs, attrs, alias, routing, accepted,
+                          annotations.pop(node.name, None), restore, writes)
             rng = packet.get("rng", rng)
             for name in writes:
                 stream = name == "rng" and "rng" in outputs
@@ -424,9 +408,7 @@ def _import(module, args, joint, sig, registry, symbols, ranges, guards):
                      "mutation", f"buffers.{name}", required="unambiguous functional write")
             writes.append(refs[node].value_id)
         if node.op == "call_function" and not b.calls[-1].traits.get("missing_work"):
-            bindings = {key: bounds[0] for key, bounds in guards.items()}
-            bindings.update((key, bindings[v.name]) for key, v in symbols.items() if v.name in bindings)
-            raw = node.args[0] if node in products and node.target == torch.ops.aten.t.default else node
+            raw = node.args[0] if node in products and node.target == _ATEN.t.default else node
             _check_work(raw, b.calls[-1].work, bindings)
         calls[node] = b.calls[-1].id
         outputs = refs[node] if isinstance(refs[node], tuple) else (refs[node],)
@@ -482,7 +464,7 @@ def _import(module, args, joint, sig, registry, symbols, ranges, guards):
     b.metadata.update(objective=refs[loss].value_id, tensors=tensors, buffers=buffers, mutations=mutations,
                       saved=saved_tensors(b),
                       shared_storage=tuple(v for v in owners.values() if len(v) > 1))
-    if mutations and (sources := dict(_adjoint_sources(b, calls, forward))):
+    if mutations and (sources := dict(_adjoint_sources(b, calls))):
         b.metadata["adjoint_sources"] = sources
     if partitions:
         ids = defaultdict(dict)

@@ -8,7 +8,7 @@ from ..builder import GraphBuilder
 from ..graph import Contribution, ParameterRef, PortKey, TensorSpec
 from ..ir import check_fields, shape, signature
 from ..model import ModelBundle
-from .emit import aten, project, saved_tensors
+from .emit import accepted_layers, aten, project, saved_tensors
 
 
 def _record(b, ref, base=None, offset=0, stride=None):
@@ -26,7 +26,7 @@ def _record(b, ref, base=None, offset=0, stride=None):
     return ref
 
 
-def _operation(b, row, values, routing):
+def _operation(b, row, values, routing, accepted):
     check_fields(row, "id call in shape args", "view route backward dtype")
     target = row["call"]
     validate(target.startswith("aten."), "trace_operator", target)
@@ -49,7 +49,7 @@ def _operation(b, row, values, routing):
             views[port] = dict(strides=tuple(view["stride"]), offset=offset)
         attrs.update(views["out0"] if size == 1 else dict(views=views))
     annotation = routing["ports"][row["route"]] if "route" in row else None
-    packet = aten(b, args, outputs, attrs, bool(view), routing, annotation, [prod(v.spec.shape) for v in args.values()])
+    packet = aten(b, args, outputs, attrs, bool(view), routing, accepted, annotation)
     for i, port in enumerate(outputs):
         layout = views.get(port, {})
         key = (row["id"], i) if i else row["id"]
@@ -96,16 +96,17 @@ def compile_trace(ir, registry):
                                          projections=members, route=routes.get(i)) for i, members in groups.items()]
     rows = {count(row["id"]): row for row in ir["network"]}
     validate(len(rows) == len(ir["network"]) and not rows.keys() & products.keys(), "duplicate_node", "trace")
+    routing = structure.get("routing", {})
+    accepted = accepted_layers(routing)
     for index in sorted(rows.keys() | products.keys()):
         validate(index == len(b.calls), "node_order", "trace", index, len(b.calls))
         if index in rows:
-            _operation(b, rows[index], values, structure.get("routing", {}))
+            _operation(b, rows[index], values, routing, accepted)
             continue
         op, layer, weight, x, dy, forward = products[index]
         b.phase = "forward" if op == "Linear" else "backward"
         origin = None if index == forward else values[forward].value_id.node
-        other = weight if op == "LinearDX" else values[x]
-        value = project(b, op, values[x], weight, weight.spec.parameter.name, True, layer, origin, values.get(dy), other)
+        value = project(b, op, values[x], weight, weight.spec.parameter.name, True, layer, origin, values.get(dy))
         values[index] = _record(b, value)
         if op == "LinearDW":
             b.gradients[weight.value_id] = value

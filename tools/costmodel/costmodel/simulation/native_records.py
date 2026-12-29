@@ -3,7 +3,7 @@ from dataclasses import dataclass, replace
 from functools import cached_property
 from weakref import ref
 
-from ..common.contracts import Failure, FrozenMap, TupleView
+from ..common.contracts import Failure, FrozenMap, TupleView, wire_pages
 from ..planning.columns import MemoryLimit, _budget, holding, native
 from .result_pages import restore_terminals
 from .run_record import RunRecord
@@ -40,9 +40,6 @@ class _Index(FrozenMap):
         except TypeError as exc:
             raise KeyError(key) from exc
 
-    def _rows(self):
-        return self.items()
-
 
 @dataclass(frozen=True, eq=False)
 class Changes(TupleView):
@@ -73,12 +70,7 @@ class Changes(TupleView):
         return memoryview(native.Column(data, len(data)))
 
     def wire_parts(self):
-        yield b'["list",['
-        for page in range(self.handle.pages):
-            if page:
-                yield b','
-            yield _read(self.handle.wire_page, page)
-        yield b']]'
+        return wire_pages(_read(self.handle.wire_page, page) for page in range(self.handle.pages))
 
     @property
     def metrics(self):

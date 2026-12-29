@@ -27,7 +27,7 @@ class GraphBuilder:
     def parameter(self, ref, module="root"):
         """Each attempt has one immutable input version and one read per shared owner."""
         name = ref.shared or ref.name
-        owner = replace(ref, name=name, shared=None)
+        owner = replace(ref, name=name, shared=None) if ref.shared else ref
         current = self.weights.get(name)
         if (self.names.get(ref.name, name) != name or self.names.get(name, name) != name
                 or current and current.spec.parameter != owner):

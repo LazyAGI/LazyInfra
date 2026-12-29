@@ -20,7 +20,7 @@ def factors(n):
     return tuple(small + [n//x for x in reversed(small) if n//x != x])
 
 
-def finite(values):
+def _domain(values):
     """Integer ranges are inclusive. Catalog order is significant."""
     if isinstance(values, Mapping):
         validate_fields(values, "range", ("start", "stop", "step"))
@@ -30,7 +30,11 @@ def finite(values):
     if isinstance(values, (set,frozenset)):
         values = sorted(values,key=sort_key)
     validate(not isinstance(values, (str, bytes, bytearray)), "domain", "values", values, "finite array")
-    return tuple({value_key(v): v for v in map(freeze, values)}.values())
+    return {value_key(v): v for v in map(freeze, values)}
+
+
+def finite(values):
+    return tuple(_domain(values).values())
 
 
 class Column(FrozenRecord):
@@ -61,8 +65,10 @@ class Choice(FrozenRecord):
 
 def decision_key(choices):
     # Within each family keep generation order. A preview may revisit communication.
-    return tuple((i, choice.ordinal) for i, family in enumerate(FAMILIES)
-                 for choice in choices if choice.family == family)
+    groups = defaultdict(list)
+    for choice in choices:
+        groups[choice.family].append(choice.ordinal)
+    return tuple((i, ordinal) for i, family in enumerate(FAMILIES) for ordinal in groups.get(family, ()))
 
 
 def preferred(key, options, hints):
@@ -88,24 +94,25 @@ def preferred(key, options, hints):
 
 class DecisionTable:
     def __init__(self, *restrictions):
-        self.domains = {}
+        domains = {}
         self.locks = {}
         for limits in restrictions:
             for key, values in limits.get("domains", {}).items():
-                allowed = finite(values)
-                if key in self.domains:
-                    keys = set(map(value_key, allowed))
-                    allowed = tuple(v for v in self.domains[key] if value_key(v) in keys)
-                self.domains[key] = allowed
+                allowed = _domain(values)
+                if key in domains:
+                    allowed = {k: v for k, v in domains[key].items() if k in allowed}
+                domains[key] = allowed
             for key, value in limits.get("locks", {}).items():
                 value = freeze(value)
                 if key in self.locks:
                     validate(value_key(self.locks[key]) == value_key(value), "conflict", str(key), value, self.locks[key])
                 self.locks[key] = value
-        self._domain_keys = {k: set(map(value_key, values)) for k, values in self.domains.items()}
+        self.domains = {k: tuple(values.values()) for k, values in domains.items()}
         for key, allowed in self.domains.items():
-            validate(allowed and (key not in self.locks or self.permits(key, self.locks[key])),
+            validate(allowed and (key not in self.locks or value_key(self.locks[key]) in domains[key]),
                      "conflict", str(key), self.locks.get(key), allowed)
+        domains.update((key, {value_key(v): v}) for key, v in self.locks.items())
+        self._allowed = domains
         self.hints = freeze({k:v for limits in restrictions
                              for k,v in limits.get("hints",{}).items()})
         self.columns = {}
@@ -115,13 +122,13 @@ class DecisionTable:
         return self.domains.get(key, locked)
 
     def permits(self, key, value):
-        if key in self.locks and value_key(self.locks[key]) != value_key(value):
-            return False
-        return key not in self._domain_keys or value_key(value) in self._domain_keys[key]
+        return key not in self._allowed or value_key(value) in self._allowed[key]
 
     def column(self, family, key, values, *, scores=()):
-        values = finite(values)
-        allowed = tuple(x for x in values if self.permits(key, x))
+        domain = _domain(values)
+        values = tuple(domain.values())
+        limits = self._allowed.get(key)
+        allowed = values if limits is None else tuple(v for k, v in domain.items() if k in limits)
         if not allowed:
             raise Incompatible("empty_domain", key, self.locks.get(key), values)
         col = Column(family, key, values, preferred(key, allowed, self.hints), scores)

@@ -19,19 +19,15 @@ struct Recording {
 struct RunOptions {
     bool compressed = false;  // Interval accounting and pause checkpoints.
     bool local = false;       // Local rate updates in theoretical mode.
+    bool window = false;
     Recording recording;
     Budget host{1'024'000'000, 0, 8'388'608};
 };
 
 // Neither original graph shape nor the old compact switch enters the kernel.
-struct Compatibility {
-    RunOptions options;
-    bool window;
-};
-
-inline Compatibility legacy_options(bool packed, bool compact, bool bindings,
-                                     Id frames, bool drain, bool theory,
-                                     std::optional<Budget> host = {}) {
+inline RunOptions legacy_options(bool packed, bool compact, bool bindings,
+                                 Id frames, bool drain, bool theory,
+                                 std::optional<Budget> host = {}) {
     require(frames != 0, "empty sequence");
     bool rows = packed && !bindings;
     bool single = frames == 1 && drain;
@@ -42,9 +38,9 @@ inline Compatibility legacy_options(bool packed, bool compact, bool bindings,
     result.recording.journal = rows ? JournalMode::legacy : JournalMode::none;
     constexpr Id ordinary_limit = Id{8} << 30;
     if (host) result.host = *host;
-    else if (!packed) result.host.limit = ordinary_limit;
-    if (!packed) result.host.limit = std::min(result.host.limit, ordinary_limit);
-    return {result, rows && !single};
+    if (!packed) result.host.limit = host ? std::min(host->limit, ordinary_limit) : ordinary_limit;
+    result.window = rows && !single;
+    return result;
 }
 
 struct Limits {

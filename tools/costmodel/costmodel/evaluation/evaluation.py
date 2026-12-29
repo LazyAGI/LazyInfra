@@ -160,12 +160,8 @@ def ordering(rows):
     return tuple((item, i in shared) for i, (_, _, _, item) in enumerate(ordered))
 
 
-def work_snapshot(plan):
-    """Static totals and individual service bounds, without any branch proof."""
-    return base_work(plan.base)
-
-
 def base_work(base):
+    """Static totals and individual service bounds, without any branch proof."""
     if base.packed is not None:
         return base.work
     if isinstance(base.instructions, RowMap):
@@ -215,8 +211,6 @@ def _terminals(plan, record, seq):
     if (record.stats.get("updates") != len(record.boundaries) or not record.boundaries or
             len(record.boundaries) > seq.cycles * len(seq.updates) or len(record.boundaries) % len(seq.updates)):
         return Failure("PENDING","partial_cycle",str(seq.index))
-    if seq.pressure and len(record.boundaries) != len(seq.updates):
-        return Failure("PENDING","pressure_incomplete",str(seq.index))
     previous = 0
     for n, point in enumerate(record.boundaries):
         if ((point.cycle,point.attempt) != divmod(n,len(seq.updates))
@@ -331,4 +325,4 @@ class Evaluator:
         status = classify(issues)
         issues.sort(key=lambda reason: reason.status != status)
         return Evaluation(status, issues, key, source, records, reference,
-                          work_snapshot(plan), capacity, windows, attempts, speed, exposures, plan.schedule)
+                          base_work(plan.base), capacity, windows, attempts, speed, exposures, plan.schedule)

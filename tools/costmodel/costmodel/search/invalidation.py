@@ -11,10 +11,11 @@ class ReuseKeys(FrozenRecord):
 
 
 def reuse_keys(prepared, plan):
-    prediction = digest((prepared.keys.prediction, plan.fingerprint))
+    keys = prepared.keys
+    prediction = digest((keys.prediction, plan.fingerprint))
     # The snapshot excludes correction tables from raw simulation. Re-screen their
     # version, measured scope and values before even considering eligibility.
-    formal = digest((prediction, prepared.keys.formal, prepared.snapshot.conditions["coverage"]))
+    formal = digest((prediction, keys.formal, prepared.snapshot.conditions["coverage"]))
     return ReuseKeys(prediction, formal)
 
 
@@ -24,7 +25,8 @@ def seed_revision(session, previous):
     Lowered plans have an exact training key. Only seed them for an
     unchanged prediction version. Search will apply new bounds before binding.
     """
-    same = session.prepared.keys.prediction == previous.keys.prediction
+    keys = session.prepared.keys
+    same = keys.prediction == previous.keys.prediction
     reopened = [r.entry for r in previous.pruned]
     for kind, entry, detail in previous.history:
         if kind == "failure" and detail.reason == "necessary_capacity":
@@ -37,7 +39,7 @@ def seed_revision(session, previous):
                     and digest(plan.base.training) == entry.training):
                 session.bases[entry.training] = plan.base
                 session.recipes[entry.training] = plan.base.training
-    if previous.keys.formal == session.prepared.keys.formal:
+    if previous.keys.formal == keys.formal:
         # A stale acceptance must not spring back to life through a cached trace.
         for key, ev in previous.evaluations.items():
             if ev.formal and key in previous.outcomes and previous.outcomes[key].status == "PENDING":

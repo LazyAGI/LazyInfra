@@ -9,14 +9,13 @@ using namespace projection;
 using records::Kind;
 
 struct Active {
-    Id tail, thread, order;
-    Ids group, woken;
-    bool bound = false, started = false;
+    // A registered launch lives in the frontier until its finish event.
+    const Launch& job;
+    Ids woken;
     Value cached_binding;
     Text phase{};
-    std::optional<Pair> wave;
-    std::vector<Line> reads, ordered;
-    bool cache = false;
+
+    bool bound() const { return cached_binding || job.bound; }
 };
 
 struct Frozen {
@@ -80,7 +79,7 @@ struct Projection::State {
     std::pmr::map<Pair,MemoryRows> memory_rows{&pool};
     Id cached_rows = 0;
     Slots busy;
-    Id registrations = 0, updates = 0, peak_host = 0;
+    Id updates = 0, peak_host = 0;
     std::array<Id,5> accounted{};
     bool window = false, before_initial = false;
     std::optional<Builder> point;
@@ -104,7 +103,7 @@ struct Projection::State {
     const Ids& group(Id row) const {
         static const Ids none;
         auto it = active.find(row);
-        return it==active.end() ? none : it->second.group;
+        return it==active.end() ? none : it->second.job.group;
     }
     Value remember_block(Id row, Value decision, const Admission& wait) {
         auto& b = writer.draft();
@@ -165,32 +164,6 @@ struct Projection::State {
         auto out = draft();
         record(now,Kind::finish,out.eid(row),{{"start_ns",out.b.integer(start)}});
     }
-    void service(Id now, Id row, Id index) {
-        if (!meta.recording.detail) return;
-        auto profiles = input.services(index);
-        auto& item = active.at(row);
-        for (Id i=0; i<profiles.size();) {
-            auto out = draft();
-            auto& b = out.b;
-            auto info = input.read(b,row,RowPart::core);
-            auto data = entries(info.options.get("lookup"));
-            data.emplace_back(b.text("isolated"),b.boolean(meta.isolated));
-            if (item.cache) {
-                data.emplace_back(b.text("lines"),out.lines(item.reads));
-                data.emplace_back(b.text("ordered"),out.lines(item.ordered));
-                data.emplace_back(b.text("bins"),info.options.get("cache").get("bins"));
-            }
-            if (item.wave) {
-                bool grid = present(info.grid.get("grid_peak"));
-                data.emplace_back(b.text("wave"),grid ? b.text("grid") : b.integer(item.wave->first));
-                data.emplace_back(b.text("residency"),b.integer(item.wave->second));
-            }
-            auto state = b.map(std::move(data));
-            do {
-                record(now,Kind::service,info.instance,{{"profile",profiles.item(i++)},{"state",state}});
-            } while (i<profiles.size() && writer.size()%records::FactPage::capacity);
-        }
-    }
     void memory(Id now, const MemorySnapshot& v, const Ids& owners, bool initial_only=false) {
         auto loc = Pair{v.device,v.domain};
         auto& peak = peaks[loc];
@@ -238,84 +211,83 @@ Projection::Projection(Budget& budget, records::Writer& writer, const Projection
     : state_(std::make_unique<State>(budget,writer,input)) {}
 Projection::~Projection() = default;
 
-void Projection::emit(Id now, Text kind, Id row) {
+void Projection::emit(Id now, Kind kind, Id row) {
     auto& s = *state_;
     auto out = s.draft();
     auto& b = out.b;
-    if (kind=="update") {
+    if (kind==Kind::update) {
         auto f = s.input.frame(b,row);
         s.record(now,Kind::update,{},{{"number",b.integer(row)},{"origin",b.integer(now)},
                  {"terminals",f.terminals},{"overflow",f.overflow}});
-    } else if (kind=="post") {
+    } else if (kind==Kind::post) {
         Builder scratch(s.budget);
         auto f = s.input.frame(scratch,row,true);
         if (present(f.mesh)) s.record(now,Kind::grouping,{},{{"number",scratch.integer(row)},
             {"slots",f.mesh.get("slots")},{"migrations",f.mesh.get("migrations")}});
         for (auto [id,key] : f.posts)
             s.record(now,Kind::post,s.draft().eid(id),{{"message",key}});
-    } else if (kind=="timer") {
+    } else if (kind==Kind::timer) {
         s.record(now,Kind::timer,{},{{"signal",s.input.signal(b,row)}});
-    } else if (kind=="submitted") {
-        Id thread = s.active.at(row).thread;
+    } else if (kind==Kind::submitted) {
+        Id thread = s.active.at(row).job.thread;
         s.busy.erase(thread);
         s.record(now,Kind::submitted,out.eid(row),{{"thread",out.sym(thread)}});
-    } else if (kind=="bind") {
+    } else if (kind==Kind::bind) {
         auto info = s.input.read(b,row,RowPart::binding);
         auto& active = s.active.at(row);
         if (s.account && s.meta.summary && info.profile!=NO_ID && !active.cached_binding) {
             // Reuse preserves the ExecutionId of the row that produced the binding.
             s.profiles[info.profile] = s.final.copy(info.bound);
         }
-        active.bound = true;
         s.record(now,Kind::bind,info.instance,{{"instruction",info.bound}});
-    } else if (kind=="release_lease") {
+    } else if (kind==Kind::release_lease) {
         s.leased.erase(row);
         auto key = row+2*s.meta.size;
         s.holds.erase(key);
         s.record(now,Kind::release_lease,out.eid(row),{{"owner",out.owner(key)}});
-    } else if (kind=="transfer" || kind=="receive") {
+    } else if (kind==Kind::transfer || kind==Kind::receive) {
         auto info = s.input.read(b,row,RowPart::transfer);
         Fields detail{{"message",info.transfer}};
-        if (kind=="transfer") detail.emplace_back("receive",out.eid(info.receiver));
-        s.record(now,records::kind_of(kind),info.instance,std::move(detail));
+        if (kind==Kind::transfer) detail.emplace_back("receive",out.eid(info.receiver));
+        s.record(now,kind,info.instance,std::move(detail));
     } else {
-        require(kind=="ready" || kind=="saved" || kind=="restore" || kind=="resumed","projection event");
-        s.record(now,records::kind_of(kind),out.eid(row));
+        s.record(now,kind,out.eid(row));
     }
 }
 
-void Projection::emit(Id now, Text kind, Id row, Id value) {
+void Projection::emit(Id now, Kind kind, Id row, Id value) {
     auto& s = *state_;
     auto out = s.draft();
-    if (kind=="ready") s.record(now,Kind::ready,out.eid(row),{{"mode",out.b.text(value ? "trial" : "demand")}});
-    else if (kind=="service") s.service(now,row,value);
-    else if (kind=="finish") s.complete(now,row,value);
+    if (kind==Kind::ready) s.record(now,Kind::ready,out.eid(row),{{"mode",out.b.text(value ? "trial" : "demand")}});
+    else if (kind==Kind::finish) s.complete(now,row,value);
     else {
-        require(kind=="publish","projection event");
+        require(kind==Kind::publish,"projection event");
         if (s.meta.recording.detail)
             s.record(now,Kind::publish,out.eid(row),{{"signal",s.input.signal(out.b,value)}});
     }
 }
 
-void Projection::emit(Id now, Text kind, Id row, Id first, Id second) {
+void Projection::emit(Id now, Kind, Id row, Id position, const Launch& job) {
     auto& s = *state_;
     auto out = s.draft();
     auto& b = out.b;
-    if (kind=="register") {
-        auto info = s.input.read(b,row,RowPart::ports);
-        auto& item = s.active.try_emplace(row,Active{second,info.thread,s.registrations++,std::move(info.group)}).first->second;
-        if (auto it = s.profiles.find(info.profile); it != s.profiles.end()) {
-            item.bound = true;
-            item.cached_binding = it->second;
-        }
-        s.blocked.erase(row);
-        s.record(now,Kind::registration,info.instance,{
-            {"ports",out.ports(info,second)},{"stream",b.integer(info.stream)},{"priority",b.signed_integer(info.priority)},
-            {"thread",out.sym(info.thread)},{"position",b.integer(first)},{"phase",info.phase},
-            {"stage",info.stage},{"kind_name",info.kind},{"original",out.nullable(info.attributes.get("local"))},
-            {"physical",info.physical}});
-    } else if (kind=="submit") {
-        Id thread = s.active.at(row).thread;
+    auto info = s.input.read(b,row,RowPart::ports);
+    auto& item = s.active.try_emplace(row,Active{job}).first->second;
+    if (auto it = s.profiles.find(info.profile); it != s.profiles.end()) item.cached_binding = it->second;
+    s.blocked.erase(row);
+    s.record(now,Kind::registration,info.instance,{
+        {"ports",info.ports},{"stream",b.integer(info.stream)},{"priority",b.signed_integer(info.priority)},
+        {"thread",out.sym(job.thread)},{"position",b.integer(position)},{"phase",info.phase},
+        {"stage",info.stage},{"kind_name",info.kind},{"original",out.nullable(info.attributes.get("local"))},
+        {"physical",info.physical}});
+}
+
+void Projection::emit(Id now, Kind kind, Id row, Id first, Id second, bool immediate) {
+    auto& s = *state_;
+    auto out = s.draft();
+    auto& b = out.b;
+    if (kind==Kind::submit) {
+        Id thread = s.active.at(row).job.thread;
         if (s.account) {
             s.busy[thread] = row;
             auto host = row+s.meta.size;
@@ -324,41 +296,41 @@ void Projection::emit(Id now, Text kind, Id row, Id first, Id second) {
         s.record(now,Kind::submit,out.eid(row),{{"thread",out.sym(thread)},{"qualified",b.integer(first)},
                                                 {"cost",b.integer(second)}});
     } else {
-        require(kind=="wake" || kind=="immediate","projection event");
+        require(kind==Kind::wake,"projection event");
         auto& item = s.active.at(row);
         item.woken.push_back(first);
         auto port = s.input.port(first);
-        if (kind=="immediate") {
+        if (immediate) {
             auto original = s.input.delivery(b,first,second);
             s.record(now,Kind::wake,out.eid(row),{{"port",port},{"signal",original},{"immediate",b.boolean(true)}});
         } else s.record(now,Kind::wake,out.eid(row),{{"port",port},{"signal",s.input.signal(b,second)}});
     }
 }
 
-void Projection::emit(Id now, Text, Id, const Ids& segments) {
+void Projection::emit(Id now, Kind, Id, const Ids& segments) {
     state_->record(now,Kind::trim,{},{{"segments",state_->draft().ids(segments)}});
 }
-void Projection::emit(Id now, Text, Id row, const Exact& left) {
+void Projection::emit(Id now, Kind, Id row, const Exact& left) {
     auto out = state_->draft();
     state_->record(now,Kind::pause,out.eid(row),{{"remaining",out.b.ratio(left.rational())}});
 }
-void Projection::emit(Id now, Text, Id, const Notice& notice) {
+void Projection::emit(Id now, Kind, Id, const Notice& notice) {
     if (!state_->meta.summary) state_->record(now,Kind::stale,{},{{"notice",state_->draft().due(notice)}});
 }
-void Projection::emit(Id now, Text, Id row, const Notice& notice, const Exact& speed) {
+void Projection::emit(Id now, Kind, Id row, const Notice& notice, const Exact& speed) {
     auto out = state_->draft();
     auto rate = speed.rational();
     state_->record(now,Kind::estimate,out.eid(row),{{"due",out.due(notice)},
         {"speed",out.b.ratio(rate,state_->meta.local && rate==1)}});
 }
-void Projection::emit(Id now, Text, Id row, Id part, const Exact& duration, const Demands& demands) {
+void Projection::emit(Id now, Kind, Id row, Id part, const Exact& duration, const Demands& demands) {
     auto& s = *state_;
     auto out = s.draft();
     s.active.at(row).phase = parts.at(part);
     s.record(now,Kind::phase,out.eid(row),{{"name",out.b.text(parts.at(part))},
         {"duration",out.b.ratio(duration.rational())},{"demands",out.demands(demands,s.meta.local)}});
 }
-void Projection::emit(Id now, Text, Id row, Id part, Id start, Id end, const Exact& speed,
+void Projection::emit(Id now, Kind, Id row, Id part, Id start, Id end, const Exact& speed,
                       const Exact& amount, const Exact& remaining, const Demands& demands) {
     if (!state_->meta.recording.detail) return;
     auto out = state_->draft();
@@ -383,10 +355,10 @@ void Projection::emit(Id now, Text, Id row, Id part, Id start, Id end, const Exa
     state_->record(now,Kind::interval,eid,{{"part",interval},{"phase",b.text(parts.at(part))}});
 }
 
-void Projection::emit(Id now, Text, Id, const MemorySnapshot& snapshot, const Ids& owners) {
+void Projection::emit(Id now, Kind, Id, const MemorySnapshot& snapshot, const Ids& owners) {
     state_->memory(now,snapshot,owners);
 }
-void Projection::emit(Id now, Text, Id, const Block& block) {
+void Projection::emit(Id now, Kind, Id, const Block& block) {
     auto out = state_->draft();
     if (!state_->meta.recording.detail) return;
     auto key = out.eid(out.in.acquire(block.storage));
@@ -394,72 +366,90 @@ void Projection::emit(Id now, Text, Id, const Block& block) {
         {"storage",out.in.storage(out.b,block.storage).item(1)},{"size",out.b.integer(block.size)},
         {"accesses",out.accesses(block.accesses)}});
 }
-void Projection::emit(Id now, Text, Id row, const Allocation& id) {
+void Projection::emit(Id now, Kind, Id row, const Allocation& id) {
     auto out = state_->draft();
     state_->record(now,Kind::unretain,out.eid(row),{{"allocation",out.allocation(id)}});
 }
-void Projection::emit(Id, Text, Id row, const Launch& job, const std::vector<Line>& ordered) {
+void Projection::service(Id now, const Launch& job, Id index, std::span<const Line> ordered,
+                         const Placement* placement) {
     auto& s = *state_;
-    if (!s.meta.recording.detail) return;
-    auto& item = s.active.at(row);
-    auto& accesses = job.cache.value().accesses;
-    require(accesses.size()==job.lines.size(),"physical cache accesses");
-    s.budget.check("projection.cache",columns::product(add(job.lines.size(),ordered.size()),sizeof(Line)));
-    item.cache = true;
-    item.reads.clear();
-    item.ordered = ordered;
-    for (Id i=0; i<accesses.size(); ++i)
-        if (!accesses[i].write) item.reads.push_back(job.lines[i]);
+    auto profiles = s.input.services(index);
+    auto options = job.profile->options;
+    for (Id i=0; i<profiles.size();) {
+        auto out = s.draft();
+        auto& b = out.b;
+        auto data = entries(options.get("lookup"));
+        data.emplace_back(b.text("isolated"),b.boolean(s.meta.isolated));
+        if (job.cache) {
+            const auto& accesses = job.cache->accesses;
+            require(accesses.size()==job.lines.size(),"physical cache accesses");
+            s.budget.check("projection.cache",columns::product(add(job.lines.size(),ordered.size()),sizeof(Value)));
+            List reads;
+            reads.reserve(accesses.size());
+            for (Id j=0; j<accesses.size(); ++j)
+                if (!accesses[j].write) reads.push_back(out.line(job.lines[j]));
+            data.emplace_back(b.text("lines"),b.tuple(reads));
+            data.emplace_back(b.text("ordered"),out.lines(ordered));
+            data.emplace_back(b.text("bins"),options.get("cache").get("bins"));
+        }
+        if (placement) {
+            bool grid = present(job.profile->fields.get("grid").get("grid_peak"));
+            data.emplace_back(b.text("wave"),grid ? b.text("grid") : b.integer(placement->issued));
+            data.emplace_back(b.text("residency"),b.integer(placement->positions.size()));
+        }
+        auto state = b.map(std::move(data));
+        auto instance = out.eid(job.task.row);
+        do {
+            s.record(now,Kind::service,instance,{{"profile",profiles.item(i++)},{"state",state}});
+        } while (i<profiles.size() && s.writer.size()%records::FactPage::capacity);
+    }
 }
-void Projection::emit(Id now, Text, Id row, const Placement& v) {
+void Projection::emit(Id now, Kind, Id row, const Placement& v) {
     auto& s = *state_;
     if (!s.meta.recording.detail) return;
     auto out = s.draft();
     auto& b = out.b;
     auto info = s.input.read(b,row,RowPart::core);
-    s.active.at(row).wave = {v.issued,v.positions.size()};
     std::set<Id> placed(v.positions.begin(),v.positions.end());
     s.record(now,Kind::residency,info.instance,{
         {"device",out.sym(v.device)},{"first",b.integer(v.first)},{"ctas",b.integer(v.positions.size())},
         {"sms",b.integer(placed.size())},{"placement",out.ids(v.positions)},
         {"usage",info.grid.get("residency").get("usage")}});
 }
-void Projection::emit(Id now, Text kind, Id row, const Admission& a) {
+void Projection::emit(Id now, Kind kind, Id row, const Admission& a) {
     auto& s = *state_;
-    if (kind=="host_block") return s.block(now,row,a,nullptr);
+    if (kind==Kind::blocked) return s.block(now,row,a,nullptr);
     auto out = s.draft();
-    if (kind=="lease") {
+    if (kind==Kind::lease) {
         s.leased.insert(row);
         s.record(now,Kind::lease,out.eid(row),{{"placement",out.placements(a.placements)},
                                               {"owner",out.owner(2*s.meta.size+row)}});
     } else {
-        require(kind=="reserve","projection event");
+        require(kind==Kind::reserve,"projection event");
         auto& group = s.group(row);
         s.record(now,Kind::reserve,out.eid(row),{{"admission",out.admission(row,group,a,s.leased)},
                                                  {"members",out.members(row,group)}});
     }
 }
-void Projection::emit(Id now, Text, Id row, const Admission& a, const Ids& owners) {
+void Projection::emit(Id now, Kind, Id row, const Admission& a, const Ids& owners) {
     state_->block(now,row,a,&owners);
 }
-void Projection::emit(Id now, Text, Id row, const Admission& a, const Slots& slots, const Ids& owners) {
+void Projection::emit(Id now, Kind, Id row, const Admission& a, const Slots& slots, const Ids& owners) {
     auto& s = *state_;
     auto out = s.draft();
     auto& group = s.group(row);
     s.record(now,Kind::fallback,out.eid(row),{{"decision",out.admission(row,group,a,s.leased,&owners)},
                                              {"members",out.members(row,group)},{"slots",out.slots(slots)}});
 }
-void Projection::emit(Id now, Text, Id row, const Admission& a, Id ready, bool trial,
-                      const Slots& slots, const std::vector<MemoryRequest>& memory) {
+void Projection::emit(Id now, Kind, Id row, const Admission& a, Id ready, bool trial,
+                      const Slots& slots, const Claim* claim) {
     auto& s = *state_;
     auto out = s.draft();
     s.blocked.erase(row);
-    s.active.at(row).started = true;
     if (s.account) {
         s.holds.erase(row+s.meta.size);
-        Claim claim{a.placements,memory};
         auto save = [&](Id id) {
-            s.holds[id].set(s.budget,out.held({id,NO_ID,ready,trial,s.leased.contains(row),&claim}));
+            s.holds[id].set(s.budget,out.held({id,NO_ID,ready,trial,s.leased.contains(row),claim}, &a));
         };
         save(row);
         if (s.leased.contains(row)) save(2*s.meta.size+row);
@@ -496,10 +486,9 @@ bool Projection::checkpoint(Id, Text kind, Id row, std::span<const Notice> heap,
     Map waiting_ports, held, busy;
     for (auto& [id,item] : s.active) {
         auto info = s.input.row(b,id);
-        auto ports = out.ports(info,item.tail);
         auto binding = item.cached_binding ? item.cached_binding : info.bound;
-        active.push_back(b.tuple({info.instance,item.bound ? binding : b.null(),ports}));
-        auto missing = waiting(out,item,ports);
+        active.push_back(b.tuple({info.instance,item.bound() ? binding : b.null(),info.ports}));
+        auto missing = waiting(out,item,info.ports);
         if (missing.size()) waiting_ports.emplace_back(info.instance,missing);
     }
     for (Id owner : owners) held.emplace_back(out.owner(owner),s.holds.at(owner).value);
@@ -719,12 +708,12 @@ Value Projection::State::graph(const Waits& waits, const Pairs* tails) {
     }
     Pairs original;
     for (auto& [id,item] : active)
-        if (tails || !item.bound) original.emplace_back(item.order,id);
+        if (tails || !item.bound()) original.emplace_back(item.job.registered,id);
     std::ranges::sort(original);
     for (auto [order,id] : original) {
         auto& item = active.at(id);
         auto info = input.read(b,id,RowPart::core);
-        if (!item.bound && info.missing.size()) {
+        if (!item.bound() && info.missing.size()) {
             auto& parents = graph[info.instance];
             parents.clear();
             for (Id i=0; i<info.missing.size(); ++i) parents.push_back(b.copy(info.missing.item(i)).id);
@@ -738,9 +727,9 @@ Value Projection::State::graph(const Waits& waits, const Pairs* tails) {
             auto signal = input.delivery(b,port.id,port.signal);
             graph[info.instance].push_back(b.copy(signal_owner(signal)).id);
         }
-        for (Id peer : item.group) {
+        for (Id peer : item.job.group) {
             auto member = active.find(peer);
-            if (peer!=id && (member==active.end() || !member->second.started))
+            if (peer!=id && (member==active.end() || member->second.job.start == NO_ID))
                 graph[info.instance].push_back(b.copy(out.eid(peer)).id);
         }
     }
@@ -753,13 +742,10 @@ Value Projection::State::graph(const Waits& waits, const Pairs* tails) {
 // reconstruct only the live waits, with the original registration order.
 void Projection::recover(Id row, const Launch& job, Dependencies& deps, bool lease, bool stalled) {
     auto& s = *state_;
-    auto count = columns::add(job.group.size(), stalled ? job.ports.size() : 0);
-    if (count) s.budget.check("projection.active",columns::product(count,sizeof(Id)));
-    auto& item = s.active.try_emplace(row,Active{job.tail,job.thread,job.registered,job.group}).first->second;
-    item.bound = job.bound;
-    item.started = job.start != NO_ID;
+    auto& item = s.active.try_emplace(row,Active{job}).first->second;
     if (lease) s.leased.insert(row);
-    if (!stalled) return;
+    if (!stalled || job.ports.empty()) return;
+    s.budget.check("projection.active",columns::product(job.ports.size(),sizeof(Id)));
     item.woken.reserve(job.ports.size());
     bool complete = !deps.missing(row);
     for (auto& port : job.ports)

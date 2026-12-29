@@ -3,7 +3,7 @@ from math import prod
 
 from ...common.contracts import validate
 from ..graph import Contribution, Extent, MathWork, PortKey, ReplayRule, TensorSpec, WorkDomain
-from ..operators.linear import linear_gradient
+from ..operators.linear import linear_gradient, projection_dims
 
 
 def saved_tensors(builder):
@@ -12,7 +12,7 @@ def saved_tensors(builder):
     return tuple(sorted(saved, key=lambda v: (v.node.index, v.port)))
 
 
-def project(builder, op, x, weight, name, transpose, layer, origin=None, dy=None, other=None):
+def project(builder, op, x, weight, name, transpose, layer, origin=None, dy=None):
     m, k = x.spec.shape
     n = weight.spec.shape[int(not transpose)]
     attrs = dict(transpose_w=transpose)
@@ -22,12 +22,12 @@ def project(builder, op, x, weight, name, transpose, layer, origin=None, dy=None
     if op == "Linear":
         inputs = dict(x=x, w=weight, bias=None)
         traits = definition.traits
-        domain = WorkDomain(dict(m=m, k=k, n=n))
+        domain = WorkDomain(projection_dims(m, k, n, "y"))
         port, axes = "y", ("row", "column")
         shape = (m, n)
     else:
         dx = op == "LinearDX"
-        inputs = {"dy": dy, "w" if dx else "x": other}
+        inputs = dict(dy=dy, w=weight) if dx else dict(dy=dy, x=x)
         domain, traits = linear_gradient(m, k, n, dx, ("Linear", definition.version))
         shape = (m, k) if dx else weight.spec.shape
         port, axes = "grad", ()
@@ -41,29 +41,36 @@ def project(builder, op, x, weight, name, transpose, layer, origin=None, dy=None
     return value
 
 
-def aten(b, inputs, outputs, attrs, alias, routing, annotation, sizes, restore=(), writes=()):
+def accepted_layers(routing):
+    return {Extent(f"accepted.{layer}"): layer for layer in routing.get("layers") or ()}
+
+
+def aten(b, inputs, outputs, attrs, alias, routing, accepted, annotation, restore=(), writes=()):
     target = attrs["target"]
     size = prod(outputs["out0"].shape)
     traits = dict(captured=True, alias=alias, atomic=len(outputs) > 1)
     if "rng" in outputs:
         traits["rng_stream"] = True
-    dims_work = dict(size=size, input=sizes[0] if sizes else 0, source=sizes[-1] if sizes else 0)
+    operands = tuple(ref for key, ref in inputs.items() if key != "rng" or "rng" not in outputs)
+    first = prod(operands[0].spec.shape) if operands else 0
+    last = prod(operands[-1].spec.shape) if len(operands) > 1 else first
+    dims_work = dict(size=size, input=first, source=last)
     if annotation:
         layer, role, ports = annotation
         inputs = dict(zip(ports, inputs.values(), strict=True))
         attrs["layer"] = layer
         traits.update(route_port=role, router=role == "expert_input")
         dims_work["e"], dims_work["k"] = routing["layers"][layer]
-    if layers := routing.get("layers"):
-        accepted = {Extent(f"accepted.{layer}"): layer for layer in layers}
+    if accepted:
         specs = {k: ref.spec for k, ref in inputs.items()} | outputs
         ports = tuple(k for k, t in specs.items() if len(t.shape) > 1 and t.shape[0] in accepted)
         if ports:
-            layer = accepted[specs[ports[0]].shape[0]]
-            validate(attrs.setdefault("layer", layer) == layer
-                     and all(accepted[specs[k].shape[0]] == layer for k in ports), "routing", target)
+            rows, *width = specs[ports[0]].shape
+            layer = accepted[rows]
+            validate(attrs.setdefault("layer", layer) == layer and all(specs[k].shape[0] == rows for k in ports),
+                     "routing", target)
             traits["expert_ports"] = ports
-            dims_work.update(rows=Extent(f"route.{layer}"), width=prod(specs[ports[0]].shape[1:]))
+            dims_work.update(rows=Extent(f"route.{layer}"), width=prod(width))
     if target == "aten.bmm.default":
         dims_work["k"] = inputs["arg0"].spec.shape[-1]
     domain = WorkDomain(dims_work)

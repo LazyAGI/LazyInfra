@@ -44,8 +44,7 @@ inline Id product(Id count, Id width) {
     return count * width;
 }
 
-inline unsigned width_for(Id maximum, bool sentinel = false) {
-    if (sentinel) maximum = add(maximum, 1);
+inline unsigned width_for(Id maximum) {
     if (maximum <= UINT8_MAX) return 1;
     if (maximum <= UINT16_MAX) return 2;
     if (maximum <= UINT32_MAX) return 4;

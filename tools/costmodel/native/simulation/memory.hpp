@@ -76,7 +76,7 @@ struct Reservation {
 };
 
 struct MemoryStats {
-    Id searches = 0, comparisons = 0, max_steps = 0, evictions = 0;
+    Id comparisons = 0, evictions = 0;
     Id rollback_entries = 0, holder_visits = 0, snapshot_fragments = 0;
 };
 

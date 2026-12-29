@@ -243,10 +243,8 @@ class Compiler:
                 if symbols.get("layer") in source["at"] and owner == step["id"]:
                     slot = symbols["layer"], key
                     validate(slot not in self.shared, "duplicate_source", key)
-                    self.shared[slot] = outputs[port]
-                    env[key] = self.shared[slot]
-        for key, ref in zip(_names(step["out"]), outputs.values(), strict=True):
-            env[key] = ref
+                    env[key] = self.shared[slot] = outputs[port]
+        env.update(zip(_names(step["out"]), outputs.values(), strict=True))
 
 
 def compile_ir(ir, registry, path="model.yaml", public=None):

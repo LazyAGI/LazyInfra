@@ -89,30 +89,29 @@ def _services(stages, audit, before, after, inputs, outputs):
     materialized.update(port for port, trace in audit["inputs"].items() if trace["reused"])
     converted = {i for i, port in enumerate(inputs) if port in materialized}
     converted.update(op["output_index"] for op in after if "output_index" in op)
+    precision = audit["compute"]
+    physical = dict(precision=precision.upper(), accumulate=audit["accumulate"].upper(),
+                    inputs=tuple(inputs.values()), outputs=tuple(outputs.values()),
+                    operand_formats={port: trace["result"].get("encoding", trace["target"])
+                                     for port, trace in audit["inputs"].items()})
+    if precision in BF16_PRODUCTS:
+        physical.update(precision="BF16", components=audit["components"], products=audit["products"])
+    arithmetic = physical["precision"]
+    if physical["accumulate"] != "FP32":
+        arithmetic += "+" + physical["accumulate"]
+    essential = {arithmetic: audit["flops"], "HBM": audit["bytes"]}
+    if fused:
+        physical["fusion"] = tuple((op["name"].rsplit(".", 2)[-2], op["conversion"],
+                                    op["src_encoding"], op["dst_encoding"]) for op in fused)
+        essential["FP32"] = essential.get("FP32", 0) + sum(op["flops"] for op in fused)
     result = [_conversion_stage(stages[0], op) for op in before if not op.get("fused")]
     for i, stage in enumerate(stages):
-        key = dict(stage["key"])
+        key = {**stage["key"], **physical}
         if converted and "strides" in key:
             steps = list(key["strides"])
             for index in converted:
                 steps[index] = contiguous_strides(key["shape"][index])
             key["strides"] = tuple(steps)
-        precision = "bf16" if audit["compute"] in BF16_PRODUCTS else audit["compute"]
-        if audit["compute"] in BF16_PRODUCTS:
-            key.update(components=audit["components"], products=audit["products"])
-        key.update(precision=precision.upper(), accumulate=audit["accumulate"].upper(),
-                   inputs=tuple(inputs.values()), outputs=tuple(outputs.values()),
-                   operand_formats={port: trace["result"].get("encoding", trace["target"])
-                                    for port, trace in audit["inputs"].items()})
-        if fused:
-            key["fusion"] = tuple((op["name"].rsplit(".", 2)[-2], op["conversion"],
-                                   op["src_encoding"], op["dst_encoding"]) for op in fused)
-        arithmetic = key["precision"]
-        if key["accumulate"] != "FP32":
-            arithmetic += "+" + key["accumulate"]
-        essential = {arithmetic: audit["flops"], "HBM": audit["bytes"]}
-        if fused:
-            essential["FP32"] = essential.get("FP32", 0) + sum(op["flops"] for op in fused)
         result.append(dict(stage, key=key, essential=(essential,) if i == 0 else ()))
     result.extend(_conversion_stage(stages[-1], op) for op in after if not op.get("fused"))
     return result
@@ -180,7 +179,7 @@ def _compile_kernel(compiler, policy, sharded, template, local, work):
             if native and port not in ports and spec["format"].lower()!=dtype.lower():
                 ports[port] = {"storage":dtype}
 
-    before, after, spans = [], [], []
+    before, after = [], []
     audit = None
     # An effect-only update carries no physical operand shapes to split.
     require(rule["compute"] not in BF16_PRODUCTS or not work.flops or inputs,
@@ -195,18 +194,17 @@ def _compile_kernel(compiler, policy, sharded, template, local, work):
         main = part["ops"][split]
         before.extend(part["ops"][:split])
         # Auxiliary accumulators start at the same kernel, then encode in series.
-        for kind, size, start, end in part["spans"]:
-            if audit is not None:
-                start = len(before) + (len(after) + start if start else 0)
-                end += len(before) + len(after)
-            spans.append((kind, size, start, end))
+        if audit is None:
+            spans = part["spans"]
+        else:
+            shift = len(before) + len(after)
+            for kind, size, start, end in part["spans"]:
+                spans.append((kind, size, shift + start if start else len(before), shift + end))
         following = part["ops"][split+1:]
         if following and not following[-1].get("fused"):
             if index < len(key.get("strides", ())) and key["strides"][index] != contiguous_strides(shape):
                 following[-1].update(output_index=index, output_strides=key["strides"][index])
         after.extend(following)
-        if port is not None:
-            emitted[port] = main["output"].upper()
         if audit is None:
             audit = part["audit"]
             audit["outputs"] = {}
@@ -217,6 +215,7 @@ def _compile_kernel(compiler, policy, sharded, template, local, work):
                 audit[field] += part["audit"][field]
         audit["intermediates"].extend(part["intermediates"])
         if port is not None:
+            emitted[port] = main["output"].upper()
             audit["outputs"][port] = layout(shape, spec["format"], spec)
     if len(outputs) > 1:
         audit["workspace_bytes"] = workspace_peak(spans)
@@ -344,10 +343,12 @@ def _encode_request(compiler, req, name, phase, source, wire):
     if req.kind in ("Direct", "P2P", "AllToAll", "Sparse"):
         matrix = {(src,dst):payload(shape_for((src,dst),n),(src,),(dst,))
                   for (src,dst),n in req.matrix.items() if src!=dst and n}
-        size = sum(matrix.values())
         if req.parts:
-            sizes = [next((n for (a,b), n in matrix.items() if b == rank), 0) for rank in team]
-            size = sum(sizes)
+            incoming = {}
+            for (_, dst), amount in matrix.items():
+                incoming.setdefault(dst, amount)
+            sizes = [incoming.get(rank, 0) for rank in team]
+        size = sum(sizes if req.parts else matrix.values())
     elif req.parts:
         for rank, amount in zip(team, req.parts):
             if not amount:

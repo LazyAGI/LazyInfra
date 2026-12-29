@@ -5,7 +5,7 @@ from dataclasses import dataclass, field, fields, is_dataclass
 from fractions import Fraction
 from functools import cache, lru_cache
 from hashlib import sha256
-from itertools import islice
+from itertools import batched
 import json
 import math
 from types import MappingProxyType
@@ -84,7 +84,7 @@ class FrozenMap(Mapping):
 
     def _rows(self):
         """Canonical item stream for encoding, including structurally shared maps."""
-        return self._data.items()
+        return self._data.items() if type(self) is FrozenMap else self.items()
 
     def __hash__(self):
         return hash(tuple(self._rows()))
@@ -316,6 +316,16 @@ def _json(encoded):
     return _compact_json([SCHEMA, encoded])
 
 
+def wire_pages(pages, *, mapping=False):
+    """Join nonempty pages of encoded D01 entries without materializing the collection."""
+    yield b'["map",[' if mapping else b'["list",['
+    for i, page in enumerate(pages):
+        if i:
+            yield b','
+        yield page
+    yield b']]'
+
+
 def record_digest(value):
     """Feed the D01 record in field order, bounding temporary index pages."""
     result = sha256()
@@ -333,23 +343,12 @@ def record_digest(value):
         write(name)
         result.update(b',')
         field = getattr(value, name)
-        if isinstance(field, tuple) and len(field) > 256:
-            result.update(b'["list",[')
-            for start in range(0, len(field), 256):
-                if start:
-                    result.update(b',')
-                write_page = [_encode(value) for value in field[start:start+256]]
-                result.update(_compact_json(write_page)[1:-1].encode())
-            result.update(b']]')
-        elif isinstance(field, FrozenMap) and len(field) > 256:
-            result.update(b'["map",[')
-            rows = iter(field._rows())
-            for start in range(0, len(field), 256):
-                if start:
-                    result.update(b',')
-                page = [[_encode(k), _encode(v)] for k, v in islice(rows, 256)]
-                result.update(_compact_json(page)[1:-1].encode())
-            result.update(b']]')
+        if isinstance(field, (tuple, FrozenMap)) and len(field) > 256:
+            mapping = isinstance(field, FrozenMap)
+            entries = ([_encode(k), _encode(v)] for k, v in field._rows()) if mapping else map(_encode, field)
+            pages = (_compact_json(page)[1:-1].encode() for page in batched(entries, 256))
+            for chunk in wire_pages(pages, mapping=mapping):
+                result.update(chunk)
         else:
             write(_encode(field))
         result.update(b']')

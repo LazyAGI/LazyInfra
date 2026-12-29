@@ -38,7 +38,7 @@ def normalize_boundary(boundary, period):
             return (loc, value.pool, segments.get(loc, {}).get(value.segment, value.segment),
                     value.block, value.generation - current if current is not None else value.generation)
         if isinstance(value, MemorySnapshot):
-            location = value.device, value.domain
+            location = value.location
             layout = tuple((segments[location][k], v.pool, v.size, v.free)
                            for k, v in value.segments.items())
             return (layout, project(value.blocks), project(value.delayed), value.outside,

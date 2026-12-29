@@ -46,6 +46,10 @@ class InstructionTemplate(FrozenRecord):
     attrs: Mapping = field(default_factory=dict)
 
     @property
+    def expression(self):
+        return self.cost.expression or self.attrs.get("expr")
+
+    @property
     def predecessors(self):
         return tuple(dict.fromkeys(s.instruction for s in self.requires))
 
@@ -61,10 +65,6 @@ class Columns:
     def __init__(self, keys):
         self.keys = keys
         self.index = {key:i for i,key in enumerate(keys)}
-        self.headers = dict(rank="I",kind="",duration="Q",released="Q",allowed="",group="i",
-                            demand="I",slots="Q")
-        for name,code in self.headers.items():
-            setattr(self,name,array(code) if code else [])
         self.parents = array("I")
         self.offset = array("I", [0])
         self.optional = []
@@ -78,11 +78,14 @@ class Columns:
             return self._read_targets[start:start+self.read_count[i]]
         return self.uses[self.ends[i]:self.ends[i+1]]
 
-    def append(self, rank, kind, ns, deps, released=0, allowed=0, group=-1, demand=0, slots=0):
-        for name,value in zip(self.headers,(rank,kind,ns,released,allowed,group,demand,slots)):
-            getattr(self,name).append(value)
-        self.parents.extend(deps)
-        self.offset.append(len(self.parents))
+    def load_profiles(self, handle):
+        self.handle = handle
+        for key in ("rank", "peer", "profile", "wave", "node", "reads", "read_count", "out_offset"):
+            setattr(self, key, view(handle, key))
+        self._read_targets = view(handle, "target")
+        for key, name in (("slots", "size"), ("duration", "duration"), ("demand", "demand")):
+            values = view(handle, "profile_" + name)
+            setattr(self, key, Projection(self.profile, values.__getitem__))
 
     @staticmethod
     def resources(stages,ns=None):
@@ -95,46 +98,23 @@ class Columns:
 
     @classmethod
     def project(cls, base, *, consume=False):
-        admit("graph.columns", 320 * len(base.order), ordinary=base.packed is None)
+        admit("graph.columns", 320 * len(base.order), ordinary=True)
         columns = cls(base.order)
-        indices = columns.index
-        groups = {}
-        memory = base.storage.objects
-        for i,key in enumerate(base.order):
-            t = base.instructions[key]
-            runtime = t.attrs.get("runtime", {})
-            spec = t.attrs.get("schedule", {})
-            joint = -1
-            if runtime.get("joint"):
-                token = t.attrs["group"], t.attrs["serial"]
-                joint = groups.setdefault(token, len(groups))
-            fixed = spec.get("fixed")
-            if "fixed" in spec:
-                require(type(fixed) is int and 0 <= fixed < 256, "stream", key, fixed)
-            ns,sms = cls.resources(t.stages,runtime.get("duration_ns",t.attrs.get("estimate_ns")))
-            columns.append(key.rank, t.kind, ns, (indices[p] for p in t.predecessors),
-                           sum(memory[s].size for s in t.release), 0 if fixed is None else 1 << fixed,
-                           joint, sms, sum(memory[s].size for s in t.allocate))
-            columns.optional.extend((indices[parent], i) for parent in spec.get("optional", ()))
-        if base.packed is None:
-            seal_graph(base, columns, consume=consume)
-        return columns
+        for key in base.order:
+            columns.parents.extend(map(columns.index.__getitem__, base.instructions[key].predecessors))
+            columns.offset.append(len(columns.parents))
+        return seal_graph(base, columns, consume=consume)
 
 
 class SealedColumns(Columns):
     def __init__(self, data, profiles):
-        self.data = data
-        self.handle = handle = data.handle
-        self.keys = range(len(handle))
+        self.load_profiles(data.handle)
+        self.keys = range(len(self.handle))
         self.index = {}
         self.optional = ()
-        for key in ("rank", "peer", "layer", "wave", "block", "node", "persistent",
-                    "profile", "reads", "parents", "offset", "out_offset", "target", "read_count"):
-            setattr(self, key, view(handle, key))
-        self._read_targets = self.target
-        for key, name in (("slots", "size"), ("duration", "duration"), ("demand", "demand")):
-            values = view(handle, "profile_" + name)
-            setattr(self, key, Projection(self.profile, values.__getitem__))
+        for key in ("layer", "block", "persistent", "parents", "offset"):
+            setattr(self, key, view(self.handle, key))
+        self.target = self._read_targets
         self.kind = Projection(self.profile, tuple(p["kind"] for p in profiles).__getitem__)
         self.allowed = Projection(self.keys, lambda _: 0)
         self.group = Projection(self.keys, lambda _: -1)
@@ -143,14 +123,6 @@ class SealedColumns(Columns):
     def release_bytes(self, i):
         start = self.offset[i]
         return self.slots[i] + sum(map(self.slots.__getitem__, self.parents[start:start+self.reads[i]]))
-
-    @cached_property
-    def ends(self):
-        return memoryview(self.data["ends"][1]).cast("I")
-
-    @cached_property
-    def uses(self):
-        return memoryview(self.data["uses"][1]).cast("I")
 
 
 class Packed(FrozenRecord):
@@ -937,9 +909,6 @@ class DirectMessages(FrozenMap):
         return len(self) == len(other) and all(other.get(k) == v for k, v in self.items())
 
     __hash__ = FrozenMap.__hash__
-
-    def _rows(self):
-        return self.items()
 
 
 class DirectEndpoints(DirectMessages):

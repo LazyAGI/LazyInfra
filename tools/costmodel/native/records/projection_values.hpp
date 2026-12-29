@@ -131,12 +131,6 @@ struct Encode {
             {"execution",in.signal(b,n.execution)},{"revision",b.integer(n.revision)},
             {"time_ns",b.integer(n.due)},{"stage",b.integer(n.stage)}});
     }
-    Value ports(const RowInfo& info, Id tail) const {
-        if (tail==NO_ID) return info.ports;
-        auto data = entries(info.ports);
-        data.emplace_back(b.text("stream"),b.tuple({b.text("finished"),eid(tail)}));
-        return b.map(std::move(data));
-    }
     Value allocation(const Allocation& a) const {
         return b.record("costmodel.contracts.AllocationId",{
             {"device",b.integer(a.device)},{"domain",sym(a.domain)},{"pool",sym(a.pool)},
@@ -145,7 +139,7 @@ struct Encode {
     Value line(const Line& v) const {
         return b.tuple({allocation(v.allocation),sym(v.version),sym(v.offset)});
     }
-    Value lines(const std::vector<Line>& values) const {
+    Value lines(std::span<const Line> values) const {
         return tuple(values,[&](auto& v){ return line(v); });
     }
     Value accesses(const Ids& ids) const { return tuple(ids,[&](Id id){ return in.signal(b,id); }); }
@@ -297,7 +291,7 @@ struct Encode {
             {"first",first ? first.item(1) : b.integer(0)},{"issued",first ? first.item(3) : b.integer(0)},
             {"detail",detail},{"placements",all}});
     }
-    Value held(const HeldState& item) const {
+    Value held(const HeldState& item, const Admission* start = nullptr) const {
         Id row = item.owner%m.size;
         auto info = in.read(b,row,RowPart::core);
         bool host = item.owner/m.size==1;
@@ -335,7 +329,8 @@ struct Encode {
             launch = b.tuple(grids);
             if (item.claim) {
                 memory = tuple(item.claim->memory,[&](auto& v){ return request(v); });
-                placement = placements(item.claim->placements);
+                // An already signalled lease can release the claim before the start checkpoint.
+                placement = placements(start ? start->placements : item.claim->placements);
             }
         }
         auto zero = b.integer(0);
@@ -354,11 +349,10 @@ struct Encode {
     }
     Value pending(const ActiveState& state) const {
         auto info = in.row(b,state.row);
-        auto all = ports(info,state.tail);
         Map waiting;
         for (auto id : state.missing) {
             auto port = in.port(id);
-            waiting.emplace_back(port,lookup(all,port));
+            waiting.emplace_back(port,lookup(info.ports,port));
         }
         auto name = b.text(""), left = b.null(), speed = b.null(), paused = b.null();
         List stages;
@@ -405,12 +399,10 @@ struct Encode {
         for (auto& [key,data] : snap.cache) cache.emplace_back(sym(key),lines(data));
         for (auto& q : snap.queues) frames.emplace_back(b.integer(q.frame),queues(q));
         for (auto& item : snap.held) holds.emplace_back(owner(item.owner),held(item));
-        for (auto& [device,values] : snap.sm) {
+        for (auto& [device,used] : snap.used) {
             List lanes;
-            for (auto& row : values) {
-                bool used = snap.used.contains(device) && snap.used.at(device).contains(lanes.size());
-                lanes.push_back(lane(row,used));
-            }
+            for (auto& row : snap.arbiter.lanes(device))
+                lanes.push_back(lane(row,used.contains(lanes.size())));
             sm.emplace_back(sym(device),b.tuple(lanes));
         }
         return b.fields({

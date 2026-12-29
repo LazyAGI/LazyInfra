@@ -19,23 +19,18 @@ class Plan {
     enum Flag { record = 1, overlap = 2 };
 
     void project(Budget& budget, Input thread) {
-        Id groups = size() ? add(thread.maximum(), 1) : 0;
+        Id groups = rank_queues_ ? ranks_ : add(thread.maximum(), 1);
         starts_ = Dense(budget, add(groups, 1), size(), 4);
         for (Id i = 0; i < size(); ++i) starts_.set(thread[i]+1, starts_[thread[i]+1] + 1);
-        Dense cursor(budget, groups, size(), 4);
-        for (Id i = 0; i < groups; ++i) {
-            starts_.set(i+1, starts_[i] + starts_[i+1]);
-            cursor.set(i, starts_[i]);
-        }
+        starts_.prefix();
         Dense seen(budget, size(), 1);
         for (Id i = 0; i < size(); ++i) {
             Id row = order_[i];
             require(row < size() && !seen[row], "order permutation");
             seen.set(row, 1);
-            Id t = thread[row];
-            queue_.set(cursor[t], row);
-            cursor.set(t, cursor[t] + 1);
+            queue_.set(starts_.advance(thread[row]), row);
         }
+        starts_.restore_offsets();
     }
 
     void bind(Budget& budget, Input prev, Input gate_offset, Input gate_parent) {
@@ -196,10 +191,8 @@ public:
             rec_start_.set(rank+1, rec_start_[rank+1] + plan.recorded(i));
             wait_start_.set(rank+1, wait_start_[rank+1] + plan.wait(i));
         }
-        for (Id i = 0; i < n; ++i) {
-            rec_start_.set(i+1, rec_start_[i] + rec_start_[i+1]);
-            wait_start_.set(i+1, wait_start_[i] + wait_start_[i+1]);
-        }
+        rec_start_.prefix();
+        wait_start_.prefix();
         if (indexed) {
             try {
                 Dense records(budget, rec_start_[n], plan.size(), 4, "sync.records");
@@ -210,16 +203,14 @@ public:
                 for (bool waiting : {false, true}) {
                     auto& starts = waiting ? wait_start_ : rec_start_;
                     generate(NO_ID, waiting, [&](Id i, Id p) {
-                        Id rank = plan.rank(i), pos = starts[rank];
+                        Id pos = starts.advance(plan.rank(i));
                         if (waiting) {
                             waits.set(pos, i);
                             producers.set(pos, p);
                         } else records.set(pos, i);
-                        starts.set(rank, pos+1);
                         return true;
                     });
-                    for (Id r = n; r; --r) starts.set(r, starts[r-1]);
-                    starts.set(0, 0);
+                    starts.restore_offsets();
                 }
                 records_ = std::move(records);
                 waits_ = std::move(waits);

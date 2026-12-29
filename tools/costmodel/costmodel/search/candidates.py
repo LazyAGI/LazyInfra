@@ -300,7 +300,7 @@ class CandidateSpace:
         self.restrictions = freeze(dict(snapshot=prepared.snapshot.constraints, supplied=limits,
                                         catalog=self.catalog))
         self.defaults = dict(limits.get("fixed", {}))
-        self.domains = limits.get("device_domains", _domains(prepared.machine))
+        self.domains = limits["device_domains"] if "device_domains" in limits else _domains(prepared.machine)
         self.waves = limits.get("dynamic",self.catalog.get("dynamic",()))
         self._validate()
 
@@ -312,7 +312,8 @@ class CandidateSpace:
         validate(not unknown, "unknown", "constraints", sorted(unknown), sorted(supported))
         allowed = factors(self.n)
         checks = dict.fromkeys(("T", "C", "D", "F", "R", "U", "E", "J", "K"), allowed)
-        checks.update(P=tuple(i for i in allowed if i <= self.layers), b=factors(self.batch), M=factors(self.batch))
+        batches = factors(self.batch)
+        checks.update(P=tuple(i for i in allowed if i <= self.layers), b=batches, M=batches)
         names = {"virtual", "SP", "dynamic", "N", "G", "policy", "keep_shared", *checks, *self.communication, *self.storage}
         fixed = {k: v for k, v in self.defaults.items() if k in names}
         self.table = table = DecisionTable(self.prepared.snapshot.constraints, self.limits, dict(locks=fixed))

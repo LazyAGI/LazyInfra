@@ -9,8 +9,9 @@ from typing import Optional
 
 from ..common.contracts import (Failure, FrozenRecord, InputError, check as _check, freeze, validate,
                                 validate_count as _integer, validate_fields as fields)
+from ..common.encoding import align
 from ..hardware.specification import positive
-from .routing import build_routes, fraction, histogram
+from .routing import balanced_counts, build_routes, fraction, histogram
 from .operators.embedding import engram_rows
 
 
@@ -318,8 +319,7 @@ def _packed(train):
                "microbatch_positions must match the count, total, capacity and CP layout")
         mode = "explicit"
     else:
-        rows, tail = divmod(total // quantum, waves)
-        sizes = counts["microbatch_positions"] = [(rows + int(i < tail)) * quantum for i in range(waves)]
+        sizes = counts["microbatch_positions"] = [n * quantum for n in balanced_counts(total // quantum, waves)]
         mode = "balanced"
     # Position counters are in static DP units. Regroup the same local
     # rows across a wave, preserving the stage width and total tokens.
@@ -610,10 +610,10 @@ def packed_counts(shape, workload, training, template, options):
                   halo=min(halo, spec["window"] - 1),
                   vision_total_rows=counts["vision_total_rows"])
     local = counts["vision_local"]
-    patches = [h*w for h, w in counts["vision_grids"]] * batch
-    result.update(patches=local.get("patches", sum(patches)), merged=local.get(
-        "merged_rows", sum(patches)//spec["downsample"]**2),
-        vision_pairs=local.get("attention_pairs", sum(p*p for p in patches)))
+    patches = [h*w for h, w in counts["vision_grids"]]
+    total = sum(patches) * batch
+    result.update(patches=local.get("patches", total), merged=local.get("merged_rows", total//spec["downsample"]**2),
+                  vision_pairs=local.get("attention_pairs", batch * sum(p*p for p in patches)))
     _check(max(result["merged"], result["vision_total_rows"]) <= rows * cp,
            "merged image tokens exceed the packed microbatch")
     _check(not local or cp > 1 or result["merged"] == result["vision_total_rows"],
@@ -630,8 +630,9 @@ def packed_counts(shape, workload, training, template, options):
             groups += n // ratio
             selected += _prefix(n, ratio, spec["topk"])
             width, blocks = spec["block_size"], spec["blocks"]
-            comparisons += _prefix(n, ratio, width * blocks if ratio == 1 else n)
-            scan += width * _prefix(n + width - 1, width, blocks) if ratio == 1 else _prefix(n, ratio, n)
+            examined = _prefix(n, ratio, width * blocks if ratio == 1 else n)
+            comparisons += examined
+            scan += width * _prefix(n + width - 1, width, blocks) if ratio == 1 else examined
         for key, value in dict(window=window, selected=selected, comparisons=comparisons,
                                scan=scan, groups=groups).items():
             result[f"attention.{i}.{key}"] = per_rank(value)
@@ -639,21 +640,21 @@ def packed_counts(shape, workload, training, template, options):
         slots = length * (spec["window"] + (spec["topk"] if ratio else 0))
         result["attention"][ratio] = dict(groups=groups*batch, window=window*batch,
                                           slots=slots*batch if options["attention_padding"] else 0)
-    refs = sum(max(0, n - d) for n in docs for d in range(1, spec["gram"]))
     if template.metadata["engram_projection"] == "concat":
         refs = length * (spec["gram"] - 1)
+    else:
+        refs = sum(max(0, n - d) for n in docs for d in range(1, spec["gram"]))
     for layer, _ in spec["engram"]:
         result[f"refs.{layer}"] = per_rank(refs * spec["gram_heads"])
         result[f"occupied.{layer}"] = min(rows, per_rank(length - len(docs)))
     local = spec["experts"] // training["ep"]
     assignments = rows * spec["choices"]
     base, extra = divmod(assignments, local)
-    align = options["expert_alignment"]
-    padded = sum((base + int(i < extra) + align - 1)//align * align for i in range(local))
+    alignment = options["expert_alignment"]
+    padded = (local - extra) * align(base, alignment) + extra * align(base + 1, alignment)
     result["experts"] = dict(local=local, assignments=assignments, padded=padded, rows_min=base,
                              rows_max=base + int(extra > 0))
-    hits, tail = divmod(assignments, spec["experts"])
-    histogram = tuple(hits + int(i < tail) for i in range(spec["experts"]))
+    histogram = balanced_counts(assignments, spec["experts"])
     for i in range(spec["num_hidden_layers"]):
         result[f"route.{i}"] = histogram
     return result

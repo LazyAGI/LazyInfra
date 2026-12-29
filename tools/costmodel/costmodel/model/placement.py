@@ -5,7 +5,7 @@ from math import comb, prod
 
 from ..common.contracts import InputError, check, count, require, validate, validate_fields as fields
 from ..common.encoding import byte_size
-from .operators.optimizer import norm_work
+from .operators.optimizer import muon_products, norm_work
 from .precision import BITS, PrecisionCompiler, conversion_cost, layout, validate_policy, workspace_peak
 
 
@@ -25,12 +25,14 @@ def _tensor(ref, values, ep):
 
 def _compute(compiler, values, node, role, phase, policy, ep, meta, caps, reduction=None):
     inputs, refs = {}, {}
+    discrete = []
     extra = 0
     for key, ref in node.inputs.items():
         if not hasattr(ref, "spec"):
             continue
         if ref.spec.dtype.lower() not in BITS:
             extra += byte_size(ref.spec.shape, ref.spec.dtype)
+            discrete.append(ref.value_id)
         else:
             port = {"weights": "w", "keys": "k", "compressed": "global_kv"}.get(key.name, str(key))
             inputs[port] = _tensor(ref, values, ep)
@@ -126,9 +128,8 @@ def _compute(compiler, values, node, role, phase, policy, ep, meta, caps, reduct
         result["shared_reads"] = shared_reads
     result["input_reads"] = defaultdict(list)
     result["weight_reads"] = defaultdict(list)
-    for _, value in node.inputs.items():
-        if hasattr(value, "spec") and value.spec.dtype.lower() not in BITS:
-            result["input_reads"][value.value_id].append(result["compute_index"])
+    for value in discrete:
+        result["input_reads"][value].append(result["compute_index"])
     for port, ref in refs.items():
         trace = result["audit"]["inputs"][port]
         if trace["reused"]:
@@ -181,7 +182,7 @@ def _matrix(compiler, role, shape, iterations, shards):
     """Distribute whole matrices over their owners, preserving reduction dimensions."""
     a, b = sorted(shape[-2:])
     matrices = prod(shape[:-2])
-    for name, (m, k, n) in (("gram", (a, b, a)), ("gram_square", (a, a, a)), ("left", (a, a, b))):
+    for _, name, (m, k, n) in muon_products(a, b):
         inputs = dict(x=dict(shape=(matrices, m, k), dtype="fp32"), w=dict(shape=(matrices, k, n), dtype="fp32"))
         result = compiler.compile(role + ".muon." + name, "optimizer", inputs, (matrices, m, n),
                                   2*m*k*n*matrices, matrix=True)
@@ -198,12 +199,11 @@ def _matrix(compiler, role, shape, iterations, shards):
         yield result
 
 
-def _storage():
-    return dict.fromkeys(("parameter_bytes", "gradient_bytes", "optimizer_bytes", "host_bytes",
-                          "activation_bytes", "forward_workspace_bytes", "backward_workspace_bytes",
-                          "optimizer_workspace_bytes", "retained_weight_bytes", "prefetch_bytes",
-                          "replay_bytes", "forward_expanded_bytes", "backward_expanded_bytes",
-                          "gradient_bucket_bytes"), 0)
+_STORAGE_FIELDS = ("parameter_bytes", "gradient_bytes", "optimizer_bytes", "host_bytes",
+                   "activation_bytes", "forward_workspace_bytes", "backward_workspace_bytes",
+                   "optimizer_workspace_bytes", "retained_weight_bytes", "prefetch_bytes",
+                   "replay_bytes", "forward_expanded_bytes", "backward_expanded_bytes",
+                   "gradient_bucket_bytes")
 
 
 def place(builder, task, template, counts):
@@ -217,12 +217,13 @@ def place(builder, task, template, counts):
     ranks, hidden = meta["replicas"], structure["hidden_size"]
     meta.update(heads=structure["heads"], head_width=structure["head_width"])
     placements, precision, transfers = {}, {}, defaultdict(list)
-    storage = {i: _storage() for i in range(-1, depth + 1)}
+    storage = {i: dict.fromkeys(_STORAGE_FIELDS, 0) for i in range(-1, depth + 1)}
     compiler = PrecisionCompiler(policy["precision_policy"])
     values, replay_values, owners, buckets = {}, {}, {}, defaultdict(list)
     boundaries, pairs, attention = defaultdict(list), defaultdict(list), {}
     calls = []
     grad_width = BITS[policy["gradient_dtype"]]//8
+    routes = None
 
     def retained_phase(layer, group):
         if depth - policy["keep_" + group + "_layers"] <= layer < depth:
@@ -385,17 +386,18 @@ def place(builder, task, template, counts):
             if backward and not dispatch and not node.inputs.get("gates"):
                 continue
             name = ("expert.dispatch" if dispatch else "expert.combine") + (".grad" if backward else "")
-            routes = _routes(rows, ep, train["gpus_per_node"], policy["ep_protocol"],
-                             structure["experts"], structure["choices"])
+            if routes is None:
+                routes = _routes(rows, ep, train["gpus_per_node"], policy["ep_protocol"],
+                                 structure["experts"], structure["choices"])
             if routes:
                 first = len(transfers[node.id])
                 incoming = dispatch == backward
                 port = "dy" if backward else "x"
                 operand = node.inputs[port].value_id if incoming else None
                 tensor = source[operand] if incoming else result["output"]
+                codec = policy["ep_dispatch"] if dispatch and not backward else "bf16"
+                overhead = 8*meta["experts"]["assignments"] if dispatch and not backward else 0
                 for suffix, group, stride, vectors in (routes if dispatch or backward else reversed(routes)):
-                    codec = policy["ep_dispatch"] if dispatch and not backward else "bf16"
-                    overhead = 8*meta["experts"]["assignments"] if dispatch and not backward else 0
                     wire = packet(node.id, name+suffix, "ep", "all_to_all", (vectors, hidden), group, codec, stride,
                                   "before" if incoming else "after", overhead, material=tensor)
                     tensor = wire["output"]
@@ -678,12 +680,9 @@ def place(builder, task, template, counts):
             payload = builder.calls[consumer.index].inputs.get(port) if consumer else None
             require(payload is not None, "missing_payload", (layer, port), pending=True)
             value = payload.value_id
-            if name == "kv" and cp > 1:
-                shape = groups, structure["head_width"]
-                packet(forward, "compressed.kv", "cp", "all_gather", shape, cp, "bf16", timing="before", collect=value)
-            if name == "index.keys" and cp > 1:
-                packet(attention[layer,"forward",True], name, "cp", "all_gather", (groups, key_width),
-                       cp, "bf16", timing="before", collect=value)
+            if cp > 1 and name in ("kv", "index.keys"):
+                label, cols = ("compressed.kv", structure["head_width"]) if name == "kv" else (name, key_width)
+                packet(consumer, label, "cp", "all_gather", (groups, cols), cp, "bf16", timing="before", collect=value)
             amount = (precision[value.node]["material_bytes"] if value.node in placements
                       else byte_size(payload.spec.shape, payload.spec.dtype))
             if src != dst and amount:

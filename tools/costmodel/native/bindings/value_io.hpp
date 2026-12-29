@@ -43,7 +43,7 @@ class ValueWriter {
         return {data, size_t(length)};
     }
 
-    Value write_record(py::handle obj) {
+    Value write_record(py::handle obj, bool paged) {
         auto type = py::type::of(obj);
         auto entry = records_.find(type.ptr());
         if (entry == records_.end()) {
@@ -59,12 +59,34 @@ class ValueWriter {
         auto children = builder_.child_buffer(2*spec.fields.size());
         for (auto& [id, key] : spec.fields) {
             children.push_back(id);
-            children.push_back(write(obj.attr(key)).id);
+            children.push_back(write(obj.attr(key),paged).id);
         }
         return builder_.insert(Tag::record, spec.name, children);
     }
 
-    Value convert(py::handle obj) {
+    // Bound Python references to one import page even for a large storage
+    // or message table. Dictionary ID equality is still global to this plan.
+    Value sequence(py::handle obj, bool map, bool paged) {
+        Id stride = map ? 2 : 1;
+        Id count = columns::product(stride, py::len(obj));
+        auto point = map ? "plan.map" : "plan.sequence";
+        auto children = builder_.child_buffer(count,paged ? point : nullptr);
+        std::unique_ptr<ValueWriter> page;
+        auto items = map ? obj.attr(attribute_name("_rows"))() : py::reinterpret_borrow<py::object>(obj);
+        for (auto item : items) {
+            if (paged && children.size() % (4096*stride) == 0)
+                page = std::make_unique<ValueWriter>(builder_);
+            auto& writer = page ? *page : *this;
+            if (map) {
+                auto row = py::reinterpret_borrow<py::tuple>(item);
+                children.push_back(writer.write(row[0]).id);
+                children.push_back(writer.write(row[1]).id);
+            } else children.push_back(writer.write(item).id);
+        }
+        return builder_.insert(map ? Tag::map : Tag::tuple, {}, children);
+    }
+
+    Value convert(py::handle obj, bool paged) {
         auto ptr = obj.ptr();
         if (PyUnicode_Check(ptr)) return builder_.insert(Tag::text, text(obj));
         if (PyLong_Check(ptr) || PyFloat_Check(ptr)) {
@@ -78,46 +100,35 @@ class ValueWriter {
         }
         if (PyBytes_Check(ptr))
             return builder_.insert(Tag::bytes, {PyBytes_AS_STRING(ptr), size_t(PyBytes_GET_SIZE(ptr))});
-        if (PyTuple_Check(ptr) || PyList_Check(ptr)) {
-            auto children = builder_.child_buffer(py::len(obj));
-            for (auto element : obj) children.push_back(write(element).id);
-            return builder_.insert(Tag::tuple, {}, children);
-        }
-        if (py::isinstance(obj, projection_)) return write(obj.attr(attribute_name("snapshot"))());
-        if (py::isinstance(obj, frozen_)) {
-            auto children = builder_.child_buffer(columns::product(2, py::len(obj)));
-            for (auto pair : obj.attr(attribute_name("_rows"))()) {
-                auto row = py::reinterpret_borrow<py::tuple>(pair);
-                children.push_back(write(row[0]).id);
-                children.push_back(write(row[1]).id);
-            }
-            return builder_.insert(Tag::map, {}, children);
-        }
+        if (PyTuple_Check(ptr) || PyList_Check(ptr))
+            return sequence(obj,false,paged && PyTuple_Check(ptr) && py::len(obj)>4096);
+        if (py::isinstance(obj, projection_)) return write(obj.attr(attribute_name("snapshot"))(),paged);
+        if (py::isinstance(obj, frozen_)) return sequence(obj,true,paged);
         if (PyDict_Check(ptr)) return write(frozen_(obj));
         if (py::isinstance(obj, fraction_)) {
             std::array parts{write(obj.attr(attribute_name("numerator"))).id,
                              write(obj.attr(attribute_name("denominator"))).id};
             return builder_.insert(Tag::rational, {}, parts);
         }
-        if (py::hasattr(obj, attribute_name("__dataclass_fields__"))) return write_record(obj);
+        if (py::hasattr(obj, attribute_name("__dataclass_fields__"))) return write_record(obj,paged);
         throw py::type_error("unsupported D01 value");
     }
 
 public:
     explicit ValueWriter(columns::ValueBuilder& builder) : builder_(builder) {}
 
-    Value write(py::handle obj) {
+    Value write(py::handle obj, bool paged = false) {
         if (obj.is_none()) return builder_.insert(Tag::null);
         if (PyBool_Check(obj.ptr()))
             return builder_.insert(Tag::boolean, obj.ptr() == Py_True ? "true" : "false");
-        auto it = seen_.find(obj.ptr());
-        if (it != seen_.end()) {
-            columns::require(bool(it->second.value), "cyclic D01 value");
-            return it->second.value;
+        auto [it, inserted] = seen_.try_emplace(obj.ptr());
+        auto& entry = it->second;
+        if (!inserted) {
+            columns::require(bool(entry.value), "cyclic D01 value");
+            return entry.value;
         }
-        auto& entry = seen_[obj.ptr()];
         entry.owner = py::reinterpret_borrow<py::object>(obj);
-        entry.value = convert(obj);
+        entry.value = convert(obj,paged);
         return entry.value;
     }
 };

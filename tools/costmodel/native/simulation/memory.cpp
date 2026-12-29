@@ -60,11 +60,7 @@ struct Pool {
           sizes(src.sizes, space), addresses(src.addresses, space), segments(src.segments, space) {}
 
     std::optional<Hole> best(Id size, MemoryStats& stats) const {
-        Id steps = 0;
-        auto it = sizes.lower_bound(Search{size, steps});
-        ++stats.searches;
-        stats.comparisons += steps;
-        stats.max_steps = std::max(stats.max_steps, steps);
+        auto it = sizes.lower_bound(Search{size, stats.comparisons});
         if (it == sizes.end()) return {};
         return *it;
     }

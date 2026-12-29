@@ -2,6 +2,7 @@
 from collections import Counter, defaultdict
 from collections.abc import Mapping
 from functools import cached_property
+from itertools import pairwise
 from dataclasses import dataclass, replace
 from math import ceil
 from array import array
@@ -12,7 +13,7 @@ from ..common.contracts import Incompatible, FrozenRecord, InstructionId, digest
 from .exchange import ordered as topology, prepare_graph, ready
 from .pipeline import fetches
 from .columns import admit
-from .projection import Items, PolicyRows, ordinals
+from .projection import Items, ordinals, row_ids
 from .archive import signature
 
 
@@ -322,7 +323,7 @@ class Domain:
 
         self.columns = c = base.columns
         self.ids = range(len(c.rank))
-        self.index = {} if isinstance(c.keys,range) else c.index
+        self.index = c.index
         self.estimates = estimates or {}
         threads = policy.get("threads", {})
         require(isinstance(threads, Mapping) and all(type(r) is int and r in devices for r in threads),
@@ -374,7 +375,7 @@ class Domain:
             require(type(lane) is int and self.placement.setdefault(self.ordinal(key), lane) == lane, "lock", key, lane)
         for rank, dev in devices.items():
             costs = dev.record_ns, dev.wait_ns, dev.host_record_ns, dev.host_wait_ns
-            require(type(rank) is int and uint64(dev.depth) and dev.depth and all(map(uint64, costs))
+            require(uint64(dev.depth) and dev.depth and all(map(uint64, costs))
                     and 0 < len(dev.streams) <= 256, "capabilities", rank)
             require(all(_levels(s.priorities) for s in dev.streams), "priority", rank)
         for r, count in self.counts.items():
@@ -398,13 +399,12 @@ class Domain:
         self.allowed = {}
         self.spec = {}
         self.leases = {}
-        self.instructions = PolicyRows(c) if self.index else {}
         families = defaultdict(list)
         groups = defaultdict(list)
         for i, group in enumerate(c.group):
             if group >= 0:
                 groups[group].append(i)
-        if self.instructions:
+        if self.index:
             self._metadata(families, groups)
         for name in ("order", "submit"):
             for a, b in _edges(name, locks.get(name, ())):
@@ -428,18 +428,9 @@ class Domain:
         units = _units(families.values())
         for family in units:
             self.by_id.update(dict.fromkeys(family, family))
-        self.occupancy = set(self.counts) | {rank for rank, _ in self.priority}
-        self.pending = Counter(c.rank) if self.occupancy else {}
         units.extend((i,) for i in self.placement.keys() - self.by_id.keys())
         for unit in sorted(units):
             self._restrict(unit)
-            if self.occupancy:
-                self.pending[c.rank[unit[0]]] -= len(unit) - 1
-
-        if self.counts:
-            for i in self.ids:
-                if c.rank[i] in self.counts and len(options := self.choices(i)) == 1:
-                    self.pinned[c.rank[i]].update(options)
 
     def ordinal(self, key):
         i = self.index.get(key, key)
@@ -449,15 +440,12 @@ class Domain:
     def _metadata(self, families, groups):
         # The host table already owns one key per instruction. Share that
         # set of instances across this pass, including all predecessor reads.
-        keys = tuple(self.index)
-        ts, base = PolicyRows(self.columns, keys), self.base
+        keys = self.keys = tuple(self.index)
         self.fetches = {}
-        for r, ir in base.ranks.items():
-            if isinstance(ir.instructions, Items):
-                order = [keys[i] for i in ir.instructions.rows]
-            else:
-                order = [t.id for t in ir.instructions]
-            self.fetches[r] = fetches(ts, order, self.policy)
+        for r, ir in self.base.ranks.items():
+            rows = ir.instructions.rows if isinstance(ir.instructions, Items) else tuple(
+                self.index[t.id] for t in ir.instructions)
+            self.fetches[r] = fetches(self, rows)
         joined = {(f.group, f.serial) for items in self.fetches.values() for f in items if f.group is not None}
         for items in self.fetches.values():
             for f in items:
@@ -475,10 +463,11 @@ class Domain:
             if "priorities" in spec:
                 require(_levels(spec["priorities"]), "priority", k)
             self.host[k] = set(spec.get("host_after", ()))
-            require(all(p in ts for p in self.host[k]), "host", k)
+            require(all(p in self.index for p in self.host[k]), "host", k)
             if signals := spec.get("wait_device"):
                 for signal in signals:
-                    require(signal.instruction in ts and signal in ts[signal.instruction].provides,
+                    producer = self.index.get(signal.instruction)
+                    require(producer is not None and signal in self.columns.handle.field(producer, "provides"),
                             "host_wait", k, (signal, k))
                 self.waits[i] = tuple(self.index[s.instruction] for s in signals)
                 self.submit[i].extend(self.waits[i])
@@ -518,8 +507,8 @@ class Domain:
         for channel, items in channels.items():
             if channel[0] == "call_order":
                 require(set(items) == set(range(len(items))), channel[0], channel)
-            sequence = [items[pos] for pos in sorted(items)]
-            self.calls.extend((a, b, channel[0]) for a, b in zip(sequence, sequence[1:]))
+            sequence = map(items.__getitem__, sorted(items))
+            self.calls.extend((a, b, channel[0]) for a, b in pairwise(sequence))
         for (rank, pos), target in positions.items():
             for earlier in self.base.training.get("submit_after", {}).get(pos, ()):
                 first = positions.get((rank, earlier))
@@ -619,7 +608,7 @@ class Domain:
         if issue or not self.performance:
             return issue
         total = 0
-        for stage in self.instructions[key].stages:
+        for stage in self.columns.handle.field(i, "stages"):
             if "totals" not in stage and not stage.get("packet"):
                 profile = self.performance.lookup(stage)
                 if not profile.failure:
@@ -657,8 +646,7 @@ class Domain:
         owners = {}
         for thread, row in schedule.queues.items():
             require(uint64(thread) and row, "thread", "queue", thread)
-            seq = map(self.index.__getitem__, row) if self.index else memoryview(row).cast("I")
-            for i in seq:
+            for i in row_ids(self.columns, row):
                 require(i in self.ids and i not in owners, "coverage", "queues", i)
                 require(thread in self.queues[self.columns.rank[i]] and self.issuers.get(i, thread) == thread,
                         "thread", i, thread)
@@ -760,7 +748,7 @@ class Domain:
             return order
         # A peer submitted before its own input can fill the last available
         # slot while the other ranks wait for that input at a joint launch.
-        if self.instructions and self.joint:
+        if self.index and self.joint:
             rank = self.columns.rank
             local = {i: [*self.host_parents(i), *(p for p in self.parents(i) if rank[p]==rank[i])]
                      for i in order}
@@ -797,13 +785,8 @@ class Domain:
         capacity = getattr(self, "capacity", {})
         total = Counter()
         if capacity:
-            if hasattr(c, "peer"):
-                for rank, amount in zip(c.peer, c.slots):
-                    total[rank] += amount
-            else:
-                for obj in self.base.storage.objects.values():
-                    if obj.id.domain == "device":
-                        total[obj.id.device] += obj.size
+            for rank, amount in zip(c.peer, c.slots):
+                total[rank] += amount
         return {r: size - self.reserve for r, size in capacity.items() if total[r] > size - self.reserve}
 
     def _dispatch(self, graph, preference, limits, pressure, *, reuse=None):
@@ -814,8 +797,7 @@ class Domain:
 
         # A launch can reserve buffers on a different device. Keep allocation
         # ownership separate from the issuing rank, including at joint launches.
-        c = self.columns
-        rank_for = getattr(c, "peer", c.rank)
+        rank_for = self.columns.peer
         live, resident = Counter(), Counter()
         charges, releases = defaultdict(list), defaultdict(list)
         incoming, footprint, largest = Counter(), Counter(), Counter()
@@ -939,7 +921,18 @@ class Domain:
         ends = array("Q", [0]) * len(self.ids)
         available, active, assigned = defaultdict(int), defaultdict(set), {}
         levels = {}
-        pending = self.pending.copy()
+        occupancy = self.counts.keys() | {rank for rank, _ in self.priority}
+        pending = Counter()
+        if occupancy:
+            # A fixed tail can't fill a missing priority lane. Count each
+            # flexible same-stream family once and reserve fixed lanes now.
+            for i, rank in enumerate(c.rank):
+                if rank not in occupancy or self.by_id.get(i, (i,))[0] != i:
+                    continue
+                if len(options := self.choices(i)) == 1:
+                    active[rank].update(options)
+                else:
+                    pending[rank] += 1
         order = array("I")
 
         for head in heads:
@@ -958,9 +951,10 @@ class Domain:
                 unit = self.by_id.get(i)
                 if unit and unit[0] in assigned:
                     options = (assigned[unit[0]],)
-                elif rank in self.occupancy:
+                elif rank in occupancy:
                     used = active[rank]
-                    pending[rank] -= 1
+                    if len(choices) > 1:
+                        pending[rank] -= 1
 
                     def fits(lane):
                         occupied = used | {lane}

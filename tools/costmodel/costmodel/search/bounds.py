@@ -149,7 +149,7 @@ def _cuts(base):
 def _fixed_requirements(base, machine, updates):
     """Use mandatory serial-stage quantities only. Dynamic/optional work stays zero."""
     if base.packed:
-        if any(t.cost.expression or t.attrs.get("expr") or t.attrs.get("bitmap") or
+        if any(t.expression or t.attrs.get("bitmap") or
                t.attrs.get("schedule",{}).get("condition") for t in base.instructions.values()):
             return ()
     else:
@@ -251,11 +251,14 @@ class BoundEstimator:
         bound = replace(inherited, cuts=sizes, peaks=peaks, failures=failures)
         if self.bindings:
             return bound
-        return bound.estimate(replace(p, mandatory=p.mandatory + _fixed_requirements(base, self.machine, p.updates))
+        counts = {p.updates for p, _, _ in self.root.periods}
+        demands = {n: _fixed_requirements(base, self.machine, n) for n in counts}
+        return bound.estimate(replace(p, mandatory=p.mandatory + demands[p.updates])
                               for p, _, _ in self.root.periods)
 
     def scheduled(self, plan, inherited):
         if self.bindings:
             return inherited
-        return inherited.estimate(replace(p, loops=tuple(stream_loops(plan, self.machine, p.updates)))
-                                  for p, _, _ in inherited.periods)
+        counts = {p.updates for p, _, _ in inherited.periods}
+        loops = {n: tuple(stream_loops(plan, self.machine, n)) for n in counts}
+        return inherited.estimate(replace(p, loops=loops[p.updates]) for p, _, _ in inherited.periods)

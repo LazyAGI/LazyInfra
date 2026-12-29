@@ -26,7 +26,7 @@ class Draft {
                 if (width != target) {
                     next.resize(bytes);
                     width = target;
-                    for (Id i = 0; i < old.size; ++i) put(next, i, old[i]);
+                    for (Id i = 0; i < old.size; ++i) write_column(next, width, i, old[i]);
                 } else {
                     next.insert(next.end(), data.begin(), data.end());
                 }
@@ -37,11 +37,6 @@ class Draft {
                 data.swap(next);
             }
             data.resize(bytes);
-        }
-        void put(Storage<std::byte>& dest, Id index, Id value) const {
-            auto source = reinterpret_cast<const std::byte*>(&value);
-            if constexpr (std::endian::native == std::endian::big) source += sizeof(value)-width;
-            std::memcpy(dest.data()+index*width, source, width);
         }
         void transfer(Fields& inputs) {
             auto column = view();
@@ -80,12 +75,12 @@ public:
         for (Id j = 0; j < columns_.size(); ++j) {
             auto& column = columns_[j];
             column.extend(budget, n, maxima[j]);
-            for (Id i = 0; i < n; ++i) column.put(column.data, first+i, rows[i*stride+j]);
+            for (Id i = 0; i < n; ++i) write_column(column.data, column.width, first+i, rows[i*stride+j]);
         }
         for (Id i = 0; i < n; ++i) {
             end = add(end, rows[i*stride+9]);
             require(end <= total, "parent count");
-            offset_.put(offset_.data, first+i+1, end);
+            write_column(offset_.data, offset_.width, first+i+1, end);
         }
         require(end == total, "parent coverage");
         open_ = true;

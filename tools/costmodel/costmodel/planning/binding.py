@@ -44,13 +44,6 @@ def launch_columns(domain, schedule, tail, programs, channels, received, storage
             offsets.append(len(hosts))
         if hosts:
             fields.update(host_parent=column(hosts, "I"), host_offset=column(offsets, "I"))
-    if schedule.multiqueue:
-        owners = array("Q", [0]) * len(c.rank)
-        for owner, queue in schedule.queues.items():
-            ids = map(c.index.__getitem__, queue) if indexed else memoryview(queue).cast("I")
-            for i in ids:
-                owners[i] = owner
-        fields["issuer"] = column(owners, "Q")
-    elif c.rank:
+    if not schedule.multiqueue and c.rank:
         fields["rank_owner"] = column((domain.threads.get(r, 0) for r in ranks), "Q")
     return fields, annotations(roots, ordinary=indexed)

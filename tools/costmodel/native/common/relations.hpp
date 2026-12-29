@@ -175,26 +175,17 @@ public:
                 }
             }
         }
-        {
-            Dense cursor(budget, size(), parents.size, 4);
+        out_.prefix();
+        // Two linear passes reuse the same cursor for reads then controls.
+        for (bool data : {true, false}) {
             for (Id i = 0; i < size(); ++i) {
-                out_.set(i+1, add(out_[i], out_[i+1]));
-                cursor.set(i, out_[i]);
-            }
-            // Two linear passes reuse the same cursor for reads then controls.
-            for (bool data : {true, false}) {
-                for (Id i = 0; i < size(); ++i) {
-                    Id middle = offset[i] + reads[i];
-                    Id first = data ? offset[i] : middle;
-                    Id last = data ? middle : offset[i+1];
-                    for (Id j = first; j < last; ++j) {
-                        Id source = parents[j];
-                        targets_.set(cursor[source], i);
-                        cursor.set(source, cursor[source] + 1);
-                    }
-                }
+                Id middle = offset[i] + reads[i];
+                Id first = data ? offset[i] : middle;
+                Id last = data ? middle : offset[i+1];
+                for (Id j = first; j < last; ++j) targets_.set(out_.advance(parents[j]), i);
             }
         }
+        out_.restore_offsets();
         if (sort_keys.size) order_delivery(budget);
         logical_order(budget, logical_rows, logical_ids);
         budget.check("graph.seal");

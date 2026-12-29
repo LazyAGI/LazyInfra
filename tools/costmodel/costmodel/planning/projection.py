@@ -5,7 +5,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 
-from ..common.contracts import FrozenMap, InstructionId, TupleView, _compact_json, _encode, sort_key
+from ..common.contracts import FrozenMap, InstructionId, TupleView, _compact_json, _encode, sort_key, wire_pages
 from .columns import Projection
 
 
@@ -50,15 +50,10 @@ class Items(TupleView):
         return map(self.at, self.rows)
 
     def wire_parts(self):
-        yield b'["list",['
-        for start in range(0, len(self.rows), 256):
-            if start:
-                yield b','
-            if self.field == "id":
-                yield self.owner.key_wire(self.rows[start:start+256])
-            else:
-                yield _wire_page(self.at, self.rows[start:start+256])
-        yield b']]'
+        pages = (self.rows[start:start+256] for start in range(0, len(self.rows), 256))
+        if self.field == "id":
+            return wire_pages(map(self.owner.key_wire, pages))
+        return wire_pages(_wire_page(self.at, rows) for rows in pages)
 
     __hash__ = TupleView.__hash__
 
@@ -71,6 +66,8 @@ class Items(TupleView):
 
 def row_ids(columns, sequence):
     """Use physical ordinals only within the same verified key space."""
+    if not columns.index and isinstance(sequence, bytes):
+        return memoryview(sequence).cast("I")
     if isinstance(sequence, Items) and sequence.field == "id" and sequence.owner is columns.handle:
         return sequence.rows
     return map(columns.index.__getitem__, sequence)
@@ -196,45 +193,3 @@ class RowMap(FrozenMap):
 
     def _rows(self):
         return zip(self.keys_view, self.values())
-
-
-@dataclass(frozen=True)
-class PolicyRow:
-    columns: object
-    keys: object
-    i: int
-
-    @property
-    def kind(self):
-        return self.columns.kind[self.i]
-
-    @property
-    def predecessors(self):
-        return tuple(self.keys[j] for j in self.columns.deps(self.i))
-
-    @property
-    def attrs(self):
-        return self.columns.handle.policy(self.i)
-
-    def __getattr__(self, name):
-        if name not in ("id", "stages", "allocate", "provides", "requires"):
-            raise AttributeError(name)
-        return self.columns.handle.field(self.i, name)
-
-
-class PolicyRows(Mapping):
-    def __init__(self, columns, keys=None):
-        self.columns = columns
-        self.row_keys = columns.keys if keys is None else keys
-
-    def __len__(self):
-        return len(self.columns.keys)
-
-    def __iter__(self):
-        return iter(self.columns.ordered)
-
-    def __contains__(self, key):
-        return key in self.columns.index
-
-    def __getitem__(self, key):
-        return PolicyRow(self.columns, self.row_keys, self.columns.index[key])

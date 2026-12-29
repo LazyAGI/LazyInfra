@@ -19,7 +19,7 @@ class ProofProjectionTests(TestCase):
         second = replace(second, attrs={"implementation": "b"})
         base = replace(base, ranks={0: RankIR(0, (second, user, first))}).sealed()
         a = dict(id="A", conversion="C", numerical_family="F")
-        b = dict(conversion="D")
+        b = dict(id="B", conversion="D")
         catalog = SimpleNamespace(rules={"a": a, "b": b, None: {"id": "absent"}})
         prepared = SimpleNamespace(task={}, catalog=catalog, snapshot=SimpleNamespace(conditions={}),
                                    keys=SimpleNamespace(prediction="V"))
@@ -27,9 +27,14 @@ class ProofProjectionTests(TestCase):
             self.assertEqual(list(_rules(base, catalog)), [a, b, {"id": "absent"}])
             self.assertEqual(precision_gap(prepared, base).reason, "forbidden_precision")
             prepared.task["allowed_conversions"] = ("C",)
-            self.assertEqual(precision_gap(prepared, base).reason, "precision_evidence")
+            gap = precision_gap(prepared, base)
+            self.assertEqual((gap.status, gap.reason, gap.location), ("REJECTED", "forbidden_precision", "B"))
+            prepared.task["allowed_conversions"] = ("C", "D")
+            gap = precision_gap(prepared, base)
+            self.assertEqual((gap.status, gap.reason, gap.location), ("PENDING", "precision_evidence", "A"))
             evidence = dict(source="measured", version="V", status="PASS", conversion="C")
             prepared.snapshot.conditions["acceptance"] = dict(families={"F": evidence})
+            del b["id"]
             with self.assertRaisesRegex(KeyError, "id"):
                 precision_gap(prepared, base)
 

@@ -19,8 +19,8 @@ def lower_bound(serial, peaks):
     total = Fraction(0)
     for part in serial:
         work = ((k, count(v, k)) for k, v in part.items())
-        total += max((v / ratio(peaks[k]) for k, v in work
-                      if k in peaks and ratio(peaks[k]) > 0), default=0)
+        total += max((v / rate for k, v in work
+                      if k in peaks and (rate := ratio(peaks[k])) > 0), default=0)
     return total
 
 
@@ -382,7 +382,7 @@ class PerformanceModel(FrozenRecord):
                     disabled[basis.id] = str(error)
         except (ValueError, TypeError, ArithmeticError, KeyError) as error:
             reason = _reason(error)
-        location = stage.get("location", digest(key))
+        location = stage["location"] if "location" in stage else digest(key)
         failure = Failure("PENDING", reason, location, work=work, lower=lower, causes=tuple(disabled.items()))
         return ServiceProfile(key, self.version, self.source, lower, discrete, workspace,
                               failure=failure, disabled=disabled)
@@ -449,16 +449,12 @@ def _peaks(device, training):
     compute = {k[:-7]: ratio(v) * 1000 for k, v in device.items()
                if k.endswith("_tflops") and k != "dense_tflops"}
     compute.update({k: ratio(v) * 1000 for k, v in device.get("dense_tflops", {}).items()})
+    # Homogeneous nodes reserve equal shares for the participating ranks.
     occupancy = min(training["world_size"], device["gpus_per_node"])
     links = dict(nvlink=device["nvlink_GBps"], pcie=device["pcie_GBps"],
                  nic=min(ratio(device["nic_gbps"]), ratio(device["node_nic_gbps"])/occupancy)/8)
-    return compute, links
-
-
-def _host_rates(device, training, uid):
-    # Homogeneous nodes reserve equal shares for the participating ranks.
-    sharing = min(training["world_size"], device["gpus_per_node"])
-    return {f"{uid}.host.{k}": ratio(v)/sharing for k,v in device.get("host_service", {}).items()}
+    host = {f"host.{k}": ratio(v) / occupancy for k, v in device.get("host_service", {}).items()}
+    return compute, links, host
 
 
 DMA = {"H2D": 1, "D2H": 1, "transfer": 2}
@@ -527,7 +523,7 @@ def theoretical_environment(raw, training):
         sms = device["sm"]
         sm_limits = dict(threads=device["sm_threads"], warps=device["sm_threads"]//32,
                          registers=device["sm_registers"], shared=device["sm_shared_bytes"], blocks=device["sm_ctas"])
-        links = dict.fromkeys(("send", "recv"), net["intra_device_port_B_ns"])
+        ports = dict.fromkeys(("send", "recv"), net["intra_device_port_B_ns"])
         host_rate = net["inter_node_shared_port_B_ns"]
         kinds = dict(compute=("compute", "control"), dma=("p2p", "control"))
         check(set(device["streams"]) <= kinds.keys(), "hardware.device.streams")
@@ -536,9 +532,10 @@ def theoretical_environment(raw, training):
                     queue_depth=device["queue_depth"], **{k:device.get(k,0) for k in _SYNC_COSTS})
     else:
         device = specification(hw)
-        peaks, rates = _peaks(device, training)
+        peaks, links, host = _peaks(device, training)
         peaks["BF16"] = peaks["bf16"]
-        links = {f"{link}.{direction}": rate for link, rate in rates.items() for direction in ("tx", "rx")}
+        ports = {f"{link}.{direction}": rate for link, rate in links.items() for direction in ("tx", "rx")}
+        ports.update(host)
         memory, bandwidth = int(ratio(device["memory_gb"]) * 10**9), device["hbm_GBps"]
         node_size, host_rate, sms = device["gpus_per_node"], device["pcie_GBps"], device["sm_count"]
         dma = device.get("dma", DMA.copy())
@@ -565,11 +562,9 @@ def theoretical_environment(raw, training):
                             cache=dict(bytes=0, line=1, partitions=(), read=bandwidth, write=bandwidth, shared=False),
                             sm_count=sms, warp_width=32, register_scope="warp", register_unit=1, shared_unit=1,
                             sm_limits=sm_limits.copy(), block_limits=limits, dma=dma, capabilities=info))
-        resources.update({f"{uid}.{link}": rate for link, rate in links.items()})
+        resources.update({f"{uid}.{name}": rate for name, rate in ports.items()})
         if "device" in hw:
-            resources.update({f"{node}.{kind}node":host_rate for kind in links})
-        else:
-            resources.update(_host_rates(device, training, uid))
+            resources.update({f"{node}.{kind}node":host_rate for kind in ports})
     meta = dict(source="synthetic", time="static", version="envelope.v2", units={"rate":"B/ns"})
     hardware = dict(devices=devices, hosts=tuple(hosts.values()), meta=meta, resources=resources, complete=True)
     samples = _observations(raw.get("microbenchmarks"), device)
@@ -665,7 +660,7 @@ def stages(device, operations, training, hardware, phase="body", *, participants
         width = 1
     else:
         hw = specification(hardware)
-        compute, links = _peaks(hw, training)
+        compute, links, host = _peaks(hw, training)
         width = training["world_size"] // training["pp"]
     uid = f"g{device}"
     condition = hw.get("condition_id", "static")
@@ -695,9 +690,9 @@ def stages(device, operations, training, hardware, phase="body", *, participants
         if op.get("host"):
             if not op["bytes"] and not op["flops"]:
                 continue
-            rates = _host_rates(hw, training, uid)
-            if not rates:
+            if catalog or not host:
                 raise Incompatible("missing_service", op["name"], required="hardware.host_service", pending=True)
+            rates = {f"{uid}.{name}": rate for name, rate in host.items()}
             totals = {f"{uid}.host.fp32_Gflops":op["flops"], f"{uid}.host.memory_GBps":op["bytes"]}
             key.update(kind="operator", topology="host", accumulate="fp32")
             result.append(dict(key=key, totals=totals, peaks=rates, effective=rates, discrete={}))

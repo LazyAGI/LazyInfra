@@ -1,6 +1,5 @@
 """Content-addressed committed results with lazy public D10 mappings."""
-from collections import Counter, OrderedDict
-from collections.abc import MutableMapping
+from collections import Counter, OrderedDict, UserDict
 from dataclasses import dataclass, field, replace
 from threading import RLock
 from types import MappingProxyType
@@ -180,17 +179,10 @@ def _legacy_record(store, record, pages):
     return replace(record, changes=writer.seal(record.boundaries))
 
 
-class _Reader:
-    def __init__(self, store, keys):
-        self.store = store
-        self.keys = iter(keys)
-
-    def read(self, size):
-        key = next(self.keys, None)
-        if key is None:
-            return b""
-        admit("history.read", 4 * size)
-        return self.store.get_bytes(key, limit=BLOCK)
+def _read_blocks(store, keys):
+    for key in keys:
+        admit("history.read", 4 * BLOCK)
+        yield store.get_bytes(key, limit=BLOCK)
 
 
 def copy_blocks(stored, source, target, base):
@@ -306,7 +298,7 @@ class Entry:
 
     def metadata(self, *, verify=False):
         with holding("history.metadata", 4 * BLOCK, ordinary=self.base.packed is None):
-            ev = _read(_Reader(self.archive.store, self.stored.evaluation), BLOCK)
+            ev = _read(_read_blocks(self.archive.store, self.stored.evaluation), BLOCK)
         if isinstance(self.stored, Binary) and self.stored.projected_work:
             check(ev.work is None, "inconsistent committed work")
             work = (_Work(self.archive.store, self.stored.projected_work) if verify
@@ -374,7 +366,7 @@ class Entry:
                 return cached[1].schedule
         self.archive.metrics["schedule_reads"] += 1
         with holding("history.schedule", 4 * BLOCK, ordinary=self.base.packed is None):
-            lock = _read(_Reader(self.archive.store, self.stored.schedule), BLOCK)
+            lock = _read(_read_blocks(self.archive.store, self.stored.schedule), BLOCK)
         schedule = lock.expand(resolve(self.base)) if isinstance(lock, OrdinalLock) else lock
         if isinstance(self.stored, Binary):
             check(schedule.fingerprint == self.stored.candidate, "inconsistent committed schedule")
@@ -392,14 +384,15 @@ class Entry:
         if schedule is not None and schedule is not sealed:
             check(signature(schedule, ordinary=schedule.ordinary) == signature(sealed, ordinary=sealed.ordinary),
                   "inconsistent committed schedule")
-        schedule = sealed
         store = self.archive.store
         ev = self.metadata()
         self.archive.metrics["evaluation_reads"] += 1
-        if isinstance(self.stored, Binary):
-            records = tuple(run_record(_native(a.open, self.base)) if a else _legacy_record(store, record, pages)
-                            for a, record, pages in zip(self.archives, ev.records, self.stored.events, strict=True))
-            value = replace(ev, schedule=schedule if ev.schedule else None, records=records)
+        binary = isinstance(self.stored, Binary)
+        archives = self.archives if binary else (None,) * len(ev.records)
+        records = tuple(run_record(_native(a.open, self.base)) if a else _legacy_record(store, record, pages)
+                        for a, record, pages in zip(archives, ev.records, self.stored.events, strict=True))
+        value = replace(ev, schedule=sealed if ev.schedule else None, records=records)
+        if binary:
             check(value.summary == self.stored.summary, "inconsistent committed evaluation")
             # The same sealed schedule and native files were bound to the
             # accepted ticket. No need to stream all its events a second time.
@@ -407,11 +400,8 @@ class Entry:
                 value.__dict__["fingerprint"] = self.stored.fingerprint
             elif "_full_identity" in vars(self):
                 value.__dict__["_full_identity"] = self._full_identity
-            return value
-        records = tuple(_legacy_record(store, record, pages)
-                        for record, pages in zip(ev.records, self.stored.events, strict=True))
-        value = replace(ev, schedule=schedule if ev.schedule else None, records=records)
-        check(value.fingerprint == self.stored.fingerprint, "inconsistent committed evaluation")
+        else:
+            check(value.fingerprint == self.stored.fingerprint, "inconsistent committed evaluation")
         return value
 
     def get(self, evaluation):
@@ -441,9 +431,6 @@ class View(FrozenMap):
         value = self._data[key]
         return value.get(self._evaluation) if isinstance(value, Entry) else value
 
-    def _rows(self):
-        return self.items()
-
     def __contains__(self, key):
         return key in self._data
 
@@ -451,29 +438,18 @@ class View(FrozenMap):
         return candidate_score(self._data[key], key)
 
 
-class Results(MutableMapping):
+class Results(UserDict):
     def __init__(self, data, *, evaluation=False):
-        self.entries = dict(data._data if isinstance(data, View) else data)
+        self.data = dict(data._data if isinstance(data, View) else data)
         self.evaluation = evaluation
 
+    @property
+    def entries(self):
+        return self.data
+
     def __getitem__(self, key):
-        value = self.entries[key]
+        value = self.data[key]
         return value.get(self.evaluation) if isinstance(value, Entry) else value
-
-    def __setitem__(self, key, value):
-        self.entries[key] = value
-
-    def __delitem__(self, key):
-        del self.entries[key]
-
-    def __len__(self):
-        return len(self.entries)
-
-    def __contains__(self, key):
-        return key in self.entries
-
-    def __iter__(self):
-        return iter(self.entries)
 
     def snapshot(self):
         return View(self.entries, self.evaluation)

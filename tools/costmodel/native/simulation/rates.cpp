@@ -438,7 +438,6 @@ struct Rates::State {
                 for (auto [port, amount] : binding_edges(rate))
                     if (port->refresh) accumulate(port->slope, *amount, rate.weight);
             }
-            ++stats.rounds;
             for (auto port : resources) {
                 if (port->slope.zero()) continue;
                 if (port->refresh) port->threshold = share(port->residual, port->slope);
@@ -566,7 +565,6 @@ void Rates::join(Id key, const Service& service, InFlight* flight) {
         ++s.stats.attachments;
     }
     s.mark(member);
-    s.stats.peak_members = std::max<Id>(s.stats.peak_members, s.active.size());
 }
 
 void Rates::leave(Id key) {

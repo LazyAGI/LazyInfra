@@ -2,7 +2,7 @@
 from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import replace
-from itertools import accumulate, batched, count
+from itertools import accumulate, batched, count, pairwise
 from functools import cached_property
 from math import prod
 from operator import attrgetter
@@ -14,6 +14,7 @@ from ..common.contracts import (Failure, Incompatible, FrozenRecord, ShardId, Va
 from ..common.encoding import BITS, byte_size, contiguous_strides
 from ..model.graph import DimExpr, WorkDomain
 from ..model.model import _bind, row_reductions
+from ..model.operators.linear import projection_dims
 from ..task.catalog import matches
 from ..task.prepare import require_bindings
 from .columns import admit, native
@@ -653,18 +654,16 @@ class _Context:
         elif choice.axes and "h" in domain and "x" in inputs and ("r" in inputs or "r" in outputs):
             require(inputs["x"].shape[1] == domain["h"], "row_layout", call.id,
                     "normalization needs a feature reduction", pending=True)
-        if "projection" in call.traits:
+        if "projection" in call.traits and call.traits.get("matrix"):
             x = inputs.get("x") or outputs.get("grad")
             y = inputs.get("dy") or outputs.get("y")
-            if call.traits.get("matrix"):
-                m, n = y.shape
-                rows, k = x.shape[::-1] if call.attrs.get("transpose_x") else x.shape
-                weight = inputs.get("w") or outputs["grad"]
-                expected = (n,k) if call.attrs.get("transpose_w") else (k,n)
-                require(rows == m and weight.shape == expected, "shape", call.id,
-                        (rows, weight.shape), (m, expected))
-                dims = {"y": (m,k,n), "x": (m,n,k), "w": (k,m,n)}
-                domain.update(zip("mkn", dims[call.traits["projection"]]))
+            m, n = y.shape
+            rows, k = x.shape[::-1] if call.attrs.get("transpose_x") else x.shape
+            weight = inputs.get("w") or outputs["grad"]
+            expected = (n,k) if call.attrs.get("transpose_w") else (k,n)
+            require(rows == m and weight.shape == expected, "shape", call.id,
+                    (rows, weight.shape), (m, expected))
+            domain.update(projection_dims(m, k, n, call.traits["projection"]))
         dim = decl.get("expert_axis")
         if experts is not None and dim in ("k","n"):
             domain[dim] = self.cut(domain[dim],"U",decl).valid
@@ -826,12 +825,9 @@ def _states(ctx, calls):
             calls[key] = replace(source, node=node, inputs=inputs, sources=sources)
 
 
-def _connect(ctx,local,calls,producers,parameters):
-    inputs,sources,demands = dict(local.inputs),dict(local.sources),{}
+def _connect(ctx,local,producers,parameters):
+    inputs,sources,demands = dict(local.inputs),{},{}
     mesh = ctx.mesh
-    for name,((key,port),) in sources.items():
-        require(key in calls and port in calls[key].outputs, "no_source", local.key, key)
-        inputs[name] = calls[key].outputs[port]
     for name,target in local.inputs.items():
         value = target.value
         origin = ctx.graph.producer(value)
@@ -849,8 +845,9 @@ def _connect(ctx,local,calls,producers,parameters):
         if reduce_rows and not state_use:
             waves = range(mesh.dims["M"])
         index = ctx.state_copies.get(origin.id.index, origin.id.index) if slot else origin.id.index
-        options = [calls[k] for w in waves for k in producers[index,w]]
-        ranks = {c.rank:c for c in options}
+        # A node is placed on the same ranks in every wave. Only reductions
+        # and gradients consume the entire wave history.
+        ranks = producers[index,waves[-1]]
         rank = local.rank
         src = rank if rank in ranks else next((r for r in mesh.groups[rank,"PP"] if r in ranks),None)
         require(src is not None,"no_source",local.key,value)
@@ -868,7 +865,7 @@ def _connect(ctx,local,calls,producers,parameters):
             replicas = (mesh.slot(rank, wave).members if state_use
                         else range(mesh.dims["D"] * mesh.dims["C"]))
             members = tuple(mesh.rank(stage, j, lane) for j in replicas for lane in lanes)
-            chosen = [c for c in options if c.rank in members]
+            chosen = [c for w in waves for r,c in producers[index,w].items() if r in members]
             require(len(chosen) == len(members) * len(waves) and all(
                 c.outputs[output].indices == target.indices for c in chosen),
                 "row_layout", value, "incomplete row reduction group", pending=True)
@@ -881,14 +878,14 @@ def _connect(ctx,local,calls,producers,parameters):
         elif local.node.traits.get("aggregate") and name=="gradient":
             param = parameters[local.node.attrs["name"],rank]
             if (local.node.id, name) in ctx.once:
-                selected = [c for c in options if c.rank == rank and c.wave == 0]
-                require(len(selected) == 1 and selected[0].outputs[output].indices == param.axes
+                selected = producers[index,0].get(rank) if 0 in waves else None
+                require(selected and selected.outputs[output].indices == param.axes
                         and len(param.expansion) == 1, "row_layout", value,
                         "replicated gradient owner", pending=True)
-                sources[name] = ((selected[0].key, output),)
+                sources[name] = ((selected.key, output),)
                 continue
             members = param.contributors
-            chosen = [c for c in options if c.rank in members]
+            chosen = [c for w in waves for r,c in producers[index,w].items() if r in members]
             require(len(members)==len(set(members)) and members,"gradient_coverage",local.key)
             require(len(chosen)==len(members)*len(waves),"gradient_coverage",local.key)
             for contributor in chosen:
@@ -1066,13 +1063,10 @@ class _LeafStorage:
         for name, indices in price.get("weight_reads", {}).items():
             self.users[group, name].update(leaf(i) for i in indices if i in selected)
 
-    def accumulate(self, output, price, offset, selected, written, member):
-        for index, (producer, size) in price.get("accumulates", {}).items():
-            if index in selected:
-                source = written[producer, member]
-                if source != output:
-                    self.calls[output].uses.add(source)
-                self.add(self.writers[source], "gradient_input", size, ((output, offset + selected[index]),))
+    def gradient(self, output, source, kind, size, reader):
+        if source != output:
+            self.calls[output].uses.add(source)
+        self.add(self.writers[source], kind, size, (reader,))
 
     def transfers(self, output, fetched, moves, price, group, written, member, inputs, replay):
         # A transfer can be split across a prefetch, a receive conversion and
@@ -1090,22 +1084,24 @@ class _LeafStorage:
             move = moves[i]
             return position[id(move["before"][0] if move.get("before") else move)]
 
+        def intermediates(chain):
+            for op, successor in pairwise(chain):
+                kind = "host" if op.get("host") else "workspace"
+                self.add(position[id(op)], kind, op["temporary_bytes"], (position[id(successor)],))
+
         if "row_gradient" in price:
             index, producer, size = price["row_gradient"]
-            origin = written[producer, member]
-            if origin != output:
-                self.calls[output].uses.add(origin)
-            self.add(self.writers[origin], "row_gradient", size, (first(index),))
+            self.gradient(output, written[producer, member], "row_gradient", size, first(index))
         route = price.get("route")
         for index, move in enumerate(moves):
             if id(move) not in position:
                 continue
             transfer = position[id(move)]
-            encode = [position[id(op)] for op in move.get("before", ())]
-            decode = [position[id(op)] for op in move.get("after", ())]
+            encode = move.get("before", ())
+            decode = move.get("after", ())
+            ready = position[id(decode[-1])] if decode else transfer
             traces = price.get("packets", {}).get(index, {})
             if index in price.get("handoffs", {}):
-                ready = decode[-1] if decode else transfer
                 size = traces["receive"]["result"]["bytes"]
                 if "row_tags" in price and price["row_tags"][0] == index:
                     size += price["row_tags"][1]
@@ -1113,54 +1109,42 @@ class _LeafStorage:
             if lookup := price.get("row_packets", {}).get(index):
                 owner = output[-1], lookup
                 self.available[owner] = output
-                self.add(decode[-1] if decode else transfer, "rows",
-                         traces["receive"]["result"]["bytes"], self.aggregates[owner])
+                self.add(ready, "rows", traces["receive"]["result"]["bytes"], self.aggregates[owner])
             if route and route[1] == index and output in self.ingress:
                 source, readers = self.ingress[output]
                 self.read(source, first(route[0]))
-                self.add(decode[-1] if decode else transfer, "decoded", traces["receive"]["result"]["bytes"], readers)
+                self.add(ready, "decoded", traces["receive"]["result"]["bytes"], readers)
             if "collect" in price and index == price["collect"][0]:
                 _, value, _ = price["collect"]
                 require(value.node in inputs, "missing_collect_source", value, pending=True)
-                self.read(inputs[value.node], encode[0] if encode else transfer)
+                self.read(inputs[value.node], first(index))
                 owner = output[-1], (self.calls[output].node.id, bool(replay))
                 self.available[owner] = output
-                self.add(decode[-1] if decode else transfer, "gathered",
-                         traces["receive"]["result"]["bytes"], self.aggregates[owner])
+                self.add(ready, "gathered", traces["receive"]["result"]["bytes"], self.aggregates[owner])
             if index == price.get("material_transfer"):
                 local, kind, size = self.material[output]
                 self.add(local, "workspace", price["send_bytes"], (first(route[0] if route else index),))
-                self.material[output] = decode[-1] if decode else transfer, kind, size
+                self.material[output] = ready, kind, size
                 self.add(*self.material[output], self.values[output])
             # Fused conversion intermediates are register-local. The encoded
             # packet itself must exist until the link and receive codec drain.
-            for i, op in enumerate(move.get("before", ())):
-                if i+1 < len(encode):
-                    kind = "host" if op.get("host") else "workspace"
-                    self.add(encode[i], kind, op["temporary_bytes"], (encode[i+1],))
-                else:
-                    size = traces["send"]["result"]["bytes"]
-                    self.add(encode[i], "host" if op.get("host") else "encode", size, (transfer,))
+            if encode:
+                intermediates(encode)
+                kind = "host" if encode[-1].get("host") else "encode"
+                self.add(position[id(encode[-1])], kind, traces["send"]["result"]["bytes"], (transfer,))
             if decode and not weights.get(index, {}).get("cached"):
                 kind = "prefetch" if transfer[0] == fetched else "wire"
-                self.add(transfer, "host" if move["after"][0].get("host") else kind,
-                         traces["receive"]["source_bytes"], (decode[0],))
-            for i, op in enumerate(move.get("after", ())[:-1]):
-                self.add(decode[i], "host" if op.get("host") else "workspace",
-                         op["temporary_bytes"], (decode[i+1],))
+                self.add(transfer, "host" if decode[0].get("host") else kind,
+                         traces["receive"]["source_bytes"], (position[id(decode[0])],))
+            intermediates(decode)
             if index in weights:
                 weight = weights[index]
-                start = decode[-1] if decode else transfer
-                kind = "prefetch" if start[0] == fetched else "expanded"
+                kind = "prefetch" if ready[0] == fetched else "expanded"
                 charged = weight.get("retained") or weight.get("cached") and not decode
                 size = 0 if charged else weight["size"]
-                self.weights[group, weight["group"]] = output, start, kind, size
-            slices = price.get("buckets", {}).get(index, ())
-            for producer, size in slices:
-                source = written[producer, member]
-                if source != output:
-                    self.calls[output].uses.add(source)
-                self.add(self.writers[source], "gradient_bucket", size, (encode[0] if encode else transfer,))
+                self.weights[group, weight["group"]] = output, ready, kind, size
+            for producer, size in price.get("buckets", {}).get(index, ()):
+                self.gradient(output, written[producer, member], "gradient_bucket", size, first(index))
         if None in weights:
             weight = weights[None]
             if gather := price.get("gather"):
@@ -1202,21 +1186,19 @@ class _LeafStorage:
         self.calls[dst].packets[src] = tuple(inputs), tuple(sorted(consumers)), len(encode)-1
 
     def finish(self):
-        for identity, users in self.aggregates.items():
-            require(identity in self.available, "missing_collect", identity, pending=True)
-            ready = self.available[identity]
+        def depend(ready, users):
             for reader, _ in users:
                 if reader != ready:
                     self.calls[reader].uses.add(ready)
+
+        for identity, users in self.aggregates.items():
+            require(identity in self.available, "missing_collect", identity, pending=True)
+            depend(self.available[identity], users)
         for identity, ((ready, _), _, _) in self.staged.items():
-            for reader, _ in self.external_reads[identity]:
-                if reader != ready:
-                    self.calls[reader].uses.add(ready)
+            depend(ready, self.external_reads[identity])
         for group, (ready, start, kind, size) in self.weights.items():
             self.add(start, kind, size, self.users[group])
-            for reader, index in self.users[group]:
-                if reader != ready:
-                    self.calls[reader].uses.add(ready)
+            depend(ready, self.users[group])
 
 
 
@@ -1323,7 +1305,11 @@ def _regions(ctx, positions):
                  if "collective" in op and op["domain"] != "host"}
         if teams:
             rule["participants"] = teams
-        calls[key] = SimpleNamespace(node=logical,layer=region["layer"],stage=stage,phase=region["phase"],
+        # A fused result is a versioned completion token. Its buffers own the tensor storage.
+        version = ValueVersion(ValueId(NodeId(key[0]),"done"),(wave,),0,0,ctx.route,ctx.random,"effect")
+        token = Block(ShardId(version,(),"replicated",rank,(rank,),"complete"),(),())
+        calls[key] = SimpleNamespace(node=logical,outputs={"done":token},layer=region["layer"],
+                                     stage=stage,phase=region["phase"],
                                      uses=set(values),kernel=rule,covered=[],buffers=[],transfers=[],packets={})
         terminal[rank].append(key)
         return key
@@ -1429,7 +1415,10 @@ def _regions(ctx, positions):
                         storage.compute(output, price, offset, selected, sources, group, replay)
                         if not replay:
                             written[ident] = output
-                            storage.accumulate(output, price, offset, selected, written, member)
+                            for index, (producer, size) in price.get("accumulates", {}).items():
+                                if index in selected:
+                                    reader = output, offset + selected[index]
+                                    storage.gradient(output, written[producer, member], "gradient_input", size, reader)
                         if moves or price.get("gather"):
                             transfer_cost = price if "replace_transfer" in price else costs
                             storage.transfers(output, fetched, moves, transfer_cost, group, written, member, sources, replay)
@@ -1538,13 +1527,15 @@ def _regions(ctx, positions):
         if item.packets:
             rule["packets"] = item.packets
         choice = LayoutOptions(node.key,"replicated",{},"",rule)
-        # A fused result is a versioned completion token. Its buffers own the tensor storage.
-        version = ValueVersion(ValueId(NodeId(ordinal),"done"),(wave,),0,0,ctx.route,ctx.random,"effect")
-        token = Block(ShardId(version,(),"replicated",rank,(rank,),"complete"),(),())
-        sources = {str(src[0]):((src,"done"),) for src in sorted(item.uses)}
+        inputs, sources = {}, {}
+        for src in sorted(item.uses):
+            require(src in calls, "no_source", key, src)
+            port = str(src[0])
+            inputs[port] = calls[src].outputs["done"]
+            sources[port] = ((src,"done"),)
         calls[key] = LocalCall(node,rank,wave,item.layer,item.stage,ctx.devices[rank],choice,
-                               {},{"done":token},node.domain,sources,{})
-    return calls, {}
+                               inputs,item.outputs,node.domain,sources,{})
+    return calls
 
 
 def _projection_owner(graph, node):
@@ -1628,8 +1619,13 @@ class LayoutPlanner:
         devices = self.devices or tuple(range(mesh.dims["N"]))
         require(len(devices)==mesh.dims["N"],"mesh_size","devices",len(devices),mesh.dims["N"])
         ctx = _Context(graph,mesh,update,devices)
-        calls, parameters = _regions(ctx,supplied) if supplied else self._propagate(ctx,layers)
-        producers = defaultdict(list)
+        source = meta.get("source","synthetic")
+        if supplied:
+            # Region IDs start after the logical graph. Their only result is
+            # a completion token, so there are no state-slot or dX outputs.
+            return ShardedGraph(graph,mesh,_regions(ctx,supplied),{},self.catalog,ctx.positions,(),source)
+        calls, parameters = self._propagate(ctx,layers)
+        producers = defaultdict(dict)
         routed = update and any(n.traits.get("route_port") == "expert_input" for n in nodes)
         if routed:
             # Resolve the input senders before partitioning accepted rows. Each
@@ -1637,8 +1633,8 @@ class LayoutPlanner:
             inputs = dict(calls)
             for key, local in calls.items():
                 if local.node.traits.get("route_port") == "expert_input":
-                    inputs[key] = _connect(ctx,local,calls,producers,parameters)
-                producers[key[:2]].append(key)
+                    inputs[key] = _connect(ctx,local,producers,parameters)
+                producers[key[:2]][local.rank] = local
             provisional = ShardedGraph(graph,mesh,inputs,parameters,self.catalog,ctx.positions,())
             mesh = ctx.mesh = self._route(provisional, ctx)
             producers.clear()
@@ -1655,12 +1651,11 @@ class LayoutPlanner:
                            or local.node.traits.get("per_wave")):
                 ctx.bind(local.rank, local.wave, local.layer, local.stage)
                 local = ctx.partition(local.node, local.choice)
-            calls[key] = _connect(ctx,local,calls,producers,parameters)
-            producers[key[:2]].append(key)
+            calls[key] = _connect(ctx,local,producers,parameters)
+            producers[key[:2]][local.rank] = calls[key]
         _states(ctx, calls)
         terminal = _terminal_gradients(graph,mesh,calls)
-        return ShardedGraph(graph,mesh,calls,parameters,self.catalog,ctx.positions,terminal,
-                            meta.get("source","synthetic"))
+        return ShardedGraph(graph,mesh,calls,parameters,self.catalog,ctx.positions,terminal,source)
 
     def layouts(self, nodes, mapping, vector=None):
         """Resolve inverses once their forward layout is known, in logical order."""
@@ -1784,8 +1779,8 @@ class LayoutPlanner:
             offsets = [count(start) for start in accumulate(table.histogram, initial=0)]
             ordinal = {(row, slot): next(offsets[expert]) for row, entry in enumerate(table.rows)
                        for slot, expert in entry.active()}
-            pending = set(ordinal)
             ids = node.inputs.get("ids")
+            index_slots = ids and ids.spec.shape == (len(ordinal),)
             spec = node.inputs["x"].spec
             width = byte_size(spec.shape[1:], spec.dtype)
             team = tuple(r for r in mesh.physical if mesh.coordinates[r][0] == mesh.stages[layer][0])
@@ -1796,12 +1791,12 @@ class LayoutPlanner:
                 for row, slot, source, missing, expert, destinations in sharded.route_slots(
                         node.id.index, wave, table):
                     require(not missing and len(destinations)==1, "dispatch_layout", node.id)
-                    require((row, slot) in pending, "duplicate_gradient", node.id, (row, slot))
-                    pending.remove((row, slot))
+                    accepted = ordinal.pop((row, slot), None)
+                    require(accepted is not None, "duplicate_gradient", node.id, (row, slot))
                     dest, = destinations
-                    selected[dest, expert].append(ordinal[row, slot])
+                    selected[dest, expert].append(accepted)
                     sent[source][expert] += 1
-                    slots[source].append(ordinal[row, slot])
+                    slots[source].append(accepted)
                     active.append((row, slot, source, expert, dest))
                 for rank in team:
                     key = layer, wave, rank
@@ -1810,7 +1805,7 @@ class LayoutPlanner:
                     ctx.routing[key] = SimpleNamespace(accepted=accepted, source_rows=tuple(sent[rank]))
                     if individual:
                         ctx.routing[key].groups = groups
-                    if ids and ids.spec.shape == (len(ordinal),):
+                    if index_slots:
                         index = ids.value_id, wave, rank
                         local = Index.gather(slots[rank])
                         require(ctx.slot_indices.setdefault(index, local) == local, "dispatch_layout", index)
@@ -1819,7 +1814,7 @@ class LayoutPlanner:
                 prefix = mesh.config.get("attempt", 0), wave, layer
                 route = team, active, width
                 require(routes.setdefault(prefix, route) == route, "dispatch_layout", prefix)
-            require(not pending, "dispatch_layout", node.id, len(pending), 0)
+            require(not ordinal, "dispatch_layout", node.id, len(ordinal), 0)
         for key, value in supplied.items():
             require(key in rows and rows[key] == value, "expert_rows", key, value, rows.get(key))
         patterns, weighting = bind_dispatch(mesh.config.get("patterns", ()), routes, mesh.dims["E"] > 1)

@@ -28,8 +28,8 @@ struct PortIndex {
 };
 
 struct DependencyStats {
-    Id ports = 0, immediate = 0, candidates = 0, delivered = 0, duplicates = 0;
-    Id fresh = 0, ignored = 0, retries = 0, ready = 0, retired = 0;
+    Id ports = 0, immediate = 0, delivered = 0, duplicates = 0;
+    Id fresh = 0, ignored = 0, retries = 0, retired = 0;
 };
 
 using columns::SignalMemory;
@@ -123,7 +123,6 @@ class Dependencies {
     void notify_other(Id signal) {
         if (plan_ && signal < size()) {
             for (Id target : plan_->successors(signal)) {
-                ++stats.candidates;
                 if (rows.active[target]) deliver(state(target), signal, signal);
             }
         }
@@ -189,7 +188,6 @@ public:
         index_ = &index;
     }
     void indexed(Id target, Id signal, std::span<const Port> ports) {
-        ++stats.candidates;
         auto& entry = state(target);
         for (auto port : ports)
             if (port.indexed && port.signal == signal) deliver(entry,port.id,signal);
@@ -270,7 +268,6 @@ public:
             }
             if (cause != NO_ID) rows.cause.set(row, cause+1);
         }
-        ++stats.ready;
         entry.ready = true;
         entry.ready_ns = now;
         return true;

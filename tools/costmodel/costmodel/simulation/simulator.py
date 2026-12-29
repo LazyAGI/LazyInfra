@@ -11,7 +11,7 @@ from ..model.workload import Sequence
 from ..planning.columns import COMPACT_BYTES
 # Register snapshot record types even when replaying before the first run.
 from . import arbiter as arbiter, event_kernel as event_kernel, memory as memory, runtime_binding as runtime_binding
-from .run_record import Limits, ReplaySequence, StopRun
+from .run_record import Limits, ReplaySequence
 
 
 class Simulator:
@@ -81,6 +81,7 @@ def _current_rss():
 
 
 class RunBudget:
+    """Pause one sequence while other members of the batch are running."""
     wall_seconds = 1800
     rss_bytes = COMPACT_BYTES
 
@@ -88,7 +89,7 @@ class RunBudget:
         self.started_at = monotonic()
         self.initial_rss_peak = _peak_rss()
 
-    def check_budget(self):
+    def failure(self):
         rss = _peak_rss()
         if rss > self.rss_bytes and rss == self.initial_rss_peak:
             # A historical high-water mark never decays. Enforce absolute
@@ -99,6 +100,22 @@ class RunBudget:
                 current = None
             if current and current > 0:
                 rss = current
-        if rss > self.rss_bytes or monotonic() - self.started_at > self.wall_seconds:
-            raise StopRun(Failure("PENDING", "simulation_budget", "run",
-                                  required=(self.wall_seconds, self.rss_bytes)))
+        if rss > self.rss_bytes or self.active_seconds() > self.wall_seconds:
+            return Failure("PENDING", "simulation_budget", "run", required=(self.wall_seconds, self.rss_bytes))
+
+    def prepared(self, batched):
+        self.batched = batched
+        self.expired = self.failure() is not None
+        self.elapsed = self.active_seconds()
+        return self
+
+    def active_seconds(self):
+        return monotonic() - self.started_at
+
+    def resume(self):
+        if self.batched:
+            # A higher peak during the gap belongs to another sequence. A
+            # retained live allocation still counts on the next RSS check.
+            self.initial_rss_peak = _peak_rss()
+            self.started_at = monotonic() - self.elapsed
+        return self.expired, self.wall_seconds, self.rss_bytes, self.initial_rss_peak, self.elapsed

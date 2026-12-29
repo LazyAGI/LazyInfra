@@ -1,7 +1,7 @@
 """Translate policy decisions into base and bound extensions, in physical row order."""
 from array import array
 
-from ..common.contracts import freeze
+from ..common.contracts import freeze, require
 from .columns import admit, budget_options, checked, column, native, view, Projection
 from .projection import Items, RowIndex, RowMap, key_order, ordinals
 
@@ -34,14 +34,11 @@ class Signals:
         required = {s.instruction: s for s in reversed(template.requires)}
         reads = [required[producers[m]] for m in template.reads.values()]
         seen = set(reads)
+        reads.extend(signal for signal in template.requires if signal not in seen)
         for signal in reads:
             parents.append(index[signal.instruction])
             self.inputs.append(self.label(signal))
-        for signal in template.requires:
-            if signal not in seen:
-                parents.append(index[signal.instruction])
-                self.inputs.append(self.label(signal))
-        return len(reads)
+        return len(template.reads)
 
     def columns(self, valid):
         from ..common.contracts import dumps
@@ -76,7 +73,10 @@ def seal_graph(base, c, *, consume=False):
     options = budget_options(True)
     draft = native.PlanDraft(**options)
     ids = array("I")
-    first = array("I")
+    kinds, masks, allowed, groups = [], [], [], {}
+    sizes, durations, demands = array("Q"), array("Q"), array("I")
+    ranks, joint, released = array("I"), array("i"), array("Q")
+    memory = base.storage.objects
     raw = {name: array("Q") for name in ("peer", "layer", "wave", "block", "node", "reads", "persistent")}
     parents, offsets, valid = array("I"), array("I", [0]), bytearray()
     signals = Signals()
@@ -93,9 +93,20 @@ def seal_graph(base, c, *, consume=False):
         services = []
         for i, t in enumerate(rows, start):
             k = t.id
-            if (t.cost.expression or t.attrs.get("expr") or t.attrs.get("schedule", {}).get("condition")
+            spec = t.attrs.get("schedule", {})
+            runtime = t.attrs.get("runtime", {})
+            if (t.expression or spec.get("condition")
                     or "migration" in t.attrs or k.purpose == "submit" and t.attrs.get("bitmap")):
                 c.conditional.add(i)
+            token = (t.attrs["group"], t.attrs["serial"]) if runtime.get("joint") else None
+            joint.append(groups.setdefault(token, len(groups)) if token else -1)
+            fixed = spec.get("fixed")
+            if "fixed" in spec:
+                require(type(fixed) is int and 0 <= fixed < 256, "stream", k, fixed)
+            allowed.append(0 if fixed is None else 1 << fixed)
+            c.optional.extend((c.index[parent], i) for parent in spec.get("optional", ()))
+            ranks.append(k.rank)
+            released.append(sum(memory[s].size for s in t.release))
             peer = t.attrs.get("direct", t.attrs.get("message"))
             raw["peer"].append(k.rank if peer is None else peer.destination)
             raw["layer"].append(k.layer or 0)
@@ -103,7 +114,7 @@ def seal_graph(base, c, *, consume=False):
             valid.append(t.wave is not None)
             raw["block"].append(k.block or 0)
             raw["node"].append(k.call)
-            raw["persistent"].append(any(base.storage.objects[s].persistent for s in t.allocate))
+            raw["persistent"].append(any(memory[s].persistent for s in t.allocate))
             raw["reads"].append(signals.append(t, producers, c.index, parents))
             ordered_deps = c.deps(i)
             if tuple(dict.fromkeys(parents[offsets[-1]:])) != tuple(ordered_deps):
@@ -111,28 +122,32 @@ def seal_graph(base, c, *, consume=False):
                 logical_ids.append(len(ordered_deps))
                 logical_ids.extend(ordered_deps)
             offsets.append(len(parents))
-            services.append(_service(t, c.slots[i], c.duration[i], c.demand[i]))
+            estimate = runtime.get("duration_ns", t.attrs.get("estimate_ns"))
+            services.append(_service(t, sum(memory[s].size for s in t.allocate), *c.resources(t.stages, estimate)))
         for i, p in enumerate(checked(draft.extend(rows, tuple(services))), start):
-            if p == len(first):
-                first.append(i)
+            if p == len(kinds):
+                service = services[i-start]
+                kinds.append(service["kind"])
+                masks.append(allowed[i])
+                sizes.append(service["size"])
+                durations.append(service["duration"])
+                demands.append(service["demand"])
             ids.append(p)
         del rows, services
     ordered, inverse = key_order(keys)
     roots = freeze(dict(storage=base.storage, initial=base.storage.initial, messages=base.messages,
                         exchanges=base.exchanges, training=base.training, hardware=base.training.get("hardware", {})))
     details = checked(draft.seal(roots))
-    fields = dict(rank=column(c.rank, "I"), profile=column(ids, "I"),
+    fields = dict(rank=column(ranks, "I"), profile=column(ids, "I"),
                   offset=column(offsets, "I"), parents=column(parents, "I"),
                   ordered_ports=column([], "B"), sort_key=column(inverse, "I"),
                   logical_row=column(logical_rows, "I"), logical_ids=column(logical_ids, "I"),
-                  profile_size=column((c.slots[i] for i in first), "Q"),
-                  profile_duration=column((c.duration[i] for i in first), "Q"),
-                  profile_demand=column((c.demand[i] for i in first), "I"),
-                  group=column(c.group, "I"), released=column(c.released, "Q"),
-                  **_masks(c.allowed), **signals.columns(valid))
+                  profile_size=column(sizes, "Q"), profile_duration=column(durations, "Q"),
+                  profile_demand=column(demands, "I"), group=column(joint, "I"),
+                  released=column(released, "Q"), **_masks(allowed), **signals.columns(valid))
     fields.update({name: column(values, "Q") for name, values in raw.items()})
     handle = checked(native.seal_base(fields, details=details, **options))
-    c.handle = handle
+    c.load_profiles(handle)
     c.keys = Items(handle, range(n))
     c.index = RowIndex(c.keys, keys)
     c.ordered = Items(handle, ordered)
@@ -140,14 +155,10 @@ def seal_graph(base, c, *, consume=False):
     # Logical parents preserve signal order, unlike the repeated physical read ports.
     c.parents, c.offset = ordinals(c.parents), ordinals(c.offset)
     c.optional, c.conditional = tuple(c.optional), frozenset(c.conditional)
-    c._read_targets = view(handle, "target")
-    for name in ("rank", "peer", "profile", "wave", "node", "reads", "released", "read_count", "out_offset"):
-        setattr(c, name, view(handle, name))
-    c.kind = Projection(c.profile, tuple(c.kind[i] for i in first).__getitem__)
-    c.allowed = Projection(c.profile, tuple(c.allowed[i] for i in first).__getitem__)
+    c.released = view(handle, "released")
+    c.kind = Projection(c.profile, tuple(kinds).__getitem__)
+    c.allowed = Projection(c.profile, tuple(masks).__getitem__)
     c.group = Projection(view(handle, "group"), _signed)
-    for key, name in (("slots", "size"), ("duration", "duration"), ("demand", "demand")):
-        setattr(c, key, Projection(c.profile, view(handle, "profile_" + name).__getitem__))
     return c
 
 

@@ -103,10 +103,10 @@ def _gradient(s, series, training):
         for group in sorted(groups):
             sizes = tuple(byte_size((s.parameters[name,r].resident.valid,),dtype) for r in group)
             local = tuple(m for m in selected if m.shard.rank in group)
-            matrix = {(src,dst):sizes[i] for src in group for i,dst in enumerate(group)}
+            matrix = {(src, dst): size for src in group for dst, size in zip(group, sizes)} if direct else {}
             position = (*pos,wave,"shard",group)
             request = Request("Direct" if direct else "ReduceScatter", position,group,sum(sizes),
-                              sizes,matrix if direct else {},purpose="gradient",inputs=local,
+                              sizes,matrix,purpose="gradient",inputs=local,
                               attributes=attrs)
             stages.append(request)
             for rank in group:
@@ -351,12 +351,15 @@ class CommunicationPlanner:
         for req in requests:
             before = dict.fromkeys((*req.after, *(p for m in req.inputs for p in previous.get(m, ())),
                                     *req.attributes.get("wait_all", ())))
-            fields = dict(req.attributes)
+            fields = {}
             if req.position in uses:
                 fields["first_use"] = uses[req.position]
             if submit_after.get(req.position):
                 fields["submit_after"] = tuple(submit_after[req.position])
-            result.append(replace(req, after=tuple(before), attributes=fields))
+            after = tuple(before)
+            if fields or req.after != after:
+                req = replace(req, after=after, attributes=dict(req.attributes, **fields))
+            result.append(req)
         return result
 
     @staticmethod
@@ -391,7 +394,10 @@ class CommunicationPlanner:
                 require(set(team) == slices.keys() == by_rank.keys(), "collective_mismatch", pos)
                 sizes = tuple(matrix.get((team[0], rank), 0) for rank in team)
             elif d.kind == "AllGather":
-                sizes = tuple(max((n for (src,_),n in matrix.items() if src == r),default=0) for r in team)
+                maxima = defaultdict(int)
+                for (src, _), amount in matrix.items():
+                    maxima[src] = max(maxima[src], amount)
+                sizes = tuple(map(maxima.__getitem__, team))
         elif d.kind == "Context":
             sizes = tuple(byte_size(tuple(a.valid for a in by_rank[r]),dtype)
                           if r in by_rank else 0 for r in team)

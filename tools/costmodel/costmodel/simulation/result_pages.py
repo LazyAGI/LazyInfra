@@ -10,7 +10,7 @@ from struct import Struct
 from tempfile import TemporaryFile
 from weakref import finalize
 
-from ..common.contracts import Failure, TupleView, _decode, dumps
+from ..common.contracts import Failure, TupleView, _decode, dumps, wire_pages
 from ..planning.columns import MemoryLimit, _budget, admit, native
 
 PAGE = 256
@@ -148,12 +148,7 @@ class Changes(TupleView):
         return memoryview(native.Column(raw, len(raw)))
 
     def wire_parts(self):
-        yield b'["list",['
-        for i in range(len(self)):
-            if i:
-                yield b','
-            yield self._pages.raw(i)
-        yield b']]'
+        return wire_pages(map(self._pages.raw, range(len(self))))
 
     @property
     def metrics(self):

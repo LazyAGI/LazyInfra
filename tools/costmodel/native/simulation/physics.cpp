@@ -253,8 +253,7 @@ void Physics::hold(Candidate& candidate, const Admission& decision) {
 }
 
 Physics::Mode Physics::mode(Id row) {
-    auto peers = group(row);
-    if (peers.empty()) peers = {&row, 1};
+    auto peers = members(row);
     bool found = false, trial = true;
     for (Id peer : peers) {
         auto spec = fetch(peer);
@@ -286,8 +285,7 @@ void Physics::prepare(Id row) {
         candidate.order = {task.key, deps.ready_ns(row), task.rank, task.member, task.priority};
         return;
     }
-    auto peers = group(row);
-    if (peers.empty()) peers = {&row, 1};
+    auto peers = members(row);
     if (peers.size() > 1) {
         if (!seen_.insert(peers.front()).second) return;
         for (Id peer : peers)
@@ -317,13 +315,7 @@ void Physics::prepare(Id row) {
         order.member = std::min(order.member, task.member);
         order.priority = std::min(order.priority, task.priority);
         if (peers.size() > 1) candidate.members.push_back(task.member);
-        for (auto slot : task.slots) request.claim(slot.resource, slot.amount);
-        if (task.grid) {
-            task.placement = request.grids.size();
-            request.grids.push_back(*task.grid);
-        }
-        for (auto& item : task.memory) request.memory.push_back(std::move(item));
-        task.memory.clear();
+        task.contribute(request);
     }
     order.key = candidate.tasks.front().key;
     if (peers.size() > 1) {
@@ -398,13 +390,12 @@ void Physics::start(Candidate& candidate, const Admission& decision) {
         auto& flight = flights_.emplace(row, InFlight{
             std::move(task), token, leader, joint}).first->second;
         const auto& bound = flight.task;
-        before_start(row);
+        before_start(row, candidate.request.prefetch && row == leader ? &decision : nullptr);
         if (bound.channel) {
             messages.send(row, *bound.channel, bound.posted);
             observe(Event::transfer, row, {.message = &*bound.channel});
         }
         ++starts;
-        peak_active = std::max<Id>(peak_active, flights_.size());
         stages(flight, decision);
         after_start(row);
     }

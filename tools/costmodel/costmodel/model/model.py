@@ -6,7 +6,7 @@ from functools import lru_cache, partial
 from inspect import getsource
 from hashlib import sha256
 import json
-from itertools import product
+from itertools import chain, pairwise, product
 from math import gcd, prod
 from operator import add, getitem, mul, sub
 import os
@@ -155,16 +155,17 @@ def _storage(tensor, spec, path, writable):
     return size
 
 
+def _parameter_refs(graph):
+    return (node.outputs["value"] for node in graph.calls if node.traits.get("parameter"))
+
+
 def validate_storage(graph):
     meta = graph.metadata
     if "tensors" not in meta:
         return
     tensors = meta["tensors"]
     groups = {}
-    for node in graph.calls:
-        if not node.traits.get("parameter"):
-            continue
-        ref = node.outputs["value"]
+    for ref in _parameter_refs(graph):
         param = ref.spec.parameter
         tensor = tensors.get(ref.value_id, {})
         path = "parameters." + param.name
@@ -182,39 +183,28 @@ def validate_storage(graph):
         validate(tensor["storage"] not in groups, "storage_alias", "buffers." + name)
 
 
-def _whole_parameters(graph):
-    tensors = graph.metadata.get("tensors")
-    if not tensors or not graph.parameters or graph.metadata.get("shared_storage"):
-        return False
-    for node in graph.calls:
-        if node.traits.get("parameter"):
-            ref = node.outputs["value"]
-            tensor = tensors[ref.value_id]
-            if (tensor["offset"] or tensor["storage_bytes"] != byte_size(ref.spec.shape, ref.spec.dtype)
-                    or not _injective(ref.spec.shape, tensor["stride"])):
-                return False
-    return all(_whole_parameters(attempt) for attempt in graph.attempts.values())
-
-
-def _without_storage(graph):
+def _without_storage(graph, *, whole=True):
     """Reconstruct the previous representation of a proven parameter graph."""
+    if whole and (not graph.metadata.get("tensors") or not graph.parameters or graph.metadata.get("shared_storage")):
+        return None
     tensors = dict(graph.metadata["tensors"])
-    for node in graph.calls:
-        if node.traits.get("parameter"):
-            value = node.outputs["value"].value_id
-            tensor = dict(tensors[value])
-            del tensor["storage_bytes"]
-            tensors[value] = tensor
-    return replace(graph, metadata=dict(graph.metadata, tensors=tensors),
-                   attempts={i: _without_storage(g) for i, g in graph.attempts.items()})
+    for ref in _parameter_refs(graph):
+        tensor = dict(tensors[ref.value_id])
+        if whole and (tensor["offset"] or tensor["storage_bytes"] != byte_size(ref.spec.shape, ref.spec.dtype)
+                      or not _injective(ref.spec.shape, tensor["stride"])):
+            return None
+        del tensor["storage_bytes"]
+        tensors[ref.value_id] = tensor
+    attempts = {i: _without_storage(g, whole=whole) for i, g in graph.attempts.items()}
+    if all(attempts.values()):
+        return replace(graph, metadata=dict(graph.metadata, tensors=tensors), attempts=attempts)
 
 
 def prior_parameters(graph, snapshot):
     """Allow the previous identity only when every backing was an entire dense tensor."""
     evidence = snapshot.implementation.get("prior_parameters")
-    if not evidence or evidence[0] != snapshot.implementation.get("bundle") or not _whole_parameters(graph):
+    if not evidence or evidence[0] != snapshot.implementation.get("bundle") or not (old := _without_storage(graph)):
         return graph, snapshot
-    old = _without_storage(graph)
     implementation = dict(snapshot.implementation, graph=old.fingerprint, bundle=evidence[1])
     del implementation["prior_parameters"]
     return old, replace(snapshot, implementation=implementation)
@@ -233,12 +223,10 @@ def missing_buffer_evidence(graph):
             history = mutation.get("history", ())
             if not history or history[-1] != mutation["write"]:
                 return f"buffers.{name}.history"
-            previous = read
-            for value in history:
+            for previous, value in pairwise(chain((read,), history)):
                 if value not in graph.values.refs or not any(
                         v and v.value_id == previous for _, v in graph.producer(value).inputs.items()):
                     return f"buffers.{name}.history"
-                previous = value
 
 
 class ModelBundle(FrozenRecord):
@@ -285,19 +273,19 @@ class ModelBundle(FrozenRecord):
                          and dumps(node.work) == dumps(op.work(node.domain, node.attrs)),
                          "version", f"{location}.{node.id.index}", required="recapture")
 
-    def _prior(self):
-        graph = _without_storage(self.graph)
-        return replace(self, graph=graph, manifest=dict(self.manifest, graph=graph.fingerprint))
+    def _prior(self, *, whole=True):
+        if graph := _without_storage(self.graph, whole=whole):
+            return replace(self, graph=graph, manifest=dict(self.manifest, graph=graph.fingerprint))
 
     def prior_parameters(self):
-        if _whole_parameters(self.graph):
-            return self.fingerprint, self._prior().fingerprint
+        if prior := self._prior():
+            return self.fingerprint, prior.fingerprint
 
     def with_parameter_storage(self, captured):
         """Attach a fresh source capture only to its exact earlier artifact."""
         validate_storage(captured.graph)
         validate(captured.graph.parameters and "tensors" in captured.graph.metadata
-                 and captured._prior().fingerprint == self.fingerprint,
+                 and captured._prior(whole=False).fingerprint == self.fingerprint,
                  "version", "parameters", required="matching source capture")
         return captured
 
@@ -421,6 +409,7 @@ def _bind(value, bindings, values=None):
 
 
 _ROWS = {"tokens", "supervised"}
+_SHAPE_ONLY = {"aten.ones_like.default", "aten.new_zeros.default", "aten.rand_like.default"}
 
 
 def _row_expression(value, names):
@@ -523,8 +512,8 @@ def _captured_rows(bundle, axes, gaps):
     aligned = views | {"aten.detach.default", "aten.relu.default", "aten.threshold_backward.default",
                        "aten.rand_like.default", "aten.mul.Tensor", "aten.add.Tensor", "aten.ones_like.default",
                        "aten.expand.default"}
-    static = {k for k in graph.gradients if graph.producer(k).phase == "source"
-              and graph.producer(k).attrs.get("name") not in declared}
+    static = {k for k in graph.gradients if (node := graph.producer(k)).phase == "source"
+              and node.attrs.get("name") not in declared}
     protected = {graph.gradients[k].value_id for k in static}
     protected.update(c.gradient.value_id for k in static for c in graph.contributions(k))
 
@@ -601,13 +590,14 @@ def _bind_states(b):
         tensor = b.metadata["tensors"].get(read, {})
         stride = tensor.get("stride", contiguous_strides(spec.shape))
         offset = tensor.get("offset", 0)
-        owner = owners.get(tensor.get("storage", read), name)
+        storage = tensor.get("storage", read)
+        owner = owners.get(storage, name)
         if name not in buffers:
             # A synthetic stream has a native scalar owner, not a captured buffer.
             tensor = dict(tensor, storage_bytes=byte_size(spec.shape, spec.dtype),
                           shape=spec.shape, stride=stride, offset=offset)
         size = _storage(tensor, spec, name, name in mutations)
-        validate(tensor.get("storage", read) in owners.keys() | {read}, "storage", name)
+        validate(storage == read or storage in owners, "storage", name)
         if owner != name:
             validate(slots[buffers[owner]]["size"] == size and not mutations.keys() & {owner, name},
                      "mutation_alias", name, owner)
@@ -652,13 +642,16 @@ def contribution_plan(graph):
     if ((not axes and not mutations)
             or (not joint and not any(_reduced_rows(node, axes) for node in graph.calls))):
         return {}, {}, set(), {}
+    writes = {value for effect in mutations.values() for value in effect.get("history", (effect["write"],))}
+    local = writes | {effect["read"] for effect in mutations.values()}
     complete = set()
     linear = {"aten.t.default", "aten.view.default", "aten.detach.default", "aten.expand.default"}
-    shape_only = {"aten.ones_like.default", "aten.new_zeros.default", "aten.rand_like.default"}
     # A scalar literal added to a partial is not linear. Unlike a tensor term
     # it has no independent port on which the layout can select an owner.
     for node in reversed(graph.calls):
-        if node.traits.get("aggregate") or node.op in shape_only:
+        if node.traits.get("rng_stream"):
+            local.update(ref.value_id for _, ref in node.outputs.items())
+        if node.traits.get("aggregate") or node.op in _SHAPE_ONLY:
             continue
         tensor_add = node.op == "aten.add.Tensor" and len(node.inputs.entries) == 2
         scalar_scale = node.op == "aten.mul.Tensor" and len(node.inputs.entries) == 1
@@ -670,13 +663,8 @@ def contribution_plan(graph):
 
     reductions, gaps, once, invocation = {}, {}, set(), {}
     partial = set()
-    local = {vid for effect in mutations.values()
-             for vid in (effect["read"], *effect.get("history", (effect["write"],)))}
-    for node in graph.calls:
-        if node.traits.get("rng_stream"):
-            local.update(ref.value_id for _, ref in node.outputs.items())
     operations = [node for node in graph.calls if node.phase in ("forward", "backward")
-                  and node.outputs.entries and node.op not in shape_only]
+                  and node.outputs.entries and node.op not in _SHAPE_ONLY]
     for node in operations:
         output = node.outputs.entries[0][1].value_id
         row = _reduced_rows(node, axes)
@@ -698,7 +686,7 @@ def contribution_plan(graph):
             local.update(ref.value_id for _, ref in node.outputs.items())
 
     if local:
-        _slot_sums(graph, reductions, local, shape_only, invocation, gaps)
+        _slot_sums(graph, writes, reductions, local, invocation, gaps)
     for node in operations:
         operands = {key.name: ref.value_id for key, ref in node.inputs.items() if ref}
         output = node.outputs.entries[0][1].value_id
@@ -736,7 +724,7 @@ def _couples(node):
     return node.op == "aten.relu.default" or (node.op == "aten.mul.Tensor" and len(node.inputs.entries) == 2)
 
 
-def _entry_accumulations(graph, writes, candidates, reductions, shape_only):
+def _entry_accumulations(graph, writes, candidates, reductions):
     """Identify linear inputs of a transition, also when built twice.
 
     Use the incoming state versions and exact contracted input ports as
@@ -746,14 +734,14 @@ def _entry_accumulations(graph, writes, candidates, reductions, shape_only):
         return set()
     transition = set(writes)
     for node in reversed(graph.calls):
-        if node.op not in shape_only and any(ref.value_id in transition for _, ref in node.outputs.items()):
+        if node.op not in _SHAPE_ONLY and any(ref.value_id in transition for _, ref in node.outputs.items()):
             transition.update(ref.value_id for _, ref in node.inputs.items() if ref)
     shared = candidates & transition
     if not shared or shared == candidates:
         return shared
     sources = {effect["read"]: {effect["read"]} for effect in graph.metadata["mutations"].values()}
     for node in graph.calls:
-        if node.op in shape_only or node.phase != "forward":
+        if node.op in _SHAPE_ONLY or node.phase != "forward":
             continue
         inputs = tuple(v.value_id for _, v in node.inputs.items() if v)
         origins = set().union(*(sources.get(value, ()) for value in inputs))
@@ -772,8 +760,7 @@ def adjoint_readers(calls, objective):
     targets = {objective}
     readers = set()
     for node in reversed(calls):
-        if node.phase != "forward" or node.op in (
-                "aten.detach.default", "aten.ones_like.default", "aten.new_zeros.default", "aten.rand_like.default"):
+        if node.phase != "forward" or node.op in _SHAPE_ONLY or node.op == "aten.detach.default":
             continue
         if any(ref.value_id in targets for _, ref in node.outputs.items()):
             readers.add(node.id)
@@ -781,13 +768,11 @@ def adjoint_readers(calls, objective):
     return readers
 
 
-def _slot_sums(graph, reductions, local, shape_only, invocation, gaps):
+def _slot_sums(graph, writes, reductions, local, invocation, gaps):
     """Match each reduction reader and its VJP across broadcasts and views."""
     # Only committed versions and random samples are hard boundaries.
     # A coefficient can be on the path to several writes and still have
     # independent loss readers, each of which may need a different sum.
-    writes = {value for effect in graph.metadata.get("mutations", {}).values()
-              for value in effect.get("history", (effect["write"],))}
     derived = set(reductions)
     live = set(graph.gradients)
     updated = set(writes)
@@ -797,7 +782,7 @@ def _slot_sums(graph, reductions, local, shape_only, invocation, gaps):
         outputs = {v.value_id for _, v in node.outputs.items() if hasattr(v, "spec")}
         if node.traits.get("rng_stream"):
             updated.update(outputs)
-        if node.op in shape_only:
+        if node.op in _SHAPE_ONLY:
             continue
         inputs = {v.value_id for _, v in node.inputs.items() if v}
         if node.op != "aten.detach.default" and not inputs.isdisjoint(live):
@@ -809,7 +794,7 @@ def _slot_sums(graph, reductions, local, shape_only, invocation, gaps):
     # A linear accumulation into the entry snapshot has two legitimate
     # readers: the slot update and the global loss. Receiving a later
     # version, a sample, or a coupled cotangent also binds its loss reader.
-    entry = _entry_accumulations(graph, writes, (derived & local) - updated, reductions, shape_only)
+    entry = _entry_accumulations(graph, writes, (derived & local) - updated, reductions)
     # A pure coefficient that carries no adjoint can be evaluated separately
     # at each requested scope without re-running the writer or sampler.
     shareable = derived - live - reductions.keys()
@@ -821,7 +806,7 @@ def _slot_sums(graph, reductions, local, shape_only, invocation, gaps):
     loss_readers = set()
     scoped, readers, products = set(), set(), set()
     for node in reversed(graph.calls):
-        if node.op in shape_only or node.phase != "forward":
+        if node.op in _SHAPE_ONLY or node.phase != "forward":
             continue
         if any(v.value_id in writes for _, v in node.outputs.items()):
             continue
@@ -1051,11 +1036,13 @@ class ModelAnalyzer:
         return matches[0]
 
     def structure(self, name):
-        _, manifest, entry = self._select({"kind": name})
+        path, manifest, entry = self._select({"kind": name})
         if "ir" in manifest:
             from .ir import model_structure
             return freeze(model_structure(entry["ir"]))
-        return self.load(name).graph.metadata["structure"]
+        sealed_name = manifest.get("bundle_name", manifest["name"])
+        bundle = _read_variant(path.with_name("graph.jsonl"), manifest, entry, sealed_name, self.registry)
+        return bundle.graph.metadata["structure"]
 
     def load(self, model, loss=None, tensors=()):
         if isinstance(model, ModelBundle):
@@ -1143,11 +1130,11 @@ class ModelAnalyzer:
             b.metadata.setdefault("compositions", {})[path] = ports
         b.aliases.update(_bind(template.values.aliases, bindings, values))
         for vid, grad in template.gradients.items():
-            b.gradients[values[vid].value_id] = values[grad.value_id]
+            owner = values[vid].value_id
+            b.gradients[owner] = values[grad.value_id]
             for c in template.contributions(vid):
                 if c.node in nodes:
-                    b.contributions[values[vid].value_id].append(
-                        replace(c, node=nodes[c.node], gradient=values[c.gradient.value_id]))
+                    b.contributions[owner].append(replace(c, node=nodes[c.node], gradient=values[c.gradient.value_id]))
         for name in ("objective", "saved", "mutations", "buffers", "tensors", "adjoint_sources"):
             if name in meta:
                 b.metadata[name] = _bind(meta[name], bindings, values)
@@ -1158,6 +1145,10 @@ class ModelAnalyzer:
 
     def bind(self, bundle, task, workload):
         bundle.validate(self.registry)
+        return self._bind_loaded(bundle, task, workload)
+
+    def _bind_loaded(self, bundle, task, workload):
+        """Use a bundle already loaded and verified against this registry."""
         update = workload.sequences[0].updates[0]
         if isinstance(update, CountedUpdate):
             return self._counted(bundle, task, workload)

@@ -56,6 +56,14 @@ struct Input {
             default: { Id v; std::memcpy(&v, ptr, 8); return v; }
         }
     }
+    Id lower_bound(Id value, Id first, Id last) const {
+        while (first < last) {
+            Id mid = first + (last-first)/2;
+            if ((*this)[mid] < value) first = mid+1;
+            else last = mid;
+        }
+        return first;
+    }
     Id maximum() const {
         Id result = 0;
         for (Id i = 0; i < size; ++i) result = std::max(result, (*this)[i]);
@@ -63,6 +71,12 @@ struct Input {
     }
     Id sentinel() const { return NO_ID >> (64 - 8 * width); }
 };
+
+inline void write_column(Storage<std::byte>& dest, unsigned width, Id index, Id value) {
+    auto source = reinterpret_cast<const std::byte*>(&value);
+    if constexpr (std::endian::native == std::endian::big) source += sizeof(value)-width;
+    std::memcpy(dest.data()+index*width, source, width);
+}
 
 class Dense {
     Storage<std::byte> data_;
@@ -105,13 +119,24 @@ public:
     void set(Id i, Id value) {
         if (i >= size()) throw std::out_of_range("column write");
         if (value > view().sentinel()) throw std::overflow_error("column value");
-        auto ptr = data_.data() + width_ * i;
-        if constexpr (std::endian::native == std::endian::little) {
-            std::memcpy(ptr, &value, width_);
-        } else {
-            std::memcpy(ptr, reinterpret_cast<const std::byte*>(&value) + 8 - width_, width_);
-        }
+        write_column(data_, width_, i, value);
     }
+
+    // CSR counts start one slot to the right. During the fill, each
+    // prefix doubles as the write cursor for its own segment.
+    void prefix() {
+        for (Id i = 1; i < size(); ++i) set(i, add((*this)[i-1], (*this)[i]));
+    }
+    Id advance(Id i) {
+        Id pos = (*this)[i];
+        set(i, pos+1);
+        return pos;
+    }
+    void restore_offsets() {
+        for (Id i = size()-1; i; --i) set(i, (*this)[i-1]);
+        set(0, 0);
+    }
+
     void grow(Budget& budget, Id maximum) {
         if (width_for(maximum) <= width_) return;
         Dense promoted(budget, size(), maximum, 1, "column.promote");

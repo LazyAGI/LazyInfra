@@ -24,7 +24,6 @@ struct Line {
 struct ActiveState {
     Id row, qualified, start, ready;
     bool submitted, bound, fallback;
-    Id tail;
     const InFlight* flight;
     const Progress* progress;
     Ids missing;
@@ -41,18 +40,20 @@ struct HeldState {
 };
 struct QueueState {
     Id frame;
-    Slots positions;
-    std::map<Pair, Id> cursors, by_thread;
+    const Slots& positions;
+    const std::map<Pair, Id>& cursors;
+    const std::map<Pair, Id>& by_thread;
 };
+// The executor stays suspended throughout encoding. Borrow its live tables.
 struct Snapshot {
+    const std::map<Id, std::vector<Line>>& cache;
+    const LinesByDevice& used;
+    const Arbiter& arbiter;
     std::vector<ActiveState> active;
     std::vector<MemorySnapshot> pools;
     Slots slots, timers;
-    std::map<Id, std::vector<Line>> cache;
     std::vector<QueueState> queues;
     std::vector<HeldState> held;
-    LinesByDevice used;
-    std::map<Id, std::vector<Usage>> sm;
 };
 
 struct Waits {
@@ -63,16 +64,15 @@ struct Waits {
 
 // Port maps, bound instructions and messages are independent projections.
 // Most physical events only need the scalar fields and instance.
-enum class RowPart { core, ports, binding, transfer, all };
+enum class RowPart { core, ports, binding, transfer, pending };
 
 struct RowInfo {
-    Id frame, rank, ordinal, profile, thread, slot, stream, receiver;
+    Id frame, rank, profile, slot, stream, receiver;
     int64_t priority;
     Value key, member, instance, options, attributes, phase, stage, kind, physical;
     Value bound, ports, grid, transfer, publications, missing;
-    Ids group;
-    std::vector<SlotNeed> slots;
-    bool exclusive, fetch;
+    std::span<const Id> group;
+    std::span<const SlotNeed> slots;
 };
 struct UpdateInfo {
     FrameKey key;
@@ -81,7 +81,7 @@ struct UpdateInfo {
 };
 
 struct Metadata {
-    Id size, period, templates;
+    Id size, templates;
     bool multi, isolated, local, empty_boundary, summary;
     Recording recording;
     Value plan, source, work, sequence, sequence_key, slots, ranks, capacities, machines, unmatched;

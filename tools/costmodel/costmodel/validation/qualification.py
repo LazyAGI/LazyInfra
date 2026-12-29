@@ -27,8 +27,7 @@ def _choices(columns, supplied):
     if supplied.keys() != columns.keys():
         return None
     try:
-        return tuple(Column(FAMILY.get(key, "storage"), key, values).choose(supplied[key])
-                     for key, values in columns.items())
+        return tuple(column.choose(supplied[key]) for key, column in columns.items())
     except InputError:
         return None
 
@@ -62,7 +61,7 @@ def _partition(study):
 def _domain(study):
     """Check supplied actual decisions against a separately enumerated domain."""
     issues = Issues(_partition(study))
-    columns = study["columns"]
+    columns = {key: Column(FAMILY.get(key, "storage"), key, values) for key, values in study["columns"].items()}
     groups = study["groups"]
     bindings = set()
     for key, group in groups.items():
@@ -214,6 +213,12 @@ class Estimate(FrozenRecord):
             return max(0, value-half), value+half
 
 
+def _step(candidate):
+    value = candidate.get("step_ms")
+    if value is not None and (step := ratio(value)) > 0:
+        return step
+
+
 def _estimate(study, group, keys, observations):
     issues, rows = Issues(), {}
     resources = study["scope"]["resources"]
@@ -226,12 +231,11 @@ def _estimate(study, group, keys, observations):
                 peak = candidate.get("peaks", {}).get(rid)
                 if type(peak) is int and peak >= 0:
                     errors[rid].append(measured - peak)
-        forecast = candidate.get("step_ms")
-        if (forecast is None or ratio(forecast) <= 0 or observed.step_ms is None or
+        value = _step(candidate)
+        if (value is None or observed.step_ms is None or
                 observations[key].get("semantic") != "PASS" or observed.first_failure):
             issues.append(Issue((key,), "error_pair"))
         else:
-            value = ratio(forecast)
             rows[key] = (value, observed.step_ms, abs(value-observed.step_ms) / value)
     enough = len(rows) == len(keys) and len(keys) >= 20
     issues.check(enough, (group,), "error_count", max(len(keys), 20), len(rows))
@@ -255,8 +259,7 @@ class Prediction(FrozenRecord):
 
 
 def _predict(candidate, resources, estimate):
-    step = candidate.get("step_ms")
-    step = ratio(step) if step is not None and ratio(step)>0 else None
+    step = _step(candidate)
     states = {}
     for key, resource in resources.items():
         raw = candidate.get("peaks", {}).get(key)

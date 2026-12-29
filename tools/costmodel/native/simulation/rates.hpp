@@ -87,7 +87,7 @@ struct RateResult {
 
 struct RateStats {
     Id attachments = 0, detachments = 0, visited = 0, links = 0;
-    Id rounds = 0, priced = 0, batches = 0, peak_members = 0;
+    Id priced = 0, batches = 0;
 };
 
 class Rates {

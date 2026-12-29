@@ -4,11 +4,18 @@ from .common import OpSchema, Port, concrete, derived, discrete, gemm, require, 
 from .registry import OpDef
 
 
+def projection_dims(m, k, n, projection):
+    """Orient a forward product or its adjoint in the local GEMM coordinates."""
+    axes = {"y": (m, k, n), "x": (m, n, k), "w": (k, m, n)}
+    return dict(zip("mkn", axes[projection]))
+
+
 def linear_gradient(m, k, n, dx, key):
     """Use identical matrix axes and reductions for captured and expanded projections."""
-    dims = dict(m=m, k=n, n=k) if dx else dict(m=k, k=m, n=n)
+    projection = "x" if dx else "w"
+    dims = projection_dims(m, k, n, projection)
     partition = dict(axis="m", inputs=("dy",)) if dx else dict(axis="k", inputs=("dy", "x"), reduce=True)
-    return WorkDomain(dims), dict(matrix=True, projection="x" if dx else "w", work_key=key,
+    return WorkDomain(dims), dict(matrix=True, projection=projection, work_key=key,
                                   direction="dx" if dx else "dw", partial="column" if dx else None,
                                   partition=partition)
 

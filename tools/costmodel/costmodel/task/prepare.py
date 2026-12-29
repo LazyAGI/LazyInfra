@@ -315,7 +315,7 @@ class CostModel:
         implementation = {"version": rules.version, "rules": rules.fingerprint,
                           "operations": digest(operations)}
         snapshot = Snapshot(task, workload, hardware_key, implementation, conditions, source, constraints)
-        graph = ModelAnalyzer(self.registry).bind(bundle, snapshot.task, workload)
+        graph = ModelAnalyzer(self.registry)._bind_loaded(bundle, snapshot.task, workload)
         if any("region" in rule for rule in rules.rules.values()):
             from ..model.placement import bind_regions
             graph = bind_regions(graph, task, rules)

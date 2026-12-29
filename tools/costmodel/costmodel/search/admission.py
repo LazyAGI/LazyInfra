@@ -23,7 +23,7 @@ class Capacity:
 class InFlight:
     """A process-local lease. Only the controller owns its lifetime."""
     def __init__(self, size):
-        self.output = size.output
+        self.size = size
         self.options = budget_options(size.ordinary)
         self.token = promise("parallel.reserve", size.pending, ordinary=size.ordinary)
 
@@ -32,7 +32,7 @@ class InFlight:
         # The execution forecast covers queued work. Once running, individual
         # allocations are admitted against RSS and all other outstanding work.
         with self.token, memory_budget(**(_budget.get() or self.options)):
-            self.token.shrink(self.output)
+            self.token.shrink(self.size.output)
             yield
 
 

@@ -34,13 +34,10 @@ def norm_work(size):
     return MathWork(counts={"square": size, "add": predecessors(size), "finite": size})
 
 
-def _state(ref, opts):
-    fields = {"weight": ref.dtype}
-    if not ref.frozen:
-        fields.update({"gradient": "FP32", "master": "FP32", "first": "FP32", "second": "FP32"})
-    fields.update(opts.get("state", {}))
-    return {role: (dtype, opts.get("layouts", {}).get(role, "logical")) for role, dtype in fields.items()
-            if dtype is not None}
+def muon_products(a, b):
+    """Logical operation, precision selector and GEMM dimensions for each iteration."""
+    return (("Gram", "gram", (a, b, a)), ("GramSquare", "gram_square", (a, a, a)),
+            ("LeftMultiply", "left", (a, a, b)))
 
 
 class UpdateBuilder:
@@ -63,7 +60,13 @@ class UpdateBuilder:
     def initialize(self, builder, ref, version):
         opts = self.options
         group = self.groups[ref.name] = dict(opts, **opts.get("groups", {}).get(ref.group, {}))
-        self.states[ref.name] = _state(ref, group)
+        fields = {"weight": ref.dtype}
+        if not ref.frozen:
+            fields.update(dict.fromkeys(("gradient", "master", "first", "second"), "FP32"))
+        fields.update(group.get("state", {}))
+        layouts = group.get("layouts", {})
+        self.states[ref.name] = {role: (dtype, layouts.get(role, "logical"))
+                                 for role, dtype in fields.items() if dtype is not None}
         first = builder.metadata["attempt"] == 0
         self.ready[ref.name] = builder.effect(
             "Initialize" if first else "PreviousState", {}, ref.name, version,
@@ -88,14 +91,14 @@ class UpdateBuilder:
             validate(isinstance(row, (list, tuple)) and len(row) == 3
                      and all(type(v) in (int, float, Fraction) for v in row), "matrix_iterations", name, row)
         context = {"a": a, "b": b, "matrices": matrices, "transpose": height > width, "columns": columns}
+        products = muon_products(a, b)
         token = predecessor
         for iteration, coeff in enumerate(coefficients):
             attrs = dict(context, iteration=iteration, coefficients=coeff)
-            for op, shape, sliced in (("Gram", (a, b, a), True), ("GramSquare", (a, a, a), False),
-                                      ("LeftMultiply", (a, a, b), True)):
+            for op, _, shape in products:
                 work = gemm(*shape, matrices=matrices, expression="2*m*k*n*matrices")
                 token = builder.effect(op, {"previous": token}, name, version, attrs, work,
-                                       split_columns=sliced)
+                                       split_columns=op != "GramSquare")
                 if op == "Gram" and columns > 1:
                     token = builder.effect("GramSum", {"partial": token}, name, version, attrs,
                                            MathWork(counts={"elements": a*a*matrices}),
@@ -115,9 +118,9 @@ class UpdateBuilder:
                 builder.pending("missing_gradient", name, version)
         if builder.gaps:
             return
-        for name, ref in builder.parameters.items():
+        for name, value in builder.weights.items():
             if name not in self.ready:
-                self.initialize(builder, ref, version)
+                self.initialize(builder, value.spec.parameter, version)
         new_version = version + int(not overflow)
         builder.metadata.update(states=self.states, published=new_version, skipped=overflow, successes=int(not overflow))
         builder.phase = "update"
@@ -172,14 +175,15 @@ class UpdateBuilder:
             else:
                 raise InputError("optimizer", name, algorithm)
             state = tuple(role for role in self.states[name] if role != "gradient")
+            elements = prod(ref.shape)
             updated = builder.effect(op, inputs, name, new_version,
                                      {"read": tuple(self.states[name]), "write": state, "group": group},
-                                     MathWork(counts={role: prod(value.spec.shape) for role in state}),
+                                     MathWork(counts={role: elements for role in state}),
                                      state_access="update")
             if "master" in state and self.states[name]["master"][0] != value.spec.dtype:
                 updated = builder.effect("Refresh", {"master": updated}, name, new_version,
                                          {"dtype": value.spec.dtype},
-                                         MathWork(counts={"cast": prod(value.spec.shape)}),
+                                         MathWork(counts={"cast": elements}),
                                          control=True, state_access="refresh")
             sync = builder.effect("Synchronize", {"written": updated}, name, new_version,
                                   control=True, synchronize=True)

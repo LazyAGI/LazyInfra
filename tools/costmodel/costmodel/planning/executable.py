@@ -133,7 +133,7 @@ def _bind(base, action, *args):
 
 def _legacy(domain, schedule):
     """Explicit orders predating the ordinal certificate still need full coverage checks."""
-    ts = domain.instructions
+    ts = domain.index
     streams, queues = schedule.streams, schedule.queues
     lanes = schedule.placement
     host = {k: (thread, i) for thread, seq in queues.items() for i, k in enumerate(seq)}
@@ -141,11 +141,8 @@ def _legacy(domain, schedule):
         count = sum(map(len, table.values()))
         require(count == len(ts) and keys.keys() == ts.keys(), "coverage", name, count, len(ts))
         require(all(table.values()), "coverage", name, "empty")
-    if domain.multiqueue or domain.issuers:
+    if domain.multiqueue:
         domain.owners(schedule)
-    else:
-        for k in ts:
-            require(host[k][0] == domain.threads[k.rank], "thread", k, host[k][0])
 
     def ordered(a, b):
         return host[a][0] != host[b][0] or host[a][1] < host[b][1]
@@ -159,10 +156,10 @@ def _legacy(domain, schedule):
     domain.check_lanes([lanes[k][1] for k in domain.columns.keys], schedule)
     require(all(k.rank == lanes[k][0] for k in ts), "stream", "rank")
     if domain.atomic:
-        adjacent = {a: b for seq in streams.values() for a, b in zip(seq, seq[1:])}
+        adjacent = {a: b for seq in streams.values() for a, b in pairwise(seq)}
         require(domain.atomic.items() <= adjacent.items(), "atomic", "streams")
     for stream in streams.values():
-        for a,b in zip(stream, stream[1:]):
+        for a,b in pairwise(stream):
             require(ordered(a, b), "stream_order", (a,b))
 
 
@@ -294,7 +291,7 @@ class RankRows(FrozenRecord):
         times = ((dev.host_record_ns,dev.record_ns) if self.kind == "record"
                  else (dev.host_wait_ns,dev.wait_ns))
         signal = (complete(table.base.packed.key(p)) if table.base.packed else
-                  table.base.instructions[c.keys[p]].provides[0])
+                  c.handle.field(p, "provides")[0])
         return Sync(signal,c.keys[i],table.lanes[i],*times,self.kind)
 
     def __iter__(self):
@@ -363,21 +360,23 @@ class Receives(DirectEndpoints):
         return super().__getitem__(key)
 
 
-def _channels(base, ts):
+def _channels(base):
     if isinstance(base.messages, DirectMessages):
         return DirectChannels.project(base.messages)
     channels = {}
+    c = base.columns
     for key, msg in base.messages.items():
         require(key == msg.key, "message", key, key)
         src,dst = base.endpoints["send"][key],base.endpoints["receive"][key]
         if src==dst:
             require(not msg.after and msg.credit is None,"message",key,(src,dst))
         else:
-            require(src in ts[dst].predecessors,"message",key,(src,dst))
+            require(c.index[src] in c.deps(c.index[dst]),"message",key,(src,dst))
             previous = msg.after if msg.credit is None else (msg.credit, *msg.after)
             for prev in previous:
                 reason = "credit" if prev == msg.credit else "message"
-                require(base.endpoints["receive"].get(prev) in ts[src].predecessors,reason,key,(prev,src))
+                origin = base.endpoints["receive"].get(prev)
+                require(c.index.get(origin) in c.deps(c.index[src]), reason, key, (prev,src))
         channels[key] = Channel(key, src, dst, SignalId(src, "safe", key.block, "complete"),
                                 SignalId(dst, "readable", key.block, "complete"))
     return channels
@@ -399,7 +398,7 @@ def _sync(base, schedule, streams, context=None):
 
 
 def _conditional(t, spec, base):
-    expr = t.cost.expression or t.attrs.get("expr")
+    expr = t.expression
     args = spec.get("condition") or {}
     symbols = args.get("symbols", getattr(expr, "symbols", ()))
     choices = args.get("branches", getattr(expr, "branches", ()))
@@ -499,11 +498,6 @@ def _dependencies(domain, schedule, rows, keys):
     return RowMap(columns.ordered, columns.index, sources)
 
 
-def _build(base, schedule, prepared):
-    with holding("bind.validate", 18 * len(base.columns.rank), ordinary=base.packed is None):
-        return _bind_validated(base, schedule, prepared)
-
-
 def _bind_validated(base, schedule, prepared):
     if schedule.schema == "D06.v1":
         require(not schedule.multiqueue and not base.fixed and base.packed is None and base.matches_lock(schedule, prepared) and
@@ -520,7 +514,6 @@ def _bind_validated(base, schedule, prepared):
     if schedule.base != domain.key or schedule.policy != domain.policy:
         schedule = replace(schedule, base=domain.key, policy=domain.policy)
     require(len(set(schedule.gates)) == len(schedule.gates), "gate", "duplicate")
-    ts = domain.instructions
     if schedule.order or schedule.lanes or not domain.index:
         queues,streams = domain.check(schedule)
         if not domain.index:
@@ -532,9 +525,9 @@ def _bind_validated(base, schedule, prepared):
     if domain.index and (not schedule.order or domain.multiqueue):
         # Threads may overtake one another, never adjacent launches on one lane.
         for stream in streams.values():
-            for a, b in zip(stream, stream[1:]):
+            for a, b in pairwise(stream):
                 domain.host[b].add(a)
-    channels = _channels(base,ts)
+    channels = _channels(base)
     programs,received = {},defaultdict(dict)
     if isinstance(channels, DirectChannels):
         by_rank = _rank_rows((i, domain.columns.peer[i]) for i in channels.order)
@@ -545,7 +538,7 @@ def _bind_validated(base, schedule, prepared):
             received[key.destination][key] = c.receive
     c = domain.columns
     # Domain built the host mapping in physical order, including empty waits.
-    keys = tuple(domain.host) if domain.index else ()
+    keys = domain.keys if domain.index else ()
     shared = domain.multiqueue or len(queues) != len(base.ranks)
     if shared:
         order = schedule.indices if schedule.order else (
@@ -600,7 +593,8 @@ def _bind_validated(base, schedule, prepared):
                                      received[rank],fetches,conditions)
     predecessors = _dependencies(domain, schedule, rows, keys)
     for s in terminals:
-        valid = s in publications or s.instruction in ts and s in ts[s.instruction].provides
+        valid = s in publications or (s.instruction in c.index and
+                                      s in c.handle.field(c.index[s.instruction], "provides"))
         require(valid, "terminal", "end", s)
     require(set(publications) <= set(terminals), "terminal", "publish", terminals, publications)
     plan = ExecutablePlan(base, schedule, programs, queues, channels, predecessors, storage, terminals, base.source)
@@ -646,7 +640,9 @@ class StreamBinder:
         checked = BaseVerifier().checkBase(base)
         if isinstance(checked, Failure):
             return replace(checked, causes=(checked.location, checked.actual))
-        plan = _build(base.sealed(), schedule, self.prepared)
+        base = base.sealed()
+        with holding("bind.validate", 18 * len(base.columns.rank), ordinary=base.packed is None):
+            plan = _bind_validated(base, schedule, self.prepared)
         # The exact frozen object has just passed the full binding checks.
         # Replacement and deserialization produce a new instance.
         certify(plan)

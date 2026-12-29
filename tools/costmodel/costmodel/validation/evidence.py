@@ -208,8 +208,9 @@ def prediction(prepared, result, key):
     check(result.outcomes[key].status != "INCOMPLETE", "incomplete prediction")
     plan = result.plans[key]
     ev = result.evaluations[key]
-    check(result.keys == prepared.keys and ev.plan == plan.fingerprint
-          and ev.reference.version == prepared.keys.prediction, "foreign prediction")
+    keys = prepared.keys
+    check(result.keys == keys and ev.plan == plan.fingerprint
+          and ev.reference.version == keys.prediction, "foreign prediction")
     return freeze(dict(source=ev.source, plan=ev.plan, version=ev.reference.version,
                        evidence=tuple(r.fingerprint for r in ev.records),
                        reuse=reuse_keys(prepared,plan), choices=key, order=result.outcomes[key].order,
@@ -308,7 +309,8 @@ def attach(prepared, domain, qualification, key, plan, resource_ids):
     study = domain.study
     candidate = study["candidates"][key]
     scope = qualification.scope
-    version = prepared.keys.prediction
+    keys = prepared.keys
+    version = keys.prediction
     report = qualification.report
     valid = (qualification.status == "PASS" and qualification.seal == domain.fingerprint
              and report is not None and report.source == "measured" and report.status == "PASS"
@@ -316,7 +318,7 @@ def attach(prepared, domain, qualification, key, plan, resource_ids):
              and study.get("source") == prepared.snapshot.source == plan.source == "measured"
              and candidate["source"]=="measured" and candidate["version"]==version
              and candidate["plan"]==plan.fingerprint and key in domain.ranking
-             and scope.get("task")==prepared.keys.comparison and scope.get("calibration")==prepared.performance.version
+             and scope.get("task")==keys.comparison and scope.get("calibration")==prepared.performance.version
              and scope.get("hardware") == prepared.machine.version
              and scope.get("implementation") == prepared.catalog.version
              and not scope_issues(study["scope"], scope))

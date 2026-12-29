@@ -134,7 +134,7 @@ public:
 
     std::shared_ptr<const Annotations> details;
 
-    BoundRows(Budget& b, std::shared_ptr<const BaseRows> owner, const Fields& data, bool positions,
+    BoundRows(Budget& b, const Fields& data, std::shared_ptr<const BaseRows> owner, bool positions,
               std::shared_ptr<const Annotations> extra = {})
         : offsets_(b, optional(data, "host_offset")), hosts_(b, optional(data, "host_parent")),
           issuers_(b, optional(data, "issuer")), submit_(b, optional(data, "submit")),

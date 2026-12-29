@@ -10,7 +10,7 @@ from ..common.contracts import FrozenRecord, InputError
 from ..simulation.native_records import is_native
 from ..hardware.performance import reserve_engines
 from .columns import holding
-from .projection import GeneratedKeys
+from .projection import GeneratedKeys, row_ids
 
 VERSION = "9.15.6755"
 SEED = 42
@@ -99,7 +99,7 @@ def _window(domain, schedule, turn, focus, info):
             if len(selected) == WINDOW:
                 break
     info["coverage"] = len(selected), len(order)
-    return tuple(k for k in order if k in selected)
+    return {k:n for n,k in enumerate(order) if k in selected}
 
 
 def _project(domain, schedule, keys, info, m, point, split):
@@ -256,12 +256,11 @@ def _propose(domain, schedule, seen, remaining, machine, turn, focus, limit, blo
     if ortools.__version__ != VERSION:
         raise InputError("version", "ortools", ortools.__version__, VERSION)
     info = dict(calls=[], frozen={})
-    keys = _window(domain, schedule, turn, focus, info)
-    if not keys:
+    selected = _window(domain, schedule, turn, focus, info)
+    if not selected:
         return None, dict(info, reason="joint_size")
-    window = set(keys)
-    start = next(i for i, k in enumerate(schedule.indices) if k in window)
-    stop = len(schedule.indices) - next(i for i, k in enumerate(reversed(schedule.indices)) if k in window)
+    keys, window = tuple(selected), set(selected)
+    start, stop = selected[keys[0]], selected[keys[-1]] + 1
     info.update(offset=start, span=stop - start, size=len(keys), nodes=keys)
     c = domain.columns
     permitted = domain.optional | set(schedule.gates)
@@ -357,13 +356,13 @@ def _propose(domain, schedule, seen, remaining, machine, turn, focus, limit, blo
         # An atomic chain cannot split. A joint launch shares a start across ranks.
         members = domain.group.get(i, ())
         if members:
-            if not set(members) <= window or len({c.rank[j] for j in members}) == 1:
+            if len({c.rank[j] for j in members}) == 1:
                 info["frozen"][i] = "atomic"
                 options = (schedule.lanes[i],)
             else:
                 m.add(execution[i] == linked.setdefault(members, execution[i]))
         unit = domain.by_id.get(i)
-        if unit and (len(unit) > len(window) or not window.issuperset(unit)):
+        if unit and not window.issuperset(unit):
             options = (schedule.lanes[i],)
         for v in options:
             choice = select[i, v] = m.new_bool_var(f"use[{i},{v}]")
@@ -453,7 +452,7 @@ def _propose(domain, schedule, seen, remaining, machine, turn, focus, limit, blo
         for i in keys:
             r = c.rank[i]
             spec = devices[r]
-            stages = packed.profiles[c.profile[i]]["stages"] if packed else domain.instructions[c.keys[i]].stages
+            stages = packed.profiles[c.profile[i]]["stages"] if packed else c.handle.field(i, "stages")
             declarations = [s.get("discrete", {}) for s in stages if not s.get("packet")]
             engines = Counter()
             if i in domain.leases:
@@ -526,7 +525,9 @@ def _propose(domain, schedule, seen, remaining, machine, turn, focus, limit, blo
     def projection(prior):
         frozen, local = {}, array("I")
         for thread, row in prior.queues.items():
-            ids = array("I", map(domain.index.__getitem__, row)) if domain.index else memoryview(row).cast("I")
+            ids = row_ids(c, row)
+            if domain.index:
+                ids = array("I", ids)
             lo, hi = prefix[thread], len(ids) - suffix[thread]
             anchors = array("I", (i for i in ids[lo:hi] if i not in window))
             frozen[thread] = ids[:lo], anchors, ids[hi:]

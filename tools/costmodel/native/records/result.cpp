@@ -49,13 +49,9 @@ void Result::check() const {
             last = p[Column::time_ns][j];
             if (auto id=p[Column::instance][j]) {
                 require(id<=keys(), "D08 key lookup");
-                Id first=starts[id-1], end=starts[id];
-                while (first<end) {
-                    Id mid=first+(end-first)/2;
-                    if (rows[mid]<i*page_size+j) first=mid+1;
-                    else end=mid;
-                }
-                require(first<starts[id] && rows[first]==i*page_size+j, "D08 index disagreement");
+                Id ordinal = i*page_size+j;
+                Id first = rows.lower_bound(ordinal,starts[id-1],starts[id]);
+                require(first<starts[id] && rows[first]==ordinal, "D08 index disagreement");
                 ++indexed;
             }
         }

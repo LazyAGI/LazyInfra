@@ -122,12 +122,10 @@ def _physical(result, usage):
                   effective_tokens_per_second_per_gpu=None, lower_bound_ms=None, critical_path=[],
                   assumptions=("symmetric stage replicas", "per-GPU share of node NIC",
                                "logical HBM traffic", "ideal allocator"), precision_audit=list(_precision(meta)))
-    if not ev.records or ev.records[0].failure:
+    if usage is None:
         return report
     record, = ev.records
-    window = ev.windows.get(record.sequence)
-    if not window or isinstance(window, Failure):
-        return report
+    window = usage.window
     services, stages, serial = usage.services, usage.stages, usage.serial
     resources = usage.resources
     costs = {}
@@ -169,14 +167,15 @@ def summary(result, records=None):
         if window and not isinstance(window, Failure):
             usage = _Usage(window, prepared.machine.capacities)
     local = _local_audit(prepared.performance, {key: (plan, ev)}, runtime.get("loads"), usage)
-    scope = dict(task=prepared.keys.comparison, hardware=prepared.machine.version,
+    keys = prepared.keys
+    scope = dict(task=keys.comparison, hardware=prepared.machine.version,
                  implementation=prepared.catalog.version, calibration=prepared.performance.version)
     qualification = read_records(records, scope, local)
     physical = _physical(result, usage) if measured else {}
     work = dict(prepared.work)
     if physical:
         work.update(local_tokens_first_wave=work["tokens"], tokens=physical["physical_positions"])
-    return dict(schema=result.schema, status=result.status, source=ev.source, keys=prepared.keys,
+    return dict(schema=result.schema, status=result.status, source=ev.source, keys=keys,
                 mode=prepared.performance.mode, formal=ev.formal, windows=ev.windows, **physical,
                 structure=result.structure, graph=prepared.graph.fingerprint, work=work,
                 service=prepared.performance.fingerprint, qualification=qualification.status,

@@ -2,6 +2,7 @@
 from base64 import b64decode, b64encode
 from collections import deque
 from contextlib import contextmanager
+from functools import partial
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
@@ -104,7 +105,7 @@ def _save(path, value, *, ordinary=False, verify=False):
             state.update(block)
         if verify:
             stream.seek(0)
-            if _read(stream, size, ordinary=ordinary) != value:
+            if _read(iter(partial(stream.read, size), b""), size, ordinary=ordinary) != value:
                 raise ValueError("snapshot round trip failed")
     return state.hexdigest()
 
@@ -118,13 +119,13 @@ def _decode_block(data, final):
     return result
 
 
-def _read(stream, size, *, ordinary=False):
+def _read(chunks, size, *, ordinary=False):
     """Remove canonical byte payloads before parsing the smaller record tree."""
     metadata = BytesIO()
     blobs = deque()
     pending = b""
     active = None
-    while chunk := stream.read(size):
+    for chunk in chunks:
         admit("archive.block", 4 * size, ordinary=ordinary)
         pending += chunk
         start = 0
@@ -178,7 +179,7 @@ def load_schedule(path, *, ordinary=False):
     from .schedule import Schedule
     size = _block_size("archive.read", 4, ordinary=ordinary)
     with Path(path).open("rb") as source:
-        schedule = _read(source, size, ordinary=ordinary)
+        schedule = _read(iter(partial(source.read, size), b""), size, ordinary=ordinary)
     if not isinstance(schedule, Schedule):
         raise ValueError("expected a schedule")
     return schedule

@@ -477,7 +477,7 @@ class ResultStore(AbstractContextManager):
             self._expire_at(now)
             return "STALE"
         if item := self.reservations.get(lease):
-            item.token.shrink(item.output)
+            item.token.shrink(item.size.output)
         self.buffer[lease.key] = (summary, evaluation, _prior_summary)
         self._drain()
         return "BUFFERED" if lease.key in self.buffer else "COMMITTED"
@@ -630,8 +630,8 @@ class ResultStore(AbstractContextManager):
                 for lease in jobs:
                     batch_scope.enter_context(self.reservations[lease].token)
                 reservations = []
-                for job in jobs.values():
-                    reservations.append(capacity(self.session.prepared, job.plan))
+                for lease in jobs:
+                    reservations.append(self.reservations[lease].size)
                     reserve("parallel.dispatch", reservations)
             if len(jobs) == 1:
                 lease, job = jobs.popitem()

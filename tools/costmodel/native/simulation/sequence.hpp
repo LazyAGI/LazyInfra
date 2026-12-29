@@ -62,7 +62,6 @@ struct Attempt {
     bool done = false;
     Ids terminals, skipped;
     std::vector<Queue> queues;
-    std::unordered_map<Id,Id> by_issuer;
     std::vector<Timer> timers;
     Slots positions;
     std::map<Pair, Id> cursors, by_thread;
@@ -121,14 +120,17 @@ class Input final : public ProjectionInput {
     std::map<Pair, Id> lanes_;
     std::map<Pair, Pair> domains_;
     std::map<Id, Id> hosts_, threads_;
+    std::vector<Queue> queues_;
     std::set<Id> initial_;
     std::vector<Id> kinds_;
     bool formula_ = false;
-    Id default_signal_, device_, default_, stream_, named_count_, external_start_, finished_, pause_, started_;
+    Id default_signal_, device_, default_, stream_, external_start_, finished_, pause_, started_;
     Value objects_;
     void index_plan();
     void index_outputs();
     void index_storage();
+    std::optional<Value> channel_output(Id i, Value key) const;
+    Id timer_signal(Id frame, Value name);
     Id find_signal(Id frame, Value signal) const;
     Id named(Id frame, Id ordinal, Value output) const;
     Id intern(Value value);
@@ -163,6 +165,7 @@ public:
     bool static_edges = false, ideal_versions = false;
     Id cancel_signal, memory_key;
     std::map<Resource,Id> resource_order;
+    std::unordered_map<Id,Id> by_issuer;
     SignalMemory launch_memory{budget_, "simulation.frontier"};
     std::pmr::unsynchronized_pool_resource launch_pool{SignalMemory::node_pool(), &launch_memory};
     std::pmr::unordered_map<Id, Launch> frontier{&launch_pool};
@@ -217,7 +220,7 @@ public:
     Id acquire(Id storage) const override;
     Value services(Id i) const override { return doc.get("services").item(i); }
     Value error(Builder&, Id i, Id row) const override;
-    RowInfo row(Builder& b, Id id) const override { return read(b,id,RowPart::all); }
+    RowInfo row(Builder& b, Id id) const override { return read(b,id,RowPart::pending); }
     RowInfo read(Builder&, Id id, RowPart part) const override;
     Value delivery(Builder&, Id port, Id token) const override;
     Value published_terminal(Builder&, Id row, Id signal) const;

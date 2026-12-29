@@ -68,35 +68,37 @@ Id Input::ordinal(Value key) const {
         return i;
     }
     // The sealed ordering covers references from every input dictionary.
-    Id lo = 0, hi = n();
-    while (lo < hi) {
-        Id mid = lo + (hi-lo)/2;
-        if (records::less(base().field(positions_[mid], "id"), key)) lo = mid+1;
-        else hi = mid;
-    }
-    require(lo < n() && equal(key, base().field(positions_[lo], "id")), "unknown instruction");
-    return positions_[lo];
+    Id pos = records::find_key(n(), [&](Id i) { return base().field(positions_[i], "id"); }, key);
+    require(pos != NO_ID, "unknown instruction");
+    return positions_[pos];
 }
 
 void Input::index_plan() {
     const auto& bound = *plan.rows;
     const auto& graph = base().graph;
     formula_ = !base().details->instructions.size();
-    for (Id j = 0; j < doc.get("terminals").size(); ++j) {
-        auto signal = doc.get("terminals").item(j);
-        if (formula_) final_.emplace(signal.get("instruction").get("call").number(), signal);
+    if (formula_) {
+        auto terminals = doc.get("terminals");
+        for (Id j = 0; j < terminals.size(); ++j) {
+            auto signal = terminals.item(j);
+            final_.emplace(signal.get("instruction").get("call").number(), signal);
+        }
     }
     for (Id r = 0; r < bound.plan.ranks(); ++r) {
         hosts_[r] = intern(names_.tuple({names_.text("host"), names_.integer(r)}));
     }
     for (Id t = 0; t < bound.plan.queues(); ++t) {
         auto queue = bound.plan.queue(t);
-        if (queue.size()) threads_[bound.issuer(queue[0])] = intern(names_.integer(bound.issuer(queue[0])));
+        if (!queue.size()) continue;
+        auto issuer = bound.issuer(queue[0]);
+        auto thread = intern(names_.integer(issuer));
+        threads_[issuer] = thread;
+        queues_.push_back({thread,queue});
     }
     if (!meta.summary) {
         auto order = columns::allocate<Id>(budget_, n(), "simulation.execution_order");
         std::iota(order.begin(), order.end(), Id{0});
-        positions_ = Dense(budget_, n(), n());
+        named_ = Dense(budget_, n(), n());
         if (formula_) {
             auto key = [&](Id i) {
                 auto p = base().service(i);
@@ -106,8 +108,14 @@ void Input::index_plan() {
                 return std::tuple{base().rank[i], stage, name == "publish" ? 0 : base().layer(i)+1, name, i};
             };
             std::ranges::sort(order, {}, key);
-            for (Id i = 0; i < n(); ++i) positions_.set(i, order[i]);
+            // Packed instructions publish a single implicit output in key order.
+            producer_ = Dense(budget_, n(), n());
+            for (Id i = 0; i < n(); ++i) {
+                producer_.set(i, order[i]);
+                named_.set(order[i], i);
+            }
         } else {
+            positions_ = Dense(budget_, n(), n());
             for (Id i = 0; i < n(); ++i) {
                 positions_.set(graph.keys()[i], i);
                 order[graph.keys()[i]] = i;
@@ -147,13 +155,17 @@ void Input::index_plan() {
             bool submit = base().field(i, "id").get("purpose").text() == "submit";
             if (submit || runtime.size() || bound.wait_device(i).size() ||
                     (!meta.multi && bound.host(i).size())) local = false;
-            if (submit || flag(runtime.get("joint"))) {
+            bool joint = flag(runtime.get("joint"));
+            if (submit || joint) {
                 Pair key{intern(attr.get("group")), intern(attr.get("serial"))};
                 groups_[key].push_back(i);
-                if (flag(runtime.get("joint"))) joint_.insert(key);
+                if (joint) joint_.insert(key);
             }
         }
     }
+    if (local && queues_.size() > 1)
+        std::ranges::sort(queues_, {}, [&](const Queue& q){ return symbol(q.thread).number(); });
+    for (Id i=0; i<queues_.size(); ++i) by_issuer.emplace(queues_[i].thread,i);
     if (!fetches_.empty() || (meta.multi && sequence.size() > 1)) {
         for (Id i = 0; i < n(); ++i) {
             if (bound.plan.prev(i) != NO_ID) continue;
@@ -163,40 +175,35 @@ void Input::index_plan() {
     }
 }
 
+std::optional<Value> Input::channel_output(Id i, Value key) const {
+    auto purpose = key.get("purpose").text();
+    if (purpose != "send" && purpose != "receive") return {};
+    auto channel = plan.rows->root("channels").item(messages_.at(i));
+    return channel.get(purpose == "send" ? "safe" : "readable");
+}
+
 void Input::index_outputs() {
-    auto start = size();
-    if (!meta.summary) {
-        named_ = Dense(budget_, n()+1, n());
+    if (!meta.summary && !formula_) {
         for (Id pos = 0; pos < n(); ++pos) {
             Id i = positions_[pos];
             Id first = outputs_.size();
             auto provided = base().field(i, "provides");
             make_room(outputs_, budget_, "simulation.outputs", add(provided.size(),1));
-            if (formula_) outputs_.push_back({});
-            else {
-                for (Id k = 0; k < provided.size(); ++k) outputs_.push_back(provided.item(k));
-                auto purpose = base().field(i, "id").get("purpose").text();
-                if (purpose == "send" || purpose == "receive") {
-                    auto channel = plan.rows->root("channels").item(messages_.at(i));
-                    outputs_.push_back(channel.get(purpose == "send" ? "safe" : "readable"));
-                }
-                std::sort(outputs_.begin()+first, outputs_.end(), Less{});
-            }
+            for (Id k = 0; k < provided.size(); ++k) outputs_.push_back(provided.item(k));
+            if (auto output = channel_output(i,base().field(i,"id"))) outputs_.push_back(*output);
+            std::sort(outputs_.begin()+first, outputs_.end(), records::less);
             named_.grow(budget_, outputs_.size());
             named_.set(i, first);
         }
-        named_count_ = outputs_.size();
-        named_.set(n(), named_count_);
-        producer_ = Dense(budget_, named_count_, n());
+        producer_ = Dense(budget_, outputs_.size(), n());
         for (Id pos = 0; pos < n(); ++pos) {
             Id i = positions_[pos];
-            Id end = pos+1 == n() ? named_count_ : named_[positions_[pos+1]];
+            Id end = pos+1 == n() ? outputs_.size() : named_[positions_[pos+1]];
             for (Id j = named_[i]; j < end; ++j) producer_.set(j, i);
         }
-        start = add(start, product(named_count_, sequence.size()));
     }
-    cancel_signal = start;
-    finished_ = add(start, 1);
+    cancel_signal = add(size(), product(producer_.size(), sequence.size()));
+    finished_ = add(cancel_signal, 1);
     pause_ = add(finished_, size());
     started_ = add(pause_, size());
     default_signal_ = add(started_, size());
@@ -213,7 +220,7 @@ Id Input::named(Id f, Id i, Value descriptor) const {
     if (!formula_ && descriptor) {
         while (j < outputs_.size() && producer_[j] == i && !equal(outputs_[j], descriptor)) ++j;
     }
-    require(j < outputs_.size() && producer_[j] == i, "unknown output");
+    require(j < producer_.size() && producer_[j] == i, "unknown output");
     return size() + j*sequence.size()+f;
 }
 
@@ -282,10 +289,9 @@ Value Input::signal(Builder& b, Id key) const {
     if (key < size()) return execution(b, key);
     if (meta.summary && key >= default_signal_ && key < default_signal_+size())
         return b.tuple({b.text("submitted"),execution(b,key-default_signal_)});
-    if (meta.summary && key >= external_start_) return externals_.at(key-external_start_);
     if (key < cancel_signal && !meta.summary) {
         Id row = publication(key);
-        return output(b, row, outputs_.at((key-size())/sequence.size()));
+        return output(b, row, formula_ ? Value{} : outputs_.at((key-size())/sequence.size()));
     }
     if (key == cancel_signal) return b.tuple({b.text("cancel")});
     if (key >= external_start_) return externals_.at(key-external_start_);
@@ -297,7 +303,7 @@ Value Input::signal(Builder& b, Id key) const {
 const Profile& Input::profile(Id row) const {
     Id i = index(row);
     if (!alternatives.empty()) {
-        auto found = alternatives.find({frame_of(row)%meta.period, i});
+        auto found = alternatives.find({frame_of(row)%sequence.period, i});
         if (found != alternatives.end()) return profiles.at(found->second);
     }
     return profiles.at(base().profile(i));
@@ -438,11 +444,14 @@ MemoryRequest Input::direct(Id i) const {
 }
 
 MemoryRequest Input::request(Id f, Id j, bool initial) const {
+    if (ideal_versions) return direct(j);
+    auto obj = formula_ ? Value{} : objects_.item(j);
+    Id owner = id(f,formula_ ? j : ordinal(obj.get("acquire")));
+    const auto& settings = profile(owner);
+    auto opts = settings.options;
     MemoryRequest req;
     if (formula_) {
         req = direct(j);
-        if (ideal_versions) return req;
-        auto opts = profile(id(f,j)).fields.get("options");
         if (opts.size()) {
             auto selected = [&](Value sid) {
                 return sid && sid.get("ordinal") && sid.get("ordinal").number() == j &&
@@ -451,22 +460,16 @@ MemoryRequest Input::request(Id f, Id j, bool initial) const {
             auto pools = opts.get("pools");
             for (Id i = 0; i < pools.size(); ++i)
                 if (selected(pools.key(i))) req.pool = ids_.at(pools.item(i));
-            req.outside = flag(opts.get("outside"));
-            auto capture = opts.get("capture");
-            if (present(capture)) req.capture = external_ids_.at(capture);
             if (!initial && selected(opts.get("dynamic_allocation")))
-                req.size = profile(id(f,j)).fields.get("bound").get("buffer").number();
+                req.size = settings.fields.get("bound").get("buffer").number();
         }
         if (!req.owner) {
             req.storage = f*n()+j;
-            req.accesses.push_back(release(id(f,j)));
+            req.accesses.push_back(release(owner));
             for (Id reader : base().graph.readers(j)) req.accesses.push_back(release(id(f,reader)));
         }
     } else {
-        Value obj = objects_.item(j);
         Value sid = objects_.key(j);
-        auto& settings = profile(id(f,ordinal(obj.get("acquire"))));
-        auto opts = settings.fields.get("options");
         auto selected = lookup(opts.get("pools"), sid);
         req.device = sid.get("device").number();
         req.domain = ids_.at(sid.get("domain"));
@@ -476,9 +479,6 @@ MemoryRequest Input::request(Id f, Id j, bool initial) const {
         req.owner = flag(obj.get("persistent"));
         req.kind = kinds_[j];
         req.storage = (req.owner ? 0 : f*objects_.size())+j;
-        req.outside = flag(opts.get("outside"));
-        auto capture = opts.get("capture");
-        if (present(capture)) req.capture = external_ids_.at(capture);
         if (!initial) {
             auto bound = settings.fields.get("bound");
             if (equal(opts.get("dynamic_allocation"), sid) ||
@@ -491,23 +491,25 @@ MemoryRequest Input::request(Id f, Id j, bool initial) const {
             auto uses = obj.get("release");
             for (Id k = 0; k < uses.size(); ++k)
                 req.accesses.push_back(release(id(f, ordinal(uses.item(k)))));
-            if (req.accesses.empty()) req.accesses.push_back(release(id(f,ordinal(obj.get("acquire")))));
+            if (req.accesses.empty()) req.accesses.push_back(release(owner));
         }
+    }
+    if (opts.size()) {
+        req.outside = flag(opts.get("outside"));
+        auto capture = opts.get("capture");
+        if (present(capture)) req.capture = external_ids_.at(capture);
     }
     auto found = domains_.find({req.device,req.domain});
     if (found != domains_.end()) std::tie(req.device,req.domain) = found->second;
     return req;
 }
 
+Id Input::timer_signal(Id f, Value name) {
+    return external(names_.tuple({names_.text("timer"), names_.integer(f), name}));
+}
+
 void Input::attempt(Id f, Attempt& frame) {
-    for (Id t = 0; t < plan.rows->plan.queues(); ++t) {
-        auto q = plan.rows->plan.queue(t);
-        if (q.size()) frame.queues.push_back({threads_.at(plan.rows->issuer(q[0])), q});
-    }
-    if (local && frame.queues.size() > 1)
-        std::ranges::sort(frame.queues, {}, [&](const Queue& q){ return symbol(q.thread).number(); });
-    for (Id i=0; i<frame.queues.size(); ++i)
-        frame.by_issuer.emplace(frame.queues[i].thread,i);
+    frame.queues = queues_;
     frame.remaining = n();
     auto signals = doc.get("terminals");
     for (Id i = 0; i < signals.size(); ++i) {
@@ -516,11 +518,10 @@ void Input::attempt(Id f, Attempt& frame) {
         if (!f && !formula_ && !meta.recording.detail)
             final_.emplace(frame.terminals.back(),descriptor);
     }
-    auto timers = doc.get("updates").item(f%meta.period).get("timers");
+    auto timers = doc.get("updates").item(f%sequence.period).get("timers");
     for (Id i = 0; i < timers.size(); ++i) {
         auto t = timers.item(i);
-        auto token = names_.tuple({names_.text("timer"), names_.integer(f), t.item(0)});
-        Timer timer{external(token), t.item(1).number()};
+        Timer timer{timer_signal(f,t.item(0)), t.item(1).number()};
         for (Id j = 0; j < t.item(2).size(); ++j) timer.trim.push_back(t.item(2).item(j).number());
         frame.timers.push_back(std::move(timer));
     }
@@ -555,7 +556,7 @@ void Input::attempt(Id f, Attempt& frame) {
 
 void Input::retire(Id f, Dependencies& deps, const Slots& tails) {
     if (meta.summary) return;
-    for (Id j = 0; j < named_count_; ++j) deps.forget(size() + j*sequence.size() + f);
+    for (Id j = 0; j < producer_.size(); ++j) deps.forget(size() + j*sequence.size() + f);
     for (Id i = 0; i < n(); ++i) {
         Id row = id(f,i);
         auto lane = lanes_.find({base().rank[i],plan.rows->stream(i)});
@@ -599,7 +600,7 @@ void Input::message(Id row, Task& task, Builder* b, Value* transfer) const {
     Id receiver = id(f,ordinal(channel.get("receive")));
     Id key = f*channels.size()+j;
     auto& src = profile(sender);
-    auto opts = src.fields.get("options");
+    auto opts = src.options;
     Id payload = msg.get("payload").number(), wire = msg.get("wire").number();
     if (opts.get("payload") || opts.get("payload_expr")) {
         if (auto value = src.fields.get("bound").get("payload")) payload = value.number();
@@ -617,7 +618,7 @@ void Input::ports(Id row, Launch& state) {
     Id f = state.frame, i = index(row);
     auto& graph = base().graph;
     auto& plan_columns = plan.rows->plan;
-    auto opts = state.profile->fields.get("options");
+    auto opts = state.profile->options;
     std::unordered_map<Id,Id> port_positions;
     auto add_port = [&](Value key, Id sig, bool indexed = false) {
         // A port retains its typed D01 key even when two numeric aliases
@@ -673,8 +674,9 @@ void Input::ports(Id row, Launch& state) {
         }
         for (Id j = 0; j < requires_list.size(); ++j) {
             auto descriptor = requires_list.item(j);
-            Id signal = find_signal(f,descriptor);
-            required.insert(ordinal(descriptor.get("instruction")));
+            Id producer = ordinal(descriptor.get("instruction"));
+            Id signal = named(f,producer,descriptor);
+            required.insert(producer);
             if (seen.insert(signal).second) op("dependency", names_.integer(j), signal);
         }
     }
@@ -688,7 +690,7 @@ void Input::ports(Id row, Launch& state) {
     auto timers = opts.get("timers");
     for (Id j = 0; j < timers.size(); ++j) {
         auto name = timers.item(j);
-        op("timer",name,external(names_.tuple({names_.text("timer"), names_.integer(f), name})));
+        op("timer",name,timer_signal(f,name));
     }
     if (meta.empty_boundary && plan_columns.prev(i) != NO_ID)
         state.ports.push_back({stream_, release(id(f,plan_columns.prev(i))),true});
@@ -719,7 +721,7 @@ void Input::launch(Id row, Launch& state) {
     auto& task = state.task;
     task.row = task.key = row;
     task.rank = base().rank[i];
-    task.member = meta.empty_boundary ? i : row;
+    task.member = formula_ || meta.empty_boundary ? i : row;
     task.priority = bound.priority(i);
     auto sync = bound.plan.sync_cost(i, hardware.costs.at(task.rank));
     task.wait = sync[1];
@@ -745,7 +747,6 @@ void Input::launch(Id row, Launch& state) {
         for (Id parent : bound.plan.predecessors(i)) state.parents.push_back(id(f,parent));
     auto opts = p.options;
     if (formula_) {
-        task.member = i;
         if (!meta.summary) task.outputs.push_back(named(f,i,{}));
         if (base().slots(i) && (!initial_.contains(i) || (f && !base().persistent(i))))
             task.memory.push_back(request(f,i,false));
@@ -762,11 +763,7 @@ void Input::launch(Id row, Launch& state) {
     auto provided = formula_ ? Value{} : base().field(i,"provides");
     for (Id j = 0; j < provided.size(); ++j)
         task.outputs.push_back(named(f,i,provided.item(j)));
-    if (key.get("purpose").text() == "send" || key.get("purpose").text() == "receive") {
-        auto channel = bound.root("channels").item(messages_.at(i));
-        auto descriptor = channel.get(key.get("purpose").text() == "send" ? "safe" : "readable");
-        task.outputs.push_back(named(f,i,descriptor));
-    }
+    if (auto descriptor = channel_output(i,key)) task.outputs.push_back(named(f,i,*descriptor));
     task.outputs.push_back(release(row));
     if (attr.get("group") && attr.get("serial")) {
         Pair group{intern(attr.get("group")), intern(attr.get("serial"))};
@@ -776,7 +773,7 @@ void Input::launch(Id row, Launch& state) {
             for (Id peer : groups_.at(group)) state.group.push_back(id(f,peer));
             task.barrier = !submit;
         }
-        if (key.get("purpose").text() == "submit") {
+        if (submit) {
             state.cursor = group.first;
             // Only submission cursors are numeric. Collective identities can
             // have composite serials (node, wave, purpose, part, op, occurrence).
@@ -794,30 +791,28 @@ void Input::launch(Id row, Launch& state) {
                            pause.get("restore").number()};
     }
     if (auto lease = opts.get("lease_until")) task.lease_until = release(id(f,ordinal(lease)));
-    auto timer = [&](Value name) {
-        return external(names_.tuple({names_.text("timer"), names_.integer(f), name}));
-    };
     auto host_timers = opts.get("host_timers");
-    for (Id j = 0; j < host_timers.size(); ++j) state.host_timers.push_back(timer(host_timers.item(j).item(1)));
+    for (Id j = 0; j < host_timers.size(); ++j) state.host_timers.push_back(timer_signal(f,host_timers.item(j).item(1)));
     auto waits = opts.get("wait");
     for (Id j = 0; j < waits.size(); ++j) state.parents.push_back(id(f,ordinal(waits.item(j))));
     auto gate = bound.wait_device(i);
     for (Id j = 0; j < gate.size(); ++j) {
         auto s = gate.item(j);
-        Id producer = id(f,ordinal(s.get("instruction")));
-        state.gates.emplace_back(producer,find_signal(f,s));
+        Id source = ordinal(s.get("instruction"));
+        Id producer = id(f,source);
+        state.gates.emplace_back(producer,named(f,source,s));
         state.parents.push_back(producer);
     }
     auto counts = opts.get("host_counts");
     for (Id j = 0; j < counts.size(); ++j) {
         Id producer = id(f,ordinal(counts.item(j)));
-        Value value = lookup(profile(producer).fields.get("publications"),counts.key(j));
+        Value value = lookup(profile(producer).publications,counts.key(j));
         state.gates.emplace_back(producer,value ? release(producer) : NO_ID);
     }
     if (auto it = fetches_.find(i); it != fetches_.end()) {
         auto spec = it->second;
         Id trigger = NO_ID;
-        if (auto when = opts.get("trial")) trigger = timer(when);
+        if (auto when = opts.get("trial")) trigger = timer_signal(f,when);
         else if (present(spec.get("trigger"))) trigger = started_+id(f,ordinal(spec.get("trigger")));
         auto& fetch = state.fetch.emplace(Fetch{trigger, {}, spec.get("mode").text() == "host",flag(opts.get("idle"))});
         auto signals = spec.get("demand");
@@ -827,7 +822,7 @@ void Input::launch(Id row, Launch& state) {
             if (!present(spec.get("trigger"))) state.parents.push_back(publication(signal));
         }
         auto demand = opts.get("demand");
-        for (Id j = 0; j < demand.size(); ++j) fetch.demand.push_back(timer(demand.item(j)));
+        for (Id j = 0; j < demand.size(); ++j) fetch.demand.push_back(timer_signal(f,demand.item(j)));
     }
     state.bitmap = bool(opts.get("bitmap"));
     state.persistent = flag(attr.get("traits").get("invalidate"));
@@ -858,14 +853,15 @@ void Input::launch(Id row, Launch& state) {
 }
 
 Value Input::bound(Builder& b, Id row, Value eid, Value attr) const {
-    auto value = profile(row).fields.get("bound");
+    const auto& service = profile(row);
+    auto value = service.fields.get("bound");
     if (!present(value)) return b.null();
     Id i = index(row);
     auto key = sequence.frame(frame_of(row));
     auto random = or_null(b, attr.get("random_key"));
     if (flag(attr.get("traits").get("rng_stream")))
         random = b.tuple({b.integer(sequence.index), b.integer(key.cycle), b.integer(key.attempt), random});
-    if (profile(row).fields.get("options").get("draw")) random = value.get("random");
+    if (service.options.get("draw")) random = value.get("random");
     auto samples = b.tuple({}), members = samples;
     auto mesh = doc.get("updates").item(key.attempt).get("mesh");
     auto wave = base().wave(i);
@@ -911,38 +907,43 @@ RowInfo Input::read(Builder& b, Id row, RowPart part) const {
     auto key = meta.empty_boundary ? b.integer(i) : eid.get("instruction");
     auto member = formula_ ? b.integer(i) : attr.get("ordinal");
     if (!member) member = eid;
-    auto opts = fields.get("options");
+    auto opts = service.options;
     auto slot = opts.get("host_slot");
     auto symbol = slot ? ids_.at(slot) : hosts_.at(base().rank[i]);
     records::Pairs ports;
-    Ids group;
+    std::span<const Id> group;
     if (auto found = frontier.find(row); found != frontier.end()) {
         auto& state = found->second;
         group = state.group;
-        if (part == RowPart::ports || part == RowPart::all) {
+        if (part == RowPart::ports || part == RowPart::pending) {
             ports.reserve(state.ports.size());
             for (auto& p : state.ports) {
-                if (p.id == stream_ && state.tail != NO_ID) continue;
-                ports.emplace_back(port(p.id), delivery(b,p.id,p.signal));
+                auto signal = p.id == stream_ && state.tail != NO_ID
+                    ? b.tuple({b.text("finished"),execution(b,state.tail)})
+                    : delivery(b,p.id,p.signal);
+                ports.emplace_back(port(p.id),signal);
             }
         }
     }
-    Task task{row,base().rank[i]};
+    Id receiver = NO_ID;
     auto transfer = b.null(), binding = b.null();
-    if (part == RowPart::transfer || part == RowPart::all)
+    if (part == RowPart::transfer) {
+        Task task{row,base().rank[i]};
         message(row,task,&b,&transfer);
-    if (part == RowPart::binding || part == RowPart::all)
+        if (task.channel) receiver = task.channel->receiver;
+    }
+    if (part == RowPart::binding || part == RowPart::pending)
         binding = bound(b,row,eid,attr);
-    auto pub = fields.get("publications");
+    auto pub = service.publications;
     auto missing = fields.get("missing");
-    return {f,base().rank[i],i,base().profile(i),threads_.at(plan.rows->issuer(i)),symbol,
-            plan.rows->stream(i),task.channel ? task.channel->receiver : NO_ID,plan.rows->priority(i),
+    return {f,base().rank[i],base().profile(i),symbol,
+            plan.rows->stream(i),receiver,plan.rows->priority(i),
             key,member,eid,opts,attr,formula_ ? fields.get("phase") : base().field(i,"phase"),
             formula_ ? fields.get("stage") : base().field(i,"stage"),fields.get("kind"),
             formula_ ? fields.get("accesses") : base().field(i,"cost").get("accesses"),
             binding,b.map(std::move(ports)),or_null(b,fields.get("grid")),
             transfer,pub ? pub : b.map(),missing ? missing : b.tuple({}),
-            std::move(group),service.slots,bool(service.grid && service.grid->exclusive),fetches_.contains(i)};
+            group,service.slots};
 }
 
 UpdateInfo Input::frame(Builder& b, Id f, bool posts) const {

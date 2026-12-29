@@ -87,6 +87,17 @@ struct Task {
     std::optional<Pause> pause;
     std::vector<Id> activity;
     Id placement = 0;
+
+    void contribute(Request& request) {
+        for (auto slot : slots) request.claim(slot.resource, slot.amount);
+        if (grid) {
+            placement = request.grids.size();
+            request.grids.push_back(*grid);
+        }
+        if (request.memory.empty()) request.memory = std::move(memory);
+        else for (auto& item : memory) request.memory.push_back(std::move(item));
+        memory.clear();
+    }
 };
 
 struct Meter {
@@ -210,7 +221,7 @@ public:
     Messages messages;
     std::map<Id, Meter> meters;
     std::map<Id, UsageMeter> work;
-    Id starts = 0, finishes = 0, peak_active = 0;
+    Id starts = 0, finishes = 0;
 
     Physics(Budget& budget, Id rows, bool intervals = false, bool full_rates = false,
             const columns::Plan* plan = nullptr, Id max_releases = 0, bool retain_stale = false,
@@ -245,10 +256,15 @@ public:
     virtual void returned(Id) {}
     virtual void settled(std::span<const Id>) {}
     virtual void before_admit(const Request&, bool) {}
-    virtual void before_start(Id) {}
+    virtual void before_start(Id, const Admission*) {}
     virtual void after_start(Id) {}
     virtual bool bind(Id) { return true; }
     virtual std::span<const Id> group(Id) { return {}; }
+    std::span<const Id> members(const Id& row) {
+        auto peers = group(row);
+        return peers.empty() ? std::span(&row,1) : peers;
+    }
+    const auto& leases() const { return leases_; }
     virtual Task describe(Id row) = 0;
     virtual void configure(Request&, std::span<const Task>) {}
     virtual const Fetch* fetch(Id) { return nullptr; }

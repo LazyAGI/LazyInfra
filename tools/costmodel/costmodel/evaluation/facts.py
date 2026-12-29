@@ -2,7 +2,7 @@
 from dataclasses import replace
 from typing import NamedTuple
 
-from ..common.contracts import FrozenMap, SnapshotView
+from ..common.contracts import FrozenMap, SnapshotView, wire_pages
 from ..planning.columns import native
 from ..planning.projection import RowMap
 from ..simulation.native_records import is_native
@@ -23,19 +23,11 @@ class EventLower(FrozenMap, SnapshotView):
     def __iter__(self):
         return map(self._owner.key, range(len(self)))
 
-    def _rows(self):
-        return self.items()
-
     def snapshot(self):
         return FrozenMap(self)
 
     def wire_parts(self):
-        yield b'["map",['
-        for start in range(0, len(self), 256):
-            if start:
-                yield b","
-            yield self._owner.page(start)
-        yield b"]]"
+        return wire_pages(map(self._owner.page, range(0, len(self), 256)), mapping=True)
 
 
 class Template(NamedTuple):

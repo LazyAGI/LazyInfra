@@ -72,6 +72,9 @@ def _transition(initial, transitions, key):
 
 
 class RuntimeBinder:
+    # The executor resolves both maps directly from the bound plan.
+    _profile_ports = (None, FrozenMap({}), FrozenMap({}))
+
     def __init__(self, performance=None, *, catalog=None):
         self.performance = performance
         self.primitives = {}
@@ -81,9 +84,9 @@ class RuntimeBinder:
         if training.get("waves"):
             return Mesh.build(dict(training) if visible is None else dict(training, visible=visible))
 
-    def resolve(self, template, bindings, *, instance, condition=None, options=None, mesh=None):
+    def resolve(self, template, bindings, *, instance, condition=None, options=None, mesh=None, profile=False):
         options = options or {}
-        expr = template.cost.expression or template.attrs.get("expr")
+        expr = template.expression
         retained = ()
         try:
             cost = expr.evaluate(bindings) if expr else None
@@ -144,7 +147,8 @@ class RuntimeBinder:
                 key = _dynamic_key(key, cost)
             actual.append(stage if key is stage["key"] else dict(stage, key=key))
         slot = mesh.slot(template.id.rank, template.wave) if mesh and template.wave is not None else None
-        return BoundInstruction(instance, template.reads, template.writes, actual, branch,
+        ports = self._profile_ports if profile else (instance, template.reads, template.writes)
+        return BoundInstruction(*ports, actual, branch,
                                 retained, bindings, cost, payload, buffer, random,
                                 template.attrs.get("route_key"), template.attrs.get("suppress", ()),
                                 slot.samples if slot else (), slot.members if slot else ())

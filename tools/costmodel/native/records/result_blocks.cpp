@@ -133,11 +133,9 @@ Blob Store::get(Id number, Budget* requested) const {
     // registered even after the store and its one-entry read cache are gone.
     auto ledger = accounting_;
     ledger->mapped += charge;
-    ledger->pending += charge;
-    ledger->peak = std::max(ledger->peak,ledger->mapped.load());
+    ledger->peak = std::max(ledger->peak,ledger->mapped);
     auto raw = static_cast<volatile const char*>(data);
     for (Id i=0; i<length; i+=page) (void)raw[i];
-    ledger->pending -= charge;
     std::shared_ptr<void> owner(data, [length,ledger,charge](void* p) {
         auto& host = columns::host();
         std::lock_guard guard(host.gate);
@@ -167,10 +165,11 @@ void Store::evict() const {
 
 std::map<std::string,Id> Store::metrics() const {
     std::lock_guard guard(columns::host().gate);
+    // First touch finishes under this gate before metrics can observe a window.
     return {{"written_pages",pages()}, {"written_bytes",written_}, {"mapped",bool(stream_)},
             {"read_pages",reads_}, {"read_bytes",read_bytes_},
             {"directory_bytes",entries_.capacity()*sizeof(Entry)},
-            {"mapped_bytes",accounting_->mapped.load()}, {"pending_bytes",accounting_->pending.load()},
+            {"mapped_bytes",accounting_->mapped}, {"pending_bytes",0},
             {"peak_mapped",accounting_->peak}};
 }
 

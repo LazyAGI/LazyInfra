@@ -85,7 +85,6 @@ void Arbiter::attach(Resource resource, Id owner, Id amount, Hold& hold) {
     counter.head = index;
     counter.free -= amount;
     ++stats.links;
-    stats.peak_links = std::max(stats.peak_links, stats.links-stats.unlinks);
 }
 
 std::vector<Id> Arbiter::owners(Resource resource) {
@@ -133,7 +132,6 @@ bool Arbiter::place(Admission& result, const Grid& grid, std::vector<Usage>* sta
                 rounded(grid.shared, spec.shared_unit), 1};
     Id per_sm = quota(spec.sm_limits, {}, usage);
     if (!per_sm || !quota(spec.block_limits, {}, usage) || !quota(grid.limits, {}, usage)) {
-        result.usage = usage;
         return result.fail("REJECTED", "nonresident", resource);
     }
     if (grid.exclusive) {
@@ -164,7 +162,6 @@ bool Arbiter::place(Admission& result, const Grid& grid, std::vector<Usage>* sta
     }
     Id total = 0;
     for (Id i = 0; i < count; ++i) {
-        ++stats.placement_scans;
         available_[i] = quota(spec.sm_limits, lanes[i], usage);
         total += std::min(available_[i], full-total);
     }
@@ -188,7 +185,6 @@ bool Arbiter::place(Admission& result, const Grid& grid, std::vector<Usage>* sta
     chosen.positions.reserve(size);
     for (Id turn = 0; chosen.positions.size() < size; ++turn) {
         for (Id i = 0; i < count && chosen.positions.size() < size; ++i) {
-            ++stats.placement_scans;
             if (turn >= available_[i]) continue;
             chosen.positions.push_back(i);
             if (staged)
@@ -243,7 +239,6 @@ bool Arbiter::attempt(Admission& result, const Request& request, Id now) {
             attach({ResourceClass::grid, placement.device}, request.key, 0, committed);
             devices_.at(placement.device).change(now, placement, false);
         }
-        stats.peak_held = std::max<Id>(stats.peak_held, held_.size());
     };
     if (request.memory.empty()) commit();
     else {

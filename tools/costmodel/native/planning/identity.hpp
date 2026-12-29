@@ -115,13 +115,9 @@ public:
     }
     std::optional<Id> instruction(Id row) const {
         if (!exceptions_) return instructions_[row];
-        Id first = 0, last = exceptions_->size();
-        while (first < last) {
-            Id mid = first + (last-first)/2;
-            if ((*exceptions_)[mid] < row) first = mid+1;
-            else last = mid;
-        }
-        if (first < exceptions_->size() && (*exceptions_)[first] == row)
+        auto keys = exceptions_->view();
+        Id first = keys.lower_bound(row, 0, keys.size);
+        if (first < keys.size && keys[first] == row)
             return instructions_[first];
         return std::nullopt;
     }

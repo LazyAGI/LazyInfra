@@ -65,7 +65,6 @@ struct Admission {
     boost::container::small_vector<Placement, 1> placements;
     std::optional<Reservation> reservation;
     Id actual = NO_ID, required = NO_ID;
-    Usage usage{};
 
     bool started() const { return status == "START"; }
     bool fail(std::string state, std::string why, Resource conflict,
@@ -74,7 +73,6 @@ struct Admission {
 
 struct LeaseStats {
     Id links = 0, unlinks = 0, scans = 0;
-    Id peak_links = 0, peak_held = 0, placement_scans = 0;
 };
 
 // Known memberships are removed through back-links. The linked lists only

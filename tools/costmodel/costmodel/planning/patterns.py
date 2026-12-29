@@ -66,7 +66,10 @@ def table(mesh, name, references, frozen=False, dense=False, prefix=(0,0)):
     ids, reply, spread = Counter(), Counter(), Counter()
     gradients = defaultdict(list)
     union = defaultdict(set)
-    for (src, owner, row), refs in merged.items():
+    stages = []
+    for key, refs in merged.items():
+        src, owner, row = key
+        stages.append(("expand", key, refs))
         ids[src,owner] += width
         reply[owner,src] += size
         for dst in mesh.groups[src,"TP"]:
@@ -80,7 +83,6 @@ def table(mesh, name, references, frozen=False, dense=False, prefix=(0,0)):
     seq.step("row_ids",ids,"AllToAll")
     seq.step("rows",reply)
     seq.step("distribute",spread)
-    stages = [("expand",key,tuple(v)) for key,v in merged.items()]
     if not frozen:
         seq.step("row_grad",_transpose(reply),reduction="sum")
         sizes = {}
@@ -115,7 +117,7 @@ def dispatch(members, slots, row_bytes, mode="direct", weighted="source",
     if mode == "hierarchical":
         require(Counter(r for group in domains for r in group) == Counter(members), "dispatch_layout", prefix)
     seq = _Sequence(members, prefix)
-    triples, matrix, counts, distinct = Counter(), Counter(), Counter(), Counter()
+    triples, counts, distinct = Counter(), Counter(), Counter()
     inverses, senders = {}, {}
     by_expert = Counter()
     by_replica = Counter()
@@ -135,8 +137,6 @@ def dispatch(members, slots, row_bytes, mode="direct", weighted="source",
         counts[src,dst] += 1
         first = (pos,dst) not in seen
         distinct[src,dst] += int(first)
-        if first or not fanout:
-            matrix[src,dst] += row_bytes
         seen.add((pos,dst))
         if mode == "hierarchical":
             gateway = domain[dst][0] if src not in domain[dst] else src
@@ -156,6 +156,8 @@ def dispatch(members, slots, row_bytes, mode="direct", weighted="source",
         seq.step("relay",relay,"AllToAll")
     else:
         require(mode == "direct","dispatch",mode)
+        records = distinct if fanout else counts
+        matrix = {pair:n*row_bytes for pair,n in records.items()}
         seq.step("dispatch",matrix,"AllToAll")
     weights = [("gates","dg",{pair:n*gate_bytes for pair,n in counts.items()})] if weighted=="destination" else []
     name, volume = ("z",distinct) if weights else ("y",counts)

@@ -80,14 +80,10 @@ class SearchState(FrozenRecord):
 
 
 def _winner(evaluations, keys):
-    def scores():
-        for key in keys:
-            if key in evaluations:
-                if hasattr(evaluations, "score"):
-                    yield evaluations.score(key)
-                else:
-                    yield candidate_score(evaluations[key], key)
-    best = min(filter(None, scores()), default=None)
+    lookup = getattr(evaluations, "score", None)
+    scores = (lookup(key) if lookup else candidate_score(evaluations[key], key)
+              for key in keys if key in evaluations)
+    best = min(filter(None, scores), default=None)
     return best[-1] if best else None
 
 
@@ -330,7 +326,7 @@ class SearchSession:
         selected, attempts, splits = [], [], {}
         while queue and len(attempts) < self.budget["combinations"] and len(selected) < self.budget["bases"]:
             changes, path, inputs = heappop(queue)
-            key = digest(inputs)
+            key = digest(inputs) if path else config
             if key not in self.bases:
                 self.bases[key] = _admitted(self.compiler.lower(graph, inputs))
             if key not in self.recipes:

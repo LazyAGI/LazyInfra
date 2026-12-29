@@ -11,12 +11,13 @@ from types import SimpleNamespace
 
 from _lazyinfra_costmodel import service_input
 
-from ..common.contracts import ExecutionId, Failure, FrozenMap, Incompatible, InputError, SignalId, count, digest
+from ..common.contracts import ExecutionId, Failure, Incompatible, InputError, SignalId, count, digest
 from ..common.encoding import byte_size
 from ..common.units import ratio
 from ..hardware.performance import _calibrate_combo, _reason, combo_members, primitive_duration, theoretical_step
 from ..planning.columns import admit
 from ..planning.exchange import packet_bytes
+from ..planning.projection import GeneratedKeys
 from .event_kernel import channel_count
 from .memory import PoolConfig
 from .run_record import StopRun, activity_tags, template_bytes
@@ -53,10 +54,9 @@ class Symbols:
         return self.index[key]
 
 
-def hardware(sim, plan):
+def hardware(sim, plan, devices):
     pools = dict(sim.pools)
     slots = {}
-    devices = tuple(sim.machine.devices.values()) if sim.machine else ()
     for rank in plan.ranks:
         slots["host", rank] = plan.schedule.devices[rank].depth
         if rank < len(devices):
@@ -75,32 +75,23 @@ def hardware(sim, plan):
     return slots, [PoolConfig(device=r, domain=d, **pools[r, d]) for r, d in sorted(pools)]
 
 
-class ServiceCost:
-    __slots__ = ("table", "row", "expression")
-
-    def __init__(self, table, row, expression):
-        self.table, self.row, self.expression = table, row, expression
-
-    @property
-    def executedWork(self):
-        # Only an uncovered primitive needs the original work in its failure.
-        return self.table.field(self.row, "cost").executedWork
-
-
 class ServiceTemplate:
     """Transient view of one profile, excluding row-specific physical data."""
-    __slots__ = ("id", "wave", "kind", "stages", "attrs", "cost")
+    __slots__ = ("id", "wave", "kind", "stages", "attrs", "expression", "table", "row")
 
-    # The executor resolves both maps directly from the bound plan.
-    reads = writes = FrozenMap({})
+    def __init__(self, table, row):
+        self.table, self.row = table, row
+        self.id, self.wave, self.kind, self.stages, expression, self.attrs = service_input(table, row)
+        self.expression = expression or self.attrs.get("expr")
 
-    def __init__(self, table, row, sample):
-        self.id, self.wave, self.kind, self.stages, expression, self.attrs = sample
-        self.cost = ServiceCost(table, row, expression)
+    @property
+    def cost(self):
+        # Only an uncovered primitive needs the original work in its failure.
+        return self.table.field(self.row, "cost")
 
     @property
     def predecessors(self):
-        signals = self.cost.table.field(self.cost.row, "requires")
+        signals = self.table.field(self.row, "requires")
         return tuple(dict.fromkeys(s.instruction for s in signals))
 
 
@@ -116,7 +107,7 @@ class Services:
         self.tags = ["compute", "comm", "copy", "wait", "launch", "tail", "record", "save", "restore"]
         self.columns = plan.base.columns
         self.table = self.columns.handle
-        self.names = self.columns.keys
+        self.index = GeneratedKeys(plan.base.packed) if plan.base.packed else self.columns.index
         self.dynamic_templates = {}
 
     def problem(self, exc):
@@ -129,13 +120,13 @@ class Services:
                 [device["sm_limits"][k] for k in USAGE],
                 [device["block_limits"].get(k, NONE) for k in USAGE])
 
-    def pool_info(self, pool):
+    def pool_info(self, pool, devices):
         policies = [(self.symbols(name), p.align, p.split, p.growth, p.minimum, optional(p.quota),
                      p.blocking, p.return_empty, p.transferable, p.pinned, p.ideal)
                     for name, p in sorted(pool.pools.items())]
         limit = pool.capacity
         if self.simulator.machine and pool.domain == "device":
-            physical = tuple(self.simulator.machine.devices.values())[pool.device].get("memory")
+            physical = devices[pool.device].get("memory")
             if physical is not None:
                 limit = min(limit, max(0, physical - self.simulator.reserve_bytes))
         return (pool.device, self.symbols(pool.domain), pool.capacity, pool.fixed,
@@ -278,7 +269,7 @@ class Services:
     def template(self, row):
         if self.plan.base.packed:
             return self.plan.base.packed.prototypes[self.columns.profile[row]]
-        return ServiceTemplate(self.table, row, service_input(self.table, row))
+        return ServiceTemplate(self.table, row)
 
     def dynamic_template(self, row):
         if row not in self.dynamic_templates:
@@ -289,15 +280,6 @@ class Services:
         if self.plan.base.packed:
             return self.plan.base.packed.key(row)
         return self.dynamic_template(row).id
-
-    def index(self, key):
-        rows = self.plan.base.packed
-        if not rows:
-            return self.columns.index[key]
-        row = getattr(key, "call", None)
-        if not isinstance(row, int) or not 0 <= row < len(self.names) or rows.key(row) != key:
-            raise KeyError(key)
-        return row
 
     def sample(self, row, attempt, template=None):
         if self.plan.base.packed:
@@ -317,7 +299,7 @@ class Services:
             tags.append(self.tags.index(tag))
         settings = dict(activity=tags, joint=self.slots(options.get("joint_slots", {})))
         if (self.constants and not options and not condition and not bindings and
-                not template.cost.expression and not template.attrs.get("expr") and
+                not template.expression and
                 template.stages and all("totals" in stage and not stage.get("packet")
                                         for stage in template.stages)):
             state.bound = template
@@ -356,8 +338,8 @@ class Services:
                     call = self.plan.base.exchanges.calls[template.attrs["index"]]
                     options["wire"] = packet_bytes(payload, call.request, call.rule, message.key.kind)
             state.bound = self.binder.resolve(template, bindings or {}, instance=state.instance,
-                                              condition=condition, options=options)
-            values["bound"] = replace(state.bound, instance=None, reads={}, writes={})
+                                              condition=condition, options=options, profile=True)
+            values["bound"] = state.bound
         except ERRORS as exc:
             settings["bind_error"] = self.problem(exc)
             return settings, values
@@ -412,7 +394,7 @@ class Services:
                 value = publications[row, ref]
                 if not isinstance(value, SignalId):
                     return count(value)
-                row = self.index(value.instruction)
+                row = self.index[value.instruction]
             raise KeyError(ref)
 
         payloads = {}
@@ -435,11 +417,12 @@ class Services:
                             errors[row] = self.problem(exc)
             for ref in refs:
                 producer = options.get("counts", {}).get(ref)
-                source = (self.index(producer) if producer is not None
+                source = (self.index[producer] if producer is not None
                           else decisions.get((key.rank, template.wave, ref)))
                 if source is None and hasattr(ref, "value_id"):
-                    source = next((self.index(p) for p in template.predecessors
-                                   if (self.table.attribute(self.index(p), "local") or (None,))[0]
+                    parents = map(self.index.__getitem__, template.predecessors)
+                    source = next((p for p in parents
+                                   if (self.table.attribute(p, "local") or (None,))[0]
                                    == ref.value_id.node.index), None)
                 if source is None or (source, ref) not in publications:
                     missing.append(("scalar", ref) if source is None else self.sample(source, attempt))
@@ -452,7 +435,7 @@ class Services:
             if "bitmap" in options:
                 flags = []
                 for ref, producer in groups[template.attrs["group"], template.attrs["serial"]]:
-                    source = self.index(producer)
+                    source = self.index[producer]
                     try:
                         value = resolve(source, ref)
                         flags.append(bool(value))
@@ -470,7 +453,7 @@ class Services:
                 payloads[template.attrs["message"]] = info["bound"].payload
             if row in errors:
                 settings["publish_error"] = errors[row]
-            forwarded = {ref: self.index(v.instruction)
+            forwarded = {ref: self.index[v.instruction]
                          for ref, v in options.get("publish", {}).items()
                          if isinstance(v, SignalId) and ref not in options.get("route_counts", {})}
             info.update(missing=tuple(missing), inputs=checked, publications=values, forwarded=forwarded)
@@ -479,12 +462,13 @@ class Services:
                                          if sid not in info["bound"].retained
                                          and key not in self.plan.base.storage.objects[sid].release)
             for ref, producer in options.get("host_counts", {}).items():
-                source = self.dynamic_template(self.index(producer))
+                parent = self.index[producer]
+                source = self.dynamic_template(parent)
                 if getattr(ref, "memory", None) == "device" and not (
                         source.kind == "copy" and source.attrs.get("protocol") == "D2H"):
                     settings["host_error"] = self.problem(StopRun(Failure(
                         "REJECTED", "host_copy", str(key), actual=producer, required=ref,
-                        causes=(self.sample(self.index(producer), attempt), self.sample(row, attempt)))))
+                        causes=(self.sample(parent, attempt), self.sample(row, attempt)))))
             yield row, settings, info
 
     def allocation_sizes(self, key, info):
@@ -503,14 +487,15 @@ class Services:
 
     def compile(self, stop_at, config, options):
         sim, plan, seq = self.simulator, self.plan, self.sequence
-        limits, pools = hardware(sim, plan)
+        devices = sim.machine.devices if sim.machine else {}
+        by_rank = tuple(devices.values())
+        limits, pools = hardware(sim, plan, by_rank)
         self.isolated = len(plan.schedule.streams) == 1
         if plan.base.packed and not options["empty_boundary"]:
             # Compact schedules omit the derived stream map. An expanded view
             # has one stream exactly when all launches share one rank and lane.
             lanes = plan.schedule.lanes
             self.isolated = len(plan.ranks) == 1 and all(lane == lanes[0] for lane in lanes)
-        devices = sim.machine.devices if sim.machine else {}
         templates = 0
         if seq.limits.host_bytes is not None:
             # The legacy logical footprint includes the public D01 expanded plan.
@@ -526,8 +511,8 @@ class Services:
                           and model and model.mode == "theory" and not model.combinations)
         self.placements = {}
         settings, profiles, sparse = [], [], []
-        bindings = {key for update in seq.updates for key in update.get("bindings", {})}
         if not options["window"]:
+            bindings = {key for update in seq.updates for key in update.get("bindings", {})}
             examples = memoryview(self.table.representatives()).cast("I")
             for profile, row in enumerate(examples):
                 if profile % 256 == 0:
@@ -555,9 +540,8 @@ class Services:
         selected = set(memoryview(self.table.select_profiles(sparse)).cast("I")) if sparse else set()
         overrides, updates = [], []
         for attempt, update in enumerate(seq.updates):
-            rows = set(selected)
-            rows.update(self.index(key) for key in update.get("bindings", {}))
             if not options["window"]:
+                rows = selected.union(map(self.index.__getitem__, update.get("bindings", {})))
                 for row, data, values in self.dynamic(rows, attempt, update):
                     overrides.append((attempt, row, len(settings)))
                     settings.append(data)
@@ -572,7 +556,6 @@ class Services:
                     trim = device, self.symbols(domain), self.symbols(pool)
                 timers.append((name, ns, trim))
             updates.append(dict(mesh=mesh, timers=timers))
-        model = sim.performance
         used = {p.basis.id for _, p in self.binder.primitives.values() if p.source == "isolated"}
         source = plan.source if sim.machine and getattr(model, "source", "synthetic") != "synthetic" else "synthetic"
         costs = [(rank, dev.host_record_ns, dev.host_wait_ns, dev.record_ns, dev.wait_ns)
@@ -581,7 +564,7 @@ class Services:
                     fixed=plan.schedule.fixed_submit, multi=plan.multiqueue, local=bool(plan.schedule.order),
                     slots=self.slots(limits), capacity=self.slots(self.capacity),
                     machines=[self.device_info(k, d) for k, d in devices.items()],
-                    pools=[self.pool_info(pool) for pool in pools],
+                    pools=[self.pool_info(pool, by_rank) for pool in pools],
                     initial_cache=[(self.symbols(k), [self.cache_line(line) for line in lines])
                                    for k, lines in sim.initial_cache.items()],
                     staging=optional(plan.schedule.policy.get("staging_bytes")), loads=self.slots(sim.loads),

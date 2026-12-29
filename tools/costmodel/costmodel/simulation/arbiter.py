@@ -39,12 +39,12 @@ class Launch(FrozenRecord):
         if self.cooperative and self.remaining > full:
             return Failure("REJECTED", "cooperative", str(self.device), work=self.remaining)
         if self.grid_peak is not None:
-            if self.grid_peak > full or self.grid_peak <= 0 or self.cooperative and self.grid_peak != full:
+            if self.grid_peak > full or self.cooperative and self.grid_peak != full:
                 return Failure("REJECTED", "grid_peak", str(self.device), actual=self.grid_peak)
             return (self.grid_peak,)
         if self.cooperative:
             return (full,)
-        return (full,) + tuple(sorted({n for n in self.calibrated if 0 < n < full}, reverse=True))
+        return (full,) + tuple(sorted({n for n in self.calibrated if n < full}, reverse=True))
 
 
 class Request(FrozenRecord):

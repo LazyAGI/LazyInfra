@@ -37,15 +37,9 @@ struct Lower {
         Budget budget;
         ValueBuilder data(budget);
         auto target=ValueWriter(data).write(key);
-        Id first=0, last=entries.size();
-        while (first<last) {
-            auto mid=first+(last-first)/2;
-            if (less(entries.key(mid),target)) first=mid+1;
-            else last=mid;
-        }
-        if (first==entries.size() || less(target,entries.key(first)))
-            throw py::key_error(py::repr(key).cast<std::string>());
-        return read_value(entries.item(first));
+        auto value=records::lookup(entries,target);
+        if (!value) throw py::key_error(py::repr(key).cast<std::string>());
+        return read_value(value);
     }
 };
 
@@ -93,26 +87,23 @@ py::dict assessment_work(const columns::BaseRows& base, Id limit, Id reserve, Id
                             auto amount=part.item(k);
                             require(amount.tag()==Tag::integer && !amount.text().starts_with('-'),
                                     "essential work");
-                            for (Id p=0; p<peaks.size(); ++p) {
-                                if (compare(part.key(k),peaks.key(p))) continue;
-                                auto rate=peaks.item(p);
-                                auto [pos,fresh]=rates.try_emplace(rate.id);
-                                if (fresh) {
-                                    if (rate.tag()==Tag::integer || rate.tag()==Tag::rational)
-                                        pos->second=number(rate);
-                                    else {
-                                        // Match Fraction(str(x)) for decimal rates.
-                                        py::gil_scoped_acquire lock;
-                                        auto q=contracts().attr("ratio")(read_value(rate));
-                                        pos->second=Rational(read_integer(q.attr("numerator")),
-                                                             read_integer(q.attr("denominator")));
-                                    }
+                            auto rate=lookup(peaks,part.key(k));
+                            if (!rate) continue;
+                            auto [pos,fresh]=rates.try_emplace(rate.id);
+                            if (fresh) {
+                                if (rate.tag()==Tag::integer || rate.tag()==Tag::rational)
+                                    pos->second=number(rate);
+                                else {
+                                    // Match Fraction(str(x)) for decimal rates.
+                                    py::gil_scoped_acquire lock;
+                                    auto q=contracts().attr("ratio")(read_value(rate));
+                                    pos->second=Rational(read_integer(q.attr("numerator")),
+                                                         read_integer(q.attr("denominator")));
                                 }
-                                if (pos->second>0) {
-                                    Rational ns=number(amount)/pos->second;
-                                    maximum=std::max(maximum,ns);
-                                }
-                                break;
+                            }
+                            if (pos->second>0) {
+                                Rational ns=number(amount)/pos->second;
+                                maximum=std::max(maximum,ns);
                             }
                         }
                         total+=maximum;

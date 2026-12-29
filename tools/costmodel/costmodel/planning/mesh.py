@@ -476,13 +476,12 @@ class Mesh(FrozenRecord):
     @cached_property
     def _table_owners(self):
         owners = {}
-        for name, spec in self.config["tables"].items():
-            if spec.get("row_map") is None:
-                continue
-            for rank in self.physical:
-                if (name, rank) in self.tables and rank == self.groups[rank, "L."+name][0]:
-                    replica = self.groups[rank, "Rt."+name].index(rank)
-                    owners[name, rank] = _owners(spec["row_map"][replica])
+        for name, rank in self.tables:
+            mapping = self.config["tables"][name].get("row_map")
+            team = self.groups[rank, "L."+name]
+            if mapping is not None and rank == team[0]:
+                replica = self.groups[rank, "Rt."+name].index(rank)
+                owners[name, rank] = _owners(mapping[replica])
         return MappingProxyType(owners)
 
     def table_target(self, name, requester, row):
@@ -497,8 +496,11 @@ class Mesh(FrozenRecord):
         return team[row // (width + 1) if row < extra * (width + 1) else (row - extra) // width]
 
     def table_replicas(self, name, rank, row):
-        self.table_rows(name,rank)
-        return tuple(self.table_target(name,member,row) for member in self.groups[rank,"Rt."+name])
+        owner = self.table_target(name, rank, row)
+        if self.config["tables"][name].get("row_map") is None:
+            return self.groups[owner,"Rt."+name]
+        leaders = self.groups[self.groups[rank,"L."+name][0],"Rt."+name]
+        return tuple(self.groups[r,"L."+name][self._table_owners[name,r][row]] for r in leaders)
 
     def lookup_requests(self, name, requests):
         # Keep actual references distinct even when a single reply can be shared.

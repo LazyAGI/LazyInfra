@@ -95,6 +95,20 @@ class ProbeCase(FieldChecks):
 
 
 class TrafficTests(ProbeCase):
+    def test_start_accounts_for_grid_after_immediate_lease_release(self):
+        simulator = Simulator(machine=machine(1))
+
+        def queue_bytes(blocks):
+            graph = DependencyBuilder()
+            early = emit(graph, "early", 0, 2)
+            emit(graph, "lease", 0, 5, after=(early,), lease_until=early,
+                 discrete=dict(blocks=blocks, threads=32, registers=0))
+            run = simulator.run(bind_probe(graph), dict(limits={"host_bytes": 10**9}))
+            self.assertEqual(run.status, "COMPLETE")
+            return run.stats["host"]["queues"]
+
+        self.assertGreater(queue_bytes(4), queue_bytes(1))
+
     def test_hbm_modes(self):
         train = dict(pp=1, world_size=1)
         for options in ({}, dict(shared_hbm=True)):

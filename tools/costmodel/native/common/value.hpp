@@ -158,9 +158,9 @@ public:
     Budget& budget() const { return budget_; }
     Value at(Id i) const { return values_->at(i); }
 
-    std::vector<Id> child_buffer(Id count) {
+    std::vector<Id> child_buffer(Id count, const char* point = nullptr) {
         // Small lists use the current page. Admit larger tables before reserve.
-        if (count > 4096) budget_.check("values.children", product(count, sizeof(Id)));
+        if (point || count > 4096) budget_.check(point ? point : "values.children", product(count, sizeof(Id)));
         std::vector<Id> children;
         children.reserve(count);
         return children;

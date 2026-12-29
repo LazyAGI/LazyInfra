@@ -43,7 +43,7 @@ class Executor final : public Physics, private IdealVersions, private PortIndex 
     std::map<Id, Id> tails;
     std::map<Id, Ids> edges;
     LinesByDevice used_lanes;
-    std::set<Id> threads, leases, persistent;
+    std::set<Id> threads, persistent;
     Id resident = 0;
     std::pmr::vector<Id> held{&input.launch_memory};
     Ids edge_order;
@@ -55,7 +55,6 @@ class Executor final : public Physics, private IdealVersions, private PortIndex 
     Id admitting = NO_ID, checkpoint_at = 0;
     bool advancing = false, stopped = false;
     const bool detail, account;
-    std::optional<Admission> pending_reservation;
     std::vector<std::pair<Notice, Exact>> estimates;
     const Id resident_limit, events_limit, time_limit;
     Waits waits_view() const { return {edge_order,edges,pending_host}; }
@@ -117,19 +116,11 @@ class Executor final : public Physics, private IdealVersions, private PortIndex 
         }
     }
     template<class... T>
-    void emit(std::string_view kind, Id row, const T&... values) {
-        if (kind == "register") journal(Kind::registration,row);
-        else if (kind == "submit") journal(Kind::submit,row);
-        else if (kind == "submitted") journal(Kind::submitted,row);
-        else if (kind == "ready") journal(Kind::ready,row);
-        else if (kind == "start") journal(Kind::start,row);
-        else if (kind == "phase") journal(Kind::phase,row);
-        else if (kind == "finish") journal(Kind::finish,row);
-        else if (kind == "host_block" || kind == "blocked") journal(Kind::blocked,row);
-        else if (kind == "transfer") journal(Kind::transfer,row);
-        else if (kind == "receive") journal(Kind::receive,row);
-        if (detail || account || kind == "memory" || kind == "update" || kind == "post" ||
-                kind == "timer" || kind == "trim")
+    void emit(Kind kind, Id row, const T&... values) {
+        // Publication also carries a port, supplied at its call site.
+        if (kind <= Kind::receive && kind != Kind::publish) journal(kind,row);
+        if (detail || account || kind == Kind::memory || kind == Kind::update ||
+                kind == Kind::post || kind == Kind::timer || kind == Kind::trim)
             projection.emit(clock.now,kind,row,values...);
     }
     [[noreturn]] void halt(const char* reason, Id row, Id value = NO_ID) {
@@ -143,9 +134,9 @@ class Executor final : public Physics, private IdealVersions, private PortIndex 
     Id lease(Id row) const { return row+2*input.size(); }
     void discard_released() {
         std::erase_if(held, [&](Id owner) {
-            if (owner >= 2*input.size()) return !leases.contains(owner-2*input.size());
+            if (owner >= 2*input.size()) return !leases().contains(owner-2*input.size());
             if (owner >= input.size()) return !arbiter.held(owner);
-            if (arbiter.held(owner) && !leases.contains(owner)) return false;
+            if (arbiter.held(owner) && !leases().contains(owner)) return false;
             if (!flights().contains(owner)) return true;
             auto& flight = flights().at(owner);
             return !flight.active && flight.index+1 >= flight.task.steps.size();
@@ -155,7 +146,7 @@ class Executor final : public Physics, private IdealVersions, private PortIndex 
         // Host stalls and rollback need the original acquisition order even
         // without diagnostics. Compact stale entries before a growth once
         // live launches and leases occupy less than a quarter of the buffer.
-        if (held.size()==held.capacity() && held.size()/4 > resident + leases.size())
+        if (held.size()==held.capacity() && held.size()/4 > resident + leases().size())
             discard_released();
         held.push_back(owner);
     }
@@ -173,15 +164,10 @@ class Executor final : public Physics, private IdealVersions, private PortIndex 
     }
     void memory_change(MemorySnapshot& snap) {
         if (advancing) deferred.emplace_back(std::move(snap), current());
-        else emit("memory", NO_ID, snap, current());
-    }
-    void flush_memory() {
-        for (auto& [snapshot, owners] : deferred) emit("memory", NO_ID, snapshot, owners);
-        deferred.clear();
-        advancing = false;
+        else emit(Kind::memory, NO_ID, snap, current());
     }
     void flush_allocations() {
-        for (auto& block : allocations) emit("allocate", NO_ID, block);
+        for (auto& block : allocations) emit(Kind::allocate, NO_ID, block);
         allocations.clear();
     }
     void schedule(Id key, Id delay) {
@@ -199,7 +185,7 @@ class Executor final : public Physics, private IdealVersions, private PortIndex 
         auto& frame = frames[f];
         input.attempt(f,frame);
         for (auto& queue : frame.queues) threads.insert(queue.thread);
-        emit("update", f);
+        emit(Kind::update, f);
         if (!f && !input.initial.empty()) {
             auto result = arbiter.memory.reserve_group(input.initial);
             if (result.status != "START") {
@@ -213,7 +199,7 @@ class Executor final : public Physics, private IdealVersions, private PortIndex 
             track(result,input.initial);
             flush_allocations();
         }
-        emit("post", f);
+        emit(Kind::post, f);
         for (const auto& item : frame.timers) {
             user_timers[item.signal] = {f,item.trim};
             schedule(item.signal,item.delay);
@@ -319,9 +305,7 @@ public:
     }
     Ids pending(Id row) {
         Ids result;
-        auto peers = group(row);
-        if (peers.empty()) peers = {&row, 1};
-        for (Id peer : peers) {
+        for (Id peer : members(row)) {
             if (peer != row && !issued(peer) && !missing(peer).empty()) result.push_back(peer);
             for (Id parent : state(peer).parents) if (!complete(parent)) result.push_back(parent);
         }
@@ -377,8 +361,8 @@ public:
             auto& frame = frames[oldest];
             auto pending = std::exchange(threads,{});
             for (Id thread : pending) {
-                auto it = frame.by_issuer.find(thread);
-                if (it != frame.by_issuer.end()) head(oldest, frame.queues[it->second]);
+                auto it = input.by_issuer.find(thread);
+                if (it != input.by_issuer.end()) head(oldest, frame.queues[it->second]);
             }
         } else {
             threads.clear();
@@ -406,7 +390,7 @@ public:
             if (!result.started()) {
                 if (result.status != "WAIT") throw Halt{result.status, result.reason, row, result};
                 if (!host_wait.contains(row) || host_wait[row].owners != result.owners)
-                    emit("host_block", row, result);
+                    emit(Kind::blocked, row, result);
                 if (log && !host_wait.contains(row)) log.line(clock.now,"host_block",row,job.task.rank);
                 host_wait[row] = result;
                 pending_host.insert(row);
@@ -438,10 +422,10 @@ public:
             }
             auto& frame = frames[job.frame];
             Id position = input.meta.multi ? frame.by_thread[{job.task.rank, job.thread}] : frame.positions[job.task.rank];
-            emit("register", row, position, job.tail);
-            for (const auto& wake : deps.immediate) emit("immediate", row, wake.port, wake.signal);
-            emit("submit", row, job.qualified, job.cost);
-            frame.queues[frame.by_issuer.at(job.thread)].busy = true;
+            emit(Kind::registration, row, position, job);
+            for (const auto& wake : deps.immediate) emit(Kind::wake, row, wake.port, wake.signal, true);
+            emit(Kind::submit, row, job.qualified, job.cost);
+            frame.queues[input.by_issuer.at(job.thread)].busy = true;
             schedule(job.submitted, job.cost);
             checkpoint("expand", row);
             changed = true;
@@ -454,7 +438,7 @@ public:
         if (Id row = input.submission(key); row != NO_ID) {
             auto& job = state(row);
             auto& frame = frames[job.frame];
-            auto& queue = frame.queues[frame.by_issuer.at(job.thread)];
+            auto& queue = frame.queues[input.by_issuer.at(job.thread)];
             queue.busy = false;
             job.issued = true;
             if (input.fixed && input.id(job.frame,queue.order[queue.cursor]) == row) ++queue.cursor;
@@ -474,12 +458,12 @@ public:
             }
             if (job.cursor != NO_ID && job.group.empty()) ++frame.cursors[{job.task.rank, job.cursor}];
             if (log) log.line(clock.now,"submitted",row,input.symbol(job.thread).number());
-            emit("submitted", row);
+            emit(Kind::submitted, row);
         } else if (user_timers.contains(key)) {
-            emit("timer", key);
+            emit(Kind::timer, key);
             auto& [frame, trim] = user_timers.at(key);
             if (!trim.empty())
-                emit("trim", key, arbiter.memory.trim(trim[0], trim[1], trim[2], clock.now));
+                emit(Kind::trim, key, arbiter.memory.trim(trim[0], trim[1], trim[2], clock.now));
             if (frame < oldest) deps.forget(key);
             user_timers.erase(key);
         }
@@ -574,8 +558,7 @@ public:
             }
         };
         enqueue(signal);
-        auto parents = base.graph.parents(signal);
-        for (Id i = 0; i < base.graph.reads()[signal]; ++i) enqueue(parents[i]);
+        for (Id parent : base.reads(signal)) enqueue(parent);
         if (retiring.size() > 1) std::ranges::sort(retiring);
         Id previous = NO_ID;
         for (auto [order, row] : retiring) {
@@ -628,12 +611,12 @@ public:
         }
         check(launch.profile->bind_error,row);
         launch.bound = true;
-        emit("bind", row);
+        emit(Kind::bind, row);
         for (Id id : launch.unretain) {
             if (!storage.contains(id)) continue;
             auto aid = storage.at(id);
             if (arbiter.memory.cancel(aid, clock.now, launch.task.outputs.back())) invalidate(aid);
-            emit("unretain", row, aid);
+            emit(Kind::unretain, row, aid);
         }
         return true;
     }
@@ -705,7 +688,7 @@ public:
             auto& job = state(task.row);
             job.trial = request.prefetch;
             if (job.fetch_ready) {
-                emit("ready", task.row, job.trial);
+                emit(Kind::ready, task.row, job.trial);
                 job.fetch_ready = false;
             }
         }
@@ -715,8 +698,7 @@ public:
         checks.staging_bytes = input.hardware.staging;
         checks.limits = pool_limits;
         Id row = request.key;
-        auto peers = group(row);
-        if (peers.empty()) peers = {&row, 1};
+        auto peers = members(row);
         for (Id peer : peers) {
             auto& job = state(peer);
             for (auto& stream : input.streams()[job.task.rank]) {
@@ -728,8 +710,7 @@ public:
                         std::ranges::count(peers, candidate)) continue;
                     auto& probe = checks.probes.emplace_back();
                     probe.request.key = candidate;
-                    auto partners = group(candidate);
-                    if (partners.empty()) partners = {&candidate, 1};
+                    auto partners = members(candidate);
                     if (partners.size() > 1) probe.request.slots = item.profile->shared;
                     for (Id id : partners) {
                         if (!resolved(id) || state(id).bitmap) {
@@ -737,9 +718,7 @@ public:
                             break;
                         }
                         auto task = describe(id);
-                        for (auto& slot : task.slots) probe.request.claim(slot.resource, slot.amount);
-                        if (task.grid) probe.request.grids.push_back(*task.grid);
-                        for (auto& req : task.memory) probe.request.memory.push_back(std::move(req));
+                        task.contribute(probe.request);
                         for (Id p : state(id).parents)
                             if (!complete(p) && state(p).task.lease_until == NO_ID) probe.release.push_back(p);
                     }
@@ -758,13 +737,10 @@ public:
     void after_start(Id row) override {
         checkpoint("start", row);
     }
-    void before_start(Id row) override {
+    void before_start(Id row, const Admission* reservation) override {
         auto& job = state(row);
         flush_allocations();
-        if (pending_reservation) {
-            emit("reserve", row, *pending_reservation);
-            pending_reservation.reset();
-        }
+        if (reservation) emit(Kind::reserve, row, *reservation);
         admitting = NO_ID;
         remember_owner(row);
         if (log) log.line(clock.now,"host_release",row);
@@ -780,8 +756,9 @@ public:
     }
     void lookup(Task& task, const Admission& decision) override {
         auto& job = state(task.row);
-        Id hits = 0, size = 0;
-        if (task.grid) size = decision.placements.at(task.placement).positions.size();
+        auto placement = task.grid ? &decision.placements.at(task.placement) : nullptr;
+        Id hits = 0, size = placement ? placement->positions.size() : 0;
+        std::span<const Line> ordered;
         if (job.cache) {
             job.lines.clear();
             auto& partition = cache[job.cache->partition];
@@ -799,13 +776,13 @@ public:
                              line.version, line.offset, std::ranges::count(partition, line));
                 }
             }
-            emit("cache", task.row, job, partition);
+            ordered = partition;
         }
         auto it = job.profile->variants.find({size, hits});
         if (it == job.profile->variants.end()) it = job.profile->variants.find({0, hits});
         require(it != job.profile->variants.end(), "missing service variant");
         auto& variant = it->second;
-        emit("service", task.row, variant.index);
+        if (detail) projection.service(clock.now,job,variant.index,ordered,placement);
         check(variant.error, task.row);
         // The reactor adds synchronization at either end of these steps.
         task.steps.reserve(variant.steps.size() + bool(task.wait) + bool(task.record || task.barrier));
@@ -858,7 +835,7 @@ public:
         for (Id id : job.invalidate) if (storage.contains(id)) invalidate(storage.at(id));
         publish_values(row,job);
         if (log) log.line(clock.now,"finish",row,job.start);
-        emit("finish", row, job.start);
+        emit(Kind::finish, row, job.start);
 
         --frames[job.frame].remaining;
         --resident;
@@ -881,7 +858,9 @@ public:
     }
     void settled(std::span<const Id> finished) override {
         if (log) log.settle(clock.now, finished, deps);
-        flush_memory();
+        for (auto& [snapshot, owners] : deferred) emit(Kind::memory, NO_ID, snapshot, owners);
+        deferred.clear();
+        advancing = false;
     }
     void observe(Event event, Id row, Observation data) override {
         switch (event) {
@@ -901,56 +880,52 @@ public:
             }
             if (log) log.line(clock.now,"ready",row);
             if (state(row).fetch) state(row).fetch_ready = true;
-            else emit("ready", row);
+            else emit(Kind::ready, row);
             break;
         case Event::blocked:
             state(row).device_blocked = true;
             if (log) log.blocked(clock.now,row,log.slot(data.admission->resource),*data.admission);
-            if (detail || account) emit("blocked", row, *data.admission, current());
+            if (detail || account) emit(Kind::blocked, row, *data.admission, current());
             else journal(Kind::blocked,row);
             admitting = NO_ID;
             break;
         case Event::fallback: {
-            auto peers = group(row);
-            if (peers.empty()) peers = {&row, 1};
-            for (Id peer : peers) state(peer).fallback = true;
-            emit("fallback", row, *data.admission, available(), current());
+            for (Id peer : members(row)) state(peer).fallback = true;
+            emit(Kind::fallback, row, *data.admission, available(), current());
             admitting = NO_ID;
             break;
         }
-        case Event::reserve: pending_reservation = *data.admission; break;
+        case Event::reserve: break;  // Projected after allocations in before_start.
         case Event::allocate: {
             auto& block = *arbiter.memory.block(*data.allocation);
             if (log) log.allocate(clock.now, block);
             storage[block.storage] = *data.allocation;
             if (block.owner) persistent.insert(block.storage);
-            allocations.push_back(block);
+            if (detail) allocations.push_back(block);
             break;
         }
         case Event::release:
             invalidate(*data.allocation);
             break;
         case Event::lease:
-            leases.insert(row);
             remember_owner(lease(row));
-            emit("lease", row, *data.admission);
+            emit(Kind::lease, row, *data.admission);
             break;
         case Event::release_lease:
-            leases.erase(row);
             claims.erase(row);
-            emit("release_lease", row);
+            emit(Kind::release_lease, row);
             break;
         case Event::transfer:
             if (log) log.line(clock.now,"transfer",row,input.rank(row),base.peer(input.index(row)),
                               data.message->payload,data.message->wire);
-            emit("transfer",row);
+            emit(Kind::transfer,row);
             break;
         case Event::residency: {
             auto& task = flights().at(row).task;
             const auto& placement = data.admission->placements.at(task.placement);
             auto& used = used_lanes[placement.device];
             if (!task.grid->exclusive) used.insert(placement.positions.begin(), placement.positions.end());
-            emit("residency", row, placement);
+            emit(Kind::residency, row, placement);
             break;
         }
         case Event::start:
@@ -965,16 +940,15 @@ public:
                 }
             }
             if (detail || account) {
-                const std::vector<MemoryRequest> empty;
-                emit("start", row, *data.admission, deps.ready_ns(row), state(row).trial, available(),
-                     account ? claims[row].memory : empty);
+                emit(Kind::start, row, *data.admission, deps.ready_ns(row), state(row).trial, available(),
+                     account ? &claims[row] : nullptr);
             } else journal(Kind::start,row);
             break;
         case Event::phase: {
             auto& flight = flights().at(row);
             auto& step = flight.task.steps.at(flight.index);
             if (log) log.stage(clock.now, flight);
-            emit("phase", row, static_cast<Id>(step.part), step.duration, step.service.demands);
+            emit(Kind::phase, row, static_cast<Id>(step.part), step.duration, step.service.demands);
             // Summary timers with no competing demand are enqueued at stage
             // entry. A later logical budget checkpoint sees that pending due.
             if (account && input.meta.summary && input.meta.local && step.service.demands.empty()
@@ -982,7 +956,7 @@ public:
                 Rate rate{row,clock.math.make(1),{},clock.math.make(1)};
                 if (auto due = clock.price(flight.token,rate.speed)) {
                     if (log) log.price(*due,rate,clock.progress(flight.token));
-                    emit("estimate",row,*due,rate.speed);
+                    emit(Kind::estimate,row,*due,rate.speed);
                 }
             }
             if (step.part == Part::body && flight.task.pause && !flight.task.pause->armed && flight.task.pause->at)
@@ -990,15 +964,15 @@ public:
             break;
         }
         case Event::pause:
-            emit("pause", row, flights().at(row).paused);
+            emit(Kind::pause, row, flights().at(row).paused);
             break;
-        case Event::saved: emit("saved", row); break;
-        case Event::restore: emit("restore", row); break;
-        case Event::resumed: emit("resumed", row); break;
+        case Event::saved: emit(Kind::saved, row); break;
+        case Event::restore: emit(Kind::restore, row); break;
+        case Event::resumed: emit(Kind::resumed, row); break;
         case Event::receive:
             if (log) log.line(clock.now,"receive",row,input.rank(row),base.peer(input.index(row)),
                               data.message->payload,data.message->wire);
-            emit("receive",row);
+            emit(Kind::receive,row);
             break;
         case Event::finish: finish(row); break;
         case Event::publish:
@@ -1008,7 +982,7 @@ public:
             if (Id producer = input.publication(row); producer != NO_ID) {
                 if (log) log.line(clock.now,"publish",producer);
                 journal(Kind::publish,producer,row);
-                if (detail || account) emit("publish",producer,row);
+                if (detail || account) emit(Kind::publish,producer,row);
                 if (!detail) {
                     auto terminal = input.published_terminal(writer.draft(),producer,row);
                     if (terminal) writer.signal(terminal,clock.now);
@@ -1017,7 +991,7 @@ public:
             break;
         case Event::wake:
             if (log) log.line(clock.now,"wake",row);
-            emit("wake",row,data.port,data.signal);
+            emit(Kind::wake,row,data.port,data.signal);
             break;
         case Event::estimate:
             if (log) log.price(*data.notice, *data.rate, clock.progress(flights().at(row).token));
@@ -1026,12 +1000,12 @@ public:
                 estimates.emplace_back(*data.notice, data.rate->speed);
             }
             break;
-        case Event::stale: emit("stale", NO_ID, *data.notice); break;
+        case Event::stale: emit(Kind::stale, NO_ID, *data.notice); break;
         case Event::interval: {
             auto& flight = flights().at(row);
             auto& part = *data.interval;
             if (log) log.interval(row, part, flight.demands);
-            emit("interval", row, static_cast<Id>(flight.part()), part.start, part.end, part.speed,
+            emit(Kind::interval, row, static_cast<Id>(flight.part()), part.start, part.end, part.speed,
                  part.consumed, part.remaining, flight.demands);
             break;
         }
@@ -1043,7 +1017,7 @@ public:
         // Publish only after the pass succeeds, before any clock or limit check.
         Physics::estimate();
         for (const auto& [notice,speed] : estimates)
-            emit("estimate", notice.execution, notice, speed);
+            emit(Kind::estimate, notice.execution, notice, speed);
         estimates.clear();
     }
 
@@ -1054,7 +1028,6 @@ public:
     void advance(std::span<const Notice> notices) {
         advancing = true;
         Physics::advance(notices);
-        flush_memory();
     }
 
     void recover_waits(bool stalled) {
@@ -1062,7 +1035,7 @@ public:
         for (auto& [row,job] : input.frontier) {
             if (job.registered == NO_ID) continue;
             if (stalled && input.static_edges) input.ports(row,job);
-            projection.recover(row,job,deps,leases.contains(row),stalled);
+            projection.recover(row,job,deps,leases().contains(row),stalled);
         }
         for (Id row : pending_host) projection.recover_block(row,host_wait.at(row),true);
         for (auto& [row,wait] : waits()) {
@@ -1124,7 +1097,7 @@ public:
         if (exceeded) throw End{};
     }
     Snapshot snapshot() {
-        Snapshot out;
+        Snapshot out{cache,used_lanes,arbiter};
         if (input.meta.empty_boundary) return out;
         for (Id row : active_rows()) {
             auto& job = state(row);
@@ -1132,7 +1105,7 @@ public:
             auto* progress = flight ? &clock.progress(flight->token) : nullptr;
             auto ready = deps.ready(row) ? deps.ready_ns(row) : NO_ID;
             auto& item = out.active.emplace_back(ActiveState{row,job.qualified,job.start,ready,
-                                  job.issued,job.bound,job.fallback,job.tail,flight,progress});
+                                  job.issued,job.bound,job.fallback,flight,progress});
             // The subscription count, not the availability of a retired
             // signal, is authoritative once a previous frame was reclaimed.
             if (deps.missing(row)) {
@@ -1146,7 +1119,6 @@ public:
         for (auto [key,due] : signal_timers) out.timers[key] = due-clock.now;
         for (const auto& [row, flight] : flights())
             if (auto* due = clock.pending(flight.token)) out.timers[row] = due->due-clock.now;
-        out.cache = cache;
         for (Id f = oldest; f < count; ++f) {
             auto& frame = frames[f];
             if (frame.remaining) out.queues.push_back({f,frame.positions,frame.cursors,frame.by_thread});
@@ -1156,12 +1128,7 @@ public:
             auto& job = state(row);
             auto ready = deps.rows.active[row] && deps.ready(row) ? deps.ready_ns(row) : NO_ID;
             auto* claim = claims.contains(row) && (owner == row || owner == lease(row)) ? &claims.at(row) : nullptr;
-            out.held.push_back({owner,job.qualified,ready,job.trial,leases.contains(row),claim});
-        }
-        out.used = used_lanes;
-        for (const auto& [key,used] : used_lanes) {
-            auto lanes = arbiter.lanes(key);
-            out.sm[key].assign(lanes.begin(),lanes.end());
+            out.held.push_back({owner,job.qualified,ready,job.trial,leases().contains(row),claim});
         }
         return out;
     }
@@ -1190,7 +1157,7 @@ public:
             auto point = projection.boundary(clock.now,count-1,time,times,snapshot());
             auto& window = input.window;
             if (window.period) {
-                if (input.meta.period != window.period && count > std::min(input.meta.period,window.period))
+                if (input.sequence.period != window.period && count > std::min(input.sequence.period,window.period))
                     stopped = true;
                 else if (!(count%window.period))
                     stopped = window.observe(count,time,normalize(budget,point,count-1));
@@ -1240,7 +1207,7 @@ public:
         for (auto& item : hw.loads) rates.load(item.resource,item.amount);
         for (auto& item : hw.calibrations) rates.calibration(item);
         checkpoint("templates",NO_ID);
-        for (const auto& snap : input.meta.initial) emit("memory", NO_ID, snap, current());
+        for (const auto& snap : input.meta.initial) emit(Kind::memory, NO_ID, snap, current());
         if (input.window_failure) halt("window",NO_ID);
         if (!input.ideal_versions) arbiter.memory.observe([&](auto& snap){ memory_change(snap); });
         expand();
@@ -1260,7 +1227,7 @@ public:
                 snap.generation = peak.generation;
                 snap.in_use = snap.reserved = snap.requested = peak.total-snap.outside;
                 snap.pools.at(0).in_use = snap.pools.at(0).reserved = snap.in_use;
-                projection.emit(peak.time,"memory",NO_ID,snap,peak.owner == NO_ID ? Ids{} : Ids{peak.owner});
+                projection.emit(peak.time,Kind::memory,NO_ID,snap,peak.owner == NO_ID ? Ids{} : Ids{peak.owner});
             }
         }
         totals.starts = starts;

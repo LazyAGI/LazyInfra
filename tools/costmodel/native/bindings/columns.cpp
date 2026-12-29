@@ -64,12 +64,7 @@ py::object seal(py::dict data, Budget budget, Args... args) {
         std::shared_ptr<Rows> rows;
         {
             py::gil_scoped_release release;
-            if constexpr (std::is_same_v<Rows, BaseRows>)
-                rows = std::make_shared<Rows>(budget, fields, args...);
-            else {
-                auto [base, positions, details] = std::tuple(args...);
-                rows = std::make_shared<Rows>(budget, base, fields, positions, details);
-            }
+            rows = std::make_shared<Rows>(budget, fields, std::move(args)...);
         }
         return py::cast(std::move(rows));
     });

@@ -124,12 +124,13 @@ def measurement(point, version):
     value, medians, scope = estimate(point, version)
     fixed = tuple(map(ratio, point["fixed"]))
     require(len(fixed) == 3 and min(fixed) >= 0, "fixed")
-    require(value > sum(fixed), "nonpositive_body")
+    body = value - sum(fixed)
+    require(body > 0, "nonpositive_body")
     totals = point.get("totals")
     if totals is not None:
         totals = {k: ratio(v) for k, v in totals.items()}
         require(all(v >= 0 for v in totals.values()), "demand")
-    return Basis(point["id"], "exact", fixed, value-sum(fixed), totals, point["workspace"], (),
+    return Basis(point["id"], "exact", fixed, body, totals, point["workspace"], (),
                  dict(medians=medians, clock=scope, error=point.get("error"),
                       covers=point.get("covers", ()), inseparable=point.get("inseparable", False),
                       collective=point.get("collective", False)))

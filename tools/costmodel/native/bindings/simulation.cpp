@@ -145,13 +145,12 @@ public:
         run.local = data["local"].cast<bool>();
         run.tags = data["tags"].cast<std::vector<std::string>>();
         run.window_failure = options["window"].cast<bool>();
-        meta.period = get(data,"period");
-        require(meta.period && meta.period != NO_ID, "empty updates");
+        seq.period = get(data,"period");
+        require(seq.period && seq.period != NO_ID, "empty updates");
         seq.cycles = get(data,"cycles");
         seq.index = get(data,"index");
         seq.drain = data["drain"].cast<bool>();
         if (auto cancel = get(data,"cancel"); cancel != NO_ID) seq.cancel_ns = cancel;
-        seq.period = meta.period;
         meta.size = columns::product(run.n(), seq.size());
         require(meta.size && meta.size < NO_ID/8, "sequence size");
         meta.templates = get(data,"templates");
@@ -212,7 +211,7 @@ public:
         }
         for (auto entry : data["overrides"].cast<std::vector<std::array<Id,3>>>()) {
             auto [attempt,ordinal,profile] = entry;
-            require(attempt < meta.period && ordinal < run.n() && profile < profiles.size(),
+            require(attempt < seq.period && ordinal < run.n() && profile < profiles.size(),
                     "invalid override");
             require(run.alternatives.emplace(Pair{attempt,ordinal},profile).second, "duplicate override");
         }
@@ -389,11 +388,10 @@ void bind_simulation(py::module_& module) {
             budget = columns::Budget{limits["limit"].cast<columns::Id>(),limits["pending"].cast<columns::Id>(),
                                      limits["reserve"].cast<columns::Id>()};
         }
-        auto legacy = sim::legacy_options(packed,compact,bindings,frames,drain,theory,budget);
-        auto& run = legacy.options;
+        auto run = sim::legacy_options(packed,compact,bindings,frames,drain,theory,budget);
         bool journal = run.recording.journal == sim::JournalMode::legacy;
         return py::dict("compressed"_a=run.compressed,"local"_a=run.local,
-                        "window"_a=legacy.window,"empty_boundary"_a=journal,
+                        "window"_a=run.window,"empty_boundary"_a=journal,
                         "detail"_a=run.recording.detail,"summary"_a=!run.recording.detail,
                         "journal"_a=journal ? "legacy" : "none","destination"_a="memory",
                         "budget"_a=py::dict("limit"_a=run.host.limit,"pending"_a=run.host.pending,

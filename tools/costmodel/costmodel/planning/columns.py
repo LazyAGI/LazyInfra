@@ -177,9 +177,6 @@ class PackedData(FrozenMap):
     def __iter__(self):
         return iter(sorted(WIRE))
 
-    def _rows(self):
-        return self.items()
-
     def _size(self, name):
         if name in ("parents", "offset"):
             return len(view(self.handle, name))
@@ -313,9 +310,12 @@ def seal_legacy(c, profiles, roots):
 
 
 def bind_columns(base, schedule, lanes, tail, context=None):
+    from .projection import NamedRows, row_ids
+
     ordinary = base.packed is None
     admit("bind.seal", 4 * len(lanes), ordinary=ordinary)
-    order = schedule.order or array("I", (base.columns.index[k] for row in schedule.queues.values() for k in row))
+    c = base.columns
+    order = schedule.order or array("I", (i for row in schedule.queues.values() for i in row_ids(c, row)))
     fields = dict(order=column(order, "I"), lane=column(lanes, "B"),
                   tail=column(tail, "I"))
     if schedule.gates:
@@ -325,21 +325,20 @@ def bind_columns(base, schedule, lanes, tail, context=None):
             parents.extend(schedule.gate_parents.get(i, ()))
             offsets.append(len(parents))
         fields.update(gate_offset=column(offsets, "I"), gate_parent=column(parents, "I"))
-    c = base.columns
     if schedule.multiqueue or len(schedule.queues) != len(base.ranks):
         threads = array("I", [0]) * len(lanes)
         for tid, row in enumerate(schedule.queues.values()):
-            ids = memoryview(row).cast("I") if base.packed else map(c.index.__getitem__, row)
-            for i in ids:
+            for i in row_ids(c, row):
                 threads[i] = tid
         fields["thread"] = column(threads, "I")
+        if context and schedule.multiqueue:
+            fields["issuer"] = column(map(tuple(schedule.queues).__getitem__, threads), "Q")
     details = None
     if context:
         from .binding import launch_columns
         domain, *tables = context
         extra, details = launch_columns(domain, schedule, tail, *tables)
         fields.update(extra)
-    from .projection import NamedRows
     handle = c.handle.packed.columns.handle if type(c.handle) is NamedRows else c.handle
     return checked(native.bind_view(handle, fields, details=details, **budget_options(ordinary)))
 

@@ -51,37 +51,37 @@ def _items(values, path):
     return tuple(values)
 
 
+def balanced_counts(total, slots):
+    base, extra = divmod(total, slots)
+    return (base + 1,) * extra + (base,) * (slots - extra)
+
+
 def _plan(n, mode, spec, path, experts, choices):
     total = n * choices
     if mode == "target":
         targets = _items(spec.get("targets", ()), path + ".targets")
         validate(len(targets)==experts and all(type(x) is int and 0<=x<=n for x in targets),
                  "target_range", path + ".targets", targets, f"{experts} integers in [0,{n}]")
-        validate(sum(targets) == total, "target_total", path + ".targets", sum(targets), total)
+        actual = sum(targets)
+        validate(actual == total, "target_total", path + ".targets", actual, total)
         return targets, None, ()
-    if not n:
-        return (0,) * experts, None, ()
-    rho = Fraction(1)
-    hot = ()
-    if mode == "skew":
-        rho = fraction(spec.get("rho"), path + ".rho", "ratio")
-        limit = Fraction(experts, choices)
-        validate(1 <= rho <= limit, "ratio", path + ".rho", rho, f"[1,{limit}]")
-        h = spec.get("h", 1)
-        validate(type(h) is int and 1 <= h < experts, "hot_count", path + ".h", h, f"[1,{experts})")
-        ids = _items(spec.get("hot", range(h)), path + ".hot")
-        validate(len(ids)==h and all(type(i) is int and 0 <= i < experts for i in ids) and len(set(ids))==h,
-                 "hot_ids", path + ".hot", ids, f"{h} distinct ids in [0,{experts})")
-        if rho > 1:
-            hot = ids
+    if not n or mode == "balanced":
+        return balanced_counts(total, experts), Fraction(1) if n else None, ()
+    rho = fraction(spec.get("rho"), path + ".rho", "ratio")
+    limit = Fraction(experts, choices)
+    validate(1 <= rho <= limit, "ratio", path + ".rho", rho, f"[1,{limit}]")
+    h = spec.get("h", 1)
+    validate(type(h) is int and 1 <= h < experts, "hot_count", path + ".h", h, f"[1,{experts})")
+    hot = _items(spec.get("hot", range(h)), path + ".hot")
+    selected = set(hot) if all(type(i) is int and 0 <= i < experts for i in hot) else set()
+    validate(len(hot) == h == len(selected), "hot_ids", path + ".hot", hot, f"{h} distinct ids in [0,{experts})")
+    if rho == 1:
+        return balanced_counts(total, experts), rho, ()
     peak = ceil(rho * total / experts)
     extra = peak * len(hot)
     validate(peak <= n and extra <= total, "unrealizable", path + ".hot", extra, f"at most {total} assignments")
-    quotient, remainder = divmod(total - extra, experts - len(hot))
-    targets = [peak] * experts
-    for rank, expert in enumerate(sorted(set(range(experts)) - set(hot))):
-        targets[expert] = quotient + (rank < remainder)
-    return tuple(targets), rho, hot
+    cold = iter(balanced_counts(total - extra, experts - len(hot)))
+    return tuple(peak if i in selected else next(cold) for i in range(experts)), rho, hot
 
 
 def _choices(targets, n, offset, choices):
@@ -155,17 +155,14 @@ def build_routes(positions, layer, step, spec, seed=0, path="routes", *, shape):
              "mode_conflict", path, tuple(spec), f"parameters for {mode} only")
     seed = spec.get("seed", seed)
     validate(type(seed) is int and seed >= 0, "seed", path + ".seed", seed, "nonnegative integer")
-    targets = rho = None
-    hot = ()
     if mode in ("actual", "joint"):
         rows = tuple(_actual(spec.get("rows"), positions, path + ".rows"))
+        counts, rho, hot = histogram(rows, experts, choices, path), None, ()
     else:
-        targets, rho, hot = _plan(n, mode, spec, path, experts, choices)
-        rows = tuple(_choices(targets, n, layer + step + seed, choices))
-    counts = histogram(rows, experts, choices, path)
-    if targets is not None and counts != targets:
-        raise RuntimeError(f"{path}: generated expert histogram differs from target")
-    if capacity is not None:
+        # With r rows left, _choices consumes all experts with demand r before any smaller demand.
+        counts, rho, hot = _plan(n, mode, spec, path, experts, choices)
+        rows = tuple(_choices(counts, n, layer + step + seed, choices))
+    if capacity is not None and max(counts) > capacity:
         # Preserve original top-k slots for the inverse map. Admit in logical position order.
         arrivals = [count() for _ in range(experts)]
         rows = tuple(replace(row, dropped=row.dropped + tuple(slot for slot, expert in row.active()

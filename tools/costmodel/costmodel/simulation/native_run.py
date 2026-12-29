@@ -11,7 +11,7 @@ from ..planning.columns import MemoryLimit, budget_options, holding
 from ..planning.executable import PlanVerifier
 from .services import Services, ERRORS, failure
 from .run_record import Change, ReplaySequence, RunRecord, StopRun
-from . import simulator as runtime
+from .simulator import RunBudget
 
 
 def failed(simulator, plan, sequence, failure):
@@ -62,34 +62,6 @@ def prepare(simulator, plan, sequence, stop_at, recording):
         return Services(simulator, plan, sequence).compile(stop_at, config, options)
 
 
-class _SequenceBudget(runtime.RunBudget):
-    """Pause one sequence while other members of the batch are running."""
-
-    def failure(self):
-        try:
-            self.check_budget()
-        except StopRun as exc:
-            return exc.failure
-        return None
-
-    def prepared(self, batched):
-        self.batched = batched
-        self.expired = self.failure() is not None
-        self.elapsed = runtime.monotonic() - self.started_at
-        return self
-
-    def active_seconds(self):
-        return runtime.monotonic() - self.started_at
-
-    def resume(self):
-        if self.batched:
-            # A higher peak during the gap belongs to another sequence. A
-            # retained live allocation still counts on the next RSS check.
-            self.initial_rss_peak = runtime._peak_rss()
-            self.started_at = runtime.monotonic() - self.elapsed
-        return self.expired, self.wall_seconds, self.rss_bytes, self.initial_rss_peak, self.elapsed
-
-
 def simulate(simulator, plan, sequences, stop_at, started, *, recording=None):
     from .native_records import run_record
 
@@ -106,7 +78,7 @@ def simulate(simulator, plan, sequences, stop_at, started, *, recording=None):
                        input_bytes=0, output_bytes=0, kernel_ns=0, adapter="columnar")
         if options["observe"] and len(sequences) > 1:
             options["observe"] += f".{len(batch)}"
-        budget = _SequenceBudget() if simulator.compact else None
+        budget = RunBudget() if simulator.compact else None
         prepared = checked
         try:
             sequences[i] = simulator._sequence(raw)

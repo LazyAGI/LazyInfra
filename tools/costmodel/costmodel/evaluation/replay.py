@@ -16,6 +16,9 @@ from .steady import WindowTracker
 def precision_gap(prepared, base):
     """Numerical equivalence is scoped to a measured family and evidence version."""
     qualification = prepared.snapshot.conditions.get("acceptance")
+    if not base.exchanges.calls and not any(rule.get("conversion") is not None
+                                            for rule in prepared.catalog.rules.values()):
+        return None
     version = prepared.keys.prediction
     authorized = prepared.task.get("allowed_conversions", ())
     pending = None
@@ -137,11 +140,12 @@ def _prepared(prepared, plan):
     if plan is not None:
         ranks = len(plan.ranks)
         validate(ranks == devices, "placement", "ranks", ranks, devices)
+    keys = prepared.keys
     ref = Reference(tuple(_sequences(prepared, fetches)), count,
                     tuple(prepared.reference_peaks.values()) * (count // devices), limits,
                     prepared.snapshot.constraints["reserve_bytes"], coverage.get("corrections", {}),
-                    prepared.keys.prediction, coverage.get("version"), simulation=settings["simulation"],
-                    issues=prepared.gaps, source=prepared.snapshot.source, task=prepared.keys.comparison,
+                    keys.prediction, coverage.get("version"), simulation=settings["simulation"],
+                    issues=prepared.gaps, source=prepared.snapshot.source, task=keys.comparison,
                     qualification=settings.get("acceptance") if prepared.snapshot.formal_inputs_ready else None,
                     nodes=nodes, requested_ranks=settings.get("ranks", ()))
     return sim, ref

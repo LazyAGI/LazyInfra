@@ -1,6 +1,5 @@
 #pragma once
 
-#include <atomic>
 #include <cstdio>
 #include <mutex>
 #include "records/records.hpp"
@@ -49,8 +48,7 @@ class Store {
     mutable Blob cached_;
     Id written_ = 0;
     struct Accounting {
-        std::atomic<Id> mapped=0, pending=0;
-        Id peak=0;
+        Id mapped=0, peak=0;
     };
     std::shared_ptr<Accounting> accounting_=std::make_shared<Accounting>();
     mutable std::weak_ptr<const void> root_owner_;

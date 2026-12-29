@@ -46,12 +46,8 @@ class _Metadata:
         self.size = size
         self.digest = sha256()
         self.writers = []
-        self.parts = self._parts()
 
-    def read(self, size):
-        return next(self.parts, b"")
-
-    def _parts(self):
+    def __iter__(self):
         decoder = getincrementaldecoder("utf-8")()
         parser = json.JSONDecoder()
         marker = '["changes",["list",['
