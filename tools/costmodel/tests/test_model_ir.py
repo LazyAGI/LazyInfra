@@ -15,7 +15,7 @@ from costmodel.common.contracts import InputError, digest, loads
 from costmodel.model import cache, model
 from costmodel.model.builder import GraphBuilder
 from costmodel.model.compiler import compile_ir
-from costmodel.model.graph import ParameterRef, PortKey, TensorSpec
+from costmodel.model.graph import ParameterRef, PortKey, TensorSpec, TrainingGraph
 from costmodel.model.ir import manifest, parse, public_blocks
 from costmodel.model.operators import OpRegistry
 from costmodel.model.operators.common import OpSchema
@@ -514,10 +514,16 @@ class ModelIRTests(unittest.TestCase):
         self.assertEqual({d.members for d in groups.demands if d.kind == "Context"}, {(0, 2), (1, 3)})
 
     def test_projection_axes_and_contributors(self):
+        bundle = self.cm.load("F5")
+        before = self.cm.trace("F5").fingerprint
         for axes, shape, ranks in ((dict(w=-1, y=-1), (3, 3), (0,)), (dict(x=0, y=0), (5, 3), (0, 1))):
             rules = {op: dict(axes=axes, tail="uneven") for op in ("Linear", "LinearDX", "LinearDW")}
-            task = self.two_rank_task(self.cm.load("F5"), **rules)
+            task = self.two_rank_task(bundle, **rules)
+            self.assertIsInstance(task.logical_graph, TrainingGraph)
+            self.assertEqual(task.logical_graph.fingerprint, before)
+            self.assertFalse(hasattr(task.logical_graph, "metadata"))
             plan = LayoutPlanner(task.catalog, task.workload).partition(task.graph, dict(T=2, domains=[[0, 1]]))
+            self.assertEqual({local.rank for local in plan.calls.values() if local.op == "Linear"}, {0, 1})
             weight = plan.parameters["W", 0]
             self.assertEqual((weight.shape, weight.contributors), (shape, ranks))
 

@@ -232,7 +232,7 @@ class ValueTable(FrozenRecord):
         return self.refs[value_id]
 
 
-class TrainingGraph(FrozenRecord):
+class Graph(FrozenRecord):
     calls: tuple
     values: ValueTable
     parameters: Mapping
@@ -290,3 +290,62 @@ class TrainingGraph(FrozenRecord):
         return freeze({"parameters": sum(prod(p.shape) for p in self.parameters.values()),
                        "effective_flops": self.effective_flops, "complete": not self.gaps,
                        "tokens": self.metadata.get("tokens")})
+
+
+class LogicalLayer(FrozenRecord):
+    id: NodeId
+    module: str
+    op: str
+    attrs: Mapping
+    inputs: InputPack
+    outputs: OutputPack
+
+
+class TrainingGraph(FrozenRecord):
+    """Structural trace only. Port references identify edges and shared weights."""
+    __snapshot_module__ = "costmodel.trace"
+    calls: tuple
+    parameters: Mapping
+    aliases: Mapping
+    objective: ValueId
+    schema: str = "TrainingGraph.v1"
+
+    @classmethod
+    def trace(cls, calls, parameters, aliases, objective):
+        layers = tuple(LogicalLayer(n.id, n.module, n.op, n.attrs, n.inputs, n.outputs)
+                       for n in calls if n.phase in ("source", "forward") and n.id.index <= objective.node.index)
+        identities = {n.id for n in layers}
+        for layer in layers:
+            for port, source in layer.inputs.items():
+                if source is not None:
+                    validate(source.value_id.node in identities, "producer", f"{layer.module}.{port}")
+        edges = {k: v for k, v in aliases.items() if k.node in identities and v.node in identities}
+        return cls(layers, parameters, edges, objective)
+
+    @cached_property
+    def fingerprint(self):
+        return record_digest(self)
+
+
+class ModelTemplate(Graph):
+    """Portable D02 rule bundle, including symbolic VJPs for historical consumers."""
+    __snapshot_name__ = "TrainingGraph"
+
+    @cached_property
+    def logical_graph(self):
+        if "tensors" in self.metadata or "objective" not in self.metadata:
+            # Archived execution-only bundles lack structural layer declarations.
+            return None
+        return TrainingGraph.trace(self.calls, self.parameters, self.values.aliases, self.metadata["objective"])
+
+
+class ExecutionGraph(Graph):
+    """Plan-local graph with bound shapes, policies and execution metadata."""
+
+    @cached_property
+    def fingerprint(self):
+        # Legacy sample-based schedules include the original D02 wire name in
+        # their lock. Preserve the name in the digest only, never in the IR.
+        if "input_key" in self.metadata:
+            return record_digest(self, wire_type=ModelTemplate)
+        return super().fingerprint

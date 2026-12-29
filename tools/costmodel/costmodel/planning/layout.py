@@ -961,7 +961,8 @@ class _LeafStorage:
         self.external_reads = defaultdict(set)
         self.aliases = {}
         self.writers = {}
-        self.weights = {}
+        self.weights = []
+        self.spills = {}
         self.users = defaultdict(set)
 
     def add(self, start, kind, size, readers):
@@ -1068,10 +1069,10 @@ class _LeafStorage:
             self.calls[output].uses.add(source)
         self.add(self.writers[source], kind, size, (reader,))
 
-    def transfers(self, output, fetched, moves, price, group, written, member, inputs, replay):
+    def transfers(self, output, fetched, moves, price, group, written, member, inputs, replay, reduction=None):
         # A transfer can be split across a prefetch, a receive conversion and
         # a compute chain. Each emitted operation still has a unique position.
-        position = {id(op): (key, i) for key in (fetched, output) if key is not None
+        position = {id(op): (key, i) for key in (fetched, output, reduction) if key is not None
                     for i, op in enumerate(self.calls[key].kernel["chain"])}
         weights = {spec["index"]: spec for spec in price.get("weights", ())}
         for i, (index, size) in price.get("post_reduce", {}).items():
@@ -1097,6 +1098,9 @@ class _LeafStorage:
             if id(move) not in position:
                 continue
             transfer = position[id(move)]
+            if move.get("route_buffer"):
+                # Route IDs survive through the local mapping operation.
+                self.add(transfer, "workspace", move["bytes"], ((output, -1),))
             encode = move.get("before", ())
             decode = move.get("after", ())
             ready = position[id(decode[-1])] if decode else transfer
@@ -1134,24 +1138,30 @@ class _LeafStorage:
                 self.add(position[id(encode[-1])], kind, traces["send"]["result"]["bytes"], (transfer,))
             if decode and not weights.get(index, {}).get("cached"):
                 kind = "prefetch" if transfer[0] == fetched else "wire"
+                readers = [position[id(decode[0])]]
+                if weights.get(index, {}).get("spill"):
+                    save = self.spills[output[-1], self.calls[output].layer, index]
+                    readers.append((save, 0))
                 self.add(transfer, "host" if decode[0].get("host") else kind,
-                         traces["receive"]["source_bytes"], (position[id(decode[0])],))
+                         move.get("receive_buffer_bytes", traces["receive"]["source_bytes"]), tuple(readers))
             intermediates(decode)
             if index in weights:
                 weight = weights[index]
                 kind = "prefetch" if ready[0] == fetched else "expanded"
                 charged = weight.get("retained") or weight.get("cached") and not decode
                 size = 0 if charged else weight["size"]
-                self.weights[group, weight["group"]] = output, ready, kind, size
+                self.weights.append(((group, weight["group"]), output, ready, kind, size))
             for producer, size in price.get("buckets", {}).get(index, ()):
-                self.gradient(output, written[producer, member], "gradient_bucket", size, first(index))
+                reader = first(index)
+                self.gradient(reader[0], written[producer, member], "gradient_bucket", size, reader)
         if None in weights:
             weight = weights[None]
             if gather := price.get("gather"):
                 for i, op in enumerate(gather[:-1]):
                     self.add(position[id(op)], "workspace", op["temporary_bytes"],
                              (position[id(gather[i+1])],))
-                self.weights[group, weight["group"]] = output, position[id(gather[-1])], "expanded", weight["size"]
+                self.weights.append(((group, weight["group"]), output, position[id(gather[-1])],
+                                     "expanded", weight["size"]))
 
     def parts(self, sources, rank):
         owners = {owner for src in sources for owner in self.aliases.get(src, (src,))}
@@ -1196,10 +1206,71 @@ class _LeafStorage:
             depend(self.available[identity], users)
         for identity, ((ready, _), _, _) in self.staged.items():
             depend(ready, self.external_reads[identity])
-        for group, (ready, start, kind, size) in self.weights.items():
+        for group, ready, start, kind, size in self.weights:
             self.add(start, kind, size, self.users[group])
             depend(ready, self.users[group])
 
+
+
+def _input_copies(variant, positions, wave, copies, mesh, template, add, storage):
+    """Blocking batch intake. Keep the copied tensor through all direct readers."""
+    ready = defaultdict(list)
+    readers = {}
+    for source, (name, volumes) in variant.get("host_inputs", {}).items():
+        uses = {}
+        for node, price in variant["precision"].items():
+            if source in price.get("input_reads", {}) and positions[node]["phase"] == "forward":
+                uses.setdefault(positions[node]["pp"], node)
+        require(uses, "host_input_consumer", name)
+        for stage, owner in uses.items():
+            for member in range(copies):
+                rank = mesh.rank(stage, member, 0)
+                sizes = volumes[wave][member::copies] if template else (volumes[wave][member],)
+                amount = max(sizes)
+                if not amount:
+                    continue
+                op = dict(name="input."+name, domain="host", collective="p2p", bytes=amount,
+                          direction="H2D", group_size=2, stride=1)
+                if template:
+                    op.update(replica_work=tuple((0, size, 0) for size in sizes), replica_workspace=sizes)
+                copy = add(owner, rank, ready[rank], (op,))
+                ready[rank] = [copy]
+                consumers = readers[rank, source] = set()
+                storage.add((copy, 0), "workspace", amount, consumers)
+    return ready, readers
+
+
+def _replica_costs(lanes, compute_index):
+    """Share the launch graph, retaining exact work and scratch on each replica."""
+    first = lanes[0]
+    ops = list(first["ops"])
+    mask = compute_index - 1
+    scratch = tuple(lane["spans"][-1][1] for lane in lanes)
+    for index in range(mask, len(ops)):
+        records = (lane["ops"][index] for lane in lanes)
+        sizes = tuple((op["flops"], op["bytes"], op.get("vector_flops", 0)) for op in records)
+        ops[index] = dict(ops[index], replica_work=sizes)
+    spans = list(first["spans"])
+    kind, _, start, end = spans[-1]
+    spans[-1] = kind, max(scratch), start, end
+    ops[mask]["replica_workspace"] = scratch
+    return dict(ops=ops, spans=spans)
+
+
+def _route_gradient_chain(transfers, dims):
+    """Materialize selected probability gradients on a separate communication stream."""
+    ids, scatter = transfers
+    entries, active = dims["entries"], dims["active"]
+    # Read all IDs, one local gradient per active assignment (balanced
+    # placement), then write every slot including zeros for nonowners.
+    pack = dict(name="expert.route_pack", shape=(entries,), dtype="fp32",
+                bytes=2*entries + 4*active + 4*entries, flops=0)
+    # Scatter selected FP32 probabilities into a zero-initialized dense result.
+    expand = dict(name="expert.route_expand", shape=(dims["dense"],), dtype="fp32",
+                  bytes=4*dims["dense"] + (2+4+4)*active, flops=0)
+    buffers = [(0, ids["bytes"], 1), (1, scatter["bytes"], 2), (2, 4*dims["slots"], 3),
+               (3, 4*dims["dense"], 3)]
+    return (ids, pack, scatter, expand), buffers
 
 
 def _regions(ctx, positions):
@@ -1207,6 +1278,7 @@ def _regions(ctx, positions):
     graph, mesh = ctx.graph, ctx.mesh
     meta, training = graph.metadata, mesh.config["training"]
     copies = mesh.dims["D"] * mesh.dims["C"]
+    template = training.get("expand_replicas") and len(mesh.physical) < training["world_size"]
     shapes = [meta, *(g.metadata for g in meta.get("variants", ()))]
     sources, inputs, needed = {}, {}, set()
     caches = {}
@@ -1223,20 +1295,39 @@ def _regions(ctx, positions):
         refs = {p for _, v in node.inputs.items() if hasattr(v, "value_id") for p in sources[v.value_id.node]}
         if node.traits.get("wait_forward") and node.forward:
             refs.add(node.forward)
+        if correction := meta["precision"].get(node.id, {}).get("correction_from"):
+            refs.add(correction)
         inputs[node.id] = refs
         if fused := meta["precision"].get(node.id, {}).get("fused_into"):
             inputs[fused].update(refs)
         sources[node.id] = {node.id} if node.id in positions else refs
+    # A tiled expert return waits for its shared operand. Place the physical
+    # call after that projection even if the logical sum lists it second.
+    if meta.get("return_mailboxes"):
+        after = defaultdict(list)
+        ordinary = []
+        for key in groups["forward"]:
+            if shared := meta["precision"][key].get("shared_input"):
+                after[shared].append(key)
+                inputs[key].add(shared)
+            else:
+                ordinary.append(key)
+        groups["forward"] = [item for key in ordinary for item in (key, *after.get(key, ()))]
     # A checkpoint rebuild only reaches tensors consumed in its own region's backward.
     for key in reversed(groups["forward"] + groups["backward"]):
         spec = positions[key]
         if spec["phase"] == "backward" or key in needed:
+            if (spec["phase"] == "forward" and
+                    all(shape["precision"].get(key, {}).get("host_checkpoint") for shape in shapes)):
+                continue
             for p in inputs[key]:
                 if positions[p].get("replay") and positions[p]["layer"] == spec["layer"]:
                     needed.add(meta["precision"][p].get("fused_into", p))
     calls, terminal, gradients = {}, defaultdict(list), defaultdict(list)
     setup, previous, reduced = defaultdict(list), {}, defaultdict(list)
     halo_completion = {}
+    parallel_results = {}
+    reduction_tail = {}
 
     def exchange_halos():
         from .patterns import window_exchange
@@ -1285,9 +1376,12 @@ def _regions(ctx, positions):
         width = meta["replicas"]
         if move["domain"] == "global":
             require(size == training["world_size"] and stride == 1, "collective_mismatch", move["name"])
-            return mesh.physical
+            return tuple(range(size)) if template else mesh.physical
         require(type(size) is int and type(stride) is int and min(size,stride)>0 and not width % (size*stride),
                 "collective_mismatch", move["name"], (size,stride), width)
+        if template:
+            first = rank - rank // stride % size * stride
+            return tuple(first + i*stride for i in range(size))
         if copies == 1:
             return (rank,)
         pp, dp, cp, _ = mesh.coordinates[rank]
@@ -1318,9 +1412,20 @@ def _regions(ctx, positions):
         variant = shapes[shape]
         halos = defaultdict(dict)
         written, restored = {}, {}
+        serial = variant.get("ordered_sublayers")
+        packet_slots = variant.get("expert_prefetch_slots", 0)
+        packet_owners = defaultdict(list)
+        packet_saves = {}
+        checkpoint_saves = {}
+        gate_gradients = {}
+        route_results = {}
+        pending_selections = []
+        checkpoint_queues = defaultdict(list)
+        last_compute = {}
         readers, remote, norms, complete = defaultdict(list), [], {}, {}
         crossings = defaultdict(set)
         storage = _LeafStorage(calls, caches)
+        intake, input_readers = _input_copies(variant, positions, wave, copies, mesh, template, add, storage)
         # Per-update setup, repeated waves and final reductions have distinct multiplicities.
         for phase in groups:
             if (phase == "setup" and wave) or (phase in ("sync", "barrier", "optimizer") and wave+1 < len(meta["waves"])):
@@ -1346,14 +1451,27 @@ def _regions(ctx, positions):
                         continue
                     for replay in range(1 + (key in needed)):
                         price = costs.get("recompute", costs) if replay else costs
+                        if lanes := price.get("context_prices"):
+                            cp = mesh.dims["C"]
+                            require(len(lanes) in (cp, meta["replicas"]), "context_shards", key)
+                            slot = member if len(lanes) != cp else mesh.coordinates[rank][2]
+                            price = dict(price, **lanes[slot])
+                            if template and len(lanes) > cp:
+                                price.update(_replica_costs(lanes[slot::cp], price["compute_index"]))
                         moves = variant["transfers"].get(key, ())
                         if "replace_transfer" in price:
                             index = price["collect"][0]
                             moves = list(moves)
                             moves[index] = dict(moves[index], **price["replace_transfer"])
                         parents = set(setup[rank, layer])
+                        if phase == "forward" and rank in intake:
+                            parents.update(intake[rank])
                         sources = {}
-                        for p in inputs[key]:
+                        restore = price.get("checkpoint_restore")
+                        if restore:
+                            parents.add(checkpoint_saves[ident])
+                            moves = ()
+                        for p in (() if restore else inputs[key]):
                             slot = p, member
                             if slot not in written:
                                 continue
@@ -1385,7 +1503,16 @@ def _regions(ctx, positions):
                             ops.append(op)
                         if reductions or any(op.get("after_first_wave") for op in ops):
                             parents.add(previous[ident])
+                        # A backward entry may consume its own checkpoint replay.
+                        # Weight materialization must precede that replay, independently
+                        # of the gradient kernel that originally carried the fetch.
+                        separate = phase == "backward" and costs.get("weights") and (
+                            serial or any(calls[p].kernel["purpose"] == "replay" for p in parents))
                         fetch, before, after, neighbors = [], [], [], []
+                        parallel = []
+                        reduction = None
+                        weights = {w["index"] for w in costs.get("weights", ())} if separate else set()
+                        unpack = []
                         for i, move in enumerate(moves):
                             if move["domain"] == "pp" or replay and (
                                     not move.get("replay", True) or move["domain"] in ("dp", "edp", "host")):
@@ -1393,26 +1520,122 @@ def _regions(ctx, positions):
                             if copies > 1 and move["domain"] == "cp" and move["collective"] == "p2p":
                                 neighbors.append(move)
                                 continue
+                            if move.get("timing") == "parallel":
+                                parallel.append(move)
+                                continue
+                            if i == price.get("async_reduction"):
+                                # Take dependencies from the bucket's actual dW writers in
+                                # transfers(), not from the end of the containing layer.
+                                chain = [*move["before"], move, *move["after"]]
+                                if i in reductions:
+                                    chain.append(reductions[i])
+                                prior = (reduction_tail[rank],) if rank in reduction_tail else ()
+                                reduction = add(key, rank, prior, chain, gradient_stream=True)
+                                reduction_tail[rank] = reduction
+                                gradients[rank, layer].append(reduction)
+                                reduced[rank].append(reduction)
+                                continue
                             dest = before if move.get("timing") == "before" else after
                             if move.get("prefetch") and training.get(phase + "_prefetch"):
                                 dest = fetch
+                            if i in weights:
+                                target = fetch if dest is fetch else unpack
+                                target.extend((*move.get("before", ()), move))
+                                unpack.extend(move.get("after", ()))
+                                continue
                             dest.extend((*move.get("before", ()), move))
                             (before if dest is fetch else dest).extend(move.get("after", ()))
                             if i in reductions:
                                 dest.append(reductions[i])
                         fetched = None
+                        lease = packet_slots and any(w["group"] == "expert" for w in price.get("weights", ()))
+                        owners = packet_owners[rank]
                         if fetch:
-                            parents.add(fetched := add(key, rank, (), fetch))
+                            # Submit into a rolling packet buffer only after the
+                            # previous decode using that slot has released it.
+                            available = (owners[-packet_slots],) if lease and len(owners) >= packet_slots else ()
+                            dependencies = list(available)
+                            if phase == "forward" and rank in intake:
+                                dependencies.extend(intake[rank])
+                            if any(op.get("restore") for op in fetch):
+                                dependencies.append(packet_saves[rank, layer])
+                            parents.add(fetched := add(key, rank, dependencies, fetch))
+                        elif any(move.get("restore") for move in moves) and not replay:
+                            parents.add(packet_saves[rank, layer])
                         before.extend(price.get("row_adapter", ()))
                         for steps in price.get("adapters", {}).values():
                             before.extend(steps)
-                        chain = [*before, *price.get("gather", ()), *ops, *after]
+                        gather = price.get("gather", ())
+                        group = rank, layer, "backward" if replay else phase
+                        if separate:
+                            prior = [p for p in parents if calls[p].kernel["purpose"] != "replay"]
+                            owner = add(key, rank, prior, [*unpack, *gather])
+                            parents.add(owner)
+                            storage.transfers(owner, fetched, moves, costs, group, written, member, sources, replay)
+                            gather = ()
+                        chain = [*before, *gather, *ops, *after]
+                        # Independent calls on the same framework stream (for
+                        # example a projection and a collapse) respect program
+                        # order. Fetches and reductions retain their own queues.
+                        stream = rank, layer, "replay" if replay else phase
+                        if serial and phase in ("forward", "backward"):
+                            if prior := last_compute.get(stream):
+                                parents.add(prior)
+                            elif phase == "backward" and (rebuilt := last_compute.get((rank, layer, "replay"))):
+                                parents.add(rebuilt)
+                        # The logical router can depend directly on the gate
+                        # gradient even when hidden-state consumers are unordered.
+                        parents.update(route_results[src] for src in sources.values() if src in route_results)
                         output = add(key, rank, parents, chain, "replay" if replay else "original")
+                        if graph.calls[key.index].op == "GateGrad":
+                            gate_gradients[rank, layer] = key
+                        if parallel:
+                            side, buffers = _route_gradient_chain(parallel, price["route_gradient"])
+                            side_parents = parents.copy()
+                            gate_key = gate_gradients.get((rank, layer))
+                            if gate_key is not None:
+                                gate = written[gate_key, member]
+                                side_parents.add(gate)
+                            branch = add(key, rank, side_parents, side)
+                            if gate_key is not None:
+                                route_results[gate] = branch
+                                storage.read(gate, (branch, 1))
+                            for start, size, end in buffers:
+                                storage.add((branch, start), "workspace", size, ((branch, end),))
+                            parallel_results[output] = branch
+                        last_compute[stream] = output
+                        if restore:
+                            checkpoint_queues[rank].append((checkpoint_saves[ident], output))
+                        if lease:
+                            owners.append(owner if separate else output)
+                        for weight in price.get("weights", ()):
+                            if size := weight.get("spill"):
+                                transfer = dict(name="expert.weights.save", domain="host", collective="p2p",
+                                                bytes=size, direction="D2H", group_size=2, stride=1)
+                                saved = add(key, rank, (fetched or output,), (transfer,))
+                                packet_saves[rank, layer] = saved
+                                storage.spills[rank, layer, weight["index"]] = saved
+                                if lease:
+                                    # Both decode and DMA must drain before
+                                    # the same rolling slot can be overwritten.
+                                    owners[-1] = add(key, rank, (owners[-1], saved))
                         for move in neighbors:
                             halos[key,calls[output].kernel["purpose"],move][member] = output
-                        group = rank, layer, "backward" if replay else phase
-                        offset = len(before) + len(price.get("gather", ()))
+                        offset = len(before) + len(gather)
                         storage.compute(output, price, offset, selected, sources, group, replay)
+                        if input_readers:
+                            for source, reads in price.get("input_reads", {}).items():
+                                if (rank, source) in input_readers:
+                                    input_readers[rank, source].update(
+                                        (output, offset + selected[i]) for i in reads if i in selected)
+                        if "selection_from" in price:
+                            pending_selections.append(((price["selection_from"], member), output,
+                                                       offset, price["material_bytes"]))
+                        if key in needed and (size := price.get("host_checkpoint")):
+                            save = dict(name=spec["role"]+".save", domain="host", collective="p2p", eager=True,
+                                        bytes=size, direction="D2H", group_size=2, stride=1)
+                            checkpoint_saves[ident] = add(key, rank, (output,), (save,))
+                            storage.read(output, (checkpoint_saves[ident], 0))
                         if not replay:
                             written[ident] = output
                             for index, (producer, size) in price.get("accumulates", {}).items():
@@ -1421,7 +1644,10 @@ def _regions(ctx, positions):
                                     storage.gradient(output, written[producer, member], "gradient_input", size, reader)
                         if moves or price.get("gather"):
                             transfer_cost = price if "replace_transfer" in price else costs
-                            storage.transfers(output, fetched, moves, transfer_cost, group, written, member, sources, replay)
+                            if separate:
+                                transfer_cost = dict(transfer_cost, weights=(), gather=())
+                            storage.transfers(output, None if separate else fetched, moves, transfer_cost,
+                                              group, written, member, sources, replay, reduction)
                         if replay:
                             restored[ident] = output
                             continue
@@ -1436,6 +1662,23 @@ def _regions(ctx, positions):
                         payloads = costs.get("payloads", {})
                         remote.extend((output, m, member, payloads.get(i, ()))
                                       for i,m in enumerate(moves) if m["domain"] == "pp")
+        # Scores are visited before the selector that checkpoints them.
+        # Resolve the forward-to-replay edge after both calls have IDs.
+        for identity, output, offset, size in pending_selections:
+            source = written[identity]
+            calls[output].uses.add(source)
+            storage.add(storage.writers[source], "activation", size, ((output, offset),))
+        # A dedicated offload stream drains all forward saves in order,
+        # then services the restore requests in reverse layer order.
+        for queue in checkpoint_queues.values():
+            saves, loads = zip(*queue)
+            sequence = (*saves, *reversed(loads))
+            for earlier, later in zip(sequence, sequence[1:]):
+                calls[later].uses.add(earlier)
+        if checkpoints := variant.get("stream_checkpoints"):
+            from .stream_checkpoint import recover_streams
+            recover_streams(graph, groups, positions, checkpoints, copies, storage,
+                            written, readers, gradients, add)
         storage.finish()
         for (rank,layer,phase),items in readers.items():
             if phase != "forward":
@@ -1445,6 +1688,10 @@ def _regions(ctx, positions):
                 uses = tuple((key,-1) for key in readers.get((rank,layer,"backward"),()))
                 scratch.append(("activation",variant["storage"][layer]["activation_bytes"],0,uses))
             if not wave:
+                mailbox = max((size for v in shapes for first, size in v.get("return_mailboxes", {}).values()
+                               if layer == first), default=0)
+                if mailbox:
+                    scratch.append(("workspace", mailbox, 0, None))
                 for category in ("parameter","gradient","optimizer","retained_weight","host"):
                     size = max(v["storage"][layer].get(category+"_bytes",0) for v in shapes)
                     if size:
@@ -1500,6 +1747,11 @@ def _regions(ctx, positions):
             calls[dst].transfers.append((src, wire))
         if halos:
             exchange_halos()
+    if parallel_results:
+        # A consumer of the hidden gradient must also see the selected
+        # probabilities. Leave both producers free to contend for resources.
+        for item in calls.values():
+            item.uses.update(parallel_results[src] for src in tuple(item.uses) if src in parallel_results)
     if halo_completion:
         from .exchange import ordered
         for key, item in calls.items():

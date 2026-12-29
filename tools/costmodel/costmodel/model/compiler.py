@@ -1,7 +1,7 @@
 """Expand ModelIR.v1 to a symbolic D02 graph, before workload and policy binding."""
 from ..common.contracts import InputError, digest, validate, value_key
 from .builder import GraphBuilder
-from .graph import Extent, ParameterRef, TensorSpec
+from .graph import Extent, ParameterRef, TensorSpec, TrainingGraph
 from .ir import check_fields, configuration, model_structure, public_blocks, signature
 from .layers import attention_stack, layer_symbols, regions
 from .model import ModelBundle
@@ -94,7 +94,11 @@ class Compiler:
             for layer in self.structure["routing"]["layers"]:
                 config[f"route.{layer}"] = Extent(f"route.{layer}")
 
-    def build(self):
+    def build(self, *, structural=False):
+        if structural:
+            parallel = {"tp", "pp", "vpp", "cp", "ep", "dp", "rank", "world_size", "mapping", "placement"}
+            validate(not parallel.intersection(self.symbols), "parallel_policy", "trace.config")
+        self.b.structural = structural
         env = {}
         self.body(self.ir["network"], env, self.symbols, "", (), {})
         if "inputs" in self.structure:
@@ -103,6 +107,8 @@ class Compiler:
         output = env["y"] if "y" in env else env.get("x")
         loss = env[self.ir["objective"]] if "objective" in self.ir else _objective(self.b, output, self.ir["loss"])
         validate(loss.spec.shape == () and loss.spec.differentiable, "objective", "loss", loss.spec)
+        if structural:
+            return TrainingGraph.trace(self.b.calls, self.b.parameters, self.b.aliases, loss.value_id)
         backward(self.b, loss)
         if self.sources:
             regions(self.b, self.ir.get("roles", {}))

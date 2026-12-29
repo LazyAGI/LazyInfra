@@ -5,12 +5,54 @@ from math import comb, prod
 
 from ..common.contracts import InputError, check, count, require, validate, validate_fields as fields
 from ..common.encoding import byte_size
+from ..planning.attention import packed_attention, rotary_passes, sparse_mqa, vector_index
 from .operators.optimizer import muon_products, norm_work
 from .precision import BITS, PrecisionCompiler, conversion_cost, layout, validate_policy, workspace_peak
 
 
 def _ceil(n, d):
     return (n+d-1)//d
+
+
+def _unit_elements(unit, shards, gradients=False):
+    shapes = unit["shapes"]
+    if gradients:
+        shapes = (s for s, trainable in zip(shapes, unit["trainable"]) if trainable)
+    return sum(_ceil(s[0], shards) * shards * prod(s[1:]) for s in shapes)
+
+
+def _owner_exchange(move, elements, shards, dtype):
+    """Route destination-major gradient slices, then reduce at each owner.
+
+    The existing scatter codec describes a full input and one returned
+    shard. The exchange itself needs an additional full receive buffer
+    before the shard decoder. Pack into the send cast when it exists.
+    """
+    check(elements % shards == 0, "owner exchange requires equal gradient slices")
+    width = BITS[dtype] // 8
+    size = elements * width
+    check(move["bytes"] == size, "owner exchange requires an uncompressed dense wire")
+    local = elements // shards
+    move.update(collective="all_to_all", receive_buffer_bytes=size)
+    if not move["before"]:
+        move["before"] = [dict(name="expert.owner.pack", shape=(elements,), dtype=dtype,
+                               bytes=2*size, flops=0)]
+    reduce = dict(name="expert.owner.reduce", shape=(local,), dtype="fp32", output=dtype,
+                  flops=local*(shards-1), bytes=size+local*width, temporary_bytes=local*width)
+    move["after"] = [reduce, *move["after"]]
+
+
+def _copy_bucket(move, dtype, elements, shards):
+    """Materialize flat input and restore parameter-major layout after a gather.
+
+    A codec that already materializes a separate packet can pack or split as
+    part of that pass. Aliased identity conversions need an explicit copy.
+    """
+    width = BITS[dtype] // 8
+    for side, action, count in (("before", "pack", elements // shards), ("after", "split", elements)):
+        if not move[side]:
+            move[side] = [dict(name="fsdp." + action, shape=(count,), dtype=dtype,
+                               bytes=2 * count * width, flops=0)]
 
 
 def _tensor(ref, values, ep):
@@ -31,7 +73,8 @@ def _compute(compiler, values, node, role, phase, policy, ep, meta, caps, reduct
         if not hasattr(ref, "spec"):
             continue
         if ref.spec.dtype.lower() not in BITS:
-            extra += byte_size(ref.spec.shape, ref.spec.dtype)
+            storage = values.get(ref.value_id, {})
+            extra += storage.get("storage_bytes", byte_size(ref.spec.shape, ref.spec.dtype))
             discrete.append(ref.value_id)
         else:
             port = {"weights": "w", "keys": "k", "compressed": "global_kv"}.get(key.name, str(key))
@@ -102,11 +145,28 @@ def _compute(compiler, values, node, role, phase, policy, ep, meta, caps, reduct
         compute = policy["output_forward_precision" if phase == "forward" else "output_precision"]
         if phase == "forward":
             dtype = policy["output_precision"]
-    if caps["index"] or caps["sparse"]:
+    packed = node.op in ("PackedAttention", "PackedAttentionGrad")
+    if caps["index"] or caps["sparse"] or packed:
         compute = "bf16"
+    if output.spec.dtype == "FP32" and node.op.startswith("Stream"):
+        dtype = "fp32"
     if caps["score"] or caps["ce"] or (caps["combine"] and policy["moe_output_in_fp32"]):
         dtype = "fp32"
+    if (caps["combine"] and node.phase == "forward" and
+            (caps["layer"] < policy.get("combine_host_layers", 0) or caps.get("resident_return"))):
+        # Cache the BF16 epilogue of the FP32 accumulation.
+        dtype = "bf16"
+    if caps.get("tiled_projection"):
+        compute = "fp32"
+        if phase in ("forward", "recompute"):
+            dtype = "fp32"
+        if "w" in inputs:
+            inputs["w"] = dict(inputs["w"], dtype="fp32", encoding={"format": "fp32"})
+    if policy.get("stream_projection_tile_bytes") and node.op == "StreamFactorsGrad" and len(shape) == 2:
+        dtype = "fp32"
     defaults = dict(compute=compute, output=dtype, native_inputs=not matrix and compute != "bf16")
+    if node.phase == "backward" and (packed or caps["sparse"] and policy.get("fused_sparse_backward")):
+        defaults["native_inputs"] = True
     auxiliary = {aux.value_id: byte_size(aux.spec.shape, aux.spec.dtype)
                  for _, aux in node.outputs.entries[1:] if hasattr(aux, "spec")}
     floating = output.spec.dtype.lower() in BITS
@@ -141,6 +201,8 @@ def _compute(compiler, values, node, role, phase, policy, ep, meta, caps, reduct
                 result["weight_reads"]["expert" if category == "routed" else "dense"].append(reader)
         else:
             result["input_reads"][ref.value_id].append(reader)
+    if packed:
+        packed_attention(node, result)
     if floating and phase == "dw" and result["output"]["dtype"] != policy["gradient_dtype"]:
         correction = compiler.convert(role + ".dw.accumulate", phase, result["output"], policy["gradient_dtype"],
                                       output_id=output.value_id)
@@ -157,7 +219,249 @@ def _compute(compiler, values, node, role, phase, policy, ep, meta, caps, reduct
     values[output.value_id] = stored = result["output"]
     result["material_bytes"] = (layout(shape, stored["dtype"], stored["encoding"])["bytes"]
                                 if floating else fixed_bytes)
+    if caps.get("tiled_projection"):
+        _stream_projection(result, phase, policy["stream_projection_tile_bytes"])
+    elif policy.get("stream_projection_tile_bytes") and node.op in ("StreamFactors", "StreamFactorsGrad"):
+        _stream_factors(result, node)
     return result
+
+
+def _stream_projection(price, phase, budget):
+    """Bound FP32 cast/direct storage. Count every row, including the last partial tile."""
+    audit = price["audit"]
+    main = price["ops"][price["compute_index"]]
+    inputs = audit["inputs"]
+    shape = price["output"]["shape"]
+    rows, width = shape if phase == "dx" else price["ops"][price["reads"]["x"]]["shape"]
+    check(main["dtype"] == "fp32" and budget >= 4*width, "FP32 stream projection tile too small")
+    tile = min(rows, budget//(4*width))
+    chunks = _ceil(rows, tile)
+    main.update(chunks=chunks, chunk_rows=tile)
+    spans = price["spans"]
+    if phase != "dx":
+        index = price["reads"]["x"]
+        cast = price["ops"][index]
+        check(cast.get("conversion") and cast["bytes"] == 6*rows*width,
+              "stream projection requires an unfused BF16 input cast")
+        spans = [(kind, 4*tile*width if start == index else size, start, end)
+                 for kind, size, start, end in spans]
+        if phase == "dw":
+            # The correction kernel also writes the FP32 copy used by dW,
+            # reusing the direct-gradient allocation. Its BF16 read is
+            # charged here. Each addmm reads the previous partial dW.
+            main["bytes"] += (chunks+1)*price["material_bytes"]
+        else:
+            cast["flops"] += 2*rows*width+rows
+            cast["bytes"] += 4*rows
+            price["material_bytes"] += 4*rows  # saved inverse RMS
+    else:
+        # GEMM writes FP32 direct gradients instead of the logical BF16 dX.
+        # The epilogue reads them and the row correction, then writes BF16.
+        main["bytes"] += 2*rows*width
+        index = price["compute_index"]
+        spans.append(("workspace", 4*tile*width, index, index+1))
+        price["ops"].append(dict(name=audit["name"]+".correct", dtype="fp32", shape=shape,
+                                 bytes=6*rows*width+4*rows, flops=2*rows*width))
+        price["write_index"] = index+1
+    if "w" in inputs:
+        main["bytes"] += (chunks-1)*inputs["w"]["source_bytes"]
+    price["spans"] = spans
+    price["workspace_bytes"] = workspace_peak(spans)
+    audit.update(chunks=chunks, chunk_rows=tile, bytes=main["bytes"], workspace_bytes=price["workspace_bytes"])
+
+
+def _stream_factors(price, node):
+    """The fused conversion already computed the RMS. Only its inverse is needed."""
+    audit = price["audit"]
+    main = price["ops"][price["compute_index"]]
+    state = node.inputs["state"].spec.shape
+    rows, elements = state[0], prod(state)
+    main["bytes"] += 4*rows - audit["inputs"]["state"]["source_bytes"]
+    if node.op == "StreamFactors":
+        main["flops"] -= 2*elements+rows
+    elif len(price["output"]["shape"]) == 3:
+        # Carry the scalar coefficient instead of an expanded correction;
+        # the projection epilogue consumes it before the hidden-state sum.
+        main["bytes"] += 4*rows - price["material_bytes"]
+        price["material_bytes"] = 4*rows
+    audit.update(bytes=main["bytes"], flops=main["flops"])
+
+
+def _selected_router(node, base, score, phase, price, prices, structure, rows):
+    """Checkpoint the selected logits, FP32 weights and int64 expert IDs.
+
+    A replay consumes the original choices. The two derivatives multiply
+    only the nonzero entries of the routing matrix. The streaming bound
+    charges a vector per selected edge and a separate finite-value scan.
+    """
+    choices = structure["choices"]
+    edges = rows * choices
+    main = price["ops"][price["compute_index"]]
+    if score:
+        if phase == "forward":
+            return
+        check(phase in ("dx", "dw") and main["dtype"] == "fp32", "invalid selected router gradient")
+        width = structure["hidden_size"]
+        issued = 2 * edges * width
+        # The ordinary dense read of W (dX) or X (dW) covers the finite
+        # check. Sparse operands additionally gather one row per edge.
+        main.update(name="router.selected." + phase, flops=issued,
+                    bytes=main["bytes"] + 4*edges*width + 8*edges, nonzeros=edges)
+        if phase == "dw":
+            # Stable permutation + CSR row boundaries, column and value arrays.
+            scratch = 16*edges + 4*(structure["experts"]+1)
+            main["bytes"] += 2*scratch
+            index = price["compute_index"]
+            price["spans"].append(("workspace", scratch, index, index))
+            price["workspace_bytes"] = workspace_peak(price["spans"])
+    elif node.phase == "forward":
+        saved = 16 * edges
+        main["bytes"] += saved
+        key = base.inputs["scores"].value_id.node
+        projection = prices[key]
+        replay = projection["recompute"]
+        check(not replay.get("slots"), "selected replay cannot alias a cached score cast")
+        # Preserve the logical score node and its dependency on the replayed
+        # hidden state. Only its physical representation is compact.
+        restore = dict(name="router.restore", shape=(rows, choices), dtype="fp32",
+                       bytes=2*saved, flops=0)
+        projection["recompute"] = dict(ops=[restore], compute_index=0, write_index=0, spans=[],
+                                       selection_from=node.id, material_bytes=saved, workspace_bytes=0,
+                                       output=dict(replay["output"], shape=(rows, choices)),
+                                       audit=dict(restore, phase="recompute", output_shape=[rows, choices]))
+        selection = price["recompute"]
+        use = selection["ops"][selection["compute_index"]]
+        use.update(name="router.reuse", flops=0,
+                   bytes=saved + price["material_bytes"] + sum(price.get("auxiliary", {}).values()))
+        selection["audit"].update(flops=0, bytes=use["bytes"])
+    else:
+        main.update(name="router.selected.grad", shape=(rows, choices), output="fp32",
+                    bytes=main["bytes"] - price["material_bytes"] + 4*edges)
+        price["material_bytes"] = 4*edges
+        price["output"].update(shape=(rows, choices), dtype="fp32", encoding={"format": "fp32"})
+        price["audit"].update(output_shape=[rows, choices], output="fp32")
+    price["audit"].update(flops=main["flops"], bytes=main["bytes"])
+
+
+def _chunk_head(price, rows, limit, head, phase):
+    """Stream logits and dlogits. Keep full DX and one accumulated DW across tiles."""
+    if not limit or rows <= limit:
+        return
+    audit = price["audit"]
+    chunks = _ceil(rows, limit)
+    audit.update(chunk_rows=limit, chunks=chunks)
+    ops = price["ops"]
+    main = ops[price["compute_index"]]
+    main.update(chunk_rows=limit, chunks=chunks)
+    if (head and phase == "forward") or (not head and phase == "backward"):
+        tensor = price["output"]
+        tile = (limit, *tensor["shape"][1:])
+        price["material_bytes"] = layout(tile, tensor["dtype"], tensor["encoding"])["bytes"]
+        audit["resident_bytes"] = price["material_bytes"]
+
+    # The launch still accounts for all rows, including the short final tile.
+    # Only transient casts of row operands shrink. Weight operands and caches survive.
+    spans = []
+    for kind, size, start, end in price["spans"]:
+        op = ops[start]
+        if (kind == "workspace" and op.get("conversion")
+                and op["name"].startswith((audit["name"]+".x.", audit["name"]+".dy."))
+                and op["shape"][0] == rows):
+            size = _ceil(size * limit, rows)
+        spans.append((kind, size, start, end))
+    if head and phase in ("forward", "dx"):
+        weight = audit["inputs"]["w"]
+        read = weight["source_bytes"] if weight["fused"] else weight["result"]["access_bytes"]
+        main["bytes"] += (chunks - 1) * read
+        audit["bytes"] = main["bytes"]
+    elif head and phase == "dw":
+        # Each later tile writes a partial DW, reads both matrices and updates DW.
+        size = price["material_bytes"]
+        shape = price["output"]["shape"]
+        extra = dict(name=audit["name"]+".chunk_sum", shape=shape, dtype="fp32",
+                     bytes=4*size*(chunks-1), flops=prod(shape)*(chunks-1))
+        spans.append(("workspace", size, price["write_index"], len(ops)))
+        ops.append(extra)
+        audit["chunk_reduction"] = extra
+    price["spans"] = spans
+    price["workspace_bytes"] = audit["workspace_bytes"] = workspace_peak(spans)
+
+
+def _sparse_backward(forward, gradients, prices, pairs):
+    """One score rebuild and one joint dQ/dKV kernel. Retire the outputs independently."""
+    first = gradients[0]
+    price = prices[first.id]
+    audit = price["audit"]
+    main = price["ops"][price["compute_index"]]
+    # The compressed-bank gradient can cross pipeline stages. Its storage is
+    # the primary material. The query and local KV gradients are local outputs.
+    primary = next((g for g in gradients if g.attrs["target"] == "compressed"), first)
+    outputs = {}
+    auxiliary = {}
+    for node in gradients:
+        part = prices[node.id]
+        check(len(part["ops"]) == 1 and not part["slots"] and "material_transfer" not in part,
+              "fused sparse backward requires native inputs and outputs")
+        tensor = part["output"]
+        size = part["material_bytes"]
+        outputs[node.attrs["target"]] = tensor["shape"]
+        if node is not primary:
+            auxiliary[tensor["id"]] = size
+        if node is not first:
+            main["flops"] += part["audit"]["flops"]
+            main["bytes"] += size
+    price["material_bytes"] = prices[primary.id]["material_bytes"]
+    price["auxiliary"] = auxiliary
+    for node in gradients[1:]:
+        prices[node.id] = dict(ops=[], fused_into=first.id)
+    # Delta = rowsum(O * dO). Rebuild QK using saved FP32 log-normalizers.
+    y = forward.outputs["y"]
+    price["input_reads"][y.value_id].append(price["compute_index"])
+    main["bytes"] += byte_size(y.spec.shape, y.spec.dtype)
+    rebuild = 2 * forward.domain["d"] * pairs
+    main["flops"] += rebuild + 2 * prod(y.spec.shape)
+    main.update(gradient_shapes=outputs, score_rebuild_flops=rebuild)
+    audit.update(flops=main["flops"], bytes=main["bytes"], gradient_shapes=outputs,
+                 score_rebuild_flops=rebuild)
+
+
+def _mailbox_return(price, shared, tile, ep, choices, padded):
+    """Publish every assigned BF16 vector once, then sum owner-local FP32 tiles."""
+    rows, hidden = price["output"]["shape"]
+    slots = 4*_ceil(rows, 4)
+    check(price["output"]["dtype"] == "bf16" and len(price["ops"]) == 1,
+          "tiled return requires native BF16 operands")
+    ops, spans = [], []
+    # The source map is built once and indexed by padded expert row.
+    ops.append(dict(name="expert.return_map", dtype="fp32", flops=0, shape=(padded,),
+                    bytes=4*padded+4*rows*choices+2*slots*choices*ep))
+    for start in range(0, hidden, tile):
+        width = min(tile, hidden-start)
+        payload = 2*rows*choices*width
+        # Joint publish starts after the mailbox is reusable on all peers.
+        # Completion is the visibility fence before the local sum. In-rank
+        # assignments still read and write HBM, but use no NVLink capacity.
+        ops.append(dict(name="expert.publish", domain="ep", collective="all_to_all",
+                        bytes=payload, hbm_bytes=2*payload+4*padded, group_size=ep,
+                        stride=1, dtype="bf16", shape=(rows*choices, width)))
+        partial = 4*slots*width
+        ops.append(dict(name="expert.local_sum", dtype="fp32", flops=slots*choices*width,
+                        bytes=payload+2*slots*choices+partial, shape=(slots, width)))
+        ops.append(dict(name="expert.finish", dtype="fp32", output="bf16", flops=rows*width,
+                        bytes=8*rows*width, shape=(rows, width)))
+        spans.append(("workspace", partial, len(ops)-2, len(ops)-1))
+    spans.append(("workspace", 4*padded, 0, len(ops)-3))
+    for indices in price["input_reads"].values():
+        indices[:] = [0, len(ops)-3]
+    price["input_reads"][shared] = list(range(3, len(ops), 3))
+    price.update(ops=ops, spans=spans, compute_index=0, write_index=3,
+                 workspace_bytes=workspace_peak(spans), shared_input=shared.node)
+    price["audit"].update(bytes=sum(op.get("hbm_bytes", op["bytes"]) for op in ops),
+                          flops=sum(op.get("flops", 0) for op in ops),
+                          workspace_bytes=price["workspace_bytes"])
+    # One symmetric mailbox is reused by all layers in the same EP group.
+    capacity = 1 << (slots-1).bit_length()
+    return 2*capacity*choices*min(tile, hidden)
 
 
 def _routes(rows, ep, node, protocol, experts, choices):
@@ -216,6 +520,23 @@ def place(builder, task, template, counts):
     cp, ep, rows = meta["cp"], train["ep"], meta["tokens"]
     ranks, hidden = meta["replicas"], structure["hidden_size"]
     meta.update(heads=structure["heads"], head_width=structure["head_width"])
+    if policy.get("stream_checkpoint_layers"):
+        meta["stream_checkpoints"] = dict(layers=policy["stream_checkpoint_layers"],
+                                          depth=policy["stream_checkpoint_depth"],
+                                          resident=policy["stream_factor_cache_bytes"] // train["wave_count"],
+                                          codec=policy["stream_checkpoint_codec"])
+    if host := policy.get("host_inputs"):
+        # Volume is the physical input on each member, which may include
+        # padding and data subsequently discarded by the local partition.
+        inputs = [n for n in builder.calls if n.op == "Input" and n.attrs["name"] in host]
+        check(len(inputs) == len(host) == len({n.attrs["name"] for n in inputs}),
+              "host inputs must identify unique logical sources")
+        meta["host_inputs"] = {n.outputs["value"].value_id: (n.attrs["name"], host[n.attrs["name"]])
+                               for n in inputs}
+    if policy.get("ordered_sublayers"):
+        meta["ordered_sublayers"] = True
+    if policy.get("expert_prefetch_slots"):
+        meta["expert_prefetch_slots"] = policy["expert_prefetch_slots"]
     placements, precision, transfers = {}, {}, defaultdict(list)
     storage = {i: dict.fromkeys(_STORAGE_FIELDS, 0) for i in range(-1, depth + 1)}
     compiler = PrecisionCompiler(policy["precision_policy"])
@@ -224,6 +545,14 @@ def place(builder, task, template, counts):
     calls = []
     grad_width = BITS[policy["gradient_dtype"]]//8
     routes = None
+    extent_stages = set()
+    return_tile = policy.get("expert_return_tile_columns", 0)
+    tiled_returns = set()
+    compact_routes = policy.get("compact_ep_metadata") and ep > 1
+    # The compact protocol pads the token extent to four rows. IDs are
+    # signed 16-bit (including the dropped-slot sentinel), gradients FP32.
+    route_slots = _ceil(rows, 4) * 4 * structure["choices"]
+    route_entries = route_slots * ep
 
     def retained_phase(layer, group):
         if depth - policy["keep_" + group + "_layers"] <= layer < depth:
@@ -299,11 +628,19 @@ def place(builder, task, template, counts):
         return result
 
     reductions, lookups = {}, {}
+    sparse_gradients = defaultdict(list)
+    projections, corrections = set(), {}
+    if policy.get("stream_projection_tile_bytes"):
+        projections = {call.inputs["coeff"].value_id.node for call in builder.calls if call.op == "StreamFactors"}
+        check(projections and all(builder.calls[k.index].op == "Linear" for k in projections),
+              "stream factor coefficients require a linear producer")
     for node in builder.calls:
         if node.phase not in ("forward", "backward"):
             continue
         base = builder.calls[node.forward.index] if node.forward is not None else node
         caps = template.metadata["regions"][base.id]
+        if base.id in projections:
+            caps = dict(caps, tiled_projection=True)
         layer, role = caps["layer"], caps["role"]
         phase = meta.get("precision_gradients", {}).get(node.id, node.phase)
         if node.phase == "backward" and not base.inputs.parameters():
@@ -311,11 +648,22 @@ def place(builder, task, template, counts):
             role = caps["grad"]
         replay = node.phase == "forward" and 0 <= layer < depth and (
             policy["recompute"] == "full" or policy["recompute"] == "selective" and caps["attention"])
+        # The checkpoint owns a detached alias of the *received* BF16
+        # activations and probabilities, plus the final BF16 expert return.
+        # Readers in replay therefore extend the original buffers' lifetimes.
+        resident = (node.phase == "forward" and depth-policy.get("expert_checkpoint_tail", 0) <= layer < depth
+                    and (caps["dispatch"] or caps["combine"]))
+        if resident:
+            replay = False
+            if caps["combine"]:
+                caps = dict(caps, resident_return=True)
         if policy["index_cache"] and caps["index"]:
             replay = False
         assign(node.id, layer, node.phase, role, replay)
         if caps["sparse"] or caps["scan"]:
             attention.setdefault((layer,node.phase,caps["scan"]),node.id)
+        if caps["sparse"] and node.op == "SparseGrad" and policy.get("fused_sparse_backward"):
+            sparse_gradients[base.id].append(node)
         if caps["pair"] and policy["expert_gate_up"]:
             pairs[layer,phase].append(node.id)
         for value in node.inputs.parameters():
@@ -337,6 +685,31 @@ def place(builder, task, template, counts):
             grad = builder.gradients[value].value_id.node
             reductions[grad] = meta["attention"][caps["ratio"]]["groups"], meta["head_width"]
         result = _compute(compiler, source, node, role, phase, policy, ep, meta, caps, reductions.get(node.id))
+        if projections and node.phase == "backward":
+            if node.op == "StreamFactorsGrad" and len(result["output"]["shape"]) == 3:
+                value = result["output"]["id"]
+                corrections[base.inputs["coeff"].value_id.node] = value
+                result["output"]["row_correction"] = True
+            if base.id in projections and phase == "dx":
+                value = corrections[base.id]
+                result["correction_from"] = value.node
+                result["input_reads"][value].append(result["write_index"])
+            if node.op == "GradSum":
+                # The direct contribution already includes the correction.
+                for value in tuple(result["input_reads"]):
+                    if source.get(value, {}).get("row_correction"):
+                        del result["input_reads"][value]
+                        main = result["ops"][result["compute_index"]]
+                        main["bytes"] -= result["material_bytes"]
+                        main["flops"] = max(0, main["flops"]-prod(result["output"]["shape"]))
+                        result["audit"].update(bytes=main["bytes"], flops=main["flops"])
+        if caps["scan"] and policy.get("index_query_tile_rows"):
+            source = template.metadata["sources"][layer][3]
+            candidate = "none" if source is None else "source" if layer == source else "reuse"
+            vector_index(result, node, meta, structure, caps["ratio"], candidate,
+                         policy["index_query_tile_rows"], train["micro_batch_size"])
+        if caps["head"] or caps["ce"]:
+            _chunk_head(result, meta["supervised"], policy.get("head_chunk_rows", 0), caps["head"], phase)
         mem["activation_bytes"] += result["cache_bytes"]
         mem["retained_weight_bytes"] += result["weight_cache_bytes"]
         calls.append((role, phase, result["audit"]["inputs"]))
@@ -347,19 +720,24 @@ def place(builder, task, template, counts):
             output_id = result["output"]["id"]
             if replay:
                 result["recompute"] = _compute(compiler, replay_values, node, role, "recompute", policy, ep, meta, caps)
+                if caps["scan"] and policy.get("index_query_tile_rows"):
+                    vector_index(result["recompute"], node, meta, structure, caps["ratio"], candidate,
+                                 policy["index_query_tile_rows"], train["micro_batch_size"])
                 mem["backward_workspace_bytes"] = max(mem["backward_workspace_bytes"],
                                                       result["recompute"]["workspace_bytes"])
             else:
                 replay_values[output_id] = result["output"]
         elif caps["ce"]:
-            amount = layout(result["output"]["shape"], result["output"]["dtype"])["bytes"]
+            amount = result["material_bytes"]
             result["material_kind"] = "ce"
             if policy["joint_ce"]:
-                extra = 6*meta["supervised"]*hidden
+                extra = 6*result["audit"].get("chunk_rows", meta["supervised"])*hidden
                 amount += extra
                 index = result["compute_index"]
                 result["spans"].append(("ce_workspace", extra, index, index))
             mem[workspace] = max(mem[workspace],amount)
+        if policy.get("selected_router") and (caps["score"] or base.op == "Router"):
+            _selected_router(node, base, caps["score"], phase, result, precision, structure, rows)
         if node.id in reductions and prod(reductions[node.id]):
             tensor = result["output"]
             wire = packet(node.id, "compressed.dkv", "cp", "reduce_scatter", reductions[node.id], cp, "bf16",
@@ -375,12 +753,40 @@ def place(builder, task, template, counts):
             lookups[layer] = node.id
         if caps["dispatch"] and node.phase == "forward":
             if policy["hybrid_ep_metadata"]:
-                slots = _ceil(rows, 16)*16
-                move(node.id, "expert.token_max", "ep", "all_reduce", 8, ep, reduction="max", dtype="int64")
-                move(node.id, "expert.routing_map", "ep", "all_gather", slots*structure["experts"]*ep, ep, dtype="bool")
+                # A batch-scoped maximum is shared only on the same physical
+                # pipeline stage. The plan is instantiated anew for every wave.
+                stage = placements[node.id]["pp"]
+                shared = policy.get("cache_ep_extent", False)
+                if not shared or stage not in extent_stages:
+                    move(node.id, "expert.token_max", "ep", "all_reduce", 8, ep,
+                         reduction="max", dtype="int64", replay=not shared)
+                    extent_stages.add(stage)
+                reuse = policy.get("reuse_dispatch_handle", False)
+                if compact_routes:
+                    move(node.id, "expert.routing_ids", "ep", "all_gather", 2*route_entries, ep,
+                         dtype="int16", replay=not reuse, route_buffer=True)
+                else:
+                    slots = _ceil(rows, 16)*16
+                    move(node.id, "expert.routing_map", "ep", "all_gather", slots*structure["experts"]*ep, ep,
+                         dtype="bool", replay=not reuse)
             elif policy["dynamic_ep"]:
                 move(node.id, "expert.counts", "ep", "all_to_all", 4*structure["experts"], ep)
-        if caps["dispatch"] or caps["combine"]:
+        if compact_routes and caps["combine"] and node.phase == "forward":
+            # The node-local return reconstructs the source of each assignment.
+            move(node.id, "expert.return_ids", "ep", "all_gather", 2*route_entries, ep,
+                 timing="before", dtype="int16", route_buffer=True, replay=not policy.get("reuse_dispatch_handle"))
+        if compact_routes and caps["dispatch"] and node.phase == "backward":
+            # Return one gradient per selected slot. The hidden-state path
+            # runs concurrently and joins this side stream before consumption.
+            move(node.id, "expert.gradient_ids", "ep", "all_gather", 2*route_entries, ep,
+                 timing="parallel", dtype="int16")
+            move(node.id, "expert.selected_gradients", "ep", "reduce_scatter", 4*route_entries, ep,
+                 timing="parallel", reduction="sum", dtype="fp32")
+            result["route_gradient"] = dict(entries=route_entries, slots=route_slots,
+                                            active=rows*structure["choices"], dense=rows*structure["experts"])
+        if return_tile and caps["combine"] and node.phase == "forward":
+            tiled_returns.add(node.id)
+        elif caps["dispatch"] or caps["combine"]:
             dispatch = caps["dispatch"]
             backward = node.phase == "backward"
             if backward and not dispatch and not node.inputs.get("gates"):
@@ -419,10 +825,55 @@ def place(builder, task, template, counts):
                             price["material_transfer"] = len(transfers[node.id])-1
                             for target in (source,) if backward else (values, replay_values):
                                 target[desc["id"]] = dict(desc, dtype=tensor["dtype"], encoding=tensor["encoding"])
+        if resident and caps["dispatch"]:
+            # The route weights have the same padded extent as the hidden
+            # rows. They travel with the packet and stay in FP32 for replay.
+            check(result["output"]["dtype"] == "bf16", "resident dispatch requires BF16 activations")
+            result["material_bytes"] += 4*meta["experts"]["padded"]
+        prefix = policy.get("combine_host_layers", 0)
+        if replay and caps["combine"] and layer < prefix:
+            # Checkpoint the final BF16 epilogue. The shared expert and other
+            # independently requested gradients retain their normal inputs.
+            tensor = result["output"]
+            size = 2*prod(tensor["shape"])
+            if size <= policy["combine_host_bytes"] // prefix // train["wave_count"]:
+                check(tensor["dtype"] == "bf16", "combine host checkpoint requires a BF16 output")
+                mem["host_bytes"] += size*train["wave_count"]
+                result["host_checkpoint"] = size
+                reload = dict(name=role+".restore", domain="host", collective="p2p",
+                              direction="H2D", group_size=2, stride=1, bytes=size)
+                result["recompute"] = dict(ops=[reload], checkpoint_restore=True, spans=[],
+                                           compute_index=0, write_index=0, output=tensor,
+                                           material_bytes=size, workspace_bytes=0)
+                replay_values[tensor["id"]] = tensor
         if node.phase == "forward" and not caps["view"]:
             stored = result.get("recompute", result)
             size = stored["material_bytes"] + sum(stored.get("auxiliary", {}).values())
             mem["replay_bytes" if replay else "activation_bytes"] += size
+
+        if tiled_returns and node.phase == "forward" and node.op == "Add":
+            sources = result["input_reads"]
+            for source_id in tuple(sources):
+                if source_id.node not in tiled_returns:
+                    continue
+                shared, = (value for value in sources if value != source_id)
+                price = precision[source_id.node]
+                check("recompute" not in price or price.get("host_checkpoint"),
+                      "tiled return exceeds checkpoint capacity")
+                size = _mailbox_return(price, shared, return_tile, ep, structure["choices"],
+                                       meta["experts"]["padded"])
+                mem["forward_workspace_bytes"] = max(mem["forward_workspace_bytes"], price["workspace_bytes"])
+                stage = placements[node.id]["pp"]
+                reservations = meta.setdefault("return_mailboxes", {})
+                reservations.setdefault(stage, (layer, size))
+                # The framework addition receives an expanded zero scalar
+                # from the shared branch. Backward still follows both edges.
+                for addition in (result, result.get("recompute")):
+                    if addition:
+                        cost = addition["ops"][addition["compute_index"]]
+                        cost["bytes"] = addition["audit"]["bytes"] = 2*addition["material_bytes"]+2
+                tiled_returns.remove(source_id.node)
+    check(not tiled_returns, "tiled return requires a shared expert addition")
 
     for first, second in pairs.values():
         site = placements[first]
@@ -446,6 +897,20 @@ def place(builder, task, template, counts):
     aggregates = meta["aggregation"]
     owned = [0] * train["pp"]
     packets = [policy["expert_packet_cache_bytes"]] * train["pp"]
+    host_packets = [policy.get("expert_packet_host_bytes", 0)] * train["pp"]
+    units = policy.get("dense_fsdp_units", ())
+    reduce_units = defaultdict(list)
+    wrapped_layers = {unit["forward"] for unit in units}
+    unit_gradients = bool(units and "trainable" in units[0])
+    for unit in units:
+        if unit_gradients and any(unit["trainable"]):
+            sizes = reduce_units[unit["forward"]]
+            size = _unit_elements(unit, policy["fsdp"], gradients=True)
+            # Nested submodules close before the enclosing layer.
+            if unit["backward"] == unit["forward"]:
+                sizes.append(size)
+            else:
+                sizes.insert(0, size)
     for (layer, group), refs in reversed(tuple(buckets.items())):
         forward = boundaries[layer, "forward"][0]
         backward = boundaries[layer, "backward"][0]
@@ -581,7 +1046,7 @@ def place(builder, task, template, counts):
         gradient = policy["expert_gradient_comm" if expert else "gradient_comm"]
         phase = retained_phase(layer, group)
         retained = phase is not None
-        if shards > 1 and active:
+        if shards > 1 and active and (expert or layer not in wrapped_layers):
             if phase == "setup":
                 forward = initial[refs[0].name]
                 assign(forward, layer, "setup", group + ".weights")
@@ -605,8 +1070,23 @@ def place(builder, task, template, counts):
                     packets[rank] -= wire["bytes"]
                     mem["retained_weight_bytes"] += wire["bytes"]
                 if trainable and (layer != -1 or meta["patches"] and not frozen_vision):
+                    # GPU-resident packets take priority. A pinned host slot
+                    # keeps the exact wire representation alive across replay.
+                    spilled = (expert and not cached and wire == fetch["audit"]["wire"]
+                               and host_packets[rank] >= wire["bytes"])
                     result = packet(backward, name, domain, "all_gather", shape, shards, codec, stride, "before",
-                                    cached=cached, prefetch=True)
+                                    cached=cached or spilled, prefetch=True)
+                    if spilled:
+                        host_packets[rank] -= wire["bytes"]
+                        mem["host_bytes"] += wire["bytes"]
+                        weight["spill"] = wire["bytes"]
+                        # Restore the encoded packet before the original receive
+                        # codec. It has no new sender or collective rendezvous.
+                        target = precision[backward]
+                        target.setdefault("packets", {})[len(transfers[backward])] = result["audit"]["inputs"]
+                        move(backward, name+".restore", "host", "p2p", wire["bytes"], 2,
+                             timing="before", direction="H2D", prefetch=True, restore=True,
+                             before=(), after=target.pop("gather"))
                     value = result["output"]
                     size = layout(shape, value["dtype"], value["encoding"])["bytes"]
                     mem["backward_expanded_bytes"] += size
@@ -618,10 +1098,29 @@ def place(builder, task, template, counts):
             owner = next(ref.name for ref in refs if ref.name in updates)
             sync = aggregates[owner]
             assign(sync, layer, "sync", group + ".gradients")
-            if shards > 1:
+            if group == "dense" and unit_gradients and layer in wrapped_layers:
+                # HSDP first reduces a full gradient bucket across shards. The
+                # replicas exchange only the resulting local padded shard.
+                sizes = reduce_units.pop(layer, [])
+                check(sizes, "missing gradient unit for a trainable layer")
+                for size in sizes:
+                    packet(last, "dense.gradients", domain, "reduce_scatter", (size,), shards,
+                           gradient, source=policy["gradient_dtype"])
+                    local_bytes = layout((size // shards,), gradient)["bytes"]
+                    move(sync, "dense.replicas", domain, "all_reduce", local_bytes, participants//shards, shards)
+                # Logical gradients within a boundary share the last release
+                # fence. All producers must precede its first reduction.
+                mem["gradient_bucket_bytes"] += trainable * grad_width
+                record = precision[last]
+                record.setdefault("buckets", {})[len(transfers[last])-1] = slices
+            elif shards > 1:
                 key = sync if accumulate else last
                 packet(key, group + ".gradients", domain, "reduce_scatter", (trainable,), shards, gradient,
                        stride, source=policy["gradient_dtype"])
+                if expert and policy.get("expert_owner_exchange"):
+                    _owner_exchange(transfers[key][-1], trainable, shards, gradient)
+                    if not accumulate and train["overlap_grad_reduce"]:
+                        precision[key]["async_reduction"] = len(transfers[key])-1
                 if not accumulate:
                     mem["gradient_bucket_bytes"] += trainable*grad_width
                     precision[key].setdefault("buckets", {})[len(transfers[key])-1] = slices
@@ -632,8 +1131,9 @@ def place(builder, task, template, counts):
                         record["ops"].append(_accumulate(group+".gradients", amount, policy["gradient_dtype"]))
             replicas = participants//shards
             collective = "reduce_scatter" if policy["optimizer_shard"] else "all_reduce"
-            move(sync, group+".gradients", domain, collective, layout((_ceil(trainable, shards),), gradient)["bytes"],
-                 replicas, stride*shards)
+            if group != "dense" or not unit_gradients or layer not in wrapped_layers:
+                move(sync, group+".gradients", domain, collective,
+                     layout((_ceil(trainable, shards),), gradient)["bytes"], replicas, stride*shards)
             if matrix_elements:
                 for direction, timing in (("assemble", "before"), ("scatter", "after")):
                     move(updates[owner], group+".muon."+direction, domain, "all_to_all",
@@ -641,6 +1141,37 @@ def place(builder, task, template, counts):
             if policy["optimizer_shard"]:
                 move(updates[owner], group+".publish", domain, "all_gather", 2*_ceil(trainable,shards),
                      replicas, stride*shards)
+
+    # FSDP wraps modules, not necessarily decoder layers. Each parameter is
+    # sharded along dim 0 *before* the local shards are packed into a bucket.
+    check(not reduce_units, "gradient unit has no logical producer")
+    for phase in ("forward", "backward"):
+        # Visit outer layers in reverse, but preserve the module registration
+        # order inside a layer even when two wrappers share a boundary.
+        ordered = units if phase == "forward" else sorted(units, key=lambda u: -u["forward"])
+        for unit in ordered:
+            shards = policy["fsdp"]
+            dtype = unit["dtype"]
+            elements = _unit_elements(unit, shards)
+            retained = unit["backward"] is None
+            layer = unit[phase]
+            if layer is None:
+                continue
+            key = boundaries[layer, phase][0]
+            name = "dense.weights." + dtype
+            fetch = packet(key, name, "dp", "all_gather", (elements,), shards, dtype,
+                           source=dtype, timing="before", prefetch=True)
+            if policy.get("fsdp_copy_buffers"):
+                _copy_bucket(transfers[key][-1], dtype, elements, shards)
+            size = elements * BITS[dtype] // 8
+            weight = dict(group="dense", size=size, retained=retained, index=len(transfers[key])-1)
+            precision[key].setdefault("weights", []).append(weight)
+            if retained:
+                storage[layer]["retained_weight_bytes"] += size
+            else:
+                storage[layer][phase + "_expanded_bytes"] += size
+                if phase == "forward":
+                    storage[layer]["prefetch_bytes"] += fetch["wire_bytes"]
 
     # Each gradient element contributes once, independently of optimizer state replication.
     norm = next(n for n in builder.calls if n.traits.get("norm_owners"))
@@ -657,8 +1188,16 @@ def place(builder, task, template, counts):
         backward = attention[layer, "backward", False]
         if cp > 1:
             size = 2*meta["halo"]*structure["head_width"]*train["micro_batch_size"]
-            move(forward, "window.halo", "cp", "p2p", size, 2, timing="before")
-            move(backward, "window.halo.grad", "cp", "p2p", size, 2)
+            if policy.get("halo_all_gather"):
+                # All lanes send their tail, including the last lane. The
+                # receiver selects its predecessor (successor for gradients).
+                tail = min(rows, (structure["window"]-1)*train["micro_batch_size"])
+                total = 2*tail*structure["head_width"]*cp
+                move(forward, "window.halo", "cp", "all_gather", total, cp, timing="before")
+                move(backward, "window.halo.grad", "cp", "all_gather", total, cp)
+            else:
+                move(forward, "window.halo", "cp", "p2p", size, 2, timing="before")
+                move(backward, "window.halo.grad", "cp", "p2p", size, 2)
         if not ratio:
             continue
         groups = meta[f"global_groups.{index}"]
@@ -706,6 +1245,18 @@ def place(builder, task, template, counts):
                     grad_size = sum(precision[term.node]["material_bytes"] for term in terms)
                     move(backward, "kv.grad", "pp", "p2p", grad_size, 2, stride, source=dst, destination=src,
                          target_pp_rank=src, target_layer=source)
+    for key, gradients in sparse_gradients.items():
+        forward = builder.calls[key.index]
+        pairs = forward.domain["pairs"]
+        if policy["attention_padding"] and pairs:
+            ratio = template.metadata["regions"][key]["ratio"]
+            pairs = _ceil(meta["attention"][ratio]["slots"], cp) * meta["heads"]
+        _sparse_backward(forward, gradients, precision, pairs)
+        if tile := policy.get("sparse_query_tile_rows"):
+            sparse_mqa(forward, precision[key], precision[gradients[0].id], pairs, tile,
+                       policy["sparse_kv_access"])
+            if policy.get("materialize_rotary") and forward.attrs.get("rotary"):
+                rotary_passes(forward, gradients[0], precision)
     # Resolve every consumer against the materialized value on this rank.
     # Only the producer's own region can use a recomputed local copy.
     gathered = {}
@@ -741,7 +1292,10 @@ def place(builder, task, template, counts):
         replicas = meta["replicas"] // cp
         local_rows = meta["merged"] * cp
         products = 1 if frozen_vision else 3
-        meta["group_flops"] = (total - local_rows)*2*products*structure["vision_width"]*hidden*replicas
+        # Compensate the local row count for every linear in the post-merge projector.
+        projector = sum(prod(n.inputs["w"].spec.shape) for n in builder.calls
+                        if n.op == "Linear" and placements[n.id]["role"] in ("vision.align", "vision.project"))
+        meta["group_flops"] = (total - local_rows)*2*products*projector*replicas
         for phase in ("forward",) if frozen_vision else ("forward", "backward"):
             name = "vision.features" if phase == "forward" else "vision.features.grad"
             packet(boundaries[-1, phase][-1], name, "cp", "all_reduce", (total, hidden), cp, "bf16")

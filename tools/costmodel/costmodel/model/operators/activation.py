@@ -6,6 +6,22 @@ from .common import OpSchema, Port, derived, require, result
 from .registry import OpDef
 
 
+class GELUOp(OpDef):
+    signature = OpSchema((Port("x"),), (Port("y"),), {})
+
+    def infer(self, specs, attrs):
+        x = specs["x"]
+        return result({"y": derived(x.shape, x)}, size=prod(x.shape))
+
+    def work(self, domain, attrs):
+        return MathWork(counts={"erf": domain["size"], "mul": 3*domain["size"], "add": domain["size"]})
+
+    def vjp(self, ctx, output_grads, requested):
+        reads = {"dy": output_grads["y"], "x": ctx.primal("x")}
+        return {k: ctx.grad(k, "GELUGrad", reads, MathWork(counts={"gelu_grad": ctx.call.domain["size"]}))
+                for k in requested}
+
+
 class SwiGLUOp(OpDef):
     signature = OpSchema((Port("gate"), Port("up")), (Port("y"),), {})
 

@@ -8,7 +8,7 @@ from ..common.contracts import (Failure, Incompatible, InputError, FrozenRecord,
                                 readiness, require, snapshot_module, validate)
 from ..hardware.hardware import HardwareModel, MachineSpec
 from ..hardware.performance import PerformanceModel
-from ..model.graph import TrainingGraph
+from ..model.graph import Graph, TrainingGraph
 from ..model.model import (ModelAnalyzer, contribution_plan, missing_buffer_evidence,
                            port_layouts, row_sources, symbolic_rows, tile_axes, validate_storage)
 from ..model.operators import IR_OPERATORS, OpRegistry, default_registry
@@ -154,7 +154,7 @@ def require_bindings(graph):
 
 class PreparedTask(FrozenRecord):
     snapshot: Snapshot
-    graph: TrainingGraph
+    graph: Graph
     machine: MachineSpec
     catalog: RuleCatalog
     performance: PerformanceModel
@@ -163,6 +163,7 @@ class PreparedTask(FrozenRecord):
     # Only prepare() attests to the current bindings. Missing fields in old
     # serialized tasks must never acquire a newer schema from class defaults.
     schema: str = "D03.v1"
+    logical_graph: TrainingGraph = None
 
     status = property(readiness)
     workload = property(attrgetter("snapshot.workload"))
@@ -267,6 +268,9 @@ class CostModel:
     def load(self, model, *, loss=None, tensors=()):
         return self._checked("model", ModelAnalyzer(self.registry).load, model, loss, tensors)
 
+    def trace(self, model, *, loss=None, tensors=()):
+        return self._checked("trace", ModelAnalyzer(self.registry).trace, model, loss, tensors)
+
     def prepare(self, task, hardware, catalogs):
         """Input errors terminate the request. Gaps retain graph, bounds and locations."""
         return self._checked("prepare", self._prepare, task, hardware, catalogs)
@@ -277,6 +281,7 @@ class CostModel:
         bundle = self.load(model, loss=task.get("loss"), tensors=task.pop("tensors", ()))
         if isinstance(bundle, Failure):
             return bundle
+        logical_graph = bundle.graph.logical_graph
         task["model"] = bundle.structure["model"]
         loss = bundle.structure["loss"]
         validate(digest(task.setdefault("loss", loss)) == digest(loss), "loss", "task.loss")
@@ -315,7 +320,8 @@ class CostModel:
         implementation = {"version": rules.version, "rules": rules.fingerprint,
                           "operations": digest(operations)}
         snapshot = Snapshot(task, workload, hardware_key, implementation, conditions, source, constraints)
-        graph = ModelAnalyzer(self.registry)._bind_loaded(bundle, snapshot.task, workload)
+        from ..planning.bindings import bind_execution
+        graph = bind_execution(ModelAnalyzer(self.registry), bundle, snapshot.task, workload)
         if any("region" in rule for rule in rules.rules.values()):
             from ..model.placement import bind_regions
             graph = bind_regions(graph, task, rules)
@@ -324,4 +330,5 @@ class CostModel:
             implementation["prior_parameters"] = prior
         snapshot = replace(snapshot, implementation=implementation)
         gaps = (*graph.gaps, *machine.gaps)
-        return PreparedTask(snapshot, graph, machine, rules, performance, operations, gaps, schema=_PREPARED_SCHEMA)
+        return PreparedTask(snapshot, graph, machine, rules, performance, operations, gaps, schema=_PREPARED_SCHEMA,
+                            logical_graph=logical_graph)

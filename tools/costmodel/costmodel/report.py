@@ -109,6 +109,7 @@ def _path(record, window):
 def _physical(result, usage):
     prepared, plan, ev = result.prepared, result.plan, result.evaluation
     meta = prepared.graph.metadata
+    nic_mode = "shared node NIC" if prepared.task["hardware"].get("shared_node_nic") else "per-GPU share of node NIC"
     ranks = ev.reference.devices
     physical, effective = meta["global_tokens"], meta["effective_tokens"]
     devices = {k[0]: c for k, c in ev.capacity.items() if k[1:] == ("device",)}
@@ -120,7 +121,7 @@ def _physical(result, usage):
                   if all(c.peak is not None for c in devices.values()) else None,
                   step_ms=None, hypothetical_step_ms=None, tokens_per_second_per_gpu=None,
                   effective_tokens_per_second_per_gpu=None, lower_bound_ms=None, critical_path=[],
-                  assumptions=("symmetric stage replicas", "per-GPU share of node NIC",
+                  assumptions=("symmetric stage replicas", nic_mode,
                                "logical HBM traffic", "ideal allocator"), precision_audit=list(_precision(meta)))
     if usage is None:
         return report
@@ -158,6 +159,9 @@ def summary(result, records=None):
     if isinstance(result, Failure):
         return dict(status=result.status, error=result)
     prepared, plan, ev = result.prepared, result.plan, result.evaluation
+    if plan.schema == "RepeatedPlan.v1":
+        from .evaluation.repeated import report
+        return report(result)
     key = ev.plan
     runtime = prepared.snapshot.conditions.get("runtime", {})
     measured = "global_tokens" in prepared.graph.metadata

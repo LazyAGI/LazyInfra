@@ -6,10 +6,12 @@ import sys
 
 from costmodel.common.contracts import Failure, loads, unique_object as _unique
 from costmodel.prediction import predict
+from costmodel.common.deadline import bounded
 from costmodel.planning.archive import _save, load_schedule
 from costmodel.report import readable, summary
 
 
+@bounded
 def main():
     parser = argparse.ArgumentParser(prog="costmodel", description=__doc__)
     parser.add_argument("action", choices=("predict",))

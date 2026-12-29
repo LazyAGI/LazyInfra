@@ -34,8 +34,22 @@ Kind kind_of(string_view name);
 class Builder {
     ValueBuilder data_;
     Value nil_;
+    struct Copy {
+        Id dictionary = 0, source = columns::NO_ID, destination = columns::NO_ID;
+    };
+    std::vector<Copy> copied_;
 public:
-    explicit Builder(Budget& budget) : data_(budget), nil_(data_.insert(Tag::null)) {}
+    explicit Builder(Budget& budget, bool journal=false) : data_(budget), nil_(data_.insert(Tag::null)) {
+        if (journal) {
+            constexpr size_t slots = 4096;
+            try {
+                auto allocation = budget.allocate("D08.copies", slots*sizeof(Copy));
+                copied_.resize(slots);
+            } catch (const columns::MemoryLimit&) {
+                // Always allow the uncached encoder on small host budgets.
+            }
+        }
+    }
     Value at(Id id) const { return data_.at(id); }
     Value null() const { return nil_; }
     Value boolean(bool b) { return data_.insert(Tag::boolean, b ? "true" : "false"); }

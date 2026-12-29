@@ -15,7 +15,9 @@ DEVICES = {
                  pcie_GBps=64, nic_gbps=400),
     "B300": dict(sm_count=148, bf16_tflops=2250, fp8_tflops=4500, fp4_tflops=14000, fp32_tflops=75,
                  memory_gb=270, hbm_GBps=7700, nvlink_GBps=900,
-                 pcie_GBps=128, nic_gbps=800),
+                 # HGX B300 exposes eight Gen5 x16 host links. Use raw
+                 # one-way bandwidth here, like the other device presets.
+                 pcie_GBps=64, nic_gbps=800),
 }
 
 
@@ -32,11 +34,11 @@ def hardware(data):
     defaults = dict(DEVICES.get(gpu, {}), compute_efficiency=0.9, memory_efficiency=0.9, concurrency=2,
                     network_efficiency=0.9, reserve_gib=4, gpus_per_node=8, queue_depth=2)
     required = DEVICES["H200"].keys() - defaults.keys()
-    optional = {"node_nic_gbps", "dense_tflops", "shared_hbm", "device_id", "software_id", "condition_id",
+    optional = {"node_nic_gbps", "shared_node_nic", "dense_tflops", "shared_hbm", "device_id", "software_id", "condition_id",
                 "host_service", "host_queues", "implementations", "sm_limits", "block_limits", "streams", "dma"}
     if gpu != "H200":
         optional.add("fp4_tflops")
-    fields(data, "hardware", ("gpu", *required), optional | defaults.keys(), flags=("shared_hbm",))
+    fields(data, "hardware", ("gpu", *required), optional | defaults.keys(), flags=("shared_hbm", "shared_node_nic"))
     check(data.get("shared_hbm", True), "shared_hbm=false requires separate read/write resources in MachineSpec")
     positive(data.get("host_queues", 1), "hardware.host_queues", integer=True)
     host = data.get("host_service", {})

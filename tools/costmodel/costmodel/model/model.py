@@ -17,12 +17,12 @@ from ..common.contracts import (InputError, NodeId, FrozenRecord, Record, ValueI
                                 dumps, freeze, loads, validate)
 from ..common.encoding import byte_size, contiguous_strides
 from .builder import GraphBuilder
-from .graph import Extent, InputPack, TrainingGraph, predecessors
+from .graph import ExecutionGraph, Extent, InputPack, ModelTemplate, predecessors
 from .operators import default_registry
 from .operators.optimizer import UpdateBuilder
 from .operators.tensor import AtenOp
 from .precision import BITS, PrecisionCompiler, validate_policy, validate_ports
-from .workload import CountedUpdate, access, packed_counts, wave_shapes
+from .workload import CountedUpdate, access
 
 
 def precision_target(graph, node):
@@ -231,7 +231,7 @@ def missing_buffer_evidence(graph):
 
 class ModelBundle(FrozenRecord):
     structure: Mapping
-    graph: TrainingGraph
+    graph: ModelTemplate
     manifest: Mapping
     coverage: Mapping
     schema: str = "ModelBundle.v2"
@@ -999,13 +999,36 @@ class ModelAnalyzer:
     def __init__(self, registry=None):
         self.registry = registry or default_registry()
 
+    def trace(self, model, loss=None, tensors=()):
+        """Resolve a structural declaration without constructing work or gradient rules."""
+        from .compiler import Compiler
+        from .ir import public_blocks
+        if isinstance(model, ModelBundle):
+            graph = model.graph.logical_graph
+            validate(graph is not None, "missing_semantics", "trace", required="logical model declaration")
+            return graph
+        if callable(model):
+            from .capture import capture_ir
+            try:
+                return capture_ir(model, tensors, loss or "cross_entropy", self.registry, structural=True)
+            except ImportError as exc:
+                raise InputError("dependency", "capture", str(exc), "torch==2.10.0") from exc
+        if isinstance(model, Mapping) and model.get("schema") == "ModelIR.v1":
+            ir = model
+        else:
+            spec = dict(model) if isinstance(model, Mapping) else {"kind": model}
+            _, _, entry = self._select(spec, loss, tensors)
+            ir = entry.get("ir")
+        validate(ir and "trace" not in ir, "missing_semantics", "trace", required="logical model declaration")
+        return Compiler(ir, self.registry, public_blocks()).build(structural=True)
+
     def extract(self, model, loss, tensors):
         if callable(model):
             try:
                 from .torch_capture import capture
+                return capture(model, tensors, loss, self.registry)
             except ImportError as exc:
                 raise InputError("dependency", "capture", str(exc), "torch==2.10.0") from exc
-            return capture(model, tensors, loss, self.registry)
         return self.load(model, loss, tensors)
 
     @staticmethod
@@ -1145,13 +1168,11 @@ class ModelAnalyzer:
 
     def bind(self, bundle, task, workload):
         bundle.validate(self.registry)
-        return self._bind_loaded(bundle, task, workload)
+        from ..planning.bindings import bind_execution
+        return bind_execution(self, bundle, task, workload)
 
     def _bind_loaded(self, bundle, task, workload):
         """Use a bundle already loaded and verified against this registry."""
-        update = workload.sequences[0].updates[0]
-        if isinstance(update, CountedUpdate):
-            return self._counted(bundle, task, workload)
         rows = _row_metadata(bundle)
         dtype = task.get("precision", "BF16")
         if isinstance(dtype, Mapping):
@@ -1226,7 +1247,7 @@ class ModelAnalyzer:
                     b.pending("ambiguous_write_order", group[0], group)
                 for node in missing:
                     b.pending("missing_work", node.module, node.key)
-                graph = b.freeze()
+                graph = b.freeze(ExecutionGraph)
                 if graph.metadata.get("mutations"):
                     invocation = contribution_plan(graph)[3]
                     if invocation:
@@ -1246,63 +1267,3 @@ class ModelAnalyzer:
                 first.gaps or extra_gaps):
             validate_policy(precision or {}, (call for g in attempts for call in _precision_calls(g)))
         return replace(first, attempts=graphs, gaps=first.gaps + extra_gaps)
-
-    def _counted(self, bundle, task, workload):
-        from .placement import place
-
-        template = bundle.graph
-        training = task["placement"]
-        update = workload.sequences[0].updates[0]
-        replicas = training["world_size"] // training["pp"]
-        common = dict(sequence=0, attempt=0, version=0, replicas=replicas)
-        if "row_block" in training:
-            for group in template.metadata.get("shared_storage", ()):
-                validate(all(template.parameters[name].frozen for name in group), "alias", "parameters", group)
-            # A row template describes one sequence. Bind every port, saved
-            # alias and work expression before counting physical invocations.
-            bindings = {"tokens": workload.length, "length": workload.length}
-            bundle.guard(bindings)
-            if symbolic_rows(template):
-                template = _bind(template, bindings)
-                for node in template.calls:
-                    _check_bound(self.registry, node, node.inputs, node.attrs)
-            physical = training["dp"] * training["wave_count"]
-            meta = dict(template.metadata, **common, tokens=workload.length * physical, effective_tokens=update.tokens,
-                        effective_flops=template.effective_flops * physical, placement={})
-            if axes := tile_axes(template):
-                meta["tile_axes"] = axes
-            if "tensors" not in meta:
-                return replace(template, metadata=meta)
-            state = GraphBuilder(self.registry)
-            state.calls, state.refs, state.metadata = list(template.calls), template.values.refs, meta
-            if meta.get("mutations"):
-                state.pending("row_state", "row_block", "invocation state commits and replay")
-            else:
-                _bind_states(state)
-                declared = _declared_rows(bundle)
-                for vid, name in row_sources(template):
-                    role = declared.get(name)
-                    if role != (0, "tokens"):
-                        state.pending("row_layout", f"row_block.{name}", "tokens on axis 0")
-                    meta.setdefault("row_inputs", {})[vid] = role
-            return replace(template, calls=state.calls, metadata=meta, gaps=(*template.gaps, *state.gaps))
-        shapes = tuple(wave_shapes(workload, training))
-        indexes = {shape: i for i, shape in enumerate(dict.fromkeys(shapes))}
-        counts = [packed_counts(shape, workload, training, template, task["policy"]) for shape in indexes]
-        algorithm = task["optimizer"]
-        if algorithm == "muon":
-            algorithm = dict(kind=algorithm, iterations=task["policy"]["muon_steps"])
-        graphs = []
-        for bindings in counts:
-            b = GraphBuilder(self.registry)
-            b.metadata.update(bindings, dtype="BF16", **common)
-            self._instantiate(b, template, update, algorithm if algorithm != "adamw" else "elementwise", {})
-            place(b, task, template, counts)
-            graphs.append(b.freeze())
-        waves = tuple(indexes[shape] for shape in shapes)
-        total = sum(graphs[i].effective_flops * replicas + graphs[i].metadata.get("group_flops", 0)
-                    for i in waves)
-        tokens = sum(shape[0] for shape in shapes) * replicas
-        meta = dict(graphs[0].metadata, waves=waves, variants=tuple(graphs[1:]), global_tokens=tokens,
-                    effective_tokens=update.tokens, effective_flops=total)
-        return replace(graphs[0], metadata=meta)

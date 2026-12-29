@@ -14,6 +14,27 @@ using records::find;
 using records::lookup;
 using records::replace;
 Value or_null(Builder& b, Value v) { return v ? v : b.null(); }
+
+// Direct-mapped accelerator for repeated references to interned record IDs.
+// The ordered lookup remains authoritative on a miss or a different store.
+template<class Key>
+Dense dictionary_index(columns::Budget& budget, Id count, Key key) {
+    if (count < 64) return {};
+    try {
+        Dense table(budget, add(product(count,2),1), count, 1, "simulation.dictionary");
+        for (Id i = 0; i < count; ++i) table.set(key(i).id % table.size(), i+1);
+        return table;
+    } catch (const columns::MemoryLimit&) {
+        return {};
+    }
+}
+
+template<class Key>
+Id indexed_row(const Dense& index, Value key, Key at) {
+    if (!index.size()) return NO_ID;
+    Id row = index[key.id % index.size()];
+    return row && at(row-1) == key ? row-1 : NO_ID;
+}
 }
 
 std::map<Id, Id> Input::observation_devices() const {
@@ -68,6 +89,8 @@ Id Input::ordinal(Value key) const {
         return i;
     }
     // The sealed ordering covers references from every input dictionary.
+    auto row = indexed_row(instruction_index_, key, [&](Id i) { return base().field(i,"id"); });
+    if (row != NO_ID) return row;
     Id pos = records::find_key(n(), [&](Id i) { return base().field(positions_[i], "id"); }, key);
     require(pos != NO_ID, "unknown instruction");
     return positions_[pos];
@@ -116,6 +139,7 @@ void Input::index_plan() {
             }
         } else {
             positions_ = Dense(budget_, n(), n());
+            instruction_index_ = dictionary_index(budget_, n(), [&](Id i) { return base().field(i,"id"); });
             for (Id i = 0; i < n(); ++i) {
                 positions_.set(graph.keys()[i], i);
                 order[graph.keys()[i]] = i;
@@ -320,6 +344,7 @@ void Input::index_storage() {
         for (Id i = 0; i < n(); ++i)
             if (symbol(kinds_[base().profile(i)]).text() == "W") initial_.insert(i);
     } else {
+        storage_index_ = dictionary_index(budget_, objects_.size(), [&](Id i) { return objects_.key(i); });
         for (Id j = 0; j < objects_.size(); ++j) {
             auto obj = objects_.item(j);
             Id i = ordinal(obj.get("acquire"));
@@ -417,7 +442,8 @@ Id Input::storage_id(Id f, Value key) const {
                 key.get("domain").text() == "device", "unknown storage");
         return base().persistent(i) ? i : f*n()+i;
     }
-    Id i = find(objects_, key);
+    Id i = indexed_row(storage_index_, key, [&](Id row) { return objects_.key(row); });
+    if (i == NO_ID) i = find(objects_, key);
     require(i != NO_ID, "unknown storage");
     if (flag(objects_.item(i).get("persistent"))) return i;
     return add(product(f, objects_.size()), i);

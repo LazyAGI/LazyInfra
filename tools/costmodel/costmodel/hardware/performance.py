@@ -449,10 +449,14 @@ def _peaks(device, training):
     compute = {k[:-7]: ratio(v) * 1000 for k, v in device.items()
                if k.endswith("_tflops") and k != "dense_tflops"}
     compute.update({k: ratio(v) * 1000 for k, v in device.get("dense_tflops", {}).items()})
-    # Homogeneous nodes reserve equal shares for the participating ranks.
     occupancy = min(training["world_size"], device["gpus_per_node"])
-    links = dict(nvlink=device["nvlink_GBps"], pcie=device["pcie_GBps"],
-                 nic=min(ratio(device["nic_gbps"]), ratio(device["node_nic_gbps"])/occupancy)/8)
+    nic = ratio(device["nic_gbps"])
+    if device.get("shared_node_nic"):
+        check(training.get("expand_replicas") or training["world_size"] == training["pp"],
+              "shared_node_nic requires explicit ranks (training.expand_replicas)")
+    else:
+        nic = min(nic, ratio(device["node_nic_gbps"])/occupancy)
+    links = dict(nvlink=device["nvlink_GBps"], pcie=device["pcie_GBps"], nic=nic/8)
     host = {f"host.{k}": ratio(v) / occupancy for k, v in device.get("host_service", {}).items()}
     return compute, links, host
 
@@ -542,7 +546,10 @@ def theoretical_environment(raw, training):
         sm_limits = dict(limits, blocks=32, threads=2048, warps=64)
         sm_limits.update(device.get("sm_limits", {}))
         limits.update(device.get("block_limits", {}))
-        caps.update(streams=device.get("streams", {"generic": 2}), concurrency=device["concurrency"],
+        streams = {"generic": 2}
+        if training.get("overlap_grad_reduce"):
+            streams["gradient"] = 1
+        caps.update(streams=device.get("streams", streams), concurrency=device["concurrency"],
                     queue_depth=device["queue_depth"])
     caps["types"] = tuple(peaks)
     for r in range(count_gpu):
@@ -565,6 +572,9 @@ def theoretical_environment(raw, training):
         resources.update({f"{uid}.{name}": rate for name, rate in ports.items()})
         if "device" in hw:
             resources.update({f"{node}.{kind}node":host_rate for kind in ports})
+        elif device.get("shared_node_nic"):
+            for direction in ("send", "recv"):
+                resources[f"n{node}.uplink.{direction}"] = ratio(device["node_nic_gbps"])/8
     meta = dict(source="synthetic", time="static", version="envelope.v2", units={"rate":"B/ns"})
     hardware = dict(devices=devices, hosts=tuple(hosts.values()), meta=meta, resources=resources, complete=True)
     samples = _observations(raw.get("microbenchmarks"), device)
@@ -682,9 +692,18 @@ def stages(device, operations, training, hardware, phase="body", *, participants
                 if resource.startswith("nic"):
                     add(rank, "nvlink." + resource[-2:], amount, links["nvlink"], efficiency)
                     name = f"{node}.{port}node"
+            efficiency_ratio = ratio(hw[efficiency + "_efficiency"])
             totals[name] = amount
             peaks[name] = rate
-            effective[name] = ratio(rate) * ratio(hw[efficiency + "_efficiency"])
+            effective[name] = ratio(rate) * efficiency_ratio
+            if hw.get("shared_node_nic") and resource.startswith("nic."):
+                # The same bytes traverse the endpoint and shared link concurrently.
+                # The two directions have independent, full-duplex budgets.
+                direction = "send" if resource == "nic.tx" else "recv"
+                uplink = f"n{rank // hw['gpus_per_node']}.uplink.{direction}"
+                totals[uplink] = amount
+                peaks[uplink] = ratio(hw["node_nic_gbps"])/8
+                effective[uplink] = peaks[uplink] * efficiency_ratio
 
         key = dict(common, kernel=op["name"], primitive=op, precision=op.get("dtype", "bytes"))
         if op.get("host"):
@@ -720,7 +739,7 @@ def stages(device, operations, training, hardware, phase="body", *, participants
             amount = sum(traffic_by_link.values())
             if destination != device:
                 add(destination, "hbm", amount, hw["hbm_GBps"], "memory")
-            amount *= 2 if duplex else 1
+            amount = op.get("hbm_bytes", amount * (2 if duplex else 1))
             discrete = _implementation(hw, op, engine)
         else:
             dtype, accumulator = op["dtype"].lower(), op.get("accumulate", "fp32").lower()
@@ -731,6 +750,11 @@ def stages(device, operations, training, hardware, phase="body", *, participants
             discrete = _implementation(hw, op)
             rate = compute[resource] * discrete["sm"] / hw["sm_count"]
             add(device, resource.upper() if catalog else resource, op["flops"], rate, "compute")
+            # Fused matrix kernels may also issue independent scalar work
+            # (e.g. per-head activation, weighting and reductions).
+            if vector := op.get("vector_flops"):
+                validate(resource != "fp32", "vector_flops", op["name"])
+                add(device, "fp32", vector, compute["fp32"] * discrete["sm"] / hw["sm_count"], "compute")
             amount = op["bytes"]
         key.update(implementation=discrete, sm_count=hw["sm_count"])
         add(device, "hbm", amount, hw["hbm_GBps"], "memory")

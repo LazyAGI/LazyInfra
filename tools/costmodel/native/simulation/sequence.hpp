@@ -115,6 +115,7 @@ class Input final : public ProjectionInput {
     std::map<Id, Value> final_;
     std::vector<Value> outputs_;
     columns::Dense order_, inverse_, named_, producer_, positions_;
+    columns::Dense instruction_index_, storage_index_;
     std::map<Id, Ids> acquisitions_;
     std::map<Id, std::vector<Ids>> streams_;
     std::map<Pair, Id> lanes_;

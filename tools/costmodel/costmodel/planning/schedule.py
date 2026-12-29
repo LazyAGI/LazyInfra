@@ -399,6 +399,10 @@ class Domain:
         self.allowed = {}
         self.spec = {}
         self.leases = {}
+        self.eager_copies = set()
+        self.reductions = set()
+        self.gradient_ranks = {r for r, device in devices.items()
+                               if any(s.engine == "gradient" for s in device.streams)}
         families = defaultdict(list)
         groups = defaultdict(list)
         for i, group in enumerate(c.group):
@@ -455,6 +459,10 @@ class Domain:
         for i,k in enumerate(keys):
             a = self.columns.handle.policy(i)
             runtime = a.get("runtime", {})
+            if runtime.get("eager_copy"):
+                self.eager_copies.add(i)
+            if runtime.get("gradient_stream") and k.rank in self.gradient_ranks:
+                self.reductions.add(i)
             if "lease_until" in runtime:
                 resource = runtime["discrete"]
                 token = k.rank, resource.get("engines", resource.get("transport", "compute"))
@@ -578,7 +586,8 @@ class Domain:
         if i in self.allowed:
             return self.allowed[i]
         c = self.columns
-        return self._legal(c.rank[i], c.kind[i], c.allowed[i])
+        kind = "gradient" if i in self.reductions else c.kind[i]
+        return self._legal(c.rank[i], kind, c.allowed[i])
 
     def _restrict(self, unit):
         c = self.columns
@@ -916,6 +925,40 @@ class Domain:
             heads.append(head)
         return None if exceeded else heads
 
+    def _defer_reduction_tails(self, heads):
+        """Issue the exchange eagerly and consume the result at the next use.
+
+        Submitting all the receive-side kernels immediately can exhaust a
+        bounded launch queue while the collective is waiting for other ranks.
+        The next bucket reuses this stream, so it is also a consumer. Move
+        whole scheduling units only, respecting device and host edges.
+        """
+        order = list(heads)
+        deadlines = {}
+        for i in self.reductions:
+            if i in self.group or self.columns.kind[i] == "collective":
+                continue
+            if any(p in self.reductions for p in self.parents(i)):
+                deadlines[i] = len(order)
+        for position in reversed(range(len(order))):
+            head = order[position]
+            deadline = deadlines.get(head, position)
+            for i in self.group.get(head, (head,)):
+                for parent in self.parents(i):
+                    if parent in deadlines:
+                        deadlines[parent] = min(deadlines[parent], deadline)
+        # Stable insertion immediately before each consumer also preserves
+        # FIFO for tails with a common deadline.
+        pending = defaultdict(list)
+        for head in order:
+            if head in deadlines:
+                pending[deadlines[head]].append(head)
+        for position, head in enumerate(order):
+            yield from pending.get(position, ())
+            if head not in deadlines:
+                yield head
+        yield from pending.get(len(order), ())
+
     def _place(self, heads, chosen, relax, *, reuse=None):
         c = self.columns
         ends = array("Q", [0]) * len(self.ids)
@@ -996,10 +1039,15 @@ class Domain:
             sync = min(sum(c.rank[p] != rank or chosen[p] != lane for p in self.parents(i))
                        for lane in self.choices(i))
             critical = max(length[j] for j in self.group.get(i, (i,)))
-            return -critical, -c.released[i], sync, rank, c.node[i] if self.index else i
+            # An async checkpoint copy is enqueued as its input becomes
+            # available. Its completion still competes for DMA and bandwidth.
+            eager = i in self.eager_copies or i in self.reductions
+            return not eager, -critical, -c.released[i], sync, rank, c.node[i] if self.index else i
 
         limits, pressure = self._limits(), set()
         heads = self._dispatch(self._graph(leader), prefer_head, limits, pressure)
+        if self.reductions and not self.split:
+            heads = self._defer_reduction_tails(heads)
         order, ends = self._place(heads, chosen, relax)
         # The lifetime sweep requires a common device and host order. A
         # separate host projection can fill the queue before its producer.

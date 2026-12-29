@@ -1378,6 +1378,8 @@ class DependencyBuilder:
                     op = part[0]["key"]["primitive"] if part else {}
                     attrs["covered"] = local.choice.declaration["covered"] if not n else ()
                     kind = "control" if not part else "collective" if "collective" in op else "compute"
+                    if op.get("eager") and op.get("domain") == "host":
+                        details = dict(attrs, runtime=dict(eager_copy=True))
                     if part and (members := part[0]["key"].get("participants")):
                         position = local.node.id, local.wave, purpose, n, op["name"]
                         cursor = position, members, local.rank
@@ -1385,6 +1387,8 @@ class DependencyBuilder:
                         occurrences[cursor] += 1
                         endpoints[members,serial,op].add(local.rank)
                         details = dict(attrs, group=("region", members), serial=serial, runtime=dict(joint=True))
+                    if impl["traits"].get("gradient_stream"):
+                        details = dict(details, runtime=dict(details.get("runtime", {}), gradient_stream=True))
                 ident = self._add(local.rank,op.get("name",local.op),purpose,meta,kind,layer,
                                   reads=call.reads if not prev else {},writes=call.writes if n+1==len(parts) else {},
                                   stages=() if kp.blocks else part,attrs=details)

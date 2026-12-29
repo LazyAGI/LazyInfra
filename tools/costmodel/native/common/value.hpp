@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <charconv>
 #include <optional>
 #include <string>
@@ -50,6 +51,8 @@ struct Value {
 class Values {
     friend class ValueBuilder;
     friend struct Value;
+    inline static std::atomic<Id> next_identity_{1};
+    const Id identity_ = next_identity_.fetch_add(1, std::memory_order_relaxed);
 
     // The mutable interning index never survives sealing. Offsets and
     // dictionary links are narrowed independently at that boundary.
@@ -72,6 +75,9 @@ class Values {
     Id child(Id i) const { return draft_ ? draft_->children.at(i) : children_[i]; }
 
 public:
+    // Draft addresses can be recycled as soon as a journal page closes.
+    // IDs already interned in this dictionary keep their meaning across seal.
+    Id identity() const { return identity_; }
     Id size() const { return draft_ ? draft_->tags.size() : tags_.size(); }
     Value at(Id i) const {
         if (i >= size()) throw std::out_of_range("value id");
@@ -124,10 +130,14 @@ inline Value Value::item(Id i) const {
 }
 
 inline Value Value::get(std::string_view name) const {
-    if (tag() != Tag::map && tag() != Tag::record) return {};
-    for (Id i = 0; i < size(); ++i) {
-        auto field = key(i);
-        if (field.tag() == Tag::text && field.text() == name) return item(i);
+    auto kind = tag();
+    if (kind != Tag::map && kind != Tag::record) return {};
+    // A record stores alternating key and value IDs. Decode its bounds once.
+    auto end = store->start(id+1);
+    for (Id j = store->start(id); j+1 < end; j += 2) {
+        auto field = store->at(store->child(j));
+        if (field.tag() == Tag::text && field.text() == name)
+            return store->at(store->child(j+1));
     }
     return {};
 }

@@ -186,12 +186,12 @@ struct Projection::State {
         if (!ideal && !initial_only && count>=16) {
             auto found=memory_rows.find(loc);
             if (found!=memory_rows.end()) cache=&found->second;
-            else if (cached_rows+std::min<Id>(count,4096)<=4096) {
+            else if (cached_rows!=NO_ID) {
                 try {
                     cache=&memory_rows.try_emplace(loc,budget,v).first->second;
                     cached_rows+=std::min<Id>(count,4096);
                 } catch (const columns::MemoryLimit&) {
-                    cached_rows=4096;  // Retry admitting new tables on the next page.
+                    cached_rows=NO_ID;  // Retry admitting new tables on the next page.
                 }
             }
         }

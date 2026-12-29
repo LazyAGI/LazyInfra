@@ -1,19 +1,25 @@
 """Built-in definitions and the shared, versioned operator registry."""
-from .activation import SwiGLUOp
-from .attention import CausalSDPAOp, DenseAttentionOp, IndexOp, RotaryTableOp, SparseAttentionOp
+from .activation import GELUOp, SwiGLUOp
+from .attention import (CausalSDPAOp, ChannelPoolOp, DenseAttentionOp, IndexOp,
+                        PackedAttentionOp, RotaryTableOp, SparseAttentionOp)
 from .embedding import EmbeddingOp
 from .linear import GroupedMatmulOp, LinearOp
 from .loss import LossOp
 from .moe import CombineOp, CompactCombineOp, CompactDispatchOp, DispatchOp, RouterOp, SoftmaxRouterOp
 from .normalization import RMSNormOp
 from .registry import MissingOperation, OpDef, OpRegistry
-from .residual import AddOp, MixOp
-from .tensor import AtenOp, CopyOp, ExtendedAtenOp, ReduceOp, SegmentOp, ViewOp
+from .residual import AddOp, MixOp, StreamCollapseOp, StreamExpandOp, StreamFactorsOp
+from .tensor import AtenOp, CopyOp, ExtendedAtenOp, ReduceOp, SegmentOp, SegmentWithMarkersOp, ViewOp
 
 __all__ = ["MissingOperation", "OpDef", "OpRegistry", "default_registry"]
 
 # Additive built-ins only participate in a D03 snapshot when referenced.
 IR_OPERATORS = {
+    ("SegmentWithMarkers", 1): SegmentWithMarkersOp,
+    ("ChannelPool", 1): ChannelPoolOp,
+    ("PackedAttention", 1): PackedAttentionOp, ("GELU", 1): GELUOp,
+    ("StreamFactors", 1): StreamFactorsOp, ("StreamCollapse", 1): StreamCollapseOp,
+    ("StreamExpand", 1): StreamExpandOp,
     ("CompactDispatch", 1): CompactDispatchOp, ("CompactCombine", 1): CompactCombineOp,
     ("SoftmaxRouter", 1): SoftmaxRouterOp, ("RotaryTable", 1): RotaryTableOp,
     ("DenseAttention", 1): DenseAttentionOp, ("CausalSDPA", 1): CausalSDPAOp,

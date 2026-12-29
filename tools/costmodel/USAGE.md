@@ -26,7 +26,7 @@ python3 -m pip install .
 ## 接入和复用模型包
 
 1. **读取已有模型**。调用 `CostModel().load({"name": "DeepSeek-V4.1-Flash", "version": "v1"})`，也可用兼容名 `flash`。`v1` 是模型版本，`ModelBundle.v2` 是包格式。加载器将默认值和请求参数合并，结合损失与输入签名选择结构。出现 `ambiguous_version` 时补上版本和结构参数。[Flash 结构](models/DeepSeek-V4.1-Flash/v1/model.yaml)
-2. **接入新结构**。按[生成 Model IR](#生成-model-ir)提取结构并核对公共算子映射。需要捕获原始联合图时，在独立源码环境用 `python3 -m pip install '.[capture]'` 安装 torch 2.10.0。将模型工厂定义在可读取的源码文件中，按[接入指南](.agents/skills/costmodel-intake/SKILL.md)用 CPU 虚拟张量和 AOTAutograd 提取联合图，核对梯度、端口、共享关系、别名、状态及算子覆盖后发布新版本。运行 `python3 -B -m unittest tests.test_operator_reuse.CaptureTests.test_joint_to_daily_prediction` 可复现发布、读包、绑定和预测。[接入示例](tests/test_operator_reuse.py)
+2. **接入新结构**。按[生成 Model IR](#生成-model-ir)提取结构并核对公共算子映射。使用结构配置、meta 参数及声明过的逻辑模块。Trace 禁止加载真实权重、读取并行布局和采集底层执行算子。旧联合图仅作历史输入读取。
 3. **验证发布物**。新结构在独立进程重载 YAML，核对包指纹与性能语义。使用已有联合图包时，版本目录中 `manifest.json` 记录结构签名、版本、摘要和图索引，`graph.jsonl` 存放图数据。通过 `COSTMODEL_MODEL_PATH` 指定联合图发布库，在日常环境核对模型摘要。旧 `ModelBundle.v1` 需要经过审核的 v2 发布物，或从原源码重新接入。CLI 只接受当前格式。
 
 正式库位于 [models](models/)。每个模型版本用一份 `model.yaml` 描述结构，加载后按 `bundle.graph.calls` 查看逻辑调用、阶段和算子。
@@ -140,37 +140,15 @@ PY
 
 普通算子图和行块图共用列式执行计划与 C++ 内核。先从评价中读取步时、峰值和计数，需要解释单个事件时再[查询运行记录](#查询和保存仿真记录)。跨进程续跑使用[事务存储](#缓存与中断恢复)。
 
-### 按行切分矩形投影
+### 结构 Trace 与执行计划
 
-在安装了 `capture` 的环境中将以下代码保存到 Python 文件后执行。示例把 8 行输入分给 2 个 rank，每次发射处理 2 行。权重大小为 6×4，采用全重算和无动量 SGD。行块的服务声明需要与局部工作量吻合，例如前向投影的工作量为 96 FLOP，读写量为 176 B。[声明输入](tests/fixtures/inputs/row-block.json)
+`CostModel().trace("DeepSeek-V4.1-Flash")` 返回 `TrainingGraph`。检查 `calls` 中的层 ID、类型、输入输出与 `parameters` 中的全局形状。该入口只做逻辑形状推断和连线。结构缺失时检查模型声明及参数归属。兼容入口 `load()` 返回模型包，`bundle.graph` 是 D02 规则模板，含符号化求导规则，`bundle.graph.logical_graph` 是可复用的结构视图。两种入口产生的结构视图具有相同指纹。
 
-```python
-import json
-from pathlib import Path
+通过 `costmodel.model.capture.capture_ir` 接入时，工厂在 meta 设备创建空模型，适配器的 `configuration()` 返回模型超参数，`model_name` 和 `model_version` 标识发布版本。用 `draft.source_map` 检查模块对应的公共块，核对 `draft.yaml` 和 `draft.reference.graph`。未注册的模块需要补充逻辑声明，遇到 `PENDING` 请按诊断补齐。也可以直接从 YAML 加载结构。
 
-import torch
-from costmodel.model.graph import TensorSpec
-from costmodel.prediction import CostModel, predict
+训练的样本、并行策略与硬件在 Plan 入口绑定。TP 按局部形状计算 Linear 的工作量并安排必要的通信。使用 `result.prepared.logical_graph` 检查逻辑模型，使用 `result.prepared.graph` 检查绑定结果。[计数模型](tests/test_counted.py) · [TP 投影](tests/test_model_ir.py)
 
-class Rectangular(torch.nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.layer = torch.nn.Linear(4, 6, bias=False)
-
-    def forward(self, x):
-        return (self.layer(x).sum(),)
-
-model = CostModel()
-bundle = model.extract(Rectangular, loss="sum", tensors=(TensorSpec((8, 4), "FP32"),))
-raw = json.loads(Path("tests/fixtures/inputs/row-block.json").read_text())
-result = predict(raw, bundle=bundle, allow_static=True)
-plain = result.plan.materialize()
-explicit = model.replay(result.prepared, plain.base, plain.schedule)
-assert result.evaluation.step_ns == explicit.step_ns
-print(result.status, result.evaluation.records[0].stats["events"])
-```
-
-预期输出为 `ESTIMATED 44`。`materialize()` 展开物理指令，便于检查各端口和依赖。按原调度回放时，展开的指令仍通过统一的列式计划执行。普通预测可直接用 `result.plan`，省去展开开销。[回归测试](tests/test_stage_engine.py)
+`expand_replicas=true` 的规则同构计数任务在单流水阶段、静态理论排空、默认调度等条件下可使用 `RepeatedPlan.v1`。计划的 `template` 包含一个结构周期，`operands` 保存组成员、设备相对地址和存储，`evaluation.records[0].columns` 保存全部 rank 的独立事件。其他布局、调度搜索和锁定计划走原有通用路径。预测从输入到输出计时，超过 300 秒按性能 Bug 处理，600 秒强制终止。详见[仓库规则](../../AGENTS.md)。
 
 ## 单配置预测
 
@@ -246,6 +224,17 @@ python3 -B -m costmodel predict --input tests/fixtures/inputs/absolute.json --al
 | Engram 与视觉 | `engram_shards`、`engram_trainable` 控制表分片及训练。`engram_offload` 取 `none`、`optimizer`、`full`。卸载时分别计入 PCIe 搬运和主机优化器的计算、访存。`vision_grids` 为每幅图的 patch 高宽对，均为 3 的倍数。`vision_enabled`、`vision_frozen` 控制视觉模块和冻结策略。 |
 | 词表头选行 | `model.head_rows` 为单卡每微批中标签不等于 −100 的行数，缺省时投影全部本地位置。空片设为 0，该分片投影矩阵乘法工作量为零。 |
 | 联合投影与交叉熵 | `joint_ce=true` 按原地写入概率、反向再次更新且另存整张梯度的实现计费。用 `loss.grad` 的 `backward.output` 声明梯度精度，用 `head.output` 的 `dx.output` 声明矩阵乘输出，随后转换至隐藏状态精度。缺省采用分离节点。 |
+| 分块词表头 | 启用 `joint_ce` 后，`head_chunk_rows` 可指定每块最多处理的监督行数。默认 0 表示整批。正值限制 logits、梯度与按行转换的驻留量，计入重复读权重和分块累加权重梯度的开销。各块按聚合服务计费。 |
+| 双 mHC | `dual_mhc=true` 选择带独立注意力和前馈混合的 v2 结构。原有 v1 包继续使用各自的参数和结构声明。 |
+| 分块投影 | `stream_projection_tile_bytes` 为 FP32 输入转换和直接梯度共用的分块预算。要求双 mHC、`ordered_sublayers` 与 FP32 参数梯度。沿逻辑 Linear 的行轴分块，保存逆 RMS，按实际行数计费。 |
+| 因果索引 | `index_query_tile_rows` 指定分块行数。可用 `index_documents_by_dp` 为各副本提供文档长度列表，要求每个副本有一条打包序列。对各 CP 切片分别计算因果界、选择、索引排序、文档地址回填和临时空间。索引包按 int64 保留至稀疏槽位构造。 |
+| 稀疏 MQA | `sparse_query_tile_rows` 指定查询分块行数，要求开启槽位补齐和融合反向。`sparse_kv_access` 可取 `streaming` 或 `resident`，用于比较全局访问逐次穿透 HBM 和理想驻留两个边界。 |
+| 调度与缓存 | `ordered_sublayers` 约束层内原始计算与重算顺序。`halo_all_gather` 切换窗口边界交换。`expert_prefetch_slots` 限制专家包在途数量。FP4 包优先使用设备缓存，剩余按 `expert_packet_host_bytes` 放到主机。`combine_host_layers` 与 `combine_host_bytes` 一起启用前缀层输出的异步写出与恢复。 |
+| 残差保存 | `stream_checkpoint_layers` 为升序的层输入编号，首个可选值为 1。单流水段、双 mHC 且全重算时可用。`stream_checkpoint_depth` 限制连续恢复深度，`stream_factor_cache_bytes` 为设备驻留预算。`stream_checkpoint_codec` 支持 `bf16` 和 `exponents`，后者按成功编码的容量上限计费。 |
+| 稀疏注意力反向 | `fused_sparse_backward=true` 在同一内核中重建一次分数并输出查询、局部 KV 和可选压缩 KV 梯度。采用原生输入与输出精度，各梯度按各自的使用者释放。默认分别调度。 |
+| 专家梯度 | `expert_owner_exchange=true` 选择分片组内 AllToAll，再由归属卡对完整接收区求和。启用 `training.overlap_grad_reduce` 后，按桶等待全部本地写入者，依次提交打包、交换和本地归约。理论设备提供独立的梯度流，显式流配置以设备声明为准。累积后才进行交换的梯度仍在同步阶段处理。 |
+| 专家重放 | `expert_checkpoint_tail` 指定保留派发激活、FP32 概率和合并结果的尾部层数，需全重算和可复用的派发句柄。设备驻留层与 `combine_host_layers` 主机缓存前缀互斥。 |
+| 节点内返回 | `expert_return_tile_columns` 指定每个对称信箱分块的列数。要求使用紧凑路由、节点内 EP、共享专家、FP32 求和，所有合并结果均有重放缓存。每块按实际有效分派数发布，组内同步完成后归并。 |
 | 专家投影 | `expert_gate_up=true` 将路由专家 gate 和 up 合为一个双宽投影，矩阵组以 [专家, 输出, 输入] 给出，Muon 按两个半宽矩阵分别更新。物理投影名为 `expert.gate_up`，两个源投影的精度需要兼容。缺省按独立投影执行。 |
 | 索引投影 | `index_projection="latent"` 从低秩查询生成各头 Q，另投影头权重。每个 KV 源从压缩潜在向量投影一份各头共享的 K，后层复用。默认 `hidden` 从隐藏状态投影独立的各头 Q 和 K。 |
 | Engram 投影 | `engram_projection="concat"` 为短历史补齐哈希槽，把 24 个 256 维表项拼接，投影至各流的键和共享的值。默认 `sum` 先合并有效表项，再投影至隐藏宽度。 |
@@ -312,8 +301,10 @@ python3 -B -m costmodel predict --input tests/fixtures/inputs/precision.json --a
 | `memory_gb`，GB | 141 | 270 |
 | `hbm_GBps`，GB/s | 4800 | 7700 |
 | `nvlink_GBps`，GB/s | 450 | 900 |
-| `pcie_GBps`，GB/s 假设 | 64 | 128 |
+| `pcie_GBps`，主机单向 GB/s | 64 | 64 |
 | `nic_gbps`，每卡 Gb/s 假设 | 400 | 800 |
+
+B300 主机带宽按 HGX 的 8 条 Gen5 x16 上行链路分摊，每卡每方向按标称 32 GT/s × 16 ÷ 8 计。主机拓扑不同时可覆盖 `pcie_GBps`。[NVIDIA HGX 参考架构](https://docs.nvidia.com/reference-architectures/hgx-ai-factory/components)
 
 可为 `gpu` 指定其他设备名，同时提供上表除 `fp4_tflops` 外的全部参数。设备参数是可覆盖的分析条件。默认有 2 条通用流、每个 rank 有 1 条主机提交队列、2 个共享提交槽，最多 2 个并发内核。`queue_depth` 表示每个 rank 从开始提交至设备准入期间可同时持有的槽位总数。增加主机队列或设备流不会增加槽位。用 `streams`、`host_queues`、`queue_depth`、`concurrency` 和 `dma` 设置流数量、提交队列数、共享槽位数、并发数和复制引擎数量。默认每个 SM 可驻留 32 个块、2048 线程、64 个 warp、65536 个寄存器和 65536 B 共享内存。用 `sm_limits` 和 `block_limits` 中的 `threads`、`warps`、`registers`、`shared` 分别覆盖每 SM 和每块上限，`sm_limits.blocks` 设置驻留块数。
 
@@ -364,7 +355,9 @@ PY
 
 `reserve_gib` 会改变可用预算，也可能改变首解队列。比较不同预留量时，分别核对选中的锁和峰值快照。若要单独考察预算，在硬件、输入、实现、依赖和指令身份一致时，用新预算重编译，按新基础计划的指纹重新绑定原队列并回放。核对绑定成功、完整排空时长和峰值后，才能归因到预算。`hypothetical_step_ms` 描述对应计划排空时的耗时。[同队列容量对照](tests/test_prediction.py)
 
-每个算子分别取计算量 ÷ 有效计算峰值和逻辑读写量 ÷ 有效 HBM 带宽的较大值。默认 `gpus_per_node=8`，`node_nic_gbps` 为节点全部网卡单向注入总量，默认按每卡网卡速率乘节点卡数。跨节点按卡出口与节点均分出口的较小值计费。分层集合通信按物理参与组划分节点，域内分片后跨域交换，收集过程反向展开。全互换按本地和远端目的数拆分。非均匀组采用平坦跨节点近似。通信计入端点访存，启动开销取零。
+每个算子分别取计算量 ÷ 有效计算峰值和逻辑读写量 ÷ 有效 HBM 带宽的较大值。默认 `gpus_per_node=8`，`node_nic_gbps` 为节点全部网卡单向注入总量，默认按每卡网卡速率乘节点卡数。默认跨节点按卡出口与节点均分出口的较小值计费。分层集合通信按物理参与组划分节点，域内分片后跨域交换，收集过程反向展开。全互换按本地和远端目的数拆分。非均匀组采用平坦跨节点近似。通信计入端点访存，启动开销取零。
+
+当同节点设备可共享上行带宽时，在 `hardware` 设置 `shared_node_nic: true`，使用 `training.expand_replicas: true` 展开全部端点。每次跨机传输同时占用各卡的 `nic.tx`、`nic.rx` 和所在节点的 `uplink.send`、`uplink.recv` 中相应方向的资源。各方向独立竞争，活跃传输变化时对剩余工作重新计价。端点和节点记录同一批字节，统计流量时只取一层。节点内通信只用本地链路。将对称全双工的节点双向合计 GB/s 转成 `node_nic_gbps` 时，先除以 2 再乘 8。每节点的多条轨道聚合为一个收发资源对，节点内具体端口亲和性需要额外的布线数据。
 
 流水段之间按实际输入、输出和版本依赖通信，执行顺序由调度选择或完整锁给定。前后向 PP 传输各计发送端一次逻辑 HBM 读和接收端一次写。预取按实际收集的通信包计入缓冲，跳过已缓存包。解码工作区计在使用权重的层。计算和异步通信可重叠。各操作及通信端点申报读写需求，仿真器在共享带宽、方向端口和设备资源约束下推进。缺少实测计数时，对缓存和并发度的假设只能用于条件分析。
 
@@ -572,7 +565,7 @@ PY
 
 核对联合图中参数的 `graph.metadata["tensors"][value]`。其中 `storage_bytes` 是实际分配字节数，`offset` 和 `stride` 以元素计。普通完整副本保留底层分配，访问按实际地址计。检查 `base.storage.states[rank, name, "weight"]` 和 `base.storage.objects` 的容量，再对照 `instruction.cost.accesses`。可训练参数和可变缓冲区需要可证明的单射写入，遇到 `storage_overlap` 时改用独立可写存储。只读广播可以保留。
 
-旧联合图缺少参数分配证据时会提示 `recapture`，包含零偏移的连续前缀。按同一工厂、损失和输入重新执行 `CostModel.extract`。保留旧包对象时，可用 `old.with_parameter_storage(captured)` 对照旧图、来源和其他契约。仅新增参数存储证据时返回核验过的新包。重新发布后在无 Torch 环境重新加载并执行 `prepare`。声明式模型沿用其显式布局。AOT 模型的旧准备快照、结果和搜索游标需按新图重建。完整旧锁在重编译的物理计划上重新校验。
+旧联合图缺少参数分配证据时会提示 `recapture`。可用已有完整归档通过 `old.with_parameter_storage(captured)` 检验，或将结构迁移到显式声明存储布局的模型包。更新包后重新执行 `prepare`，在重编译的物理计划上核对旧锁。
 
 接入含注册缓冲区的模型后，在 `result.prepared.graph.metadata["state_slots"]` 查看每个源的名称、底层存储归属、字节数、元素偏移及步长。未使用的注册表也占用容量。用 `result.plan.base.storage.states[rank, name, "buffer"]` 查找常驻对象。多个别名可返回同一存储号。参数或缓冲区任一维长度为零时，视图读取和写回均为 0 B。原偏移保留在张量描述中，空访问区间的端点至多为底层存储的字节数。容量仍按完整底层存储计。标量形状 `()` 占一个元素，所有非空视图均须落在底层存储范围内。首波按任务提供的初值打开缓冲区，后续波用上一波的结果。检查 `result.evaluation.records[0].select("state_commit")` 的 `detail["versions"]`，同一 rank、同一状态的相邻版本应首尾相接。重算沿原读取端口恢复输入，提交只发生在原计算中。
 
@@ -621,7 +614,7 @@ COSTMODEL_MODEL_PATH="$PWD/tests/fixtures/models" python3 -B -m costmodel predic
 
 算子别名可通过兼容族复用布局和实现规则。派生类需显式声明兼容族，显式配置的规则优先。算子版本、结构、能力或梯度定义有变动时，重新提取并封存模型包。
 
-已有计算语义的变体优先用 [YAML 公共块](#扩展-attention-和-moe) 组合。新增 Model IR 算子时，用 `infer`、`work`、`vjp` 定义形状与别名、工作量和梯度，声明版本与切分能力，通过 `default_registry()` 或 `ModelAnalyzer(registry)` 复用。捕获 PyTorch 联合图时，特殊算子还需支持虚拟张量和自动微分，可用 `torch.library` 注册 Fake 和 Autograd。独立实现和服务数据用于估算步时。未知语义或工作量按缺口处理。[算子接口](costmodel/model/operators/registry.py) · [复用测试](tests/test_operator_reuse.py)
+已有计算语义的变体优先用 [YAML 公共块](#扩展-attention-和-moe) 组合。新增 Model IR 算子时，用 `infer`、`work`、`vjp` 定义形状与别名、工作量和梯度，声明版本与切分能力，通过 `default_registry()` 或 `ModelAnalyzer(registry)` 复用。PyTorch 结构映射通过公共块声明特殊算子的逻辑语义。独立实现和服务数据用于估算步时。未知语义或工作量按缺口处理。[算子接口](costmodel/model/operators/registry.py) · [复用测试](tests/test_operator_reuse.py)
 
 ### 组合边界与融合
 

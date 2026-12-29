@@ -200,3 +200,16 @@ class SegmentOp(OpDef):
         return {k: ctx.grad(k, "InverseSegment", reads,
                            MathWork(counts={"map": ctx.call.domain["refs"]}), ctx.attrs)
                 for k in requested}
+
+
+class SegmentWithMarkersOp(SegmentOp):
+    """Scatter feature rows and learned delimiter vectors into one sequence."""
+    signature = OpSchema((*SegmentOp.signature.inputs, Port("markers", many=True)),
+                         SegmentOp.signature.outputs, SegmentOp.signature.attrs)
+
+    def infer(self, specs, attrs):
+        outputs, domain, aliases = super().infer(specs, attrs)
+        markers = [value for key, value in specs.items() if key.name == "markers"]
+        require(all(m.shape == (domain["width"],) for m in markers), "SegmentWithMarkers.width")
+        outputs["y"] = derived(outputs["y"].shape, specs["x"], *markers)
+        return outputs, domain, aliases

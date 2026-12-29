@@ -131,6 +131,7 @@ void bind_assessment(py::module_& module);
 void bind_report(py::module_& module);
 void bind_records(py::module_& module);
 void bind_simulation(py::module_& module);
+namespace sim { void bind_repeated(py::module_& module); }
 void bind_columns(py::module_& module);
 void bind_proofs(py::module_& module);
 
@@ -160,6 +161,7 @@ PYBIND11_MODULE(_lazyinfra_costmodel, module) {
     bind_assessment(module);
     bind_report(module);
     bind_simulation(module);
+    sim::bind_repeated(module);
 }
 
 }  // namespace costmodel

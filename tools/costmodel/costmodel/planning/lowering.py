@@ -2,7 +2,7 @@
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import field, replace
-from functools import cached_property
+from functools import cached_property, lru_cache
 from math import prod
 
 from ..common.contracts import FrozenRecord, freeze, require
@@ -284,6 +284,23 @@ class KernelPlanner(Readers):
 
     def lower(self, recovery, exchanges):
         s = recovery.sharded
+        # Cache only within this mesh. Frozen declarations include data type,
+        # work, launch geometry, endpoints and any implementation override.
+        @lru_cache(maxsize=4096)
+        def price(rank, phase, chain, participants):
+            from ..hardware.performance import stages
+            cfg = s.mesh.config
+            services = stages(rank, chain, cfg["training"], cfg["hardware"], phase,
+                              participants=participants)
+            # Traffic is computed on the full team. Local binding needs just
+            # the endpoints inside this repeat of the executable.
+            if cfg["training"].get("expand_replicas") and len(s.mesh.physical) < cfg["training"]["world_size"]:
+                for service in services:
+                    key = service["key"]
+                    if "participants" in key:
+                        key["participants"] = tuple(r for r in key["participants"] if r in s.mesh.physical)
+            return freeze(services)
+
         plans = []
         for call in recovery.calls:
             entry = recovery.read_sets.entries[call.local]
@@ -299,10 +316,7 @@ class KernelPlanner(Readers):
             else:
                 plan = model.describe(local, spec, local.device)
             if "chain" in spec and spec["chain"]:
-                from ..hardware.performance import stages
-                cfg = s.mesh.config
-                services = stages(local.rank,spec["chain"],cfg["training"],cfg["hardware"],local.phase,
-                                  participants=spec.get("participants"))
+                services = price(local.rank, local.phase, spec["chain"], spec.get("participants"))
                 plan = replace(plan, stages=services)
             rules = (exchanges.calls[exchanges.bindings[m]].rule
                      for m in call.reads.values() if m in exchanges.bindings)

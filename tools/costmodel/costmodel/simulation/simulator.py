@@ -7,6 +7,7 @@ import sys
 from time import monotonic, perf_counter_ns
 
 from ..common.contracts import Failure, count, freeze
+from ..common.deadline import HARD_SECONDS, bounded
 from ..model.workload import Sequence
 from ..planning.columns import COMPACT_BYTES
 # Register snapshot record types even when replaying before the first run.
@@ -35,6 +36,7 @@ class Simulator:
     def run(self, plan, sequence=None, *, stop_at=None, recording=None):
         return self.run_many(plan, (sequence,), stop_at=stop_at, recording=recording)[0]
 
+    @bounded
     def run_many(self, plan, sequences, *, stop_at=None, recording=None):
         started = perf_counter_ns()
         from .native_run import simulate
@@ -82,7 +84,7 @@ def _current_rss():
 
 class RunBudget:
     """Pause one sequence while other members of the batch are running."""
-    wall_seconds = 1800
+    wall_seconds = HARD_SECONDS
     rss_bytes = COMPACT_BYTES
 
     def __init__(self):

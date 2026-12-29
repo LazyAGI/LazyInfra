@@ -18,6 +18,72 @@ class RotaryTableOp(OpDef):
         return MathWork(2*n, {"sin": 2*n, "cos": 2*n, "cast": 4*n})
 
 
+class ChannelPoolOp(OpDef):
+    """Normalize logits along each segment, independently per feature channel."""
+    signature = OpSchema((Port("values"), Port("scores"), discrete("map")), (Port("y"),),
+                         {"rows": "count", "references": "count"})
+    check_bound = True
+
+    def infer(self, specs, attrs):
+        values, scores = specs["values"], specs["scores"]
+        rows, refs = attrs["rows"], attrs["references"]
+        require(len(values.shape) == 2 and values.shape == scores.shape, "ChannelPool.inputs")
+        if concrete(rows, refs):
+            require(rows <= refs and specs["map"].shape == (refs, 2), "ChannelPool.map")
+        width = values.shape[1]
+        return result({"y": derived((rows, width), values, scores)}, rows=rows, refs=refs, width=width)
+
+    def work(self, domain, attrs):
+        # Max, shift, exp, sum, normalize, weighted value and sum.
+        elements = domain["refs"]*domain["width"]
+        reductions = (domain["refs"]-domain["rows"])*domain["width"]
+        return MathWork(counts={"softmax": 3*elements + 2*reductions, "pool": elements + reductions})
+
+    def vjp(self, ctx, output_grads, requested):
+        d = ctx.call.domain
+        n = d["refs"]*d["width"]
+        grads = {}
+        for key in requested:
+            # Rebuild probabilities and use dscore = dy * p * (value - pooled).
+            reads = {"dy": output_grads["y"], "scores": ctx.primal("scores"), "map": ctx.primal("map")}
+            work = 6*n - 2*d["rows"]*d["width"]
+            if key.name == "scores":
+                reads.update(values=ctx.primal("values"), pooled=ctx.result("y"))
+                work += 2*n
+            grads[key] = ctx.grad(key, "ChannelPoolGrad", reads, MathWork(counts={"pool": work}),
+                                  {"target": key.name})
+        return grads
+
+
+class PackedAttentionOp(OpDef):
+    """Bidirectional attention over independent segments with a joint QKV projection."""
+    signature = OpSchema((Port("qkv"),), (Port("y"), discrete("lse")),
+                         {"heads": "count", "d": "count", "pairs": "count", "rotary": "count"})
+
+    def infer(self, specs, attrs):
+        qkv = specs["qkv"]
+        rows, width = qkv.shape
+        heads, d, rotary = attrs["heads"], attrs["d"], attrs.get("rotary", 0)
+        require(heads > 0 and d > 0 and width == 3*heads*d, "PackedAttention.qkv")
+        require(rotary <= d and rotary % 2 == 0, "PackedAttention.rotary")
+        return result({"y": derived((rows, heads*d), qkv), "lse": TensorSpec((rows, heads), "FP32", False)},
+                      pairs=attrs["pairs"], heads=heads, d=d, rows=rows, rotary=rotary)
+
+    def work(self, domain, attrs):
+        # Pairs count ordered, same-segment pairs across all heads.
+        pairs = domain["pairs"]
+        rotary = 6*domain["rows"]*domain["heads"]*domain["rotary"]
+        return MathWork(4*domain["d"]*pairs, {"softmax": pairs, "rotary": rotary})
+
+    def vjp(self, ctx, output_grads, requested):
+        reads = dict(qkv=ctx.primal("qkv"), y=ctx.result("y"), lse=ctx.result("lse"), dy=output_grads["y"])
+        d = ctx.call.domain
+        # Reconstruct scores from Q,K and the log-normalizers, then form dP, dV, dQ and dK.
+        work = MathWork(10*d["d"]*d["pairs"], {"softmax_grad": d["pairs"],
+                                             "rotary": ctx.call.work.counts["rotary"]})
+        return {k: ctx.grad(k, "PackedAttentionGrad", reads, work, ctx.attrs) for k in requested}
+
+
 class DenseAttentionOp(OpDef):
     """Masked, materialized attention. KV projection width is independent of the query width."""
     traits = dict(context=("k", "v"))

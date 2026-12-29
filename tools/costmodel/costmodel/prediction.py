@@ -1,5 +1,7 @@
 """One configuration uses the same planning session as the outer search."""
+from time import monotonic
 from .common.contracts import Failure, FrozenRecord, validate
+from .common.deadline import bounded
 from .evaluation.replay import CandidateRunner, CostModel as ReplayModel
 from .model.model import ModelBundle
 from .task.prepare import split_model
@@ -35,6 +37,7 @@ def gain(before, after):
 
 
 class CostModel(ReplayModel):
+    @bounded
     def optimize(self, prepared, constraints=None, budget=None):
         from .search.search import SearchSession
 
@@ -48,7 +51,8 @@ class CostModel(ReplayModel):
 
         return self._checked("search", run, reason="configuration", work=prepared.work)
 
-    def predict(self, bundle, candidate, environment, policy):
+    @bounded
+    def predict(self, bundle, candidate, environment, policy, *, repeat_start=None):
         """Bind a structural template and execute exactly one training configuration."""
         def run(bundle, candidate, environment, policy):
             if isinstance(bundle, Failure):
@@ -68,6 +72,11 @@ class CostModel(ReplayModel):
             if "evidence" in policy:
                 catalogs["performance"] = dict(catalogs["performance"], mode=policy["evidence"])
             prepared = self.prepare(task, environment["hardware"], catalogs)
+            if isinstance(prepared, Failure):
+                return prepared
+            if repeat_start is not None:
+                from .evaluation.repeated import drain
+                return drain(bundle, prepared, candidate, self.registry, repeat_start)
             options = {"training": candidate}
             if policy.get("schedule") is not None:
                 options["schedule"] = policy["schedule"]
@@ -115,7 +124,9 @@ def counted_environment(raw, bundle=None):
     return dict(env, task=task, training=training)
 
 
+@bounded
 def predict(raw, *, bundle=None, schedule=None, allow_static=False, without_services=False):
+    started = monotonic()
     model = CostModel()
 
     def request(raw, bundle):
@@ -124,7 +135,11 @@ def predict(raw, *, bundle=None, schedule=None, allow_static=False, without_serv
             return bundle
         policy = {k: raw[k] for k in ("window", "evidence", "budget") if k in raw}
         policy.update(allow_static=allow_static, schedule=schedule)
+        repeat_start = None
         if "task" not in raw:
+            from .evaluation.repeated import supported
+            if supported(raw, schedule, without_services):
+                repeat_start = started
             raw = counted_environment({k: v for k, v in raw.items() if k not in ("schema", "window", "budget")}, bundle)
         extra = set(raw) - {"schema", "task", "hardware", "catalogs", "training", "window", "evidence", "budget",
                             "expected", "formal", "source"}
@@ -141,6 +156,6 @@ def predict(raw, *, bundle=None, schedule=None, allow_static=False, without_serv
             task["conditions"] = dict(task.get("conditions", {}))
             task["conditions"].pop("calibration", None)
         environment = dict(task=task, hardware=raw["hardware"], catalogs=catalogs)
-        return model.predict(bundle, raw.get("training", {}), environment, policy)
+        return model.predict(bundle, raw.get("training", {}), environment, policy, repeat_start=repeat_start)
 
     return model._checked("request", request, raw, bundle)

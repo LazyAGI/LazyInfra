@@ -8,7 +8,7 @@ from unittest.mock import patch
 import yaml
 
 from ...common.contracts import Failure, InputError, validate
-from ..compiler import _names, compile_ir
+from ..compiler import Compiler, _names, compile_ir
 from ..ir import public_blocks
 from ..model import BUILTINS, validate_bundle_name
 from ..operators import default_registry
@@ -144,24 +144,32 @@ def _parameters(module, graph):
     validate(actual == expected, "parameter_coverage", "capture", actual - expected, expected - actual)
 
 
-def capture_ir(factory, tensors=(), loss="cross_entropy", registry=None, *, library=BUILTINS):
+def capture_ir(factory, tensors=(), loss="cross_entropy", registry=None, *, library=BUILTINS, structural=False):
     """Trace a module factory on meta tensors and return a portable, static Model IR draft."""
     import torch
     from ..torch_capture import _blocked, _capture_lock
 
     try:
         blocks = public_blocks(library)
-        with _capture_lock, torch.device("meta"), patch.object(torch, "load", _blocked), \
-                patch.object(torch.distributed, "init_process_group", _blocked):
+        with (_capture_lock, torch.device("meta"), patch.object(torch, "load", _blocked),
+              patch.object(torch.serialization, "load", _blocked),
+              patch.object(torch.nn.Module, "load_state_dict", _blocked),
+              patch.object(torch.distributed, "init_process_group", _blocked)):
             module = factory().train()
+            validate(all(p.is_meta for p in module.parameters()), "real_execution", "capture.parameters")
+            validate(all(b.is_meta for b in module.buffers()), "real_execution", "capture.buffers")
             module.length = tensors[0].shape[0] if tensors else 4
             params = module.configuration()
+            parallel = {"tp", "pp", "dp", "cp", "ep", "vpp", "rank", "world_size", "mapping", "placement"}
+            validate(not parallel.intersection(params), "parallel_policy", "capture.configuration")
             calls, sources = _trace(module, blocks, params)
         network = _fold(calls, params["layers"])
         name, version = module.model_name, getattr(module, "model_version", "v1")
         validate_bundle_name(name, version)
         ir = dict(schema="ModelIR.v1", model=name, version=version,
                   loss=loss, config=params, network=network)
+        if structural:
+            return Compiler(ir, registry or default_registry(), blocks).build(structural=True)
         bundle = compile_ir(ir, registry or default_registry(), public=blocks)
         _parameters(module, bundle.graph)
         text = yaml.dump(ir, Dumper=_Dumper, sort_keys=False)

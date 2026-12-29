@@ -44,10 +44,11 @@ def apply(b, module, op, inputs, attrs, role=None, precision=None):
     validate(tuple(outputs) == tuple(p.name for p in schema.outputs), "output_ports", op)
     for port in schema.outputs:
         validate(port.differentiable or not outputs[port.name].differentiable, "output_type", f"{op}.{port.name}")
-    result = b.append(op, pack, attrs, outputs, domain, definition.template_work(domain, attrs),
+    work = None if b.structural else definition.template_work(domain, attrs)
+    result = b.append(op, pack, attrs, outputs, domain, work,
                       version=definition.version, traits=definition.traits, module=module)
     node = b.calls[-1]
-    if hasattr(definition, "replay_rule"):
+    if not b.structural and hasattr(definition, "replay_rule"):
         b.calls[-1] = replace(node, replay=definition.replay_rule(node))
     if precision is not None:
         PrecisionCompiler({"default": precision})

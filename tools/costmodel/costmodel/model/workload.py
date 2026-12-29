@@ -379,7 +379,7 @@ def _training(data, hardware=None):
     return train, packing
 
 
-_STRUCTURAL = dict(index_projection="hidden", engram_projection="sum", engram_trainable=True,
+_STRUCTURAL = dict(dual_mhc=False, index_projection="hidden", engram_projection="sum", engram_trainable=True,
                    vision_enabled=False, vision_frozen=True)
 
 
@@ -401,11 +401,20 @@ def _options(t, overrides, structure):
                    engram_offload=("none", "optimizer", "full"))
     defaults = dict(_STRUCTURAL, muon_steps=5, fsdp=ranks, expert_fsdp=ranks // t["ep"], optimizer_shard=False,
                     engram_shards=ranks, vision_grids=[], vision_local={}, vision_total_rows=0,
-                    head_rows=positions//t["cp"], dynamic_ep=False, hybrid_ep_metadata=False,
+                    head_rows=positions//t["cp"], selected_router=False, dynamic_ep=False, hybrid_ep_metadata=False,
+                    compact_ep_metadata=False, cache_ep_extent=False, reuse_dispatch_handle=False,
+                    dense_fsdp_units=[], fsdp_copy_buffers=False, host_inputs={},
                     keep_dense_layers=0, keep_expert_layers=0, dense_across=False, dense_grad_accum=False,
                     document_lengths=[t["sequence_length"]], attention_padding=False, expert_alignment=1,
-                    index_cache=True, expert_packet_cache_bytes=0, expert_grad_accum=False,
-                    moe_output_in_fp32=False, precision_policy={}, expert_gate_up=False, joint_ce=False)
+                    index_cache=True, expert_packet_cache_bytes=0, expert_grad_accum=False, expert_owner_exchange=False,
+                    moe_output_in_fp32=False, precision_policy={}, expert_gate_up=False, joint_ce=False,
+                    head_chunk_rows=0, fused_sparse_backward=False, index_query_tile_rows=0, index_documents_by_dp=[],
+                    sparse_query_tile_rows=0, sparse_kv_access="streaming", materialize_rotary=False,
+                    ordered_sublayers=False, expert_prefetch_slots=0, halo_all_gather=False,
+                    expert_packet_host_bytes=0, combine_host_bytes=0, combine_host_layers=0, expert_checkpoint_tail=0,
+                    expert_return_tile_columns=0, stream_projection_tile_bytes=0,
+                    stream_checkpoint_layers=[], stream_checkpoint_depth=1,
+                    stream_factor_cache_bytes=0, stream_checkpoint_codec="bf16")
     defaults.update({key: values[0] for key, values in choices.items()})
     defaults["vision_enabled"] = bool(overrides.get("vision_grids") or overrides.get("vision_local"))
     fields(overrides, "model", (), defaults)
@@ -419,10 +428,94 @@ def _options(t, overrides, structure):
             _check(opts[key] in choices[key], f"model.{key} must be one of {choices[key]}")
     for key in ("fsdp", "expert_fsdp", "engram_shards"):
         _check(opts[key] > 0 and defaults[key] % opts[key] == 0, f"model.{key} must divide {defaults[key]}")
+    for name, volumes in opts["host_inputs"].items():
+        _check(isinstance(name, str) and name and isinstance(volumes, list)
+               and len(volumes) == t["wave_count"] and all(
+                   isinstance(wave, list) and len(wave) == ranks and
+                   all(type(size) is int and size >= 0 for size in wave) for wave in volumes),
+               "host_inputs requires one byte count per wave and DP/CP member")
+    _check(not opts["fsdp_copy_buffers"] or opts["dense_fsdp_units"],
+           "fsdp_copy_buffers requires explicit dense units")
+    if units := opts["dense_fsdp_units"]:
+        _check(opts["fsdp"] > 1 and t["pp"] == 1 and not opts["keep_dense_layers"]
+               and opts["weight_comm"] == "bf16", "explicit dense units require sharding and unit-local policies")
+        reduce_units = any(isinstance(u, dict) and "trainable" in u for u in units)
+        if reduce_units:
+            _check(not opts["dense_grad_accum"] and not opts["optimizer_shard"]
+                   and t["wave_count"] == 1 and opts["ordered_sublayers"],
+                   "unit reductions require ordered backward, one wave and replicated optimizer shards")
+        for unit in units:
+            fields(unit, "dense_fsdp_units", ("forward", "backward", "dtype", "shapes"), ("trainable",))
+            first, last = unit["forward"], unit["backward"]
+            _check(type(first) is int and -1 <= first <= depth and
+                   (last is None or type(last) is int and first <= last <= depth), "invalid FSDP boundary")
+            _check(unit["dtype"] in floats and isinstance(unit["shapes"], list) and unit["shapes"] and
+                   all(isinstance(shape, list) and shape and all(type(n) is int and n > 0 for n in shape)
+                       for shape in unit["shapes"]), "invalid FSDP parameter layout")
+            if reduce_units:
+                mask = unit.get("trainable")
+                _check(isinstance(mask, list) and len(mask) == len(unit["shapes"]) and
+                       all(type(flag) is bool for flag in mask), "expected one trainable flag per FSDP parameter")
     for key in ("keep_dense_layers", "keep_expert_layers"):
         _check(0 <= opts[key] <= depth, f"model.{key} is outside the layer range")
     for key in ("muon_steps", "expert_alignment"):
         positive(opts[key], key, integer=True)
+    _check(opts["index_query_tile_rows"] >= 0, "index_query_tile_rows must be nonnegative")
+    if packs := opts["index_documents_by_dp"]:
+        _check(opts["index_query_tile_rows"] and t["micro_batch_size"] == 1 and len(packs) == t["dp"],
+               "per-replica index documents require one packed sequence per replica")
+        _check(all(isinstance(pack, list) and all(type(n) is int and n > 0 for n in pack) for pack in packs),
+               "invalid per-replica document length")
+    _check(opts["sparse_query_tile_rows"] >= 0 and opts["sparse_kv_access"] in ("streaming", "resident"),
+           "invalid tiled sparse attention settings")
+    if opts["selected_router"]:
+        _check(opts["recompute"] == "full" and opts["router_precision"] == "fp32",
+               "selected router requires checkpointed FP32 scores")
+    if opts["materialize_rotary"]:
+        _check(opts["sparse_query_tile_rows"] > 0, "explicit rotary copies require tiled sparse attention")
+    if opts["sparse_query_tile_rows"]:
+        _check(opts["attention_padding"] and opts["fused_sparse_backward"],
+               "tiled sparse attention requires padded slots and fused sparse backward")
+    _integer(opts["expert_prefetch_slots"], "expert_prefetch_slots")
+    for key in ("expert_packet_host_bytes", "combine_host_bytes", "combine_host_layers"):
+        _integer(opts[key], key)
+    tail = opts["expert_checkpoint_tail"]
+    _check(0 <= tail <= depth-opts["combine_host_layers"], "invalid or overlapping expert checkpoint tail")
+    if tail:
+        _check(opts["recompute"] == "full" and opts["reuse_dispatch_handle"],
+               "resident expert checkpoints require full replay with retained route handles")
+    _check(opts["stream_projection_tile_bytes"] >= 0, "invalid stream projection tile budget")
+    if opts["stream_projection_tile_bytes"]:
+        _check(opts["dual_mhc"] and opts["ordered_sublayers"] and opts["gradient_dtype"] == "fp32",
+               "streamed projection requires ordered stream factors and FP32 parameter gradients")
+    _check(opts["expert_return_tile_columns"] >= 0, "invalid expert return tile width")
+    if opts["expert_return_tile_columns"]:
+        _check(opts["compact_ep_metadata"] and opts["moe_output_in_fp32"] and
+               t["ep"] > 1 and t["gpus_per_node"] % t["ep"] == 0,
+               "tiled local return requires compact routes and node-local EP groups with FP32 sums")
+        _check(tail + opts["combine_host_layers"] == depth,
+               "tiled local return requires a retained BF16 output for every layer")
+    _check(opts["combine_host_layers"] <= depth and
+           bool(opts["combine_host_layers"]) == bool(opts["combine_host_bytes"]),
+           "combine_host_layers and combine_host_bytes must specify a valid checkpoint prefix")
+    _integer(opts["stream_factor_cache_bytes"], "stream_factor_cache_bytes")
+    positive(opts["stream_checkpoint_depth"], "stream_checkpoint_depth", integer=True)
+    _check(opts["stream_checkpoint_codec"] in ("exponents", "bf16"), "unsupported checkpoint codec")
+    layers = opts["stream_checkpoint_layers"]
+    _check(isinstance(layers, list) and all(type(i) is int and 0 < i < depth for i in layers)
+           and sorted(set(layers)) == layers, "invalid stream checkpoint boundaries")
+    if layers:
+        _check(opts["dual_mhc"] and opts["recompute"] == "full" and t["pp"] == 1,
+               "stream checkpoints require dual mHC and full recompute on one pipeline stage")
+    if opts["compact_ep_metadata"] or opts["cache_ep_extent"] or opts["reuse_dispatch_handle"]:
+        _check(opts["hybrid_ep_metadata"], "EP metadata policies require hybrid_ep_metadata")
+    if opts["compact_ep_metadata"]:
+        _check(structure["experts"] <= 1 << 15, "signed int16 route IDs cannot encode this expert bank")
+    if opts["expert_owner_exchange"]:
+        _check(opts["expert_fsdp"] > 1, "owner exchange needs sharded expert gradients")
+    if opts["expert_packet_host_bytes"]:
+        _check(opts["expert_fsdp"] > 1 and opts["expert_weight_comm"] == "fp4",
+               "host packet cache requires sharded FP4 packets")
     if opts["expert_packet_cache_bytes"]:
         _integer(opts["expert_packet_cache_bytes"], "expert_packet_cache_bytes")
         _check(opts["expert_fsdp"] > 1 and opts["expert_weight_comm"] == "fp4",
@@ -432,6 +525,8 @@ def _options(t, overrides, structure):
     _check(all(type(n) is int and n > 0 for n in docs) and sum(docs) == t["sequence_length"],
            "document_lengths must be positive integers summing to sequence_length")
     _check(0 <= opts["head_rows"] <= positions // t["cp"], "head_rows must fit one local microbatch")
+    _check(opts["head_chunk_rows"] >= 0 and (not opts["head_chunk_rows"] or opts["joint_ce"]),
+           "head_chunk_rows must be nonnegative and requires joint_ce when enabled")
     local, grids, total = opts["vision_local"], opts["vision_grids"], opts["vision_total_rows"]
     if local or grids:
         _check(opts["vision_enabled"] and not (local and grids), "declare one enabled vision input")
@@ -504,9 +599,17 @@ def packed_task(raw, structure=None, declaration=None, *, bundle=None):
                      "conflict", "bundle.structure")
             overrides = dict(controls, **overrides)
         options = _options(train, overrides, structure)
+        if options["host_inputs"]:
+            train["expand_replicas"] = True
+        if options["index_query_tile_rows"] and (train["cp"] > 1 or options["index_documents_by_dp"]):
+            # Document widths and causal prefixes differ on each context rank.
+            train["expand_replicas"] = True
         _check(not (packing and "microbatch_head_rows" in packing and "head_rows" in overrides),
                "duplicate head row declaration")
         structural = {key: options.pop(key) for key in _STRUCTURAL}
+        # Preserve the signatures of previously sealed single-mix bundles.
+        if not structural["dual_mhc"]:
+            del structural["dual_mhc"]
         counts.update({k: options.pop(k) for k in (
             "document_lengths", "vision_grids", "vision_local", "vision_total_rows", "head_rows")})
         if packing and "head_rows" not in overrides:
@@ -609,6 +712,10 @@ def packed_counts(shape, workload, training, template, options):
     result = dict(tokens=rows, supervised=head, documents=docs, cp=cp, attention={},
                   halo=min(halo, spec["window"] - 1),
                   vision_total_rows=counts["vision_total_rows"])
+    if packs := options.get("index_documents_by_dp"):
+        _check(len(packs)*cp == training["world_size"]//training["pp"] and
+               all(sum(pack) <= length for pack in packs), "index documents exceed physical shard")
+        result["index_documents_by_dp"] = packs
     local = counts["vision_local"]
     patches = [h*w for h, w in counts["vision_grids"]]
     total = sum(patches) * batch
@@ -638,6 +745,9 @@ def packed_counts(shape, workload, training, template, options):
             result[f"attention.{i}.{key}"] = per_rank(value)
         result[f"global_groups.{i}"] = groups * batch
         slots = length * (spec["window"] + (spec["topk"] if ratio else 0))
+        if options.get("sparse_query_tile_rows"):
+            keys = min(length, spec["window"]) + (min(spec["topk"], groups) if ratio else 0)
+            slots = length * align(keys, 64)
         result["attention"][ratio] = dict(groups=groups*batch, window=window*batch,
                                           slots=slots*batch if options["attention_padding"] else 0)
     if template.metadata["engram_projection"] == "concat":

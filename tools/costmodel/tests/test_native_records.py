@@ -92,12 +92,14 @@ class RecordTests(TestCase):
             return stop
 
         with patch.object(simulator, "monotonic", lambda: now):
-            for delay in (1000, 1800):
+            limit = simulator.RunBudget.wall_seconds
+            self.assertEqual(limit, 600)
+            for delay in (limit // 2, limit):
                 both = (advance(delay), advance(delay))
                 results = runner.run_many(plan, request, stop_at=both)
                 self.assertEqual([item.failure for item in results], [None, None])
                 self.assertEqual(runner.native_stats["calls"], 1)
-            mixed = (advance(1801), advance(1))
+            mixed = (advance(limit + 1), advance(1))
             rejected, complete = runner.run_many(plan, request, stop_at=mixed)
         self.assertEqual((rejected.time_ns, rejected.failure.reason), (5, "simulation_budget"))
         self.assertEqual([event.kind for event in rejected.changes][-2:], ["failure", "rollback"])

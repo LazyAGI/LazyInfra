@@ -47,6 +47,185 @@ def audit(meta, layer, name, phase="forward"):
 
 
 class CountedTests(FieldChecks):
+    def test_causal_query_tiles_respect_document_boundaries(self):
+        from costmodel.planning.attention import index_tiles
+        # The second rank starts inside a document. Padding after it issues
+        # no score rows. Candidate truncation must not shrink the physical row.
+        docs = (24, 136)
+        stats = [index_tiles(docs, 1, 2, i, 16, 4, 8, 1, 176) for i in range(2)]
+        self.assertEqual(sum(s[0] for s in stats), 24**2+136**2)
+        self.assertEqual([s[3] for s in stats], [88*4, 72*4])
+        self.assertEqual(sum(s[1] for s in stats), 8*128*(3+16+2))
+        self.assertEqual(sum(s[6] for s in stats), 2+4+5)
+        self.assertEqual(stats[0][-1], 16*(5*136+28*4))
+
+    def test_checkpoint_exponent_allocation(self):
+        from costmodel.planning.stream_checkpoint import exponent_packet
+        # Two complete sign/mantissa tiles, 3 planes, 2 anchors,
+        # alignment to a word, 2 end offsets and up to 32 literals.
+        self.assertEqual(exponent_packet(256), 356 + 8 + 32)
+        self.assertEqual(exponent_packet(9), 18)
+
+    def test_dual_streams_and_host_replay(self):
+        model = bundle(freeze(dict(kind="flash", dual_mhc=True)))
+        projections = [name for name in model.graph.parameters if name.endswith("_hc.projection")]
+        depth = model.graph.metadata["structure"]["num_hidden_layers"]
+        self.assertEqual(len(projections), 2*depth)
+        nodes = [n for n in model.graph.calls if n.op == "StreamCollapse"]
+        self.assertEqual(len(nodes), 2*depth+1)
+        previous = model.graph.calls[nodes[2].inputs["mix"].value_id.node.index]
+        self.assertEqual((previous.op, previous.module), ("StreamFactors", "layer.0.ffn_hc"))
+        meta = workload(dual_mhc=True, recompute="full", index_query_tile_rows=512,
+                        sparse_query_tile_rows=1024, fused_sparse_backward=True,
+                        attention_padding=True, expert_weight_comm="fp4",
+                        expert_packet_host_bytes=8*1024*MIB, expert_prefetch_slots=2,
+                        combine_host_bytes=1024*MIB, combine_host_layers=2, halo_all_gather=True,
+                        stream_checkpoint_layers=[1, 2], stream_checkpoint_depth=2,
+                        stream_factor_cache_bytes=MIB)
+        self.assertEqual(meta["stream_checkpoints"]["resident"], MIB)
+        index, = [v for _, v in records(meta, 2, "forward") if "context_prices" in v]
+        self.assertEqual(index["audit"]["storage_dtype"], "int64")
+        for lane in index["context_prices"]:
+            order, remap = lane["ops"][-2:]
+            winners, = order["shape"]
+            self.assertEqual(order["bytes"], 62*winners)
+            self.assertEqual(remap["bytes"], 58*winners+index["material_bytes"])
+        layer = depth-1
+        copy = move(meta, layer, "backward", "expert.weights.restore")
+        self.assertEqual((copy["direction"],copy["domain"]), ("H2D", "host"))
+        self.assertEqual(copy["bytes"], move(meta, layer, "forward", "expert.weights")["bytes"])
+        self.assertEqual(move(meta, 0, "forward", "window.halo")["collective"], "all_gather")
+        self.assertTrue(any(t.get("checkpoint_restore") for _,t in records(meta, 0, "recompute")))
+        self.assertFalse(any(t.get("checkpoint_restore") for _,t in records(meta, 2, "recompute")))
+        ops = [op for _, cost in records(meta, layer, "backward") for op in cost.get("ops", ())]
+        scatter, = (op for op in ops if "scatter_bytes" in op)
+        self.assertEqual(scatter["scatter_bytes"], 8*512*scatter["valid_slots"])
+        self.assertEqual(scatter["query_tiles"], 8)
+
+    def test_wrapped_shards_pad_before_packing_and_preserve_registration_order(self):
+        units = [dict(forward=2, backward=2, dtype=f, shapes=[[3, 5], [9, 7]])
+                 for f in ("bf16", "fp32")]
+        meta = workload(fsdp=8, dense_fsdp_units=units, fsdp_copy_buffers=True)
+        for phase in ("forward", "backward"):
+            gathered = [m for m in moves(meta, 2, phase) if m["name"].startswith("dense.weights")]
+            self.assertEqual([m["bytes"] for m in gathered], [304, 608])
+            for m in gathered:
+                self.assertEqual(m["before"][0]["bytes"], 2*m["bytes"]//8)
+                self.assertEqual(m["after"][0]["bytes"], 2*m["bytes"])
+        self.assertEqual(move(meta, 3, "forward", "dense.weights")["collective"], "all_gather")
+
+    def test_hybrid_reduction_omits_frozen_parameters(self):
+        units = [dict(forward=2, backward=2, dtype="bf16", shapes=[[9, 4], [13, 8]],
+                      trainable=[True, False])]
+        meta = workload(fsdp=8, dense_fsdp_units=units, ordered_sublayers=True, optimizer_shard=False)
+        self.assertEqual(move(meta, 2, "forward", "dense.weights.bf16")["bytes"], 384)
+        scatter = move(meta, 2, "backward", "dense.gradients")
+        replicas = move(meta, 2, "sync", "dense.replicas")
+        self.assertEqual((scatter["collective"], scatter["bytes"]), ("reduce_scatter", 256))
+        self.assertEqual((replicas["collective"], replicas["bytes"]), ("all_reduce", 32))
+
+    def test_owner_exchange_charges_full_receive_and_local_reduction(self):
+        meta = workload(expert_owner_exchange=True, gradient_dtype="fp32", expert_gradient_comm="bf16")
+        exchange = move(meta, 0, "backward", "expert.gradients")
+        self.assertEqual(exchange["collective"], "all_to_all")
+        amount = exchange["bytes"]
+        self.assertEqual(exchange["receive_buffer_bytes"], amount)
+        shard = amount // exchange["group_size"]
+        reduce, cast = exchange["after"]
+        self.assertEqual((reduce["bytes"], reduce["flops"]), (amount+shard, (amount-shard)//2))
+        self.assertEqual(cast["bytes"], 3*shard)
+
+    def test_gradient_stream_requires_ready_owner_shards(self):
+        for overlap in (False, True):
+            meta = workload(dict(overlap_grad_reduce=overlap), expert_owner_exchange=True)
+            buckets = [(key, cost) for key, cost in records(meta, 0, "backward") if "async_reduction" in cost]
+            self.assertEqual(len(buckets), int(overlap))
+            if overlap:
+                key, cost = buckets[0]
+                i = cost["async_reduction"]
+                self.assertEqual(meta["transfers"][key][i]["name"], "expert.gradients")
+                self.assertTrue(cost["buckets"][i])
+
+    def test_resident_dispatch_and_return_survive_replay(self):
+        meta = workload(dict(sequence_length=132), hybrid_ep_metadata=True, compact_ep_metadata=True,
+                        reuse_dispatch_handle=True, recompute="full", expert_checkpoint_tail=2,
+                        moe_output_in_fp32=True, ep_dispatch="fp8")
+        self.assertTrue(move(meta, 37, "recompute", "expert.dispatch"))
+        for layer in (38, 39):
+            self.assertFalse(any(m["name"] in ("expert.combine", "expert.dispatch")
+                                 for m in moves(meta, layer, "recompute")))
+            bank = {cost["audit"]["name"]: cost for _, cost in records(meta, layer, "forward")
+                    if cost.get("audit")}
+            self.assertEqual(bank["expert.combine"]["material_bytes"], 33*5120*2)
+            self.assertEqual(bank["expert.permute"]["material_bytes"], meta["experts"]["padded"]*(5120*2+4))
+            self.assertTrue(move(meta, layer, "backward", "expert.dispatch.grad"))
+
+    def test_mailbox_return_uses_complete_assignment_payload_and_short_final_tile(self):
+        meta = workload(dict(sequence_length=132), hybrid_ep_metadata=True, compact_ep_metadata=True,
+                        reuse_dispatch_handle=True, recompute="full", expert_checkpoint_tail=2,
+                        combine_host_layers=38, combine_host_bytes=4096*MIB, expert_return_tile_columns=513,
+                        moe_output_in_fp32=True, ep_dispatch="fp8")
+        self.assertEqual(tuple(meta["return_mailboxes"].values()), ((0, 2*64*6*513),))
+        for layer in (0, 39):
+            ops = [op for _, cost in records(meta, layer, "forward") for op in cost.get("ops", ())]
+            tiles = [op for op in ops if op["name"] == "expert.publish"]
+            self.assertEqual(len(tiles), 10)
+            self.assertEqual(tiles[-1]["shape"], (33*6, 5120-9*513))
+            self.assertEqual(sum(op["bytes"] for op in tiles), 2*33*6*5120)
+            self.assertTrue(all(op["hbm_bytes"] > 2*op["bytes"] for op in tiles))
+            self.assertFalse(any(op["name"] == "expert.combine" for op in moves(meta, layer, "forward")))
+
+    def test_tiled_stream_projection_bounds_scratch_without_losing_the_last_rows(self):
+        rows, width, tile = 33, 4*5120, 16
+        meta = workload(dict(sequence_length=4*rows), dual_mhc=True, ordered_sublayers=True,
+                        gradient_dtype="fp32", stream_projection_tile_bytes=4*width*tile)
+        for stage in ("forward", "backward"):
+            for _, cost in records(meta, 0, stage):
+                audit = cost.get("audit", {})
+                if audit.get("name") != "mhc.projection":
+                    continue
+                self.assertEqual(audit["chunks"], 3)
+                self.assertEqual(audit["flops"], 2*rows*width*24)
+                self.assertEqual(cost["workspace_bytes"], 4*tile*width)
+                if audit["phase"] == "dx":
+                    self.assertIn("correction_from", cost)
+                    self.assertEqual(cost["ops"][-1]["bytes"], 6*rows*width+4*rows)
+                elif stage == "forward":
+                    self.assertEqual(cost["material_bytes"], 4*rows*(24+1))
+
+    def test_checkpointed_router_keeps_only_selected_logits_for_replay(self):
+        meta = workload(recompute="full", router_precision="fp32", selected_router=True)
+        saved, = [p for _, p in records(meta, 0, "recompute") if "selection_from" in p]
+        self.assertEqual(saved["material_bytes"], 8192*6*16)
+        self.assertEqual(saved["ops"][0]["flops"], 0)
+        self.assertEqual(audit(meta, 0, "router")["flops"], 2*8192*384*5120)
+        for phase in ("dx", "dw"):
+            self.assertEqual(audit(meta, 0, "router", phase)["flops"], 2*8192*6*5120)
+
+    def test_rotary_copy_charges_prefix_once_per_pass(self):
+        meta = workload(recompute="full", attention_padding=True, fused_sparse_backward=True,
+                        sparse_query_tile_rows=1024, materialize_rotary=True)
+        for phase, prefix in (("forward", ""), ("recompute", ""), ("backward", "d")):
+            ops = {op["name"]: op for _, cost in records(meta, 2, phase) for op in cost.get("ops", ())}
+            for name, heads in (("q", 64), ("kv", 1), ("out", 64)):
+                op = ops["rotary." + prefix + name]
+                self.assertEqual(op["bytes"], 4*8192*(512*heads+64))
+                self.assertEqual(op["flops"], 3*8192*heads*64)
+
+    def test_local_shapes_are_bound_only_on_the_execution_graph(self):
+        from costmodel.model.graph import ExecutionGraph, TrainingGraph
+        train = dict(framework="titan", world_size=8, sequence_length=1024, global_batch_size=4, cp=2, ep=2)
+        task, _ = packed_task(dict(training=train, model={}, hardware={"gpu": "H200"}))
+        model = bundle(freeze(task["model"]))
+        logical = ANALYZER.trace(model)
+        self.assertIsInstance(logical, TrainingGraph)
+        execution = ANALYZER.bind(model, freeze(task), task["load"])
+        self.assertIsInstance(execution, ExecutionGraph)
+        self.assertEqual(execution.metadata["tokens"], 512)
+        self.assertFalse(hasattr(logical, "metadata"))
+        self.assertTrue(all(not hasattr(layer, "work") for layer in logical.calls))
+        self.assertEqual(logical, ANALYZER.trace(task["model"]))
+
     def test_route_hotspot_retains_all_gradient_slots(self):
         slots = ((0, 0, 0, 5, 1), (0, 1, 0, 6, 1), (1, 0, 0, 5, 1), (2, 0, 1, 0, 0))
         pattern = dispatch((0, 1), slots, 8, weighted="destination", fanout=True)
@@ -101,6 +280,43 @@ class CountedTests(FieldChecks):
         self.assertEqual(grad["output"], "bf16")
         self.assertGreaterEqual(joint["storage"][40]["backward_workspace_bytes"], 2*8192*129280)
         self.assertEqual(audit(joint,40,"head.output","dx")["output"], "fp32")
+
+    def test_chunked_head_short_tail_and_reduction(self):
+        options = dict(head_rows=5000, joint_ce=True, output_precision="fp32")
+        full = workload(**options)
+        tiled = workload(**options, head_chunk_rows=2048)
+        for phase in ("forward", "dx", "dw"):
+            whole = audit(full, 40, "head.output", phase)
+            chunk = audit(tiled, 40, "head.output", phase)
+            self.assertEqual(chunk["flops"], whole["flops"])
+            self.assertEqual(chunk["chunks"], 3)
+            if phase != "dw":
+                self.assertGreater(chunk["bytes"], whole["bytes"])
+        self.assertEqual(chunk["chunk_reduction"]["flops"], 2*5120*129280)
+        for name, phase in (("head.output", "forward"), ("loss.grad", "backward")):
+            row = audit(tiled, 40, name, phase)
+            self.assertEqual(row["resident_bytes"], 4*2048*129280)
+            self.assertEqual(row["output_shape"], (5000,129280))
+        self.assertRaises(ValueError, workload, head_chunk_rows=2)
+        self.assertRaises(ValueError, workload, head_chunk_rows=-1, joint_ce=True)
+
+    def test_fused_sparse_backward_charges_one_rebuild_and_preserves_outputs(self):
+        plain = workload(attention_padding=True)
+        fused = workload(attention_padding=True, fused_sparse_backward=True)
+        for layer, width in ((0,128), (2,640)):
+            def prices(model):
+                return [cost for _,cost in records(model,layer,"backward")
+                        if cost.get("audit",{}).get("name","").startswith("attention.sparse")]
+            separate = prices(plain)
+            combined, = prices(fused)
+            record = combined["audit"]
+            rebuild = 2*512*64*8192*width
+            self.assertEqual(record["score_rebuild_flops"], rebuild)
+            self.assertEqual(record["flops"], sum(p["audit"]["flops"] for p in separate)
+                             + rebuild + 2*8192*32768)
+            self.assertEqual(len(record["gradient_shapes"]), len(separate))
+            self.assertEqual(combined["material_bytes"] + sum(combined["auxiliary"].values()),
+                             sum(p["material_bytes"] for p in separate))
 
     def test_window_halo_stops_at_document_boundary(self):
         for lengths in ([256]*4, [255,257,256,256], [1024]):
@@ -169,6 +385,54 @@ class CountedTests(FieldChecks):
         self.assertTrue(move(meta,0,"forward","expert.counts"))
         self.assertTrue(move(meta,0,"optimizer","dense.publish"))
 
+    def test_channelwise_compressor_is_gated_only_for_pooled_rows(self):
+        meta = workload(dual_mhc=True, index_projection="latent", recompute="full")
+        for phase in ("forward", "recompute", "dx", "dw"):
+            for port in ("pool_value", "pool_gate"):
+                self.assertEqual(audit(meta, 2, "attention." + port, phase)["flops"], 2*8192*5120*512)
+            self.assertRaises(AssertionError, audit, meta, 20, "attention.pool_gate", phase)
+        self.assertEqual(audit(meta, 2, "attention.ChannelPool")["output_shape"], (4096, 512))
+        self.assertEqual(audit(meta, 20, "attention.compressed")["output_shape"], (8192, 512))
+
+    def test_decoder_normalizes_before_branches_and_distributed_banks(self):
+        meta = workload(dual_mhc=True, index_projection="latent", recompute="full")
+        for name, rows, width in (("attn_norm.RMSNorm", 8192, 5120), ("ffn_norm.RMSNorm", 8192, 5120),
+                                  ("attention.kv_norm", 8192, 512), ("attention.compressed_norm", 4096, 512),
+                                  ("attention.key_norm", 4096, 128)):
+            self.assertEqual(audit(meta, 2, name)["output_shape"], (rows, width))
+        self.assertEqual(audit(meta, 40, "final_norm.RMSNorm")["output_shape"], (8192, 5120))
+        self.assertEqual(audit(meta, 2, "attn_norm.RMSNorm", "recompute")["bytes"],
+                         8192*(4*5120 + 4) + 2*5120)
+
+    def test_host_input_lanes_follow_named_sources(self):
+        payload = [list(range(64))]
+        meta = workload(host_inputs={"tokens": payload})
+        (source, (name, sizes)), = meta["host_inputs"].items()
+        self.assertEqual(name, "tokens")
+        self.assertEqual(tuple(sizes[0]), tuple(payload[0]))
+        self.assertTrue(any(source in c.get("input_reads", {}) for _, c in records(meta, -1, "forward")))
+        self.assertRaises(ValueError, workload, host_inputs={"tokens": [[1]]})
+        self.assertRaises(ValueError, workload, host_inputs={"tokens": [[-1] * 64]})
+        self.assertRaises(ValueError, workload, host_inputs={"unknown": payload})
+
+    def test_packed_vision_uses_independent_images_and_joint_qkv(self):
+        for frozen in (True, False):
+            meta = workload(dual_mhc=True, vision_grids=[[6, 6], [3, 3]], vision_frozen=frozen)
+            item = audit(meta, -1, "vision.0.attention")
+            self.assertEqual(item["compute"], "bf16")
+            self.assertEqual(item["flops"], 4*1024*(36**2 + 9**2))
+            self.assertEqual(item["bytes"], 45*(4*1024*2 + 16*4))
+            self.assertEqual(item["rotation"]["bytes"], 45*64*(8*16+4))
+            self.assertEqual(audit(meta, -1, "vision.0.qkv")["output_shape"], (45, 3*1024))
+            self.assertEqual(audit(meta, -1, "vision.align")["flops"], 2*5*9*1024*5120)
+            tower = 589*1024 + 32*(4*1024**2 + 6*1024 + 3*1024*2816) + 1024
+            aligner = (9*1024 + 5120 + 2)*5120
+            self.assertEqual(meta["storage"][-1]["parameter_groups"]["dense"]["elements"],
+                             tower + aligner + (3 + 129280)*5120)
+            if not frozen:
+                backward = audit(meta, -1, "vision.0.attention", "backward")
+                self.assertEqual(backward["flops"], 10*1024*(36**2 + 9**2))
+
     def test_vision_recompute_and_frozen_index(self):
         grids = [[6,6],[3,3]]
         inactive = workload(vision_enabled=True)
@@ -199,6 +463,21 @@ class CountedTests(FieldChecks):
         self.assertTrue(move(tail,39,"sync","dense.gradients"))
         self.assertFalse(any(x["name"]=="expert.weights" for x in moves(tail,39,"backward")))
         self.assertTrue(move(tail,38,"backward","expert.weights"))
+
+    def test_compact_expert_metadata_and_replay(self):
+        meta = workload(dict(sequence_length=132), hybrid_ep_metadata=True, compact_ep_metadata=True,
+                        cache_ep_extent=True, reuse_dispatch_handle=True, recompute="full")
+        n = 36 * 6 * 4  # 33 local rows, padded to four, across 4 EP participants
+        first = moves(meta, 0, "forward")
+        self.assertEqual(sum(x["name"] == "expert.token_max" for x in first), 1)
+        self.assertFalse(any(x["name"] == "expert.token_max" for x in moves(meta, 1, "forward")))
+        for name in ("expert.routing_ids", "expert.return_ids"):
+            self.assertEqual(move(meta, 1, "forward", name)["bytes"], 2*n)
+            self.assertFalse(any(x["name"] == name for x in moves(meta, 1, "recompute")))
+        self.assertTrue(move(meta, 1, "recompute", "expert.dispatch"))
+        side = [x for x in moves(meta, 1, "backward") if x["timing"] == "parallel"]
+        self.assertEqual([(x["collective"], x["bytes"]) for x in side],
+                         [("all_gather", 2*n), ("reduce_scatter", 4*n)])
 
     def test_dispatch_dependencies(self):
         meta = workload(recompute="full")

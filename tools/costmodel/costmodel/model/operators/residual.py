@@ -54,3 +54,87 @@ class MixOp(OpDef):
                 counts["sinkhorn_grad"] = 2*d["rounds"]*d["m"]*d["s"]
             grads[key] = ctx.grad(key, "MixGrad", reads, MathWork(counts=counts), {"target": key.name})
         return grads
+
+
+class StreamFactorsOp(OpDef):
+    """RMS-scale the projected logits and normalize the stream routing matrix."""
+    check_bound = True
+    signature = OpSchema((Port("state"), Port("coeff")), (Port("mix"),), {"iterations": "count"})
+
+    def infer(self, specs, attrs):
+        state, coeff = specs["state"], specs["coeff"]
+        rows, streams, hidden = state.shape
+        require(streams > 0 and coeff.shape == (rows, streams*(streams+2)), "StreamFactors.coeff")
+        return result({"mix": derived(coeff.shape, state, coeff, dtype="FP32")},
+                      m=rows, s=streams, h=hidden, rounds=attrs["iterations"])
+
+    def work(self, domain, attrs):
+        m, s = domain["m"], domain["s"]
+        return MathWork(counts={"rms": 2*m*s*domain["h"] + m, "scale": m*s*(s+2),
+                                "sinkhorn": 2*domain["rounds"]*m*s*(2*s-1)})
+
+    def vjp(self, ctx, output_grads, requested):
+        d = ctx.call.domain
+        m, s = d["m"], d["s"]
+        reads = dict(dmix=output_grads["mix"], coeff=ctx.primal("coeff"), state=ctx.primal("state"))
+        # Share the adjoint of the normalization across dlogits and the RMS correction.
+        work = 2*d["rounds"]*m*s*(4*s-1)
+        grads = {}
+        for key in requested:
+            size = m*s*(d["h"] if key.name == "state" else s+2)
+            grads[key] = ctx.grad(key, "StreamFactorsGrad", reads,
+                                  MathWork(counts={"scale": size, "sinkhorn": work}), {"target": key.name})
+            work = 0
+        return grads
+
+
+class StreamCollapseOp(OpDef):
+    """Contract the stream dimension with the previous projection's pre coefficients."""
+    check_bound = True
+    signature = OpSchema((Port("state"), Port("mix")), (Port("y"),), {})
+
+    def infer(self, specs, attrs):
+        state, mix = specs["state"], specs["mix"]
+        m, s, h = state.shape
+        require(s > 0 and mix.shape in ((m, s), (m, s*(s+2))), "StreamCollapse.mix")
+        return result({"y": derived((m, h), state, mix)}, m=m, s=s, h=h)
+
+    def work(self, domain, attrs):
+        return MathWork(domain["m"]*domain["h"]*(2*domain["s"]-1))
+
+    def vjp(self, ctx, output_grads, requested):
+        d = ctx.call.domain
+        grads = {}
+        for key in requested:
+            other = "mix" if key.name == "state" else "state"
+            work = d["m"]*d["s"]*(d["h"] if other == "mix" else 2*d["h"]-1)
+            reads = {"dy": output_grads["y"], other: ctx.primal(other)}
+            grads[key] = ctx.grad(key, "StreamCollapseGrad", reads, MathWork(work), {"target": key.name})
+        return grads
+
+
+class StreamExpandOp(OpDef):
+    """Apply the residual matrix and the post coefficients to a sublayer output."""
+    check_bound = True
+    signature = OpSchema((Port("state"), Port("mix"), Port("x")), (Port("y"),), {})
+
+    def infer(self, specs, attrs):
+        state, mix, x = specs["state"], specs["mix"], specs["x"]
+        m, s, h = state.shape
+        require(s > 0 and mix.shape == (m, s*(s+2)) and x.shape == (m, h), "StreamExpand")
+        return result({"y": derived(state.shape, state, mix, x)}, m=m, s=s, h=h)
+
+    def work(self, domain, attrs):
+        return MathWork(domain["m"]*domain["s"]*domain["h"]*(2*domain["s"]+1))
+
+    def vjp(self, ctx, output_grads, requested):
+        d = ctx.call.domain
+        m, s, h = d["m"], d["s"], d["h"]
+        work = {"state": m*s*h*(2*s-1), "x": m*h*(2*s-1), "mix": m*s*(s+1)*(2*h-1)}
+        grads = {}
+        for key in requested:
+            reads = {"dy": output_grads["y"]}
+            for port in (("state", "x") if key.name == "mix" else ("mix",)):
+                reads[port] = ctx.primal(port)
+            grads[key] = ctx.grad(key, "StreamExpandGrad", reads, MathWork(work[key.name]), {"target": key.name})
+        return grads

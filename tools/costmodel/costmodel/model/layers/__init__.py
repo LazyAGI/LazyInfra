@@ -28,16 +28,19 @@ def attention_stack(meta, config, model, sources):
                 index_size=config["index_heads"] * config["index_width"], stream_width=streams * config["hidden_size"],
                 mix_terms=streams * (streams + 2), group_rows=groups * model["tokens"],
                 output_rows=(model["tokens"],) * groups, patches=Extent("patches"), merged=Extent("merged"),
-                visual_pairs=Extent("vision_pairs") * config["vision_heads"])
+                visual_pairs=Extent("vision_pairs") * config["vision_heads"],
+                vision_qkv=3 * config["vision_width"], vision_channels=config["vision_width"] * config["downsample"]**2,
+                padded_patches=Extent("merged") * config["downsample"]**2)
 
 
 def layer_symbols(meta, i):
     symbols = {field: Extent(f"{field}.{i}") for field in ("route", "refs", "occupied")}
     if "attention" in meta:
-        ratio, _, index, candidate = meta["sources"][i]
+        ratio, kv, index, candidate = meta["sources"][i]
         config = meta["structure"]
         a = meta["attention"][index or 0]
-        symbols.update(groups=a["groups"], comparisons=a["comparisons"], compress_refs=a["groups"] * ratio,
+        symbols.update(gated_pool=kv == i and ratio > 1, direct_pool=kv == i and ratio == 1,
+                       groups=a["groups"], comparisons=a["comparisons"], compress_refs=a["groups"] * ratio,
                        index_pairs=config["index_heads"] * a["comparisons"], scan=config["index_heads"] * a["scan"],
                        pairs=(a["window"] + a["selected"]) * config["heads"],
                        compressed_pairs=a["selected"] * config["heads"], kv_rows=Extent("tokens") + a["groups"],

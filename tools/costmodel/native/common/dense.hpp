@@ -46,15 +46,17 @@ struct Input {
     Input(std::span<const Id> ids) : Input(std::as_bytes(ids), 8) {}
     Input(const std::vector<Id>& ids) : Input(std::span<const Id>(ids)) {}
 
-    Id operator[](Id i) const {
-        if (i >= size) throw std::out_of_range("column index");
-        auto ptr = data + width * i;
+    static Id read(const std::byte* ptr, unsigned width) {
         switch (width) {
             case 1: return std::to_integer<uint8_t>(*ptr);
             case 2: { uint16_t v; std::memcpy(&v, ptr, 2); return v; }
             case 4: { uint32_t v; std::memcpy(&v, ptr, 4); return v; }
             default: { Id v; std::memcpy(&v, ptr, 8); return v; }
         }
+    }
+    Id operator[](Id i) const {
+        if (i >= size) throw std::out_of_range("column index");
+        return read(data + width * i, width);
     }
     Id lower_bound(Id value, Id first, Id last) const {
         while (first < last) {
@@ -107,7 +109,11 @@ public:
         for (Id i = 0; i < values.size; ++i) set(i, values[i]);
     }
     Input view() const { return Input(data_, width_); }
-    Id operator[](Id i) const { return view()[i]; }
+    Id operator[](Id i) const {
+        // Width and alignment are validated when a column is built or adopted.
+        if (i >= size()) throw std::out_of_range("column index");
+        return Input::read(data_.data() + width_ * i, width_);
+    }
     unsigned width() const { return width_; }
     Id size() const { return data_.size() / width_; }
     Id bytes() const { return data_.size(); }

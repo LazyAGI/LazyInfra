@@ -422,6 +422,9 @@ class _Rewrite:
         explicit = self.overrides.get(self._base(ref))
         if explicit:
             return explicit[1]
+        # A source (e.g. labels read by the loss) has no forward producer to replay.
+        if producer.phase == "source":
+            return "keep"
         if self.per_layer.get(producer.layer) != group or (
                 ref in self.checkpoints and not (self.policy.get("entire_groups") and producer.phase == "forward")):
             return "keep"

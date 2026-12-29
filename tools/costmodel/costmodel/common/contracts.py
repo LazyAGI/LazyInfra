@@ -169,7 +169,7 @@ def snapshot_module(cls):
 
 @cache
 def _record_key(cls):
-    return snapshot_module(cls) + "." + cls.__qualname__
+    return snapshot_module(cls) + "." + vars(cls).get("__snapshot_name__", cls.__qualname__)
 
 
 @cache
@@ -326,7 +326,7 @@ def wire_pages(pages, *, mapping=False):
     yield b']]'
 
 
-def record_digest(value):
+def record_digest(value, *, wire_type=None):
     """Feed the D01 record in field order, bounding temporary index pages."""
     result = sha256()
 
@@ -336,7 +336,7 @@ def record_digest(value):
     result.update(b'[')
     write(SCHEMA)
     result.update(b',["record",')
-    write(_record_key(type(value)))
+    write(_record_key(wire_type or type(value)))
     result.update(b',[')
     for i, name in enumerate(_fields(type(value))):
         result.update(b',[' if i else b'[')

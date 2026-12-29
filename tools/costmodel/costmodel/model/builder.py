@@ -4,7 +4,7 @@ from collections.abc import Mapping
 from dataclasses import replace
 from ..common.contracts import Failure, InputError, NodeId, ValueId, validate
 from .graph import (DimExpr, EffectRef, InputPack, MathWork, OpNode, OutputPack,
-                    PortKey, ReplayRule, ScalarRef, TensorPlaceholder, TensorSpec, TrainingGraph,
+                    PortKey, ReplayRule, ScalarRef, TensorPlaceholder, TensorSpec, ModelTemplate,
                     Use, ValueTable, WorkDomain)
 from .operators import default_registry
 
@@ -12,6 +12,7 @@ from .operators import default_registry
 class GraphBuilder:
     def __init__(self, registry=None):
         self.registry = registry or default_registry()
+        self.structural = False
         self.phase = "forward"
         self.calls = []
         self.refs = {}
@@ -135,7 +136,7 @@ class GraphBuilder:
     def pending(self, reason, location, required=None):
         self.gaps.append(Failure("PENDING", reason, location, required=required))
 
-    def freeze(self):
+    def freeze(self, graph_type=ModelTemplate):
         values = ValueTable(self.refs, self.readers, self.aliases)
-        return TrainingGraph(self.calls, values, self.parameters, self.contributions,
-                             self.gradients, self.gaps, self.metadata, {})
+        return graph_type(self.calls, values, self.parameters, self.contributions,
+                          self.gradients, self.gaps, self.metadata, {})

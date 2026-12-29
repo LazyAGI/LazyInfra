@@ -50,13 +50,22 @@ Value Builder::ratio(const Rational& q, bool integral) {
 Value Builder::copy(Value v) {
     if (v.store == nil_.store) return v;
     require(bool(v), "missing record value");
+    Copy* entry = nullptr;
+    if (!copied_.empty()) {
+        auto slot = (v.store->identity()*131 + v.id) % copied_.size();
+        entry = &copied_[slot];
+        if (entry->dictionary == v.store->identity() && entry->source == v.id)
+            return data_.at(entry->destination);
+    }
     bool keyed = v.tag() == Tag::record || v.tag() == Tag::map;
     auto children = data_.child_buffer(columns::product(v.size(), keyed ? 2 : 1));
     for (Id i = 0; i < v.size(); ++i) {
         if (keyed) children.push_back(copy(v.key(i)).id);
         children.push_back(copy(v.item(i)).id);
     }
-    return data_.insert(v.tag(), v.text(), children);
+    auto result = data_.insert(v.tag(), v.text(), children);
+    if (entry) *entry = {v.store->identity(), v.id, result.id};
+    return result;
 }
 
 Value Builder::tuple(std::span<const Value> values) {
