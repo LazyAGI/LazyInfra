@@ -1,0 +1,88 @@
+blocks:
+  Embedding:
+    match: [Embedding]
+    in: []
+    out: [x, mask]
+    parameters:
+      table: {shape: [$vocab_size, $hidden_size], category: embedding}
+    body:
+      - {call: Input, attrs: {name: tokens, shape: [$tokens]}, out: ids}
+      - {call: Embedding, in: {table: "@table", ids: ids}, out: x}
+      - {call: Input, attrs: {name: valid, shape: [$tokens], dtype: bool}, out: mask}
+
+  RoPE:
+    match: [LlamaRotaryEmbedding, MistralRotaryEmbedding, MixtralRotaryEmbedding]
+    in: []
+    out: [rotary, attention_mask]
+    body:
+      - {call: Input, attrs: {name: position_ids, shape: [$tokens], dtype: int64}, out: positions}
+      - {call: RotaryTable, in: {positions: positions}, attrs: {width: $head_width}, out: rotary}
+      - {call: Input, attrs: {name: mask, shape: [$tokens, $length], dtype: parameter}, out: attention_mask}
+
+  RMSNorm:
+    match: [LlamaRMSNorm, MistralRMSNorm, MixtralRMSNorm, RMSNorm]
+    config: {epsilon: rms_norm_eps}
+    in: [x]
+    out: y
+    parameters:
+      gamma: {shape: [$hidden_size]}
+    body:
+      - {call: RMSNorm, in: {x: x, gamma: "@gamma"}, attrs: {epsilon: $epsilon}, out: [y, r]}
+
+  Attention:
+    match: [LlamaAttention, MistralAttention, MixtralAttention]
+    requires: {_attn_implementation: eager, attention_dropout: 0.0, sliding_window: null}
+    in: [x, rotary, attention_mask]
+    out: y
+    parameters:
+      q: {shape: [$hidden_size, $q_width]}
+      k: {shape: [$hidden_size, $kv_width]}
+      v: {shape: [$hidden_size, $kv_width]}
+      o: {shape: [$q_width, $hidden_size]}
+    body:
+      - {call: Linear, in: {x: x, w: "@q"}, role: q, out: q}
+      - {call: Linear, in: {x: x, w: "@k"}, role: k, out: k}
+      - {call: Linear, in: {x: x, w: "@v"}, role: v, out: v}
+      - call: DenseAttention
+        in: {q: q, k: k, v: v, rotary: rotary, mask: attention_mask}
+        attrs: {heads: $heads, kv_heads: $kv_heads, d: $head_width}
+        out: context
+      - {call: Linear, in: {x: context, w: "@o"}, role: o, out: y}
+
+  RotaryBuffer:
+    match: ["buffer:freqs_cis"]
+    in: []
+    out: rotary
+    body:
+      - {call: Input, attrs: {name: rotary, shape: [$max_seq_len, $head_width], dtype: FP32}, out: table}
+      - {call: View, in: {x: table}, attrs: {shape: [$length, $head_width]}, out: rotary}
+
+  CausalAttention:
+    extends: Attention
+    match: [Attention]
+    requires: {use_flex_attn: false, attn_mask_type: causal}
+    in: [x, rotary]
+    replace:
+      DenseAttention:
+        call: CausalSDPA
+        in: {q: q, k: k, v: v, rotary: rotary}
+        attrs: {length: $length}
+
+  Head:
+    match: [Linear]
+    tied: TiedHead
+    in: [x]
+    out: y
+    parameters:
+      weight: {shape: [$vocab_size, $hidden_size], category: output}
+    body:
+      - {call: Linear, in: {x: x, w: "@weight"}, attrs: {transpose_w: true}, role: output, out: y}
+
+  TiedHead:
+    module: head
+    in: [x]
+    out: y
+    parameters:
+      weight: {shape: [$vocab_size, $hidden_size], category: embedding, shared: embedding.table}
+    body:
+      - {call: Linear, in: {x: x, w: "@weight"}, attrs: {transpose_w: true}, role: output, out: y}

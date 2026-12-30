@@ -1,0 +1,16 @@
+{
+  "hardware": {"gpu": "H200"},
+  "training": {
+    "framework": "titan",
+    "world_size": 256,
+    "global_batch_size": 16,
+    "micro_batch_size": 1,
+    "sequence_length": 262144,
+    "tp": 1,
+    "cp": 16,
+    "ep": 16,
+    "pp": 1,
+    "vpp": 1
+  },
+  "model": {"recompute": "full"}
+}

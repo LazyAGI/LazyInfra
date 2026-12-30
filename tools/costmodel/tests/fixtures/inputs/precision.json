@@ -1,0 +1,49 @@
+{
+  "hardware": {"gpu": "H200"},
+  "training": {
+    "framework": "titan",
+    "world_size": 256,
+    "global_batch_size": 32,
+    "sequence_length": 8192,
+    "cp": 16,
+    "ep": 16
+  },
+  "model": {
+    "recompute": "full",
+    "precision_policy": {
+      "default": {
+        "forward": {"accumulate": "fp32"},
+        "dx": {"accumulate": "fp32"},
+        "dw": {"accumulate": "fp32"}
+      },
+      "operators": {
+        "attention.q1": {
+          "forward": {
+            "inputs": {
+              "x": {"storage": "bf16", "format": "e4m3", "group": 32, "scale_dtype": "ue8m0"},
+              "w": {"storage": "bf16", "format": "e4m3", "group": 32, "group_rows": 32, "scale_dtype": "ue8m0"}
+            },
+            "compute": "fp8",
+            "output": "bf16",
+            "cache_weights": true
+          },
+          "dx": {"compute": "bf16", "output": "bf16"},
+          "dw": {"compute": "bf16", "output": "fp32"},
+          "recompute": {"inputs": {"x": {"fuse": true}}}
+        },
+        "expert.gate": {
+          "forward": {
+            "inputs": {"w": {"format": "e2m1", "group": 32, "scale_dtype": "ue8m0"}},
+            "compute": "bf16",
+            "output": "bf16"
+          }
+        },
+        "expert.dispatch": {
+          "forward": {
+            "communication": {"format": "fp8", "group": 32, "scale_dtype": "ue8m0", "alignment": 128}
+          }
+        }
+      }
+    }
+  }
+}

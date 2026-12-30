@@ -1,0 +1,19 @@
+schema: ModelIR.v1
+model: sparse
+version: v1
+loss: sum
+evidence:
+  source: Sparse
+  source_version: ce9c52f9f509fda0aa866c82f0a6ed952dc7ff9e4351ba2007f2a5dc3e06e9ab
+  capture: 1bf25ee/D02.v1
+config: {layers: 1, experts: 4, choices: 2}
+routing: {inverse: slot, merge: weighted, order: expert/position/slot, overflow: none, padding: 0}
+network:
+  - {call: Input, attrs: {name: scores, shape: [$tokens, $experts], dtype: BF16, differentiable: true}, out: scores}
+  - {call: Input, attrs: {name: mask, shape: [$tokens], dtype: bool}, out: mask}
+  - {call: Router, in: {scores: scores, mask: mask}, attrs: {choices: $choices, layer: 0}, out: [ids, gates, counts]}
+  - call: Dispatch
+    in: {x: scores, ids: ids, counts: counts}
+    attrs: {layer: 0, rows: $route.0}
+    out: [packed, offsets, inverse]
+  - {call: Combine, in: {x: packed, gates: gates, inverse: inverse}, out: y}

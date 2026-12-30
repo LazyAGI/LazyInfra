@@ -1,0 +1,19 @@
+schema: ModelIR.v1
+model: fresh
+version: v1
+loss: sum
+evidence:
+  source: Alternate
+  source_version: 0146ffe123635c6afeb666fb4a48f58b5f7aa4efe1ccd8b5840f481fa62ec27c
+  capture: 1bf25ee/D02.v1
+parameters:
+  W: {shape: [5, 3]}
+network:
+  - call: Input
+    attrs: {name: X, shape: [$tokens, 3], dtype: parameter, differentiable: true}
+    out: x
+  - call: Fresh
+    module: projection.0
+    in: {x: x, w: "@W"}
+    attrs: {transpose_w: true}
+    out: y

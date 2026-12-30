@@ -1,0 +1,20 @@
+schema: ModelIR.v1
+model: Llama
+version: v1
+loss: cross_entropy
+config:
+  hidden_size: 16
+  vocab_size: 32
+  layers: 2
+  heads: 2
+  epsilon: 1.0e-06
+  intermediate: 32
+network:
+  - Embedding
+  - RoPE
+  - repeat: $layers
+    body:
+      - residual: [RMSNorm, Attention]
+      - residual: [RMSNorm, MLP]
+  - RMSNorm
+  - Head

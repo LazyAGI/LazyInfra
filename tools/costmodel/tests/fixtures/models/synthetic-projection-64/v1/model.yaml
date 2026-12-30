@@ -1,0 +1,170 @@
+schema: ModelIR.v1
+model: synthetic-projection-64
+version: v1
+loss: sum
+evidence:
+  source_version: 3c2dec4013f3032e29a449cb9be420577f4c5d7e284ed6a8c7f4d632f9486b2d
+  capture: '2.10.0'
+  fingerprint: f59257580ee64f22b16e06851f4fd82b91f36c306adeeb773579790a4c89d24b
+symbols: {tokens: [262144, 262144]}
+inputs:
+  - {shape: [262144, 128], dtype: FP32, differentiable: true}
+  - {shape: [262144], dtype: int64, differentiable: false}
+  - {shape: [262144], dtype: int64, differentiable: false}
+trace:
+  objective: 199
+  gradients: [[0, 431]]
+  weight: {shape: [128, 128], dtype: FP32}
+  routes:
+    - {layer: 0, capacity: 16384, experts: 16, index: 1, inverse: 2, merge: permutation, order: source, overflow: none, padding: 0, topk: 1}
+    - {layer: 32, capacity: 16384, experts: 16, index: 1, inverse: 2, merge: permutation, order: source, overflow: none, padding: 0, topk: 1}
+  # Layer, expert, owner, input, upstream gradient, forward, weight gradient, input gradient.
+  projections:
+    - [0, 0, projection.0.0.weight, 98, 381, 99, 427, 428]
+    - [0, 1, projection.0.1.weight, [98, 1], 382, 100, 425, 426]
+    - [0, 2, projection.0.2.weight, [98, 2], 383, 101, 423, 424]
+    - [0, 3, projection.0.3.weight, [98, 3], 384, 102, 421, 422]
+    - [0, 4, projection.0.4.weight, [98, 4], 385, 103, 419, 420]
+    - [0, 5, projection.0.5.weight, [98, 5], 386, 104, 417, 418]
+    - [0, 6, projection.0.6.weight, [98, 6], 387, 105, 415, 416]
+    - [0, 7, projection.0.7.weight, [98, 7], 388, 106, 413, 414]
+    - [0, 8, projection.0.8.weight, [98, 8], 389, 107, 411, 412]
+    - [0, 9, projection.0.9.weight, [98, 9], 390, 108, 409, 410]
+    - [0, 10, projection.0.10.weight, [98, 10], 391, 109, 407, 408]
+    - [0, 11, projection.0.11.weight, [98, 11], 392, 110, 405, 406]
+    - [0, 12, projection.0.12.weight, [98, 12], 393, 111, 403, 404]
+    - [0, 13, projection.0.13.weight, [98, 13], 394, 112, 401, 402]
+    - [0, 14, projection.0.14.weight, [98, 14], 395, 113, 399, 400]
+    - [0, 15, projection.0.15.weight, [98, 15], 396, 114, 397, 398]
+    - [1, null, projection.1.weight, 116, 376, 117, 377, 378]
+    - [2, null, projection.2.weight, 117, 374, 118, 375, 376]
+    - [3, null, projection.3.weight, 118, 372, 119, 373, 374]
+    - [4, null, projection.4.weight, 119, 370, 120, 371, 372]
+    - [5, null, projection.5.weight, 120, 368, 121, 369, 370]
+    - [6, null, projection.6.weight, 121, 366, 122, 367, 368]
+    - [7, null, projection.7.weight, 122, 364, 123, 365, 366]
+    - [8, null, projection.8.weight, 123, 362, 124, 363, 364]
+    - [9, null, projection.9.weight, 124, 360, 125, 361, 362]
+    - [10, null, projection.10.weight, 125, 358, 126, 359, 360]
+    - [11, null, projection.11.weight, 126, 356, 127, 357, 358]
+    - [12, null, projection.12.weight, 127, 354, 128, 355, 356]
+    - [13, null, projection.13.weight, 128, 352, 129, 353, 354]
+    - [14, null, projection.14.weight, 129, 350, 130, 351, 352]
+    - [15, null, projection.15.weight, 130, 348, 131, 349, 350]
+    - [16, null, projection.16.weight, 131, 346, 132, 347, 348]
+    - [17, null, projection.17.weight, 132, 344, 133, 345, 346]
+    - [18, null, projection.18.weight, 133, 342, 134, 343, 344]
+    - [19, null, projection.19.weight, 134, 340, 135, 341, 342]
+    - [20, null, projection.20.weight, 135, 338, 136, 339, 340]
+    - [21, null, projection.21.weight, 136, 336, 137, 337, 338]
+    - [22, null, projection.22.weight, 137, 334, 138, 335, 336]
+    - [23, null, projection.23.weight, 138, 332, 139, 333, 334]
+    - [24, null, projection.24.weight, 139, 330, 140, 331, 332]
+    - [25, null, projection.25.weight, 140, 328, 141, 329, 330]
+    - [26, null, projection.26.weight, 141, 326, 142, 327, 328]
+    - [27, null, projection.27.weight, 142, 324, 143, 325, 326]
+    - [28, null, projection.28.weight, 143, 322, 144, 323, 324]
+    - [29, null, projection.29.weight, 144, 320, 145, 321, 322]
+    - [30, null, projection.30.weight, 145, 318, 146, 319, 320]
+    - [31, null, projection.31.weight, 146, 316, 147, 317, 318]
+    - [32, 0, projection.32.0.weight, 149, 266, 150, 312, 313]
+    - [32, 1, projection.32.1.weight, [149, 1], 267, 151, 310, 311]
+    - [32, 2, projection.32.2.weight, [149, 2], 268, 152, 308, 309]
+    - [32, 3, projection.32.3.weight, [149, 3], 269, 153, 306, 307]
+    - [32, 4, projection.32.4.weight, [149, 4], 270, 154, 304, 305]
+    - [32, 5, projection.32.5.weight, [149, 5], 271, 155, 302, 303]
+    - [32, 6, projection.32.6.weight, [149, 6], 272, 156, 300, 301]
+    - [32, 7, projection.32.7.weight, [149, 7], 273, 157, 298, 299]
+    - [32, 8, projection.32.8.weight, [149, 8], 274, 158, 296, 297]
+    - [32, 9, projection.32.9.weight, [149, 9], 275, 159, 294, 295]
+    - [32, 10, projection.32.10.weight, [149, 10], 276, 160, 292, 293]
+    - [32, 11, projection.32.11.weight, [149, 11], 277, 161, 290, 291]
+    - [32, 12, projection.32.12.weight, [149, 12], 278, 162, 288, 289]
+    - [32, 13, projection.32.13.weight, [149, 13], 279, 163, 286, 287]
+    - [32, 14, projection.32.14.weight, [149, 14], 280, 164, 284, 285]
+    - [32, 15, projection.32.15.weight, [149, 15], 281, 165, 282, 283]
+    - [33, null, projection.33.weight, 167, 261, 168, 262, 263]
+    - [34, null, projection.34.weight, 168, 259, 169, 260, 261]
+    - [35, null, projection.35.weight, 169, 257, 170, 258, 259]
+    - [36, null, projection.36.weight, 170, 255, 171, 256, 257]
+    - [37, null, projection.37.weight, 171, 253, 172, 254, 255]
+    - [38, null, projection.38.weight, 172, 251, 173, 252, 253]
+    - [39, null, projection.39.weight, 173, 249, 174, 250, 251]
+    - [40, null, projection.40.weight, 174, 247, 175, 248, 249]
+    - [41, null, projection.41.weight, 175, 245, 176, 246, 247]
+    - [42, null, projection.42.weight, 176, 243, 177, 244, 245]
+    - [43, null, projection.43.weight, 177, 241, 178, 242, 243]
+    - [44, null, projection.44.weight, 178, 239, 179, 240, 241]
+    - [45, null, projection.45.weight, 179, 237, 180, 238, 239]
+    - [46, null, projection.46.weight, 180, 235, 181, 236, 237]
+    - [47, null, projection.47.weight, 181, 233, 182, 234, 235]
+    - [48, null, projection.48.weight, 182, 231, 183, 232, 233]
+    - [49, null, projection.49.weight, 183, 229, 184, 230, 231]
+    - [50, null, projection.50.weight, 184, 227, 185, 228, 229]
+    - [51, null, projection.51.weight, 185, 225, 186, 226, 227]
+    - [52, null, projection.52.weight, 186, 223, 187, 224, 225]
+    - [53, null, projection.53.weight, 187, 221, 188, 222, 223]
+    - [54, null, projection.54.weight, 188, 219, 189, 220, 221]
+    - [55, null, projection.55.weight, 189, 217, 190, 218, 219]
+    - [56, null, projection.56.weight, 190, 215, 191, 216, 217]
+    - [57, null, projection.57.weight, 191, 213, 192, 214, 215]
+    - [58, null, projection.58.weight, 192, 211, 193, 212, 213]
+    - [59, null, projection.59.weight, 193, 209, 194, 210, 211]
+    - [60, null, projection.60.weight, 194, 207, 195, 208, 209]
+    - [61, null, projection.61.weight, 195, 205, 196, 206, 207]
+    - [62, null, projection.62.weight, 196, 203, 197, 204, 205]
+    - [63, null, projection.63.weight, 197, 201, 198, 202, 203]
+network:
+  - {id: 97, call: aten.index_select.default, in: [94, 95], shape: [262144, 128], args: '((arg94_1, 0, arg95_1), {})'}
+  - {id: 98, call: aten.split.Tensor, in: [97], shape: [16384, 128], view: {stride: [128, 1], count: 16}, args: '((index_select, 16384), {})'}
+  - {id: 115, call: aten.cat.default, in: [99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114], shape: [262144, 128], args: '(([mm, mm_1, mm_2, mm_3, mm_4, mm_5, mm_6, mm_7, mm_8, mm_9, mm_10, mm_11, mm_12, mm_13, mm_14, mm_15],), {})'}
+  - {id: 116, call: aten.index_select.default, in: [115, 96], shape: [262144, 128], args: '((cat, 0, arg96_1), {})'}
+  - {id: 148, call: aten.index_select.default, in: [147, 95], shape: [262144, 128], args: '((mm_46, 0, arg95_1), {})'}
+  - {id: 149, call: aten.split.Tensor, in: [148], shape: [16384, 128], view: {stride: [128, 1], count: 16}, args: '((index_select_2, 16384), {})'}
+  - {id: 166, call: aten.cat.default, in: [150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165], shape: [262144, 128], args: '(([mm_47, mm_48, mm_49, mm_50, mm_51, mm_52, mm_53, mm_54, mm_55, mm_56, mm_57, mm_58, mm_59, mm_60, mm_61, mm_62],), {})'}
+  - {id: 167, call: aten.index_select.default, in: [166, 96], shape: [262144, 128], args: '((cat_1, 0, arg96_1), {})'}
+  - {id: 199, call: aten.sum.default, in: [198], shape: [], args: '((mm_93,), {})'}
+  - {id: 200, call: aten.ones_like.default, in: [199], shape: [], backward: true, args: '((sum_1,), {''pin_memory'': False, ''memory_format'': torch.preserve_format})'}
+  - {id: 201, call: aten.expand.default, in: [200], shape: [262144, 128], backward: true, view: {stride: [0, 0]}, args: '((ones_like, [262144, 128]), {})'}
+  - {id: 264, call: aten.new_zeros.default, in: [263], shape: [262144, 128], backward: true, args: '((mm_155, [262144, 128]), {''dtype'': torch.float32, ''layout'': torch.strided, ''device'': device(type=''cpu'')})'}
+  - {id: 265, call: aten.index_add.default, in: [264, 96, 263], shape: [262144, 128], backward: true, args: '((new_zeros, 0, arg96_1, mm_155), {})'}
+  - {id: 266, call: aten.slice.Tensor, in: [265], shape: [16384, 128], backward: true, view: {stride: [128, 1]}, args: '((index_add, 0, 0, 16384), {})'}
+  - {id: 267, call: aten.slice.Tensor, in: [265], shape: [16384, 128], backward: true, view: {stride: [128, 1], offset: 2097152}, args: '((index_add, 0, 16384, 32768), {})'}
+  - {id: 268, call: aten.slice.Tensor, in: [265], shape: [16384, 128], backward: true, view: {stride: [128, 1], offset: 4194304}, args: '((index_add, 0, 32768, 49152), {})'}
+  - {id: 269, call: aten.slice.Tensor, in: [265], shape: [16384, 128], backward: true, view: {stride: [128, 1], offset: 6291456}, args: '((index_add, 0, 49152, 65536), {})'}
+  - {id: 270, call: aten.slice.Tensor, in: [265], shape: [16384, 128], backward: true, view: {stride: [128, 1], offset: 8388608}, args: '((index_add, 0, 65536, 81920), {})'}
+  - {id: 271, call: aten.slice.Tensor, in: [265], shape: [16384, 128], backward: true, view: {stride: [128, 1], offset: 10485760}, args: '((index_add, 0, 81920, 98304), {})'}
+  - {id: 272, call: aten.slice.Tensor, in: [265], shape: [16384, 128], backward: true, view: {stride: [128, 1], offset: 12582912}, args: '((index_add, 0, 98304, 114688), {})'}
+  - {id: 273, call: aten.slice.Tensor, in: [265], shape: [16384, 128], backward: true, view: {stride: [128, 1], offset: 14680064}, args: '((index_add, 0, 114688, 131072), {})'}
+  - {id: 274, call: aten.slice.Tensor, in: [265], shape: [16384, 128], backward: true, view: {stride: [128, 1], offset: 16777216}, args: '((index_add, 0, 131072, 147456), {})'}
+  - {id: 275, call: aten.slice.Tensor, in: [265], shape: [16384, 128], backward: true, view: {stride: [128, 1], offset: 18874368}, args: '((index_add, 0, 147456, 163840), {})'}
+  - {id: 276, call: aten.slice.Tensor, in: [265], shape: [16384, 128], backward: true, view: {stride: [128, 1], offset: 20971520}, args: '((index_add, 0, 163840, 180224), {})'}
+  - {id: 277, call: aten.slice.Tensor, in: [265], shape: [16384, 128], backward: true, view: {stride: [128, 1], offset: 23068672}, args: '((index_add, 0, 180224, 196608), {})'}
+  - {id: 278, call: aten.slice.Tensor, in: [265], shape: [16384, 128], backward: true, view: {stride: [128, 1], offset: 25165824}, args: '((index_add, 0, 196608, 212992), {})'}
+  - {id: 279, call: aten.slice.Tensor, in: [265], shape: [16384, 128], backward: true, view: {stride: [128, 1], offset: 27262976}, args: '((index_add, 0, 212992, 229376), {})'}
+  - {id: 280, call: aten.slice.Tensor, in: [265], shape: [16384, 128], backward: true, view: {stride: [128, 1], offset: 29360128}, args: '((index_add, 0, 229376, 245760), {})'}
+  - {id: 281, call: aten.slice.Tensor, in: [265], shape: [16384, 128], backward: true, view: {stride: [128, 1], offset: 31457280}, args: '((index_add, 0, 245760, 262144), {})'}
+  - {id: 314, call: aten.cat.default, in: [313, 311, 309, 307, 305, 303, 301, 299, 297, 295, 293, 291, 289, 287, 285, 283], shape: [262144, 128], backward: true, args: '(([mm_187, mm_185, mm_183, mm_181, mm_179, mm_177, mm_175, mm_173, mm_171, mm_169, mm_167, mm_165, mm_163, mm_161, mm_159, mm_157],), {})'}
+  - {id: 315, call: aten.new_zeros.default, in: [314], shape: [262144, 128], backward: true, args: '((cat_2, [262144, 128]), {''dtype'': torch.float32, ''layout'': torch.strided, ''device'': device(type=''cpu'')})'}
+  - {id: 316, call: aten.index_add.default, in: [315, 95, 314], shape: [262144, 128], backward: true, args: '((new_zeros_1, 0, arg95_1, cat_2), {})'}
+  - {id: 379, call: aten.new_zeros.default, in: [378], shape: [262144, 128], backward: true, args: '((mm_249, [262144, 128]), {''dtype'': torch.float32, ''layout'': torch.strided, ''device'': device(type=''cpu'')})'}
+  - {id: 380, call: aten.index_add.default, in: [379, 96, 378], shape: [262144, 128], backward: true, args: '((new_zeros_2, 0, arg96_1, mm_249), {})'}
+  - {id: 381, call: aten.slice.Tensor, in: [380], shape: [16384, 128], backward: true, view: {stride: [128, 1]}, args: '((index_add_2, 0, 0, 16384), {})'}
+  - {id: 382, call: aten.slice.Tensor, in: [380], shape: [16384, 128], backward: true, view: {stride: [128, 1], offset: 2097152}, args: '((index_add_2, 0, 16384, 32768), {})'}
+  - {id: 383, call: aten.slice.Tensor, in: [380], shape: [16384, 128], backward: true, view: {stride: [128, 1], offset: 4194304}, args: '((index_add_2, 0, 32768, 49152), {})'}
+  - {id: 384, call: aten.slice.Tensor, in: [380], shape: [16384, 128], backward: true, view: {stride: [128, 1], offset: 6291456}, args: '((index_add_2, 0, 49152, 65536), {})'}
+  - {id: 385, call: aten.slice.Tensor, in: [380], shape: [16384, 128], backward: true, view: {stride: [128, 1], offset: 8388608}, args: '((index_add_2, 0, 65536, 81920), {})'}
+  - {id: 386, call: aten.slice.Tensor, in: [380], shape: [16384, 128], backward: true, view: {stride: [128, 1], offset: 10485760}, args: '((index_add_2, 0, 81920, 98304), {})'}
+  - {id: 387, call: aten.slice.Tensor, in: [380], shape: [16384, 128], backward: true, view: {stride: [128, 1], offset: 12582912}, args: '((index_add_2, 0, 98304, 114688), {})'}
+  - {id: 388, call: aten.slice.Tensor, in: [380], shape: [16384, 128], backward: true, view: {stride: [128, 1], offset: 14680064}, args: '((index_add_2, 0, 114688, 131072), {})'}
+  - {id: 389, call: aten.slice.Tensor, in: [380], shape: [16384, 128], backward: true, view: {stride: [128, 1], offset: 16777216}, args: '((index_add_2, 0, 131072, 147456), {})'}
+  - {id: 390, call: aten.slice.Tensor, in: [380], shape: [16384, 128], backward: true, view: {stride: [128, 1], offset: 18874368}, args: '((index_add_2, 0, 147456, 163840), {})'}
+  - {id: 391, call: aten.slice.Tensor, in: [380], shape: [16384, 128], backward: true, view: {stride: [128, 1], offset: 20971520}, args: '((index_add_2, 0, 163840, 180224), {})'}
+  - {id: 392, call: aten.slice.Tensor, in: [380], shape: [16384, 128], backward: true, view: {stride: [128, 1], offset: 23068672}, args: '((index_add_2, 0, 180224, 196608), {})'}
+  - {id: 393, call: aten.slice.Tensor, in: [380], shape: [16384, 128], backward: true, view: {stride: [128, 1], offset: 25165824}, args: '((index_add_2, 0, 196608, 212992), {})'}
+  - {id: 394, call: aten.slice.Tensor, in: [380], shape: [16384, 128], backward: true, view: {stride: [128, 1], offset: 27262976}, args: '((index_add_2, 0, 212992, 229376), {})'}
+  - {id: 395, call: aten.slice.Tensor, in: [380], shape: [16384, 128], backward: true, view: {stride: [128, 1], offset: 29360128}, args: '((index_add_2, 0, 229376, 245760), {})'}
+  - {id: 396, call: aten.slice.Tensor, in: [380], shape: [16384, 128], backward: true, view: {stride: [128, 1], offset: 31457280}, args: '((index_add_2, 0, 245760, 262144), {})'}
+  - {id: 429, call: aten.cat.default, in: [428, 426, 424, 422, 420, 418, 416, 414, 412, 410, 408, 406, 404, 402, 400, 398], shape: [262144, 128], backward: true, args: '(([mm_281, mm_279, mm_277, mm_275, mm_273, mm_271, mm_269, mm_267, mm_265, mm_263, mm_261, mm_259, mm_257, mm_255, mm_253, mm_251],), {})'}
+  - {id: 430, call: aten.new_zeros.default, in: [429], shape: [262144, 128], backward: true, args: '((cat_3, [262144, 128]), {''dtype'': torch.float32, ''layout'': torch.strided, ''device'': device(type=''cpu'')})'}
+  - {id: 431, call: aten.index_add.default, in: [430, 95, 429], shape: [262144, 128], backward: true, args: '((new_zeros_3, 0, arg95_1, cat_3), {})'}

@@ -1,0 +1,36 @@
+schema: ModelIR.v1
+model: nested
+version: v1
+loss: sum
+evidence:
+  source: Net
+  source_version: 3eda862b176f0dabec439019e157e4e9063e91fbfeb4ac9210330442fb75df45
+  capture: 1bf25ee/D02.v1
+parameters:
+  pair.left: {shape: [5, 3], shared: W}
+  pair.right: {shape: [5, 3], shared: W}
+blocks:
+  Left:
+    composition: true
+    in: [x]
+    out: y
+    body:
+      - {call: Linear, in: {x: x, w: "@pair.left"}, attrs: {transpose_w: true}, out: y}
+  Right:
+    composition: true
+    in: [x]
+    out: y
+    body:
+      - {call: Linear, in: {x: x, w: "@pair.right"}, attrs: {transpose_w: true}, out: y}
+  Pair:
+    composition: true
+    in: [x]
+    out: [skip, y]
+    body:
+      - {call: Left, module: left, in: {x: x}, out: skip}
+      - {call: Right, module: right, in: {x: x}, out: right}
+      - {call: Add, in: {left: skip, right: right}, out: y}
+network:
+  - {call: Input, attrs: {name: X, shape: [$tokens, 3], dtype: parameter, differentiable: true}, out: x}
+  - {call: Pair, module: pair, in: {x: x}, out: [skip, pair]}
+  - {call: Add, in: {left: pair, right: skip}, out: y}

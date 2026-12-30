@@ -1,0 +1,132 @@
+{
+  "model": {},
+  "training": {
+    "framework": "generic",
+    "expand_replicas": true,
+    "world_size": 2,
+    "global_batch_size": 1,
+    "sequence_length": 8,
+    "pp": 1,
+    "ep": 1,
+    "cp": 2,
+    "optimizer": {
+      "type": "SGD",
+      "lr": 0.1
+    },
+    "row_block": 2,
+    "recompute": "full"
+  },
+  "hardware": {
+    "device": {
+      "id": "synth-v1",
+      "count": 2,
+      "physical_bytes": 85899345920,
+      "reserve_bytes": 4294967296,
+      "sm": 8,
+      "sm_threads": 2048,
+      "sm_registers": 65536,
+      "sm_shared_bytes": 65536,
+      "sm_ctas": 16,
+      "concurrent_kernels": 2,
+      "copy_tx": 1,
+      "copy_rx": 1,
+      "streams": [
+        "compute",
+        "compute",
+        "dma"
+      ],
+      "priority": [
+        0
+      ],
+      "queue_depth": 128,
+      "host_queues": 1,
+      "host_issue_ns": 20,
+      "record_ns": 10,
+      "wait_ns": 10,
+      "host_record_ns": 0,
+      "host_wait_ns": 0,
+      "bandwidth_hbm_B_ns": 1024,
+      "compute_FP32_FLOP_ns": 32768,
+      "efficiency": 1
+    },
+    "topology": {
+      "devices_per_node": 8,
+      "intra_node": "full_duplex_crossbar",
+      "intra_device_port_B_ns": 256,
+      "inter_node": "nonblocking",
+      "inter_node_shared_port_B_ns": 64,
+      "path_weight": 1,
+      "latency_intra_ns": 200,
+      "latency_inter_ns": 800,
+      "protocol_header_bytes": 0
+    },
+    "service": {
+      "source": "synthetic-conditional",
+      "launch_ns": 40,
+      "cta": {
+        "threads": 128,
+        "registers_per_thread": 32,
+        "shared_bytes": 4096,
+        "exclusive_sm": true,
+        "ctas_per_requested_sm": 1
+      },
+      "add": {
+        "sm": 2,
+        "flops": 24,
+        "hbm_bytes": 288
+      },
+      "loss_row_block_sum": {
+        "sm": 2,
+        "flops": 11,
+        "hbm_bytes": 52
+      },
+      "loss_scalar_add": {
+        "sm": 1,
+        "flops": 1,
+        "hbm_bytes": 12
+      },
+      "seed_block": {
+        "sm": 2,
+        "flops": 0,
+        "hbm_bytes": 48
+      },
+      "dma": {
+        "sm": 0,
+        "bytes": [
+          4,
+          96
+        ],
+        "hbm_reads": 1,
+        "hbm_writes": 1
+      },
+      "control": {
+        "sm": 0,
+        "ns": 0
+      },
+      "collective": "binary_tree",
+      "Linear": {
+        "sm": 2,
+        "flops": 96,
+        "hbm_bytes": 176
+      },
+      "LinearDX": {
+        "sm": 2,
+        "flops": 96,
+        "hbm_bytes": 176
+      },
+      "LinearDW": {
+        "sm": 2,
+        "flops": 96,
+        "hbm_bytes": 176
+      },
+      "sgd": {
+        "sm": 2,
+        "flops": 48,
+        "hbm_bytes": 288
+      }
+    }
+  },
+  "budget": {
+    "candidates": 1
+  }
+}

@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=77", "pybind11==3.0.4", "boost-headers==1.85.0.post1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lazyinfra-costmodel"
+version = "2.0.0"
+requires-python = ">=3.12"
+dependencies = ["ortools==9.15.6755", "PyYAML==6.0.3"]
+
+[project.scripts]
+costmodel = "costmodel.__main__:main"
+
+[project.optional-dependencies]
+capture = ["torch==2.10.0"]
+transformers = ["torch==2.10.0", "transformers==4.57.6"]
+ms-swift = ["torch==2.10.0", "transformers==4.57.6", "ms-swift==4.1.0"]
+torchtitan = ["torch==2.10.0", "torchtitan==0.1.0"]
+test = ["setuptools>=77", "pybind11==3.0.4", "boost-headers==1.85.0.post1"]
+
+[tool.setuptools]
+packages = [
+    "costmodel", "costmodel.common", "costmodel.evaluation", "costmodel.hardware",
+    "costmodel.model", "costmodel.model.operators", "costmodel.model.layers", "costmodel.model.capture",
+    "costmodel.models", "costmodel.models.operators", "costmodel.planning",
+    "costmodel.search", "costmodel.simulation", "costmodel.task", "costmodel.validation",
+]
+
+[tool.setuptools.package-dir]
+"costmodel.models" = "models"
+"costmodel.models.operators" = "models/operators"
+
+[tool.setuptools.package-data]
+"costmodel.models" = ["*/*/model.yaml"]
+"costmodel.models.operators" = ["*.yaml"]

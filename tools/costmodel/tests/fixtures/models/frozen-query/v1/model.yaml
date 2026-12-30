@@ -1,0 +1,19 @@
+schema: ModelIR.v1
+model: frozen-query
+version: v1
+loss: sum
+evidence:
+  source: FrozenQuery
+  source_version: 1a7438f7505a2ea5fa4940bb975081d309e80feecf8eac28c5c722ade25f8b10
+  capture: 1bf25ee/D02.v1
+symbols: {tokens: [2, 2]}
+network:
+  - {call: Input, attrs: {name: q, shape: [$tokens, 4], dtype: BF16}, out: q}
+  - {call: Input, attrs: {name: kv, shape: [$tokens, 2], dtype: BF16, differentiable: true}, out: kv}
+  - {call: Input, attrs: {name: compressed, shape: [1, 2], dtype: BF16, differentiable: true}, out: compressed}
+  - {call: Input, attrs: {name: index, shape: [$tokens, 1]}, out: index}
+  - {call: Input, attrs: {name: mask, shape: [$tokens], dtype: bool}, out: mask}
+  - call: SparseAttention
+    in: {q: q, kv: kv, compressed: compressed, index: index, mask: mask}
+    attrs: {compressed_pairs: 2, d: 2, heads: 2, pairs: 5, scan: 8}
+    out: [y, stats]

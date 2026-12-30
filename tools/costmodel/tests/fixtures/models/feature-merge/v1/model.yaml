@@ -1,0 +1,27 @@
+schema: ModelIR.v1
+model: feature-merge
+version: v1
+loss: sum
+evidence:
+  source: FeatureMerge
+  source_version: bef595f9150f43d173f7475ae55ad1ae3973453c2b8844364464352554a96e9a
+  capture: 1bf25ee/D02.v1
+symbols: {tokens: [5, 5]}
+objective: total
+network:
+  - {call: Input, attrs: {name: table, shape: [8, 4], dtype: BF16, differentiable: true}, out: table}
+  - {call: Input, attrs: {name: engram_ids, shape: [4]}, out: ids}
+  - {call: Embedding, in: {table: table, ids: ids}, attrs: {indices: [1, 1, 2, 4]}, out: values}
+  - {call: Input, attrs: {name: ngram, shape: [4, 2]}, out: ngram}
+  - {call: Segment, in: {x: values, map: ngram}, attrs: {kind: ngram, rows: 5, references: 4, nonempty: 2}, out: text}
+  - {call: Input, attrs: {name: patches, shape: [6, 4], dtype: BF16, differentiable: true}, out: patches}
+  - {call: Input, attrs: {name: patch_merge, shape: [6, 2]}, out: merge}
+  - {call: Segment, in: {x: patches, map: merge}, attrs: {kind: patch_merge, rows: 3, references: 6}, out: features}
+  - {call: Input, attrs: {name: patch_positions, shape: [3, 2]}, out: offsets}
+  - call: Segment
+    in: {x: features, map: offsets}
+    attrs: {kind: patch_positions, rows: 5, references: 3, nonempty: 3}
+    out: image
+  - {call: Add, in: {left: text, right: image}, out: x}
+  - {call: Reduce, in: {x: x}, attrs: {axis: 1}, out: rows}
+  - {call: Reduce, in: {x: rows}, attrs: {axis: 0}, out: total}

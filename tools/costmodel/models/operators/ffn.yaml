@@ -1,0 +1,65 @@
+blocks:
+  TopKMoE:
+    defaults: {shared_expert: false, statistics: false, gate_before_down: false}
+    in: [x, mask]
+    out: y
+    composition: true
+    parameters:
+      scores: {shape: [$hidden_size, $experts]}
+      gate: {shape: [$experts, $hidden_size, $intermediate], category: routed}
+      up: {shape: [$experts, $hidden_size, $intermediate], category: routed}
+      down: {shape: [$experts, $intermediate, $hidden_size], category: routed}
+    body:
+      - {call: Linear, in: {x: x, w: "@scores"}, role: scores, out: scores}
+      - call: Router
+        in: {scores: scores, mask: mask}
+        attrs: {layer: $layer, choices: $choices, experts: $experts, statistics: $statistics}
+        out: [ids, gates, counts]
+      - call: Dispatch
+        in: {x: x, ids: ids, counts: counts}
+        attrs: {rows: $route, layer: $layer, order: expert/position/slot}
+        out: [packed, offsets, inverse]
+      - call: GroupedMatmul
+        in: {x: packed, weights: ["@gate"], offsets: offsets}
+        attrs: {rows: $route}
+        role: gate
+        out: gate
+      - call: GroupedMatmul
+        in: {x: packed, weights: ["@up"], offsets: offsets}
+        attrs: {rows: $route}
+        role: up
+        out: up
+      - {call: SwiGLU, in: {gate: gate, up: up}, out: hidden}
+      - {call: RouteScale, when: $gate_before_down, in: {x: hidden, gates: gates, inverse: inverse}, out: hidden}
+      - call: GroupedMatmul
+        in: {x: hidden, weights: ["@down"], offsets: offsets}
+        attrs: {rows: $route}
+        role: down
+        out: down
+      - {call: RouteSum, when: $gate_before_down, in: {x: down, ids: ids, inverse: inverse}, out: y}
+      - {call: Combine, when: {gate_before_down: false}, in: {x: down, gates: gates, inverse: inverse}, out: y}
+      - {use: MLP, module: shared, when: $shared_expert, in: {x: x}, out: shared}
+      - {call: Add, when: $shared_expert, in: {left: y, right: shared}, out: y}
+
+  MoE:
+    match: [MixtralSparseMoeBlock]
+    requires: {hidden_act: silu, router_jitter_noise: 0.0}
+    config: {intermediate: intermediate_size, experts: num_local_experts, choices: num_experts_per_tok}
+    extends: TopKMoE
+    replace: {Router: SoftmaxRouter, Dispatch: CompactDispatch, Combine: CompactCombine}
+
+  MLP:
+    match: [LlamaMLP, MistralMLP, FeedForward]
+    requires: {hidden_act: silu}
+    config: {intermediate: intermediate_size}
+    in: [x]
+    out: y
+    parameters:
+      gate: {shape: [$hidden_size, $intermediate]}
+      up: {shape: [$hidden_size, $intermediate]}
+      down: {shape: [$intermediate, $hidden_size]}
+    body:
+      - {call: Linear, in: {x: x, w: "@gate"}, role: gate, out: gate}
+      - {call: Linear, in: {x: x, w: "@up"}, role: up, out: up}
+      - {call: SwiGLU, in: {gate: gate, up: up}, out: hidden}
+      - {call: Linear, in: {x: hidden, w: "@down"}, role: down, out: y}

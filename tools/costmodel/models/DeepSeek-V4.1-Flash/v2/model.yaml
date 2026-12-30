@@ -1,0 +1,355 @@
+schema: ModelIR.v1
+model: DeepSeek-V4.1-Flash
+bundle_name: flash
+version: v2
+defaults:
+  kind: flash
+  index_projection: hidden
+  engram_projection: sum
+  engram_trainable: true
+  vision_enabled: false
+  vision_frozen: true
+bind: {latent: false, index_input: 5120, key_input: 5120, key_output: 4096, frozen_table: false, gate_in: 256, gate_out: 5120}
+matrix:
+  - - {model: {dual_mhc: true}}
+  - - {model: {index_projection: hidden}}
+    - {model: {index_projection: latent}, bind: {latent: true, index_input: 1280, key_input: 512, key_output: 128}}
+  - - {model: {engram_projection: sum}}
+    - {model: {engram_projection: concat}, bind: {gate_in: 6144, gate_out: 25600}}
+  - - {model: {engram_trainable: true}}
+    - {model: {engram_trainable: false}, bind: {frozen_table: true}}
+  - - {model: {vision_enabled: false, vision_frozen: true}}
+    - {model: {vision_enabled: true, vision_frozen: true}}
+    - {model: {vision_enabled: true, vision_frozen: false}}
+loss: cross_entropy
+routing: {inverse: slot, merge: weighted, order: expert/position/slot, overflow: none, padding: 0}
+
+config:
+  num_hidden_layers: 40
+  hidden_size: 5120
+  vocab_size: 129280
+  tied: false
+  heads: 64
+  kv_heads: 1
+  head_width: 512
+  rotary: 64
+  q_rank: 1280
+  o_groups: 8
+  o_rank: 1024
+  window: 128
+  ratios: [[0, 2, 0], [2, 20, 2], [20, 40, 1]]
+  index_heads: 32
+  index_width: 128
+  topk: 512
+  blocks: 2048
+  block_size: 8
+  streams: 4
+  iterations: 20
+  experts: 384
+  choices: 6
+  shared: 1
+  intermediate: 2304
+  engram: [[1, 384006168], [14, 384016682]]
+  table_width: 256
+  gram: 4
+  gram_heads: 8
+  vision_layers: 32
+  vision_width: 1024
+  vision_heads: 16
+  vision_intermediate: 2816
+  patch: 14
+  downsample: 3
+
+sources:
+  kv: {at: [2, 8, 14, 20], from: compress.y}
+  keys: {at: [2, 8, 14, 20], from: latent_key.y, when: $latent}
+  index: {at: [2, 8, 14, 20, 24, 28, 32, 36], from: select.index}
+  candidate: {at: [20], from: blocks_input.value}
+
+roles:
+  moe.scores: router
+  attn_hc.projection: mhc.projection
+  ffn_hc.projection: mhc.projection
+  attention.index_q: index.q
+  attention.index_k: index.k
+  attention.index_weights: index.weights
+  attention.RMSNorm: attention.norm
+  attention.Index: index.scan
+  attention.SparseAttentionWithSink: attention.sparse
+  moe.SwiGLU: expert.swiglu
+  shared.SwiGLU: shared.swiglu
+  moe.Dispatch: expert.permute
+  moe.RouteSum: expert.combine
+  moe.RouteScale: expert.scale
+  loss.Loss: loss.cross_entropy
+  engram.Embedding: engram.lookup
+
+parameters:
+  input: {shape: [$vocab_size, $hidden_size], category: embedding}
+  output: {shape: [$hidden_size, $vocab_size], category: output, dtype: FP32}
+
+blocks:
+  Vision:
+    in: []
+    out: y
+    parameters:
+      image_start: {shape: [$hidden_size], frozen: $vision_frozen}
+      image_end: {shape: [$hidden_size], frozen: $vision_frozen}
+      image_newline: {shape: [$hidden_size], frozen: $vision_frozen}
+      patch: {shape: [588, $vision_width], frozen: $vision_frozen}
+      patch_bias: {shape: [$vision_width], frozen: $vision_frozen}
+      norm1: {shape: [$vision_width], frozen: $vision_frozen}
+      qkv: {shape: [$vision_width, $vision_qkv], frozen: $vision_frozen}
+      qkv_bias: {shape: [$vision_qkv], frozen: $vision_frozen}
+      o: {shape: [$vision_width, $vision_width], frozen: $vision_frozen}
+      o_bias: {shape: [$vision_width], frozen: $vision_frozen}
+      norm2: {shape: [$vision_width], frozen: $vision_frozen}
+      gate: {shape: [$vision_width, $vision_intermediate], frozen: $vision_frozen}
+      up: {shape: [$vision_width, $vision_intermediate], frozen: $vision_frozen}
+      down: {shape: [$vision_intermediate, $vision_width], frozen: $vision_frozen}
+      norm: {shape: [$vision_width], frozen: $vision_frozen}
+      align: {shape: [$vision_channels, $hidden_size], frozen: $vision_frozen}
+      align_bias: {shape: [$hidden_size], frozen: $vision_frozen}
+      project: {shape: [$hidden_size, $hidden_size], frozen: $vision_frozen}
+      project_bias: {shape: [$hidden_size], frozen: $vision_frozen}
+    body:
+      - {call: Input, attrs: {name: patches, shape: [$patches, 588], dtype: parameter}, out: patches}
+      - {call: Linear, in: {x: patches, w: "@patch", bias: "@patch_bias"}, role: patch, out: x}
+      - repeat: $vision_layers
+        body:
+          - {call: RMSNorm, in: {x: x, gamma: "@norm1"}, out: [normed, inv1]}
+          - {call: Linear, in: {x: normed, w: "@qkv", bias: "@qkv_bias"}, role: qkv, out: qkv}
+          - call: PackedAttention
+            in: {qkv: qkv}
+            attrs: {d: 64, heads: $vision_heads, pairs: $visual_pairs, rotary: 64}
+            role: attention
+            out: [a, stats]
+          - {call: Linear, in: {x: a, w: "@o", bias: "@o_bias"}, role: o, out: projected}
+          - {call: Add, in: {left: x, right: projected}, out: x}
+          - {call: RMSNorm, in: {x: x, gamma: "@norm2"}, out: [normed, inv2]}
+          - {call: Linear, in: {x: normed, w: "@gate"}, role: gate, out: gate}
+          - {call: Linear, in: {x: normed, w: "@up"}, role: up, out: up}
+          - {call: SwiGLU, in: {gate: gate, up: up}, out: hidden}
+          - {call: Linear, in: {x: hidden, w: "@down"}, role: down, out: projected}
+          - {call: Add, in: {left: x, right: projected}, out: x}
+      - {call: RMSNorm, in: {x: x, gamma: "@norm"}, out: [x, inv]}
+      - {call: Input, attrs: {name: patch_merge, shape: [$patches, 2]}, out: map}
+      - call: Segment
+        in: {x: x, map: map}
+        attrs: {kind: patch_merge, rows: $padded_patches, references: $patches, nonempty: $patches}
+        out: padded
+      - {call: View, in: {x: padded}, attrs: {shape: [$merged, $vision_channels]}, out: rows}
+      - {call: Linear, in: {x: rows, w: "@align", bias: "@align_bias"}, role: align, out: mapped}
+      - {call: GELU, in: {x: mapped}, out: activated}
+      - {call: Linear, in: {x: activated, w: "@project", bias: "@project_bias"}, role: project, out: features}
+      - {call: Input, attrs: {name: patch_positions, shape: [$merged, 2]}, out: positions}
+      - call: SegmentWithMarkers
+        in: {x: features, map: positions, markers: ["@image_start", "@image_newline", "@image_end"]}
+        attrs: {kind: patch_positions, rows: $tokens, references: $merged, nonempty: $merged}
+        out: y
+
+  PreNorm:
+    in: [x]
+    out: y
+    parameters:
+      weight: {shape: [$hidden_size]}
+    body:
+      - {call: RMSNorm, in: {x: x, gamma: "@weight"}, attrs: {epsilon: 1.0e-20}, out: [y, r]}
+
+  ResidualMix:
+    in: [state, previous]
+    out: [x, mix]
+    parameters:
+      projection: {shape: [$stream_width, $mix_terms]}
+      base: {shape: [$mix_terms], dtype: FP32}
+      scale: {shape: [3], dtype: FP32}
+    body:
+      - {call: View, in: {x: state}, attrs: {shape: [$tokens, $stream_width]}, out: flat}
+      - {call: Linear, in: {x: flat, w: "@projection"}, role: projection, out: coeff}
+      - call: StreamFactors
+        in: {state: state, coeff: coeff, base: "@base", scale: "@scale"}
+        attrs: {iterations: $iterations}
+        out: mix
+      - {call: StreamCollapse, in: {state: state, mix: previous}, out: x}
+
+  Engram:
+    in: [x]
+    out: y
+    parameters:
+      table: {shape: [$table_rows, $table_width], category: engram, frozen: $frozen_table}
+      gate: {shape: [$gate_in, $gate_out]}
+      q_weight: {shape: [$streams, $hidden_size], category: normalization}
+      k_weight: {shape: [$streams, $hidden_size], category: normalization}
+    body:
+      - {call: Parameter, in: {value: "@table"}, out: table}
+      - {call: Input, attrs: {name: engram_ids, shape: [$refs]}, out: ids}
+      - {call: Embedding, in: {table: table, ids: ids}, out: values}
+      - {call: Input, when: {engram_projection: sum}, attrs: {name: ngram, shape: [$refs, 2]}, out: map}
+      - call: Segment
+        when: {engram_projection: sum}
+        in: {x: values, map: map}
+        attrs: {kind: ngram, rows: $tokens, references: $refs, nonempty: $occupied}
+        out: summed
+      - {call: View, when: {engram_projection: concat}, in: {x: values}, attrs: {shape: [$tokens, $gate_in]}, out: summed}
+      - {call: Linear, in: {x: summed, w: "@gate"}, role: gate, out: gates}
+      - call: MemoryGate
+        when: {engram_projection: concat}
+        in: {state: x, kv: gates, q_weight: "@q_weight", k_weight: "@k_weight"}
+        out: y
+      - call: View
+        when: {engram_projection: sum}
+        in: {x: gates}
+        attrs: {shape: [$tokens, $streams, $hidden_size], strides: [$hidden_size, 0, 1]}
+        out: gates
+      - {call: Add, when: {engram_projection: sum}, in: {left: x, right: gates}, out: y}
+
+  Attention:
+    in: [x, mask]
+    out: y
+    parameters:
+      sink: {shape: [$heads], dtype: FP32}
+      q1: {shape: [$hidden_size, $q_rank]}
+      gamma: {shape: [$q_rank]}
+      q2: {shape: [$q_rank, $q_width]}
+      kv: {shape: [$hidden_size, $head_width]}
+      kv_norm: {shape: [$head_width]}
+      compressed: {shape: [$hidden_size, $head_width], dtype: FP32}
+      pool_gate: {shape: [$hidden_size, $head_width], dtype: FP32}
+      compressed_norm: {shape: [$head_width]}
+      key_norm: {shape: [$key_output], frozen: true}
+      index_q: {shape: [$index_input, $index_size], frozen: true}
+      index_weights: {shape: [$hidden_size, $index_heads], frozen: true}
+      index_k: {shape: [$key_input, $key_output], frozen: true}
+      o1: {shape: [$o_groups, $group_width, $o_rank]}
+      o2: {shape: [$merged_width, $hidden_size]}
+    body:
+      - {call: Linear, in: {x: x, w: "@q1"}, role: q1, out: low}
+      - {call: RMSNorm, in: {x: low, gamma: "@gamma"}, attrs: {epsilon: 1.0e-20}, out: [norm, r]}
+      - {call: Linear, in: {x: norm, w: "@q2"}, role: q2, out: q}
+      - {call: Linear, in: {x: x, w: "@kv"}, role: kv, out: local}
+      - {call: RMSNorm, in: {x: local, gamma: "@kv_norm"}, role: kv_norm, attrs: {epsilon: 1.0e-20}, out: [local, kv_r]}
+      - {call: Linear, when: $direct_pool, in: {x: x, w: "@compressed"}, role: compressed, out: proj}
+      - {call: Linear, when: $gated_pool, in: {x: x, w: "@compressed"}, role: pool_value, out: proj}
+      - {call: Linear, when: $gated_pool, in: {x: x, w: "@pool_gate"}, role: pool_gate, out: scores}
+      - {call: Input, when: $kv_sources, attrs: {name: compress, shape: [$compress_refs, 2]}, out: map}
+      - call: ChannelPool
+        when: $gated_pool
+        in: {values: proj, scores: scores, map: map}
+        attrs: {rows: $groups, references: $compress_refs}
+        out: pooled
+      - call: Segment
+        when: $direct_pool
+        in: {x: proj, map: map}
+        attrs: {kind: compress, rows: $groups, references: $compress_refs}
+        out: pooled
+      - call: RMSNorm
+        id: compress
+        when: $kv_sources
+        in: {x: pooled, gamma: "@compressed_norm"}
+        role: compressed_norm
+        attrs: {epsilon: 1.0e-20}
+        out: [kv, pooled_r]
+      - call: Input
+        id: blocks_input
+        when: $candidate_sources
+        attrs: {name: blocks, shape: [$tokens, $blocks]}
+        out: candidate
+      - call: Linear
+        when: {layer: $kv_sources, index_projection: latent}
+        in: {x: kv, w: "@index_k"}
+        role: index_k
+        out: key_projection
+      - call: RMSNorm
+        id: latent_key
+        when: {layer: $kv_sources, index_projection: latent}
+        in: {x: key_projection, gamma: "@key_norm"}
+        role: key_norm
+        attrs: {epsilon: 1.0e-20}
+        out: [keys, key_r]
+      - {call: Linear, when: {layer: $index_sources, index_projection: latent}, in: {x: norm, w: "@index_q"}, role: index_q, out: qi}
+      - {call: Linear, when: {layer: $index_sources, index_projection: hidden}, in: {x: x, w: "@index_q"}, role: index_q, out: qi}
+      - {call: Linear, when: {layer: $index_sources, index_projection: hidden}, in: {x: x, w: "@index_k"}, role: index_k, out: ki}
+      - {call: Input, when: {layer: $index_sources, index_projection: hidden}, attrs: {name: index_compress, shape: [$compress_refs, 2]}, out: imap}
+      - call: Segment
+        when: {layer: $index_sources, index_projection: hidden}
+        in: {x: ki, map: imap}
+        attrs: {kind: index_compress, rows: $groups, references: $compress_refs}
+        out: keys
+      - {call: Input, when: $complete, attrs: {name: complete, shape: [$comparisons]}, out: candidate}
+      - call: Linear
+        when: {layer: $index_sources, index_projection: latent}
+        in: {x: x, w: "@index_weights"}
+        role: index_weights
+        out: weights
+      - call: Index
+        id: select
+        when: {layer: $index_sources, index_projection: latent}
+        in: {q: qi, keys: keys, candidates: candidate, weights: weights}
+        attrs: {pairs: $index_pairs, scan: $scan, heads: $index_heads, width: $index_width, k: $topk, layer: $layer}
+        out: index
+      - call: Index
+        id: select
+        when: {layer: $index_sources, index_projection: hidden}
+        in: {q: qi, keys: keys, candidates: candidate}
+        attrs: {pairs: $index_pairs, scan: $scan, heads: $index_heads, width: $index_width, k: $topk, layer: $layer}
+        out: index
+      - {call: Input, when: $sliding, attrs: {name: sliding, shape: [$tokens, 0]}, out: index}
+      - call: SparseAttentionWithSink
+        in: {q: q, kv: local, index: index, mask: mask, compressed: kv, sink: "@sink"}
+        attrs:
+          d: $head_width
+          heads: $heads
+          window: $window
+          rotary: $rotary
+          pairs: $pairs
+          compressed_pairs: $compressed_pairs
+          kv_rows: $kv_rows
+          layer: $layer
+        out: [latent, stats]
+      - {call: View, in: {x: latent}, attrs: {shape: [$group_rows, $group_width]}, out: groups}
+      - {call: Input, attrs: {name: groups, shape: [$group_offsets], dtype: int64}, out: offsets}
+      - call: GroupedMatmul
+        in: {x: groups, weights: ["@o1"], offsets: offsets}
+        attrs: {rows: $output_rows}
+        role: o1
+        out: grouped
+      - {call: View, in: {x: grouped}, attrs: {shape: [$tokens, $merged_width]}, out: merged}
+      - {call: Linear, in: {x: merged, w: "@o2"}, role: o2, out: y}
+
+network:
+  - {call: Input, module: embedding, attrs: {name: tokens, shape: [$tokens]}, out: ids}
+  - {call: Embedding, module: embedding, in: {table: "@input", ids: ids}, out: x}
+  - {call: Vision, module: vision, when: $vision_enabled, out: visual}
+  - {call: Add, module: embedding, when: $vision_enabled, in: {left: x, right: visual}, out: x}
+  - {call: Input, module: embedding, attrs: {name: valid, shape: [$tokens], dtype: bool}, out: mask}
+  - call: View
+    module: embedding
+    in: {x: x}
+    attrs: {shape: [$tokens, $streams, $hidden_size], strides: [$hidden_size, 0, 1]}
+    out: state
+  - {call: Input, module: embedding, attrs: {name: initial_pre, shape: [$tokens, $streams], dtype: FP32}, out: previous}
+  - repeat: $num_hidden_layers
+    carry: [state, previous]
+    body:
+      - {call: Engram, module: engram, when: [1, 14], in: {x: state}, out: state}
+      - {call: ResidualMix, module: attn_hc, in: {state: state, previous: previous}, out: [x, attn_mix]}
+      - {call: PreNorm, module: attn_norm, in: {x: x}, out: x}
+      - {call: Attention, module: attention, in: {x: x, mask: mask}, share: [kv, index, candidate, keys], out: a}
+      - {call: StreamExpand, module: attn_hc, in: {state: state, mix: attn_mix, x: a}, out: middle}
+      - {call: ResidualMix, module: ffn_hc, in: {state: middle, previous: attn_mix}, out: [x, previous]}
+      - {call: PreNorm, module: ffn_norm, in: {x: x}, out: x}
+      - use: TopKMoE
+        module: moe
+        with: {shared_expert: true, statistics: true, gate_before_down: true}
+        in: {x: x, mask: mask}
+        out: y
+      - {call: StreamExpand, module: ffn_hc, in: {state: middle, mix: previous, x: y}, out: state}
+  - {call: StreamCollapse, module: head, in: {state: state, mix: previous}, out: hidden}
+  - {call: PreNorm, module: final_norm, in: {x: hidden}, out: hidden}
+  - {call: Input, module: head, attrs: {name: supervised, shape: [$supervised, 2]}, out: map}
+  - call: Segment
+    module: head
+    in: {x: hidden, map: map}
+    attrs: {kind: supervised, rows: $supervised, references: $supervised}
+    out: selected
+  - {call: Linear, module: head, in: {x: selected, w: "@output"}, role: output, out: y}
