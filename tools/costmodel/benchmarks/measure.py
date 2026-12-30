@@ -9,9 +9,13 @@ import hashlib
 import json
 import os
 import random
+import re
+import shutil
 import statistics
 import subprocess
+import tempfile
 import time
+from collections import Counter
 from datetime import timedelta
 from pathlib import Path
 
@@ -24,11 +28,11 @@ def emit(**row):
 
 
 def rank():
-    return int(os.getenv("LOCAL_RANK", 0))
+    return int(os.getenv("LOCAL_RANK", "0"))
 
 
 def world():
-    return int(os.getenv("WORLD_SIZE", 1))
+    return int(os.getenv("WORLD_SIZE", "1"))
 
 
 def sync():
@@ -40,6 +44,34 @@ def sync():
 
 def event():
     return torch.cuda.Event(enable_timing=True)
+
+
+def resources(launch, offline=False):
+    """Describe the compiled Triton kernel, keeping static and runtime metrics separate."""
+    binary = launch.asm["cubin"]
+    info = {"sha256": hashlib.sha256(binary).hexdigest(), "shared": launch.metadata.shared}
+    if not offline:
+        info.update(registers=launch.n_regs, spills=launch.n_spills)
+    tool = shutil.which("cuobjdump") or shutil.which("cuobjdump", path="/usr/local/cuda/bin")
+    if tool:
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "kernel.cubin"
+            f.write_bytes(binary)
+            try:
+                raw = subprocess.check_output(
+                    [tool, "--dump-sass", "--dump-resource-usage", str(f)], text=True, timeout=15
+                )
+            except (subprocess.SubprocessError, OSError) as e:
+                info["disassembly_error"] = str(e)[:300]
+            else:
+                ops = re.findall(r"/\*[a-f\d]+\*/\s+(?:@!?[UP0-9]+\s+)?([A-Z0-9]+)", raw)
+                info["static_instructions"] = dict(Counter(ops))
+                if offline:
+                    from instructions import inspect
+
+                    info["analysis"] = inspect(raw.splitlines())
+                    info["usage"] = dict(re.findall(r"\b([A-Z]+):(\d+)", raw))
+    return info
 
 
 def telemetry():

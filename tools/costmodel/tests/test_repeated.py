@@ -359,6 +359,17 @@ class RepeatTests(unittest.TestCase):
         self.assertEqual(base["effective"]["g0.fp32"], 52000)
         self.assertEqual(loop["effective"]["g0.fp32"], Fraction(64000*256, 344))
 
+    def test_static_prefix_stops_before_the_first_control_transfer(self):
+        from benchmarks.instructions import inspect
+
+        entry = ["/*0000*/ IADD3 R0, R2, R3, R4;", "/*0010*/ NOP;"]
+        self.assertEqual(inspect(entry)["prefix_issue"], 1)
+        for transfer in ("@P0 EXIT", "@!P1 BRA 0x40", "RET.ABS.NODEC R20 0x0"):
+            with self.subTest(transfer=transfer):
+                result = inspect(entry + [f"/*0020*/ {transfer};", "/*0030*/ IMAD R3, R4, R1, R0;"])
+                self.assertEqual(result["prefix_issue"], 1)
+                self.assertEqual(result["static"]["issued"], 3)
+
     def test_staged_simt_matches_the_layout_and_counts_paired_fmas(self):
         from benchmarks.instructions import inspect
 

@@ -5,45 +5,11 @@ is optional. Static instruction counts are not dynamic transaction counts.
 """
 
 import argparse
-from collections import Counter
-import hashlib
-from pathlib import Path
-import re
-import shutil
-import subprocess
-import tempfile
+from functools import partial
 
 import torch
-
-from measure import experiment, emit, measure
+from measure import emit, experiment, measure, resources
 from shapes import _attention
-
-
-def resources(launch, offline=False):
-    binary = launch.asm["cubin"]
-    info = dict(sha256=hashlib.sha256(binary).hexdigest(), shared=launch.metadata.shared)
-    if not offline:
-        info.update(registers=launch.n_regs, spills=launch.n_spills)
-    tool = shutil.which("cuobjdump") or shutil.which("cuobjdump", path="/usr/local/cuda/bin")
-    if tool:
-        with tempfile.TemporaryDirectory() as d:
-            f = Path(d) / "kernel.cubin"
-            f.write_bytes(binary)
-            try:
-                raw = subprocess.check_output(
-                    [tool, "--dump-sass", "--dump-resource-usage", str(f)], text=True, timeout=15
-                )
-            except (subprocess.SubprocessError, OSError) as e:
-                info["disassembly_error"] = str(e)[:300]
-            else:
-                ops = re.findall(r"/\*[a-f\d]+\*/\s+(?:@!?[UP0-9]+\s+)?([A-Z0-9]+)", raw)
-                info["static_instructions"] = dict(Counter(ops))
-                if offline:
-                    from instructions import inspect
-
-                    info["analysis"] = inspect(raw.splitlines())
-                    info["usage"] = dict(re.findall(r"\b([A-Z]+):(\d+)", raw))
-    return info
 
 
 def offline(args):
@@ -83,6 +49,7 @@ def offline(args):
 
 def run(args):
     rows = args.rows
+    completed = 0
     for dim in args.widths:
         bank = torch.randn((args.bank, dim), device="cuda", dtype=torch.bfloat16)
         for heads in args.heads:
@@ -105,25 +72,15 @@ def run(args):
                         raise ValueError("slots must be a multiple of tile")
                     name = f"sparse.{pattern}.{heads}.{dim}.{tile}"
 
-                    def launch():
-                        return _attention[(rows,)](
-                            query,
-                            bank,
-                            ids,
-                            result,
-                            slots,
-                            heads,
-                            dim,
-                            tile,
-                            num_warps=args.warps,
-                            num_stages=1,
-                        )
-
                     try:
+                        launch = partial(
+                            _attention[(rows,)], query, bank, ids, result, slots, heads, dim, tile,
+                            num_warps=args.warps, num_stages=1,
+                        )
                         compiled = launch()
                         metrics = resources(compiled)
                     except Exception as e:
-                        emit(case=name, error=str(e)[:400])
+                        emit(case=name, error=str(e)[-800:], cause=str(e.__cause__ or "")[-400:])
                         continue
                     deviation = (result[:4].float() - ref).abs().max().item()
                     torch.testing.assert_close(result[:4].float(), ref, rtol=0.01, atol=0.005)
@@ -151,6 +108,9 @@ def run(args):
                             compiler=metrics,
                             max_error=deviation,
                         )
+                    completed += 1
+    if not completed:
+        raise RuntimeError("No attention kernel passed. Check the per-case compiler errors.")
 
 
 if __name__ == "__main__":

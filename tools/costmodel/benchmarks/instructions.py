@@ -5,12 +5,12 @@ This is offline inspection. No CUDA context, model or tensor is required.
 """
 
 import argparse
-from collections import Counter
 import json
 import os
 import re
 import subprocess
 import time
+from collections import Counter
 
 LINE = re.compile(r"^\s*/\*([0-9a-f]+)\*/\s*(?:@\S+\s+)?([A-Z][A-Za-z0-9_.]*)\s*([^;]*);")
 
@@ -131,7 +131,16 @@ def inspect(lines):
             body = [pc for pc, _, _ in rows if loop["start"] <= pc <= loop["end"]]
             if all(pc in delays for pc in body):
                 loop["warp_cycles"] = sum(delays[pc] for pc in body)
-    return dict(static=summary(rows), back_edges=loops)
+    # Count the straight-line entry block separately from the whole
+    # disassembly. Even a predicated exit can skip the remaining code.
+    transfers = ("BRA", "BRX", "JMP", "JMX", "CALL", "RET", "EXIT", "KILL", "BREAK", "BSYNC")
+    prefix_issue = 0
+    for _, op, _ in rows:
+        if op.startswith(transfers):
+            break
+        if op != "NOP":
+            prefix_issue += 1
+    return {"static": summary(rows), "back_edges": loops, "prefix_issue": prefix_issue}
 
 
 def main():
