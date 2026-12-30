@@ -1,0 +1,119 @@
+{
+  "symbols": {
+    "B": 4,
+    "S": 4096
+  },
+  "inputs": {
+    "ids": {
+      "shape": [
+        "B",
+        "S",
+        1
+      ],
+      "dtype": "i32"
+    },
+    "pixels": {
+      "shape": [
+        "B",
+        64,
+        3072
+      ],
+      "dtype": "bf16"
+    },
+    "imageMask": {
+      "shape": [
+        "B",
+        "S",
+        1
+      ],
+      "dtype": "bool"
+    },
+    "noisy": {
+      "shape": [
+        "B",
+        256,
+        3072
+      ],
+      "dtype": "bf16"
+    },
+    "time": {
+      "shape": [
+        "B",
+        256,
+        1
+      ],
+      "dtype": "bf16"
+    },
+    "noiseScale": {
+      "shape": [
+        "B",
+        256,
+        1
+      ],
+      "dtype": "bf16"
+    },
+    "undPos": {
+      "shape": [
+        "B",
+        "S",
+        3
+      ],
+      "dtype": "i32"
+    },
+    "genPos": {
+      "shape": [
+        "B",
+        256,
+        3
+      ],
+      "dtype": "i32"
+    },
+    "qRanges": {
+      "shape": [
+        "B",
+        64,
+        2
+      ],
+      "dtype": "i32"
+    },
+    "kRanges": {
+      "shape": [
+        "B",
+        64,
+        2
+      ],
+      "dtype": "i32"
+    },
+    "typeMap": {
+      "shape": [
+        "B",
+        64,
+        1
+      ],
+      "dtype": "i32"
+    },
+    "ceMask": {
+      "shape": [
+        "B",
+        512,
+        1
+      ],
+      "dtype": "i32"
+    },
+    "mseMask": {
+      "shape": [
+        "B",
+        256,
+        1
+      ],
+      "dtype": "i32"
+    }
+  },
+  "training": {
+    "targets": [
+      "logits",
+      "velocity",
+      "prediction"
+    ]
+  }
+}

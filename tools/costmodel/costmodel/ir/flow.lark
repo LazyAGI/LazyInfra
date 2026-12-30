@@ -1,0 +1,54 @@
+// Flow 2. The first flow is the entry. Declarations have file scope.
+start: (record_def | flow | communication | layers)+
+layers: "layer" NAME ("," NAME)*
+communication: "comm" NAME ":" NAME "on" NAME ("for" NAME ("," NAME)*)?
+record_def: "record" NAME "{" field (","? field)* "}"
+field: NAME                            -> required_field
+     | NAME "?"                        -> optional_field
+
+flow: "flow" NAME formals? signature "->" signature "{" stmt+ "}"
+signature: "[" port ("," port)* "]"
+port: NAME (":" NAME)?
+formals: "<" formal ("," formal)* ">"
+formal: NAME domain? ("=" literal)?
+domain: ":" "{" literal ("," literal)* "}"
+
+?stmt: ports ("->" step)+ "->" ports   -> pipeline
+     | lanes "->" node "->" lanes      -> simd
+     | NAME "=" NAME "{" (wire ("," wire)*)? "}" -> construct
+     | NAME "=" wire             -> alias
+     | NAME "=" "none"           -> absent
+     | choice
+     | requirement
+choice: "match" reference "->" exports "{" arm+ "}"
+exports: "[" NAME ("," NAME)* "]"
+arm: literal ("," literal)* "{" stmt+ "}"
+requirement: "require" term ("or" term)*
+term: reference "==" literal
+
+?step: node | "repeat" count node      -> repeat
+?count: INT                            -> number
+      | reference
+node: (NAME ":")? NAME options?
+options: "<" option ("," option)* ">"
+option: NAME ":" value
+?value: reference | literal | param_ref
+param_ref: "@" NAME "." NAME
+reference: "$" NAME
+
+?literal: NAME                         -> enum
+        | SIGNED_NUMBER                -> number
+        | ESCAPED_STRING               -> string
+        | "true"                       -> true
+        | "false"                      -> false
+
+ports: "[" wire ("," wire)* "]"
+lanes: "(" wire ("," wire)+ ")"
+wire: NAME ("." NAME)?
+NAME: /(?!(?:record|flow|repeat|true|false|match|require|or|none|comm|on|for)\b)[A-Za-z_][A-Za-z_0-9]*/
+%import common.INT
+%import common.SIGNED_NUMBER
+%import common.ESCAPED_STRING
+%import common.WS
+%ignore WS
+%ignore /#[^\n]*/

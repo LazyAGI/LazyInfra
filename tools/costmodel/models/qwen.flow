@@ -1,0 +1,166 @@
+# Qwen/Qwen3.8-Flash-Next. PLE layer ids in the checkpoint are one-based.
+comm grad:AllReduce on tp
+comm grad:AllReduce on ep
+comm grad:AllReduce on dp
+comm grad:ReduceScatter on dp for Wgrad
+comm weight:AllGather on dp for Forward,Recompute,Backward
+comm weight:AllGather on fsdp for Forward,Recompute,Backward
+comm grad:ReduceScatter on fsdp for Wgrad
+comm grad:AllReduce on fsdp for Wgrad
+comm weight:AllGather on gtp_remat for Forward,Recompute,Backward
+comm grad:ReduceScatter on gtp_remat for Wgrad
+comm grad:AllReduce on gtp_remat for Wgrad
+comm grad:AllReduce on replica for Wgrad
+layer ViTBlock, LinearLayer, FullLayer, PLE, MTP
+# Image and video patches are packed along the visual token axis and use the same tower.
+flow Qwen38FlashNext [ids, patches, positions, mediaMask, draftIds] -> [logits, draftLogits, draftState] {
+    [patches] -> Vision -> [visual]
+    [ids] -> Embedding<vocab:248320, dim:2560, share:tokens> -> [text]
+    [text, visual, mediaMask] -> ReplaceImages -> SeqShard -> ExpandHC<streams:4> -> [h]
+    [positions] -> Coordinates<axes:mrope> -> [rope]
+    [h] -> LinearLayer -> [h1]
+    [h1] -> g -> [context]
+    [context, ids] -> PLE -> SeqShard -> LinearLayer -> LinearLayer -> [h3]
+    [h3, rope] -> FullLayer -> repeat 11 Quartet -> [last, pos]
+    [last] -> g -> [multi]
+    [multi] -> FinalMixer -> LMHead<out:248320, share:lm> -> [logits]
+    [multi, draftIds, pos] -> MTP -> [draftLogits, draftState]
+}
+
+flow Quartet [x, pos] -> [out, p] {
+    [x] -> repeat 3 LinearLayer -> [h]
+    [h, pos] -> FullLayer -> [out, p]
+}
+
+flow Vision<depth=27> [patches] -> [out] {
+    [patches] -> PatchConv<out:1152, bias:true> -> PositionAdd<table:2304>
+              -> repeat $depth ViTBlock -> LayerNorm -> TileMerge<factor:2>
+              -> Linear<out:4608, bias:true> -> GELU -> Linear<out:2560, bias:true> -> [out]
+}
+
+flow ViTBlock [x] -> [out] {
+    [x] -> LayerNorm -> QKV<dim:1152, bias:true> -> [q,k,v]
+    (q,k) -> RoPE<axes:hw> -> (rq,rk)
+    [rq,rk,v] -> SelfAttention<head:72, causal:false> -> Linear<out:1152, bias:true> -> [a]
+    [x,a] -> Add -> [h]
+    [h] -> LayerNorm -> Linear<out:4304, bias:true> -> GELU<approx:tanh>
+        -> Linear<out:1152, bias:true> -> [m]
+    [h,m] -> Add -> [out]
+}
+
+flow PLE [state, ids] -> [out] {
+    [ids] -> NGram<order:3, heads:8> -> HashEmbedding<rows:320001536, dim:160> -> [emb]
+    [emb] -> key:Linear<out:10240> -> RMSNorm<group:2560, affine:channel> -> [k]
+    [emb] -> value:Linear<out:2560> -> [v]
+    [state] -> RMSNorm<group:2560, affine:channel> -> [q]
+    [q,k] -> SignedRootGate<streams:4> -> [gate]
+    [v,gate] -> Inject<streams:4> -> [gated]
+    [gated] -> RMSNorm<group:2560, affine:channel> -> DepthConv<kernel:4, dilation:3> -> SiLU -> [local]
+    [gated,local] -> Add -> [update]
+    [state,update] -> Add -> [out]
+}
+
+# Qwen HC uses independent sigmoid mixing and injection, without Sinkhorn.
+flow HCMix [n] -> [mixed] {
+    [n] -> Linear<out:320> -> Scale<factor:0.25> -> SiLU -> Linear<out:10240> -> Sigmoid -> [w]
+    [n,w] -> WeightedMean<streams:4> -> [mixed]
+}
+
+flow Mixer [state] -> [x, weights] {
+    [state] -> RMSNorm<group:2560, affine:channel> -> [n]
+    [n] -> HCMix -> [x]
+    [n] -> Linear<out:4> -> Scale<factor:0.25> -> Sigmoid -> Scale<factor:2> -> [weights]
+}
+
+flow FinalMixer [state] -> [x] {
+    [state] -> RMSNorm<group:2560, affine:channel> -> HCMix -> [x]
+}
+
+flow LinearLayer [state] -> [out] {
+    [state] -> Mixer -> [x,w]
+    [x] -> g -> GatedDeltaNet -> f -> [a]
+    [state,a,w] -> PostAttention -> [out]
+}
+
+flow FullLayer [state,pos] -> [out,pos] {
+    [state] -> Mixer -> [x,w]
+    [x] -> g -> [full]
+    [full,pos] -> QSA -> f -> [a]
+    [state,a,w] -> PostAttention -> [out]
+}
+
+flow PostAttention [state,a,w] -> [out] {
+    [a,w] -> Inject<streams:4> -> [delta]
+    [state,delta] -> Add -> [h]
+    [h] -> Mixer -> [x,weight]
+    [x] -> MoE -> [m]
+    [m,weight] -> Inject<streams:4> -> [update]
+    [h,update] -> Add -> [out]
+}
+
+flow GatedDeltaNet [x] -> [y] {
+    [x] -> qkv:Linear<out:10240,tp:column,segments:"2048,2048,6144"> -> DepthConv<kernel:4> -> SiLU
+        -> SplitQKV<q:2048, k:2048, v:6144> -> [q,k,v]
+    [x] -> z:Linear<out:6144, tp:column> -> [gate]
+    [x] -> b:Linear<out:48, tp:column> -> Sigmoid -> [beta]
+    [x] -> a:Linear<out:48, tp:column> -> LogDecay -> [decay]
+    [q,k,v,decay,beta] -> GatedDeltaRule<head:128> -> [o]
+    [o,gate] -> GatedNorm<group:128> -> OutProj<out:2560> -> [y]
+}
+
+flow QSA<budget=2048> [x,pos] -> [y] {
+    [x] -> qGate:Linear<out:12288, tp:column> -> SplitAxes<head:512> -> [qHeads,gHeads]
+    [qHeads] -> FlattenHeads -> [raw]
+    [gHeads] -> FlattenHeads -> [gate]
+    [raw] -> RMSNorm<group:256> -> [q]
+    [x] -> key:Linear<out:512, tp:column> -> GatherHeads<head:256> -> RMSNorm<group:256> -> [k]
+    [x] -> value:Linear<out:512, tp:column> -> GatherHeads<head:256> -> HeadGrad -> [v]
+    [q,pos] -> ApplyRoPE<axes:mrope,dim:64,heads:24> -> [rq]
+    [k,pos] -> ApplyRoPE<axes:mrope,dim:64,heads:2> -> HeadGrad -> [rk]
+    [x,pos] -> Indexer<budget:$budget> -> [indices]
+    [rq,rk,v,indices] -> IndexedAttention<head:256, budget:$budget> -> [ctx]
+    [gate] -> Sigmoid -> [sig]
+    [ctx,sig] -> Mul -> OutProj<out:2560> -> [y]
+}
+
+flow Indexer<budget, ratio=4> [x,pos] -> [indices] {
+    [x] -> Linear<out:640> -> Split<left:512> -> [q,k]
+    [q] -> RMSNorm<group:128> -> [qn]
+    [qn,pos] -> ApplyRoPE<axes:mrope,dim:64,heads:4> -> [rq]
+    [k,pos] -> CompressMean<ratio:$ratio> -> [pooled,groupPos]
+    [pooled] -> RMSNorm<group:128> -> [kn]
+    [kn,groupPos] -> ApplyRoPE<axes:mrope, dim:64> -> [rk]
+    [rq,rk] -> IndexScores<head:128> -> SelectGroups<budget:$budget, ratio:$ratio> -> [indices]
+}
+
+flow MoE<experts=512, top=10> [x] -> [out] {
+    [x] -> Router<experts:$experts, top:$top, score:softmax> -> [weights,ids]
+    [x,weights,ids] -> QwenRouted<experts:$experts,top:$top> -> [routed]
+    [x] -> gate:Linear<out:640> -> SiLU -> [a]
+    [x] -> up:Linear<out:640> -> [b]
+    [a,b] -> Mul -> Linear<out:2560> -> [shared]
+    [x] -> sharedGate:Linear<out:1> -> Sigmoid -> [w]
+    [shared,w] -> Mul -> [weighted]
+    [routed,weighted] -> Add -> [out]
+}
+
+# One speculative step. Backbone multi-stream is tapped before the final mixer.
+flow MTP [multi,ids,pos] -> [logits,state] {
+    [ids] -> Embedding<vocab:248320, dim:2560, share:tokens> -> RMSNorm -> Linear<out:2560> -> [e]
+    [multi] -> RMSNorm -> BranchLinear<streams:4> -> [h]
+    [h,e] -> BranchAdd<streams:4> -> SeqShard -> [fused]
+    [fused,pos] -> FullLayer -> [local,p]
+    [local] -> g -> [state]
+    [state] -> FinalMixer -> LMHead<out:248320, share:lm> -> [logits]
+}
+
+flow QwenRouted<experts=512,top=10> [x,weights,ids] -> [routed] {
+    [x,weights,ids] -> Dispatch<experts:$experts> -> [t,p,route]
+    [t] -> CopyETP -> [et]
+    [et,route] -> GroupedLinear<experts:$experts,out:1280,segments:"640,640"> -> Split<left:640> -> [gate,up]
+    [gate] -> SiLU -> [a]
+    [a,up] -> Mul -> [v]
+    [v,route] -> GroupedLinear<experts:$experts,out:2560,tp:row> -> ExpertReduce -> [u]
+    [u,p] -> Mul -> [z]
+    [z,route] -> Combine<top:$top> -> [routed]
+}

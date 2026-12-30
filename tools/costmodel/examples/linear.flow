@@ -1,0 +1,14 @@
+comm grad:AllReduce on tp
+comm grad:AllReduce on dp
+comm grad:ReduceScatter on dp for Wgrad
+comm weight:AllGather on dp for Forward,Recompute,Backward
+comm weight:AllGather on fsdp for Forward,Recompute,Backward
+comm grad:ReduceScatter on fsdp for Wgrad
+comm grad:AllReduce on fsdp for Wgrad
+comm weight:AllGather on gtp_remat for Forward,Recompute,Backward
+comm grad:ReduceScatter on gtp_remat for Wgrad
+comm grad:AllReduce on gtp_remat for Wgrad
+comm grad:AllReduce on replica for Wgrad
+flow Projections [x] -> [y] {
+    [x] -> CopyTP -> col:Linear<out:32,tp:column> -> row:Linear<out:16,tp:row> -> f -> [y]
+}

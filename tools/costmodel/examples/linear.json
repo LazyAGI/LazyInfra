@@ -1,0 +1,4 @@
+{
+  "inputs": {"x": {"shape": [8,3,8]}},
+  "training": {"inputs": ["x"]}
+}

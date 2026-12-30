@@ -1,0 +1,23 @@
+comm grad:AllReduce on tp
+comm grad:AllReduce on dp
+comm grad:ReduceScatter on dp for Wgrad
+comm weight:AllGather on dp for Forward,Recompute,Backward
+comm weight:AllGather on fsdp for Forward,Recompute,Backward
+comm grad:ReduceScatter on fsdp for Wgrad
+comm grad:AllReduce on fsdp for Wgrad
+comm weight:AllGather on gtp_remat for Forward,Recompute,Backward
+comm grad:ReduceScatter on gtp_remat for Wgrad
+comm grad:AllReduce on gtp_remat for Wgrad
+comm grad:AllReduce on replica for Wgrad
+layer ResidualMLP
+flow Stack<depth=3> [x] -> [y] {
+    [x] -> repeat $depth ResidualMLP -> [y]
+}
+
+flow ResidualMLP [h] -> [y] {
+    [h] -> RMSNorm -> g -> [x]
+    [x] -> gate:UpProj<out:12288> -> SiLU -> [a]
+    [x] -> up:UpProj<out:12288> -> [b]
+    [a, b] -> Mul -> DownProj<out:4096> -> f -> [r]
+    [h, r] -> Add -> [y]
+}

@@ -1,0 +1,100 @@
+# SenseNova-U1.5-8B-MoT. SenseUmm packed forward. Both streams share the depth index.
+comm grad:AllReduce on tp
+comm grad:AllReduce on dp
+comm grad:ReduceScatter on dp for Wgrad
+comm weight:AllGather on dp for Forward,Recompute,Backward
+comm weight:AllGather on fsdp for Forward,Recompute,Backward
+comm grad:ReduceScatter on fsdp for Wgrad
+comm grad:AllReduce on fsdp for Wgrad
+comm weight:AllGather on gtp_remat for Forward,Recompute,Backward
+comm grad:ReduceScatter on gtp_remat for Wgrad
+comm grad:AllReduce on gtp_remat for Wgrad
+comm grad:AllReduce on replica for Wgrad
+layer MoT, PatchEncoder, TimeEmbedding, PixelHead
+record Geometry {rope, qRanges, kRanges, typeMap}
+
+flow SenseNovaU15<layers=42> [ids, pixels, imageMask, noisy, time, noiseScale,
+    undPos, genPos, qRanges, kRanges, typeMap, ceMask, mseMask] -> [logits, velocity, prediction] {
+
+    [ids] -> Embedding<vocab:151936, dim:4096> -> [text]
+    [pixels] -> vision:PatchEncoder -> [visual]
+    [text, visual, imageMask] -> ReplaceImages -> [und]
+
+    [noisy] -> visionGen:PatchEncoder -> [image]
+    [time] -> step:TimeEmbedding -> [t]
+    [noiseScale] -> Scale<factor:0.0625> -> scale:TimeEmbedding -> [s]
+    [image, t] -> Add -> [timed]
+    [timed, s] -> Add -> [gen]
+
+    [undPos, genPos] -> Pack -> Coordinates<axes:thw> -> [rope]
+    (und, gen) -> SeqShard -> (undLocal, genLocal)
+    geometry = Geometry{rope,qRanges,kRanges,typeMap}
+    [undLocal, genLocal, geometry] -> repeat $layers MoT -> [u, v, finalGeometry]
+    (u, v) -> RMSNorm -> (undHidden, genHidden)
+
+    (undHidden, genHidden) -> g -> (textStates, imageStates)
+    [textStates, ceMask] -> Select -> LMHead<out:151936> -> [logits]
+    [imageStates] -> PixelHead -> [allPixels]
+    [allPixels, mseMask] -> Select -> [prediction]
+    [noisy, mseMask] -> Select -> [z]
+    [time, mseMask] -> Select -> [stepTime]
+    [z, prediction, stepTime] -> Velocity<eps:0.05> -> [velocity]
+}
+
+# Each row encodes one 32x32 RGB tile. PatchConv and MergeConv use disjoint strides.
+flow PatchEncoder [pixels] -> [tokens] {
+    [pixels] -> TileSplit<factor:2> -> PatchConv<out:1024, bias:true> -> GELU
+             -> RoPE<axes:hw> -> TileMerge<factor:2> -> MergeConv<out:4096, bias:true> -> [tokens]
+}
+
+flow TimeEmbedding [t] -> [embedding] {
+    [t] -> Sinusoid<dim:256> -> Linear<out:4096, bias:true> -> SiLU
+        -> Linear<out:4096, bias:true> -> [embedding]
+}
+
+flow MoT [u, v, geo:Geometry] -> [nextU, nextV, geo:Geometry] {
+    (u, v) -> RMSNorm -> (un, vn)
+    [un] -> undQKV:StreamQKV -> [uq, uk, uv]
+    [vn] -> genQKV:StreamQKV -> [gq, gk, gv]
+
+    [uq, gq] -> Pack -> [q]
+    [uk, gk] -> Pack -> [k]
+    [uv, gv] -> Pack -> [value]
+    [q, geo.rope] -> ApplyRoPE<axes:thw> -> [rq]
+    [k, geo.rope] -> ApplyRoPE<axes:thw> -> [rk]
+    [rq, rk, value, geo.qRanges, geo.kRanges, geo.typeMap] -> PackedAttention<head:128> -> [ctx]
+    [ctx, uq] -> Unpack -> [uc, gc]
+
+    [uc] -> undOut:OutProj<out:4096> -> f -> [ua]
+    [gc] -> genOut:OutProj<out:4096> -> f -> [ga]
+    [u, ua] -> Add -> undFFN:ResidualMLP -> [nextU]
+    [v, ga] -> Add -> genFFN:ResidualMLP -> [nextV]
+}
+
+flow StreamQKV [h] -> [q, k, v] {
+    [h] -> g -> [x]
+    [x] -> query:Linear<out:4096, tp:column> -> [q0]
+    [x] -> key:Linear<out:1024, tp:column> -> [k0]
+    [x] -> value:Linear<out:1024, tp:column> -> [v]
+    (q0, k0) -> AxisNorm -> (q, k)
+}
+
+flow AxisNorm [x] -> [y] {
+    [x] -> SplitAxes<head:128> -> [temporal, spatial]
+    (temporal, spatial) -> RMSNorm<group:64> -> (t, hw)
+    [t, hw] -> JoinAxes<head:128> -> [y]
+}
+
+flow ResidualMLP [h] -> [y] {
+    [h] -> RMSNorm -> g -> [x]
+    [x] -> gate:UpProj<out:12288> -> SiLU -> [a]
+    [x] -> up:UpProj<out:12288> -> [b]
+    [a, b] -> Mul -> DownProj<out:4096> -> f -> [r]
+    [h, r] -> Add -> [y]
+}
+
+flow PixelHead [x] -> [patches] {
+    [x] -> PixelShuffle<factor:2> -> Conv2D<kernel:3, out:1024> -> GELU
+        -> PixelShuffle<factor:2> -> Conv2D<kernel:3, out:192>
+        -> PixelShuffle<factor:8> -> TileMerge<factor:32> -> [patches]
+}

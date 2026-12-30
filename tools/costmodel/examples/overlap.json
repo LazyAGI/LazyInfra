@@ -1,0 +1,4 @@
+{
+  "inputs": {"x": {"shape": [4,2,8]}},
+  "training": {"recompute": ["Overlap/A","Overlap/B"]}
+}

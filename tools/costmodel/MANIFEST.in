@@ -1,0 +1,6 @@
+recursive-include native *.hpp
+recursive-include docs *.md
+recursive-include models *.flow
+recursive-include inputs *.json
+recursive-include examples *.flow *.json
+recursive-include tests *.py *.json

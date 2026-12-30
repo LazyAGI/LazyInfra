@@ -1,0 +1,14 @@
+comm grad:AllReduce on tp
+comm grad:AllReduce on dp
+comm grad:ReduceScatter on dp for Wgrad
+comm weight:AllGather on dp for Forward,Recompute,Backward
+comm weight:AllGather on fsdp for Forward,Recompute,Backward
+comm grad:ReduceScatter on fsdp for Wgrad
+comm grad:AllReduce on fsdp for Wgrad
+comm weight:AllGather on gtp_remat for Forward,Recompute,Backward
+comm grad:ReduceScatter on gtp_remat for Wgrad
+comm grad:AllReduce on gtp_remat for Wgrad
+comm grad:AllReduce on replica for Wgrad
+flow Overlap [x] -> [y] {
+    [x] -> A:Linear<out:8> -> B:Linear<out:8> -> C:Linear<out:8> -> [y]
+}

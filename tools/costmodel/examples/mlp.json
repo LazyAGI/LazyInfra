@@ -1,0 +1,4 @@
+{
+  "inputs": {"h": {"shape": [1,4096,4096], "sequence_parallel": true}},
+  "training": {"inputs": ["h"], "targets": ["y"]}
+}
