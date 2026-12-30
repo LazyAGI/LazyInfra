@@ -13,6 +13,7 @@ from ..planning.dense_update import dense_packet
 from ..planning.elementwise import grouped_transpose, masked_output, weighted_swiglu_steps
 from ..planning.expert_update import expert_packets
 from ..planning.matrix import staged_simt_issue, tiled_gemm
+from ..planning.projection_tiles import geometry as projection_geometry, stream_tiles
 from ..planning.table_update import sinkhorn_update
 from ..planning.vocabulary import (
     attach_row_costs, balance_rows, bounded_loss, endpoint_rows, head_geometry, select_rows,
@@ -407,6 +408,8 @@ def _compute(compiler, values, node, role, phase, policy, ep, meta, caps, reduct
         threads = policy["stream_projection_threads"].get(direction)
         _stream_projection(result, phase, policy["stream_projection_tile_bytes"], kernel, threads,
                            staged=policy.get("stream_projection_staged", False))
+        if policy.get("stream_projection_reuse") and phase in ("forward", "recompute"):
+            stream_tiles(result)
     elif policy.get("stream_projection_tile_bytes") and node.op in ("StreamFactors", "StreamFactorsGrad"):
         _stream_factors(result, node)
     return result
@@ -418,11 +421,7 @@ def _projection_blocks(phase, rows, width, coefficients, chunk, kernel):
     for copies, size in ((full, chunk), (1, tail)):
         if not size or not copies:
             continue
-        m, n, k = size, coefficients, width
-        if phase == "dw":
-            m, n, k = coefficients, width, size
-        elif phase == "dx":
-            n, k = width, coefficients
+        m, n, k = projection_geometry(phase, size, width, coefficients)
         work = tiled_gemm((m, n, k), tuple(kernel), 4, accumulate=phase == "dw")
         yield copies, work.blocks, work.issued, work.request_bytes
 
@@ -468,10 +467,14 @@ def _stream_projection(price, phase, budget, kernel, threads=None, *, staged=Fal
         spans = [(kind, 4*tile*width if start == index else size, start, end)
                  for kind, size, start, end in spans]
         if phase == "dw":
-            # The correction kernel also writes the FP32 copy used by dW,
-            # reusing the direct-gradient allocation. Its BF16 read is
-            # charged here. Each addmm reads the previous partial dW.
-            main["bytes"] += (chunks+1)*price["material_bytes"]
+            # The base GEMM already charges one output write. Account for
+            # zeros_like plus a complete read and write on every addmm.
+            accumulator = 4 * prod(shape)
+            main["bytes"] += 2 * chunks * accumulator
+            if kernel:
+                # tiled_gemm(accumulate=True) already includes both accesses.
+                main["l2_bytes"] += accumulator
+                audit["l2_bytes"] = main["l2_bytes"]
         else:
             cast["flops"] += 2*rows*width+rows
             cast["bytes"] += 4*rows
@@ -949,6 +952,7 @@ def place(builder, task, template, counts):
     sparse_gradients = defaultdict(list)
     sink_gradients = {}
     projections, corrections = set(), {}
+    direct_gradients = {}
     masked = set()
     if policy.get("attention_output_mask"):
         for call in builder.calls:
@@ -1072,6 +1076,14 @@ def place(builder, task, template, counts):
                 value = corrections[base.id]
                 result["correction_from"] = value.node
                 result["input_reads"][value].append(result["write_index"])
+                if policy.get("stream_projection_reuse"):
+                    direct_gradients[base.id] = node.id
+            if base.id in projections and phase == "dw" and policy.get("stream_projection_reuse"):
+                direct = direct_gradients.pop(base.id)
+                stream_tiles(precision[direct], result)
+                precision[node.id] = dict(ops=[], fused_into=direct, audit=result["audit"])
+                calls.append((role, phase, result["audit"]["inputs"]))
+                continue
             if node.op == "GradSum" and not result.get("alias"):
                 # The direct contribution already includes the correction.
                 for value in tuple(result["input_reads"]):
@@ -1307,6 +1319,7 @@ def place(builder, task, template, counts):
                         cost["bytes"] = addition["audit"]["bytes"] = 2*addition["material_bytes"]+2
                 tiled_returns.remove(source_id.node)
     check(not tiled_returns, "tiled return requires a shared expert addition")
+    check(not direct_gradients, "missing weight adjoint for projection reuse")
 
     for first, second in pairs.values():
         site = placements[first]

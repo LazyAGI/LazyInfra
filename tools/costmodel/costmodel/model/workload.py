@@ -428,6 +428,7 @@ def _options(t, overrides, structure):
                     paired_fp4_cache=False, retain_window_prefix=False,
                     expert_packet_host_bytes=0, combine_host_bytes=0, combine_host_layers=0, expert_checkpoint_tail=0,
                     dispatch_checkpoint_tail=0, stream_projection_threads={}, stream_projection_staged=False,
+                    stream_projection_reuse=False,
                     expert_return_tile_columns=0, stream_projection_tile_bytes=0, stream_projection_tiles={},
                     stream_checkpoint_layers=[], stream_checkpoint_depth=1,
                     stream_factor_cache_bytes=0, stream_checkpoint_codec="bf16")
@@ -601,6 +602,8 @@ def _options(t, overrides, structure):
         _check(opts["stream_projection_threads"] and all(
             (opts["stream_projection_tiles"][p][0]*opts["stream_projection_tiles"][p][1]) % threads == 0
             for p, threads in opts["stream_projection_threads"].items()), "SIMT threads must partition their tiles")
+    if opts["stream_projection_reuse"]:
+        _check(opts["stream_projection_tile_bytes"], "projection tile reuse requires streamed projections")
     if opts["stream_projection_tile_bytes"]:
         _check(opts["dual_mhc"] and opts["ordered_sublayers"] and opts["gradient_dtype"] == "fp32",
                "streamed projection requires ordered stream factors and FP32 parameter gradients")

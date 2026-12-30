@@ -625,6 +625,47 @@ class CountedTests(FieldChecks):
                     self.assertEqual(cost["ops"][-1]["bytes"], 6*rows*width+4*rows)
                 elif stage == "forward":
                     self.assertEqual(cost["material_bytes"], 4*rows*(24+1))
+                elif audit["phase"] == "dw":
+                    self.assertEqual(audit["bytes"], 4*(rows*(width+24) + (1+2*3)*width*24))
+
+    def test_streamed_projection_reuses_the_same_tile_until_the_weight_update(self):
+        rows, width, columns = 33, 4*5120, 24
+        tile = 16
+        meta = workload(dict(sequence_length=4*rows), dual_mhc=True, ordered_sublayers=True,
+                        recompute="full", gradient_dtype="fp32", stream_projection_tile_bytes=4*width*tile,
+                        stream_projection_reuse=True, stream_projection_staged=True,
+                        stream_projection_tiles=dict(forward=[64,32,16], dx=[128,64,8], dw=[32,32,16]),
+                        stream_projection_threads=dict(forward=64, dx=128, dw=64))
+        for phase in ("forward", "recompute", "backward"):
+            prices = {k:p for k,p in records(meta, 0, phase)
+                      if p.get("audit", {}).get("name") == "mhc.projection"}
+            physical = [(k,p) for k,p in prices.items() if p["ops"]]
+            self.assertEqual(len(physical), 2)
+            for key, price in physical:
+                ops = price["ops"]
+                self.assertEqual(price["workspace_bytes"], 4*tile*width)
+                self.assertEqual([size for _,size,_,_ in price["spans"]], [4*width*n for n in (16,16,1)])
+                if phase == "backward":
+                    self.assertEqual(len(ops), 10)
+                    self.assertTrue(ops[0]["name"].endswith(".zero"))
+                    dw, = [p for p in prices.values() if p.get("fused_into") == key]
+                    updates = (ops[0], *ops[3::3])
+                    self.assertEqual(sum(op["bytes"] for op in updates), dw["audit"]["bytes"])
+                    self.assertEqual(sum(op["flops"] for op in updates), dw["audit"]["flops"])
+                    self.assertEqual(sum(op.get("l2_bytes", op["bytes"]) for op in updates), dw["audit"]["l2_bytes"])
+                    self.assertEqual(price["weight_reads"]["dense"], (1,4,7))
+                    for n, (_,size,first,last) in zip((16,16,1), price["spans"]):
+                        direct, correction, update = ops[first:last+1]
+                        self.assertEqual(direct["output_encoding"]["format"], "fp32")
+                        self.assertEqual(correction["bytes"], 3*size + 4*n)
+                        self.assertEqual(update["simt_direction"], "dw")
+                        self.assertEqual(update["bytes"], 4*(n*(width+columns)+2*width*columns))
+                else:
+                    self.assertEqual(len(ops), 6)
+                    self.assertEqual([a["instructions"]["cast"] for a in ops[::2]], [n*width for n in (16,16,1)])
+                    self.assertEqual(sum(op["bytes"] for op in ops[1::2]), price["audit"]["bytes"])
+                    self.assertEqual(sum(op["flops"] for op in ops[1::2]), price["audit"]["flops"])
+                    self.assertEqual(price["weight_reads"]["dense"], (1,3,5))
 
     def test_checkpointed_router_keeps_only_selected_logits_for_replay(self):
         meta = workload(recompute="full", router_precision="fp32", selected_router=True)
