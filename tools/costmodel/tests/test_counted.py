@@ -75,6 +75,48 @@ class CountedTests(FieldChecks):
                     self.assertEqual(actual, (expected["flops"], expected["bytes"]))
         self.assertEqual(move(meta, 40, "forward", "head.hidden")["row_width"], 4*5120)
 
+    def test_streamed_vocabulary_saves_both_adjoints_and_masks_short_members(self):
+        from costmodel.planning.vocabulary import member_costs
+
+        kernels = dict(forward=[128, 128, 16], dx=[128, 256, 32], dw=[256, 128, 32],
+                       forward_threads=128, scan_nonfinite=True)
+        adjoint = dict(compute="bf16x9", output="fp32")
+        options = dict(joint_ce=True, head_chunk_rows=64, ce_chunk_rows=64, fsdp=4,
+                       gradient_dtype="fp32", output_forward_precision="fp32", output_precision="fp32",
+                       precision_policy={"operators": {"head.output": dict(dx=adjoint, dw=adjoint)}},
+                       streamed_vocabulary=kernels)
+        counts = [150, 245, 122, 182, 24, 47, 48, 60] * 8
+        meta = workload(dict(sequence_length=1024), head_source_rows=counts, **options)
+        prices = {r["audit"]["name"]: r for _, r in records(meta, 40, "forward") if r.get("audit")}
+        self.assertEqual([o["conversion"] for o in prices["head.output"]["ops"]], ["Cast"])
+        program = prices["loss.cross_entropy"]
+        self.assertEqual(program["ops"][program["gradient_index"]]["direction"], "dw")
+        hidden, vocab = 5120, 129280
+        weights = 4 * hidden * vocab
+        for member, counts in ((0, [64, 64, 47]), (4, [45]), (7, [44])):
+            price = member_costs(program, member, 8, False)
+            self.assertEqual(price["material_bytes"], 4 * sum(counts) * hidden)
+            products = [o for o in price["ops"] if o.get("gemm") and o["flops"]]
+            self.assertEqual([o["direction"] for o in products], ["forward", "dx", "dw"] * len(counts))
+            for i, rows in enumerate(counts):
+                forward, dx, dw = products[3*i:3*i+3]
+                self.assertEqual(forward["shape"], (rows, vocab))
+                self.assertEqual(dx["shape"], (rows, hidden))
+                self.assertEqual(dw["scan_bytes"], 4 * rows * (hidden + vocab))
+                self.assertEqual(dw["useful_flops"], 2 * rows * hidden * vocab)
+                self.assertEqual(forward["bytes"], weights + 4 * rows * (hidden + vocab))
+                self.assertEqual(forward["flops"], 2 * 128 * vocab * hidden)
+                self.assertEqual(forward["gemm_grid"], ((1, vocab//128, 128, forward["flops"]),))
+                self.assertEqual(dx["bytes"], 2 * (weights + 4 * rows * vocab) + 4 * rows * hidden)
+                self.assertEqual(dw["bytes"], 8 * rows * (vocab + hidden) + weights)
+                self.assertEqual(dx["flops"], 9 * 2 * 128 * vocab * hidden)
+                self.assertEqual(dw["flops"], 9 * 2 * ((rows+31)//32 * 32) * vocab * hidden)
+            self.assertEqual(sum(o["bytes"] for o in price["ops"] if o["name"].endswith("chunk_sum")),
+                             3 * weights * (len(counts)-1))
+            self.assertFalse(any(o.get("conversion") == "SplitBF16" for o in price["ops"]))
+        with self.assertRaises(ValueError):
+            workload(**dict(options, streamed_vocabulary=dict(kernels, forward_threads=0)))
+
     def test_local_projection_retains_rank_skew_and_an_ignored_row(self):
         train = dict(sequence_length=1024)
         counts = [0, 17, 23, 256]*16

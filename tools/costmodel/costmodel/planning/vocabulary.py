@@ -156,13 +156,17 @@ def attach_row_costs(price, alternatives, counts):
             check(len(lane) == len(price["ops"]) and lane[index]["name"] == op["name"],
                   "row counts must share a head launch graph")
             variants.append((lane[index]["flops"], lane[index]["bytes"], lane[index].get("vector_flops", 0)))
-        if len(set(variants)) > 1:
-            op["member_work"] = tuple(variants)
-        for name, field in (("l2_bytes", "member_l2"), ("parallel_ctas", "member_ctas")):
+        varies = len(set(variants)) > 1
+        for name, field in (("l2_bytes", "member_l2"), ("parallel_ctas", "member_ctas"),
+                            ("gemm_grid", "member_grid"), ("shape", "member_shape"),
+                            ("scan_bytes", "member_scan"), ("useful_flops", "member_useful")):
             if name in op:
                 values = tuple(alternatives[count]["ops"][index][name] for count in counts)
-                if len(set(values)) > 1:
+                if values.count(values[0]) != len(values):
                     op[field] = values
+                    varies = True
+        if varies:
+            op["member_work"] = tuple(variants)
     for i, (kind, _, first, _) in enumerate(price.get("spans", ())):
         if kind == "workspace":
             sizes = tuple(alternatives[count]["spans"][i][1] for count in counts)
@@ -212,6 +216,14 @@ def member_costs(price, member, stride, template):
                 ops[index]["parallel_ctas"] = max(1, ctas[member])
                 if template:
                     ops[index]["replica_ctas"] = ctas[member::stride]
+            if grids := op.get("member_grid"):
+                ops[index]["gemm_grid"] = grids[member]
+                if template:
+                    ops[index]["replica_grid"] = grids[member::stride]
+            for field, values in (("shape", "member_shape"), ("scan_bytes", "member_scan"),
+                                  ("useful_flops", "member_useful")):
+                if choices := op.get(values):
+                    ops[index][field] = choices[member]
     result = dict(price, ops=ops)
     if spans := price.get("spans"):
         result["spans"] = list(spans)

@@ -1002,6 +1002,13 @@ def stages(device, operations, training, hardware, phase="body", *, participants
             resource = pair if pair in compute or accumulator != "fp32" else dtype
             validate(resource in compute, "dense_tflops", op["name"], pair)
             key.update(kind="operator", topology="local", accumulate=accumulator)
+            # A padded member of a ragged launch program is only a dependency.
+            # Keep its variant table for active peers, but reserve no SM or launch.
+            if op.get("member_work") and not (op["flops"] or op["bytes"] or op.get("vector_flops")
+                                             or op.get("l2_bytes") or op.get("sfu_ops")):
+                key.update(implementation={}, sm_count=hw["sm_count"])
+                result.append(dict(key=key, totals={}, peaks={}, effective={}, discrete={}, launch_ns=0))
+                continue
             rule = _kernel_rule(hw, op, None)
             discrete = _implementation(hw, op, rule=rule)
             rate = compute[resource] * discrete["sm"] / hw["sm_count"]

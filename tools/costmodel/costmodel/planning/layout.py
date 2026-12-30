@@ -1027,7 +1027,7 @@ class _LeafStorage:
                 end = min((i for i in price["reads"].values() if i > reader), default=price["compute_index"])
                 self.caches[identity] = output, cached.get(end-1)
         start = leaf(price["write_index"])
-        self.writers[output] = start
+        self.writers[output] = leaf(price["gradient_index"]) if "gradient_index" in price else start
         kind = "replay" if replay else "activation" if call.phase == "forward" else "adjoint"
         if size := price.get("material_bytes"):
             self.values[output] = set()
@@ -1537,6 +1537,8 @@ def _regions(ctx, positions):
                         written[ident] = written[source]
                         calls[written[source]].covered.append(key)
                         restored[ident] = restored.get(source, written[source])
+                        if spec.get("before_unshard"):
+                            backward_gate[rank] = written[source]
                         continue
                     for replay in range(1 + (key in needed)):
                         price = costs.get("recompute", costs) if replay else costs

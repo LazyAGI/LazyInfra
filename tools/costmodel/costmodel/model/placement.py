@@ -14,6 +14,7 @@ from ..planning.elementwise import grouped_transpose, masked_output, weighted_sw
 from ..planning.expert_update import expert_packets
 from ..planning.matrix import staged_simt_issue, tiled_gemm
 from ..planning.projection_tiles import geometry as projection_geometry, stream_tiles
+from ..planning.streamed_loss import stream_loss
 from ..planning.table_update import sinkhorn_update
 from ..planning.vocabulary import (
     attach_row_costs, balance_rows, bounded_loss, endpoint_rows, head_geometry, select_rows,
@@ -953,6 +954,7 @@ def place(builder, task, template, counts):
     sink_gradients = {}
     projections, corrections = set(), {}
     direct_gradients = {}
+    vocabulary = {}
     masked = set()
     if policy.get("attention_output_mask"):
         for call in builder.calls:
@@ -1057,7 +1059,10 @@ def place(builder, task, template, counts):
         # Price each distinct local shape against the same conversion-cache
         # snapshot. Only the common graph advances the shared compiler state.
         alternatives = {}
-        if head_sources and (caps["head"] or caps["ce"]):
+        streamed = policy.get("streamed_vocabulary") and (caps["head"] or caps["ce"])
+        if streamed:
+            vocabulary["head" if caps["head"] else "ce", phase] = node.id
+        elif head_sources and (caps["head"] or caps["ce"]):
             for count in sorted(set(head_targets) - {meta["supervised"]}):
                 local = copy(compiler)
                 local.cache = compiler.cache.copy()
@@ -1097,7 +1102,7 @@ def place(builder, task, template, counts):
             source = template.metadata["sources"][layer][3]
             candidate = "none" if source is None else "source" if layer == source else "reuse"
             vector_index(result, node, meta, structure, caps["ratio"], candidate, policy, train["micro_batch_size"])
-        if caps["head"] or caps["ce"]:
+        if not streamed and (caps["head"] or caps["ce"]):
             _chunk_head(result, meta["supervised"], policy.get("head_chunk_rows", 0), caps["head"], phase)
             if caps["ce"] and policy.get("ce_chunk_rows"):
                 bounded_loss(result, meta["supervised"], meta["supervised"], policy, phase)
@@ -1130,7 +1135,8 @@ def place(builder, task, template, counts):
         mem["retained_weight_bytes"] += result["weight_cache_bytes"]
         calls.append((role, phase, result["audit"]["inputs"]))
         workspace = node.phase + "_workspace_bytes"
-        mem[workspace] = max(mem[workspace], result["workspace_bytes"])
+        if not streamed:
+            mem[workspace] = max(mem[workspace], result["workspace_bytes"])
         precision[node.id] = result
         if node.phase == "forward":
             output_id = result["output"]["id"]
@@ -1143,7 +1149,7 @@ def place(builder, task, template, counts):
                                                       result["recompute"]["workspace_bytes"])
             else:
                 replay_values[output_id] = result["output"]
-        elif caps["ce"]:
+        elif caps["ce"] and not streamed:
             amount = result["material_bytes"]
             result["material_kind"] = "ce"
             if policy["joint_ce"]:
@@ -1291,7 +1297,7 @@ def place(builder, task, template, counts):
                                            compute_index=0, write_index=0, output=tensor,
                                            material_bytes=size, workspace_bytes=0)
                 replay_values[tensor["id"]] = tensor
-        if node.phase == "forward" and not caps["view"]:
+        if node.phase == "forward" and not caps["view"] and not streamed:
             stored = result.get("recompute", result)
             size = stored["material_bytes"] + sum(stored.get("auxiliary", {}).values())
             mem["replay_bytes" if replay else "activation_bytes"] += size
@@ -1320,6 +1326,14 @@ def place(builder, task, template, counts):
                 tiled_returns.remove(source_id.node)
     check(not tiled_returns, "tiled return requires a shared expert addition")
     check(not direct_gradients, "missing weight adjoint for projection reuse")
+
+    if vocabulary:
+        targets = head_targets if head_sources else ()
+        loss_owners = head_group if head_sources and any(head_peers) else 0
+        projection, loss = stream_loss(precision, vocabulary, policy, targets, loss_owners)
+        mem = storage[placements[loss]["layer"]]
+        mem["activation_bytes"] += precision[projection]["material_bytes"] + precision[loss]["material_bytes"]
+        mem["forward_workspace_bytes"] = max(mem["forward_workspace_bytes"], precision[loss]["workspace_bytes"])
 
     for first, second in pairs.values():
         site = placements[first]

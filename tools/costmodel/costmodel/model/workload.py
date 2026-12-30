@@ -420,7 +420,7 @@ def _options(t, overrides, structure):
                     attention_group_bmm=False, attention_output_mask=False, fused_weighted_swiglu=False,
                     index_cache=True, expert_packet_cache_bytes=0, expert_grad_accum=False, expert_owner_exchange=False,
                     moe_output_in_fp32=False, precision_policy={}, expert_gate_up=False, shared_gate_up=False, joint_ce=False,
-                    head_chunk_rows=0, ce_chunk_rows=0,
+                    head_chunk_rows=0, ce_chunk_rows=0, streamed_vocabulary={},
                     fused_sparse_backward=False, index_query_tile_rows=0, index_documents_by_dp=[],
                     index_document_alignment=1,
                     sparse_query_tile_rows=0, sparse_kv_access="streaming", materialize_rotary=False,
@@ -660,6 +660,17 @@ def _options(t, overrides, structure):
         _check(opts["output_precision"] == "fp32" and
                (not opts["joint_ce"] or opts["head_chunk_rows"] == opts["ce_chunk_rows"]),
                "bounded log-softmax requires FP32 logits and the same row limit as a joint projection")
+    if head := opts["streamed_vocabulary"]:
+        fields(head, "streamed_vocabulary", ("forward", "dx", "dw", "forward_threads"), ("scan_nonfinite",))
+        _check(opts["joint_ce"] and opts["ce_chunk_rows"] and opts["gradient_dtype"] == "fp32"
+               and opts["output_forward_precision"] == "fp32",
+               "streamed vocabulary requires joint FP32 logits, bounded CE and FP32 gradients")
+        for phase in ("forward", "dx", "dw"):
+            tile = head[phase]
+            _check(isinstance(tile, list) and len(tile) == 3 and all(type(n) is int and n > 0 for n in tile),
+                   "vocabulary kernels require positive [M, N, K] tiles")
+        _check(type(head["forward_threads"]) is int and 0 < head["forward_threads"] <= 1024
+               and type(head.get("scan_nonfinite", False)) is bool, "invalid vocabulary launch policy")
     local, grids, total = opts["vision_local"], opts["vision_grids"], opts["vision_total_rows"]
     if packs := opts["vision_grids_by_dp"]:
         _check(opts["vision_enabled"] and opts["vision_frozen"] and not local and not total and not grids,
@@ -775,7 +786,7 @@ def packed_task(raw, structure=None, declaration=None, *, bundle=None):
                    and all(type(n) is int and n >= 0 for n in sources),
                    "head_source_rows requires one supervised count per member for a single wave")
             targets, _ = balance_rows(sources, options["fsdp"], redistribute=options["redistribute_head"])
-            _check(min(targets) > options["head_chunk_rows"],
+            _check(min(targets) > (0 if options["streamed_vocabulary"] else options["head_chunk_rows"]),
                    "per-member head requires nonempty targets and a common chunked or unchunked launch graph")
             counts["head_rows"] = max(targets)
             train["expand_replicas"] = True

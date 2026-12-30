@@ -101,7 +101,7 @@ def native_input(prepared, plan, world):
     profiles = Profiles(prepared.machine, width, node_size)
 
     @lru_cache(maxsize=65536)
-    def variant_price(rank, phase, declaration, work, l2, endpoints, ctas, loop_grids):
+    def variant_price(rank, phase, declaration, work, l2, endpoints, ctas, loop_grids, gemm_grid):
         flops, volume, vector = work
         op = dict(declaration, flops=flops, bytes=volume, vector_flops=vector)
         if l2 is not None:
@@ -112,6 +112,8 @@ def native_input(prepared, plan, world):
             op["parallel_ctas"] = ctas
         if loop_grids is not None:
             op["loop_grids"] = loop_grids
+        if gemm_grid is not None:
+            op["gemm_grid"] = gemm_grid
         service, = stages(rank, (op,), prepared.task["placement"], hw, phase)
         return profiles.price(rank, service)
 
@@ -148,9 +150,10 @@ def native_input(prepared, plan, world):
                 endpoints = primitive.get("replica_endpoints")
                 ctas = primitive.get("replica_ctas")
                 grids = primitive.get("replica_loop_grids")
+                gemms = primitive.get("replica_grid")
                 for copy, work in enumerate(variants):
                     flops, volume, vector = work
-                    if not (flops or volume or vector) and not primitive.get("replica_endpoints"):
+                    if not (flops or volume or vector or endpoints or (traffic and traffic[copy])):
                         # Empty owner slots and absent transfers reserve no engines.
                         # A zero-byte endpoint still joins a collective rendezvous.
                         ids.append(0)
@@ -160,7 +163,7 @@ def native_input(prepared, plan, world):
                                              traffic[copy] if traffic else None,
                                              endpoints[copy] if endpoints else None,
                                              ctas[copy] if ctas else None,
-                                             grids[copy] if grids else None))
+                                             grids[copy] if grids else None, gemms[copy] if gemms else None))
                     adjustment[copy*width+rank] += flops+vector-nominal
                 replica_rows.append((i, ids))
             if template.attrs.get("runtime", {}).get("joint"):

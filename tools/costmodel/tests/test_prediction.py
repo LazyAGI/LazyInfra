@@ -47,6 +47,19 @@ class PhysicalTests(ProbeCase):
             spec, = stages(0, [dict(self.op, dtype=dtype, bytes=size)], self.train, self.hw)
             self.assertEqual(THEORY.lookup(spec).body, ns)
 
+    def test_empty_member_is_only_a_dependency(self):
+        hardware = dict(self.hw, kernel_launch_ns=550)
+        variants = ((0, 0, 0), (8, 12, 0))
+        empty = dict(self.op, flops=0, bytes=0)
+        padding = dict(empty, member_work=variants, replica_work=variants)
+        active = dict(padding, flops=8, bytes=12)
+        skip, real, launch = stages(0, (padding, active, empty), self.train, hardware)
+        self.assertEqual(skip["key"]["primitive"]["replica_work"], variants)
+        self.assertEqual((skip["launch_ns"], skip["discrete"], skip["totals"]), (0, {}, {}))
+        self.assertEqual(real["launch_ns"], 550)
+        self.assertTrue(real["discrete"])
+        self.assertEqual(launch["launch_ns"], 550)
+
     def test_hierarchical_traffic_and_stride(self):
         for collective, stride, expected in (("all_gather", 1, {"nvlink": 1400, "nic": 100}),
                                              ("all_reduce", 1, {"nvlink": 2800, "nic": 200}),
