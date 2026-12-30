@@ -2,7 +2,8 @@
   "16.1": [
     {"text": "长提示和正在逐词生成的短请求挤在一个实例里，怎样切分预填充才能兼顾首词延迟和出词间隔？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/16#issuecomment-7544236964", "https://github.com/LazyAGI/LazyInfra/pull/44#discussion_r4942364520"]},
     {"text": "还有计算预算却没有空闲 KV 页块，调度器如何决定让新请求等、回收缓存还是暂停旧请求？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/44#discussion_r4942538231", "https://github.com/LazyAGI/LazyInfra/pull/16#issuecomment-7544236964"]},
-    {"text": "固定组批时，短回答在第 2 轮就生成完了，整批到第 8 轮才结束。如果边生成边发送，用户第几轮能收到完整的短回答？新请求最早第几轮能用上这个空位？"}
+    {"text": "固定组批时，短回答在第 2 轮就生成完了，整批到第 8 轮才结束。如果边生成边发送，用户第几轮能收到完整的短回答？新请求最早第几轮能用上这个空位？"},
+    {"text": "解码时，把同一组请求合起来计算，线性层的乘加总数没有减少，为什么每秒生成的 token 总数却可能增加？继续增大批量，吞吐收益为什么可能变小？"}
   ],
   "16.2": [
     {"text": "一条请求先由路由器选实例，再由实例安排执行，这两次选择各自知道什么？", "sources": ["https://github.com/LazyAGI/LazyInfra/pull/89#discussion_r4974394869"]},
