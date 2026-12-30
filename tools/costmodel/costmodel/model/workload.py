@@ -4,13 +4,14 @@ from collections.abc import Mapping
 from dataclasses import replace
 from fractions import Fraction
 from itertools import accumulate, pairwise
+from math import gcd
 from operator import attrgetter
 from typing import Optional
 
 from ..common.contracts import (Failure, FrozenRecord, InputError, check as _check, freeze, validate,
                                 validate_count as _integer, validate_fields as fields)
 from ..common.encoding import align
-from ..hardware.specification import positive
+from ..hardware.specification import hardware, positive
 from .routing import balanced_counts, build_routes, fraction, histogram
 from .operators.embedding import engram_rows
 
@@ -397,31 +398,41 @@ def _options(t, overrides, structure):
                    gradient_dtype=("fp32", "bf16"), weight_comm=codecs, ep_protocol=("assignment", "rank", "node"),
                    gradient_comm=floats, expert_gradient_comm=floats, router_precision=floats,
                    output_precision=floats, output_forward_precision=floats, expert_weight_comm=codecs,
-                   index_score_dtype=("fp32", "bf16"), ep_dispatch=codecs, engram_row_comm=codecs,
+                   index_score_dtype=("fp32", "bf16"), index_score_kernel=("causal", "full"),
+                   sparse_mask_format=("native", "int32_bitset"),
+                   ep_dispatch=codecs, ep_permute_buffer=("none", "rank", "group"), engram_row_comm=codecs,
+                   expert_muon_compute=("bf16", "bf16x3", "bf16x3_symmetric"),
+                   expert_packet_layout=("codec", "packed", "mma"),
+                   expert_owner_packing=("cast", "direct", "direct_accumulate"),
                    recompute=("none", "full", "selective"),
                    engram_offload=("none", "optimizer", "full"))
     defaults = dict(_STRUCTURAL, muon_steps=5, fsdp=ranks, expert_fsdp=ranks // t["ep"], optimizer_shard=False,
                     sinkhorn_steps=0, sinkhorn_block_rows=32, optimizer_chunk_rows=65536,
-                    expert_muon_packet_layers=0, dense_muon_owners={},
+                    expert_muon_packet_layers=0, expert_muon_pipeline=0, dense_muon_owners={},
                     engram_shards=ranks, engram_route_cache_bytes=0, engram_peer_rows=[],
-                    vision_grids=[], vision_local={}, vision_total_rows=0,
-                    head_rows=positions//t["cp"], head_source_rows=[], selected_router=False, dynamic_ep=False, hybrid_ep_metadata=False,
+                    vision_grids=[], vision_local={}, vision_total_rows=0, vision_grids_by_dp=[], vision_batch={},
+                    head_rows=positions//t["cp"], head_source_rows=[], redistribute_head=True,
+                    selected_router=False, dynamic_ep=False, hybrid_ep_metadata=False,
                     compact_ep_metadata=False, cache_ep_extent=False, reuse_dispatch_handle=False, reuse_dispatch_fp8=False,
                     dense_fsdp_units=[], fsdp_copy_buffers=False, host_inputs={},
                     keep_dense_layers=0, keep_expert_layers=0, dense_across=False, dense_grad_accum=False,
                     document_lengths=[t["sequence_length"]], attention_padding=False, expert_alignment=1,
+                    attention_group_bmm=False, attention_output_mask=False, fused_weighted_swiglu=False,
                     index_cache=True, expert_packet_cache_bytes=0, expert_grad_accum=False, expert_owner_exchange=False,
                     moe_output_in_fp32=False, precision_policy={}, expert_gate_up=False, shared_gate_up=False, joint_ce=False,
-                    head_chunk_rows=0, fused_sparse_backward=False, index_query_tile_rows=0, index_documents_by_dp=[],
+                    head_chunk_rows=0, ce_chunk_rows=0,
+                    fused_sparse_backward=False, index_query_tile_rows=0, index_documents_by_dp=[],
+                    index_document_alignment=1,
                     sparse_query_tile_rows=0, sparse_kv_access="streaming", materialize_rotary=False,
-                    ordered_sublayers=False, expert_prefetch_slots=0, halo_all_gather=False,
+                    ordered_sublayers=False, expert_prefetch_slots=0, expert_packet_changes={}, halo_all_gather=False,
+                    paired_fp4_cache=False, retain_window_prefix=False,
                     expert_packet_host_bytes=0, combine_host_bytes=0, combine_host_layers=0, expert_checkpoint_tail=0,
-                    dispatch_checkpoint_tail=0,
+                    dispatch_checkpoint_tail=0, stream_projection_threads={}, stream_projection_staged=False,
                     expert_return_tile_columns=0, stream_projection_tile_bytes=0, stream_projection_tiles={},
                     stream_checkpoint_layers=[], stream_checkpoint_depth=1,
                     stream_factor_cache_bytes=0, stream_checkpoint_codec="bf16")
     defaults.update({key: values[0] for key, values in choices.items()})
-    defaults["vision_enabled"] = bool(overrides.get("vision_grids") or overrides.get("vision_local"))
+    defaults["vision_enabled"] = any(overrides.get(k) for k in ("vision_grids", "vision_local", "vision_grids_by_dp"))
     fields(overrides, "model", (), defaults)
     opts = dict(defaults, **overrides)
     for key, source in (("gradient_comm", "gradient_dtype"), ("expert_gradient_comm", "gradient_dtype"),
@@ -466,13 +477,21 @@ def _options(t, overrides, structure):
     for key in ("muon_steps", "expert_alignment"):
         positive(opts[key], key, integer=True)
     _check(opts["index_query_tile_rows"] >= 0, "index_query_tile_rows must be nonnegative")
+    positive(opts["index_document_alignment"], "index_document_alignment", integer=True)
+    if opts["index_document_alignment"] > 1:
+        _check(opts["index_documents_by_dp"], "index alignment requires per-replica document lengths")
     if packs := opts["index_documents_by_dp"]:
         _check(opts["index_query_tile_rows"] and t["micro_batch_size"] == 1 and len(packs) == t["dp"],
                "per-replica index documents require one packed sequence per replica")
         _check(all(isinstance(pack, list) and all(type(n) is int and n > 0 for n in pack) for pack in packs),
                "invalid per-replica document length")
-    _check(opts["sparse_query_tile_rows"] >= 0 and opts["sparse_kv_access"] in ("streaming", "resident"),
+    _check(opts["sparse_query_tile_rows"] >= 0 and opts["sparse_kv_access"] in ("streaming", "resident", "window"),
            "invalid tiled sparse attention settings")
+    if opts["sparse_kv_access"] == "window":
+        _check(opts["sparse_query_tile_rows"] > 0, "window reuse requires tiled sparse attention")
+    if opts["sparse_mask_format"] == "int32_bitset":
+        _check(opts["sparse_kv_access"] == "window" and opts["materialize_rotary"] and
+               structure["window"] % 32 == 0, "packed sparse masks require aligned windows and explicit rotary")
     if opts["selected_router"]:
         _check(opts["recompute"] == "full" and opts["router_precision"] == "fp32",
                "selected router requires checkpointed FP32 scores")
@@ -482,6 +501,35 @@ def _options(t, overrides, structure):
         _check(opts["attention_padding"] and opts["fused_sparse_backward"],
                "tiled sparse attention requires padded slots and fused sparse backward")
     _integer(opts["expert_prefetch_slots"], "expert_prefetch_slots")
+    if opts["expert_packet_layout"] != "codec":
+        _check(opts["expert_prefetch_slots"] and opts["expert_fsdp"] > 1
+               and opts["expert_weight_comm"] == "fp4" and not opts["keep_expert_layers"]
+               and t["forward_prefetch"] and t["backward_prefetch"],
+               "packed expert banks need rolling FP4 prefetch and sharded experts")
+        _check(opts["expert_packet_layout"] != "mma" or
+               all(x % 128 == 0 for x in (structure["intermediate"], structure["hidden_size"])),
+               "prepared MMA operands require complete 128-row scale tiles")
+    if changes := opts["expert_packet_changes"]:
+        _check(opts["expert_packet_layout"] != "codec" and t["wave_count"] == 1,
+               "owner changes need one generation of packed weights per step")
+        if "max_changed" in changes:
+            fields(changes, "expert_packet_changes", ("max_changed",))
+            maxima = changes["max_changed"]
+            _check(isinstance(maxima, list) and len(maxima) == structure["num_hidden_layers"]
+                   and all(type(n) is int and n >= 0 for n in maxima),
+                   "supply a maximum changed byte count per layer")
+        else:
+            fields(changes, "expert_packet_changes", ("changed", "sampled"))
+            _integer(changes["changed"], "expert_packet_changes.changed")
+            positive(changes["sampled"], "expert_packet_changes.sampled", integer=True)
+            _check(changes["changed"] <= changes["sampled"], "changed bytes exceed sampled bytes")
+    if opts["retain_window_prefix"]:
+        _check(opts["halo_all_gather"] and opts["recompute"] == "full" and t["cp"] > 1,
+               "window prefix caching requires gathered halos and full checkpointing")
+    if opts["paired_fp4_cache"]:
+        _check(t["cp"] > 1 and t["pp"] == 1 and opts["index_projection"] == "latent"
+               and opts["index_cache"] and opts["recompute"] == "full",
+               "paired KV and index packets require local frozen indices, CP and full checkpointing")
     for key in ("expert_packet_host_bytes", "combine_host_bytes", "combine_host_layers"):
         _integer(opts[key], key)
     tail = opts["expert_checkpoint_tail"]
@@ -497,6 +545,10 @@ def _options(t, overrides, structure):
         _check(opts["ep_dispatch"] == "fp8" and opts["expert_gate_up"] and not dispatch_tail
                and t["ep"] > 1 and opts["ep_protocol"] == "rank" and not structure["hidden_size"] % 32,
                "FP8 dispatch reuse requires rank packets, a packed gate/up, whole scale groups and fresh dispatch")
+    if opts["ep_permute_buffer"] != "none":
+        _check(opts["reuse_dispatch_fp8"] and opts["expert_return_tile_columns"]
+               and not structure["hidden_size"] % 128,
+               "fused EP staging requires FP8 rank packets, 128-channel scale blocks and tiled returns")
     if layout := opts["dense_muon_owners"]:
         _check(opts["optimizer"] == "muon" and not opts["optimizer_shard"] and opts["fsdp"] > 1,
                "dense owner exchange requires FSDP Muon without additional optimizer sharding")
@@ -507,9 +559,20 @@ def _options(t, overrides, structure):
             _check(entry.get("compute", "fp32") in ("fp32", "bf16x9"), "invalid dense Muon precision")
     _check(opts["expert_muon_packet_layers"] >= 0, "invalid expert owner packet size")
     if opts["expert_muon_packet_layers"]:
+        width = opts["expert_muon_packet_layers"]
+        # Each stage concatenates same-layout matrices across layers. Both
+        # a full packet and the last short packet must divide over owners.
+        layers = depth // t["pp"]
+        packet = gcd(layers, min(layers, width))
         _check(opts["optimizer"] == "muon" and not opts["optimizer_shard"] and opts["expert_gate_up"]
-               and structure["experts"] % (t["ep"]*opts["expert_fsdp"]) == 0,
+               and packet*structure["experts"] % (t["ep"]*opts["expert_fsdp"]) == 0,
                "BF16 expert packets require paired gate/up banks and whole matrices on each FSDP owner")
+    _check(opts["expert_muon_compute"] == "bf16" or opts["expert_muon_packet_layers"],
+           "compensated expert updates require ownership packets")
+    _integer(opts["expert_muon_pipeline"], "expert_muon_pipeline")
+    if opts["expert_muon_pipeline"]:
+        _check(opts["expert_fsdp"] > 1 and opts["expert_muon_packet_layers"] > 0,
+               "an expert update pipeline requires multiple owners and a packet size")
     _check(opts["sinkhorn_steps"] == 0 or (opts["sinkhorn_steps"] > 0 and opts["sinkhorn_steps"] % 2
            and opts["optimizer"] == "muon" and opts["engram_offload"] == "none"),
            "table Sinkhorn requires an odd step count, Muon and device-resident tables")
@@ -531,6 +594,13 @@ def _options(t, overrides, structure):
         _check(opts["stream_projection_tile_bytes"] and phase in ("forward", "dx", "dw")
                and isinstance(tile, list) and len(tile) == 3 and all(type(n) is int and n > 0 for n in tile),
                "stream_projection_tiles requires streamed projections and [M, N, K] for forward, dx or dw")
+    for phase, threads in opts["stream_projection_threads"].items():
+        _check(phase in opts["stream_projection_tiles"] and type(threads) is int and 0<threads<=1024,
+               "projection threads require a matching kernel tile and a positive block size")
+    if opts["stream_projection_staged"]:
+        _check(opts["stream_projection_threads"] and all(
+            (opts["stream_projection_tiles"][p][0]*opts["stream_projection_tiles"][p][1]) % threads == 0
+            for p, threads in opts["stream_projection_threads"].items()), "SIMT threads must partition their tiles")
     if opts["stream_projection_tile_bytes"]:
         _check(opts["dual_mhc"] and opts["ordered_sublayers"] and opts["gradient_dtype"] == "fp32",
                "streamed projection requires ordered stream factors and FP32 parameter gradients")
@@ -546,19 +616,28 @@ def _options(t, overrides, structure):
            "combine_host_layers and combine_host_bytes must specify a valid checkpoint prefix")
     _integer(opts["stream_factor_cache_bytes"], "stream_factor_cache_bytes")
     positive(opts["stream_checkpoint_depth"], "stream_checkpoint_depth", integer=True)
-    _check(opts["stream_checkpoint_codec"] in ("exponents", "bf16"), "unsupported checkpoint codec")
+    _check(opts["stream_checkpoint_codec"] in ("exponents", "bf16", "device_factors"),
+           "unsupported checkpoint codec")
     layers = opts["stream_checkpoint_layers"]
     _check(isinstance(layers, list) and all(type(i) is int and 0 < i < depth for i in layers)
            and sorted(set(layers)) == layers, "invalid stream checkpoint boundaries")
     if layers:
         _check(opts["dual_mhc"] and opts["recompute"] == "full" and t["pp"] == 1,
                "stream checkpoints require dual mHC and full recompute on one pipeline stage")
+    if opts["stream_checkpoint_codec"] == "device_factors":
+        _check(layers and layers[0] >= 2 and all(b-a >= 2 for a,b in zip(layers, layers[1:]))
+               and opts["stream_checkpoint_depth"] == 1 and not opts["stream_factor_cache_bytes"],
+               "device factors need disjoint adjacent pairs with a resident predecessor")
     if opts["compact_ep_metadata"] or opts["cache_ep_extent"] or opts["reuse_dispatch_handle"]:
         _check(opts["hybrid_ep_metadata"], "EP metadata policies require hybrid_ep_metadata")
     if opts["compact_ep_metadata"]:
         _check(structure["experts"] <= 1 << 15, "signed int16 route IDs cannot encode this expert bank")
     if opts["expert_owner_exchange"]:
         _check(opts["expert_fsdp"] > 1, "owner exchange needs sharded expert gradients")
+    if opts["expert_owner_packing"] != "cast":
+        _check(opts["expert_owner_exchange"] and not opts["expert_grad_accum"]
+               and opts["expert_gradient_comm"] == "bf16" and opts["gradient_dtype"] == "fp32",
+               "direct expert packing requires per-wave BF16 owner exchange and FP32 optimizer gradients")
     if opts["expert_packet_host_bytes"]:
         _check(opts["expert_fsdp"] > 1 and opts["expert_weight_comm"] == "fp4",
                "host packet cache requires sharded FP4 packets")
@@ -573,7 +652,24 @@ def _options(t, overrides, structure):
     _check(0 <= opts["head_rows"] <= positions // t["cp"], "head_rows must fit one local microbatch")
     _check(opts["head_chunk_rows"] >= 0 and (not opts["head_chunk_rows"] or opts["joint_ce"]),
            "head_chunk_rows must be nonnegative and requires joint_ce when enabled")
+    _integer(opts["ce_chunk_rows"], "ce_chunk_rows")
+    if opts["ce_chunk_rows"]:
+        _check(opts["output_precision"] == "fp32" and
+               (not opts["joint_ce"] or opts["head_chunk_rows"] == opts["ce_chunk_rows"]),
+               "bounded log-softmax requires FP32 logits and the same row limit as a joint projection")
     local, grids, total = opts["vision_local"], opts["vision_grids"], opts["vision_total_rows"]
+    if packs := opts["vision_grids_by_dp"]:
+        _check(opts["vision_enabled"] and opts["vision_frozen"] and not local and not total and not grids,
+               "per-replica image grids require one frozen vision input")
+        _check(len(packs) == t["dp"] and t["wave_count"] == 1 and t["micro_batch_size"] == 1,
+               "supply one image pack per DP replica for one packed wave")
+        _check(all(isinstance(pack, list) and all(isinstance(grid, list) and len(grid) == 2
+                   and all(type(n) is int and n > 0 for n in grid) for grid in pack) for pack in packs)
+               and any(packs), "invalid per-replica image grids")
+    if limits := opts["vision_batch"]:
+        _check(opts["vision_grids_by_dp"], "image batch limits require per-replica grids")
+        fields(limits, "vision_batch", ("patches", "images"), ("min_patches",))
+        _check(all(type(n) is int and n > 0 for n in limits.values()), "invalid image batch limits")
     if local or grids:
         _check(opts["vision_enabled"] and not (local and grids), "declare one enabled vision input")
     scale = structure["downsample"]
@@ -645,7 +741,17 @@ def packed_task(raw, structure=None, declaration=None, *, bundle=None):
                      "conflict", "bundle.structure")
             overrides = dict(controls, **overrides)
         options = _options(train, overrides, structure)
-        if options["host_inputs"]:
+        if options["ce_chunk_rows"]:
+            device = hardware(raw["hardware"])
+            options["ce_cache"] = device["sm_count"], device.get("l2_bytes", 0)
+        if options["sparse_kv_access"] == "window" or options["index_query_tile_rows"] and (
+                raw["hardware"].get("l2_GBps") or raw["hardware"].get("loop_limits")):
+            device = hardware(raw["hardware"])
+            _check(device.get("l2_bytes") and device.get("l2_GBps"), "tiled cache analysis requires size and bandwidth")
+            options["attention_cache"] = (device["sm_count"], device["l2_bytes"])
+            if options["sparse_kv_access"] == "window":
+                train["expand_replicas"] = True
+        if options["host_inputs"] or options["vision_grids_by_dp"]:
             train["expand_replicas"] = True
         if options["index_query_tile_rows"] and (train["cp"] > 1 or options["index_documents_by_dp"]):
             # Document widths and causal prefixes differ on each context rank.
@@ -665,7 +771,7 @@ def packed_task(raw, structure=None, declaration=None, *, bundle=None):
             _check(train["wave_count"] == 1 and len(sources) == train["world_size"]//train["pp"]
                    and all(type(n) is int and n >= 0 for n in sources),
                    "head_source_rows requires one supervised count per member for a single wave")
-            targets, _ = balance_rows(sources, options["fsdp"])
+            targets, _ = balance_rows(sources, options["fsdp"], redistribute=options["redistribute_head"])
             _check(min(targets) > options["head_chunk_rows"],
                    "per-member head requires nonempty targets and a common chunked or unchunked launch graph")
             counts["head_rows"] = max(targets)
@@ -772,14 +878,21 @@ def packed_counts(shape, workload, training, template, options):
                   halo=min(halo, spec["window"] - 1),
                   vision_total_rows=counts["vision_total_rows"])
     if packs := options.get("index_documents_by_dp"):
+        alignment = options.get("index_document_alignment", 1)
         _check(len(packs)*cp == training["world_size"]//training["pp"] and
-               all(sum(pack) <= length for pack in packs), "index documents exceed physical shard")
+               all(sum(align(n, alignment) for n in pack) <= length for pack in packs),
+               "index documents exceed physical shard")
         result["index_documents_by_dp"] = packs
+        result["index_document_alignment"] = alignment
     local = counts["vision_local"]
     patches = [h*w for h, w in counts["vision_grids"]]
     total = sum(patches) * batch
     result.update(patches=local.get("patches", total), merged=local.get("merged_rows", total//spec["downsample"]**2),
                   vision_pairs=local.get("attention_pairs", batch * sum(p*p for p in patches)))
+    if images := options.get("vision_grids_by_dp"):
+        from ..planning.vision import extents, image_batches
+        _check(len(images)*cp == training["world_size"]//training["pp"], "invalid image owner count")
+        result.update(extents(image_batches(images, cp, spec["downsample"], options["vision_batch"])))
     _check(max(result["merged"], result["vision_total_rows"]) <= rows * cp,
            "merged image tokens exceed the packed microbatch")
     _check(not local or cp > 1 or result["merged"] == result["vision_total_rows"],

@@ -45,6 +45,7 @@ def recover_streams(graph, groups, positions, policy, copies, storage, written, 
     """Restore each root once, keep only explicitly retained factor packets on GPU."""
     paths, steps = chains(graph, groups, positions, policy["layers"], policy["depth"])
     calls = storage.calls
+    device_pairs = policy["codec"] == "device_factors"
     wire_size = exponent_packet if policy["codec"] == "exponents" else lambda n: 2*n
 
     def transfer(name, size, direction):
@@ -61,6 +62,15 @@ def recover_streams(graph, groups, positions, policy, copies, storage, written, 
                 node = keys[-1]
                 producer = written[node, member]
                 rank = producer[-1]
+                if device_pairs:
+                    anchor = steps[layer-2][-1]
+                    # Refuse a feature injection or other transformation
+                    # between the two saved boundaries.
+                    for key in keys:
+                        require(graph.calls[key.index].inputs["state"].value_id.node == anchor,
+                                "nonadjacent_stream_checkpoint", key)
+                        anchor = key
+                    parent = written[steps[layer-2][-1], member]
                 shape = graph.calls[node.index].outputs["y"].spec.shape
                 rows, streams, hidden = shape
                 total = 2*rows*streams*hidden
@@ -77,9 +87,15 @@ def recover_streams(graph, groups, positions, policy, copies, storage, written, 
                 count = 1 if parent is None else len(keys)
                 raw = count*(2*elements+extra)
                 wire = count*(wire_size(elements)+extra)
-                resident = parent is not None and remaining[rank] >= raw
+                resident = device_pairs or parent is not None and remaining[rank] >= raw
                 save_ops, load_ops = [], []
-                if resident:
+                if device_pairs:
+                    # The anchor and compact BF16 projection outputs stay
+                    # live. Materialize only the FP32 post and mixer slices.
+                    raw = count*extra
+                    save_ops.append(dict(name="checkpoint.factors", shape=(raw//4,), dtype="fp32",
+                                         flops=0, bytes=2*raw))
+                elif resident:
                     remaining[rank] -= raw
                     save_ops.append(dict(name="checkpoint.retain", shape=(raw,), dtype="fp32",
                                          flops=0, bytes=2*raw))
@@ -109,10 +125,14 @@ def recover_streams(graph, groups, positions, policy, copies, storage, written, 
                 deps = [saved]
                 if parent is not None:
                     deps.append(parent)
-                else:
+                if parent is None or device_pairs:
                     # The next higher backward region requests the checkpoint.
                     deps.extend(gradients[rank, path[-1]+1][-1:])
                 restore = add(node, rank, deps, load_ops, purpose="replay")
+                if device_pairs:
+                    storage.read(parent, (restore, 0))
+                    for index, feature in enumerate(inputs[::2]):
+                        storage.read(feature, (restore, index))
                 if delayed is not None:
                     delayed.add((restore, len(load_ops)-len(keys)))
                 if resident:

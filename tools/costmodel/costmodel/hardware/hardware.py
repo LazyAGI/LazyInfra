@@ -196,6 +196,9 @@ def _device_limits(d, path, gaps):
     for key in ("cache", "hbm"):
         if d[key].get("shared") is not None:
             validate(type(d[key]["shared"]) is bool, "flag", f"{path}.{key}.shared", d[key]["shared"])
+    connections = d["capabilities"].get("submission_connections", 1)
+    validate(uint64(connections) and 0 < connections <= 256, "range",
+             path+".capabilities.submission_connections", connections)
     validate(d["register_scope"] in ("warp", "block"), "scope", path, d["register_scope"])
     for name in ("sm_limits", "block_limits", "dma"):
         for field, value in d[name].items():

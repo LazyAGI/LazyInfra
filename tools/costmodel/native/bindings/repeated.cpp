@@ -22,26 +22,36 @@ py::bytes binary(const std::vector<T>& data) {
 struct Row {
     Id rank, profile, tag;
     Index parents, global, acquire, release, profile_by_copy;
+    std::map<Id, Index> local_by_lane;
 };
 struct Buffer {
     Id rank, size, uses;
     Index bytes_by_copy;
+    std::vector<bool> allocated;
     Id bytes(Id copy) const {
         return bytes_by_copy.empty() ? size : bytes_by_copy[copy];
+    }
+    bool present(Id copy) const {
+        return allocated.empty() || allocated[copy % allocated.size()];
     }
 };
 struct Queue {
     Index order;
-    Id position = 0, pending = 0, live = 0, peak = 0;
+    Index pending;
+    Id position = 0, live = 0, peak = 0;
 };
 
 struct Repeat : Physics {
     Id width, copies, count, depth, resources, slots;
+    Id period = 1;
     Id shared_from = NO_ID, ranks_per_node = 1;
     std::vector<Task> profiles;
     std::vector<Row> rows;
     std::vector<Buffer> buffers;
     std::vector<Queue> queues;
+    // A stream maps to one hardware connection. Share only the mapping
+    // within a dispatch phase, never the rank's outstanding submissions.
+    std::vector<std::vector<uint8_t>> connections;
     std::vector<Index> teams;
     Index team, remaining;
     std::vector<Port> ports;
@@ -64,7 +74,10 @@ struct Repeat : Physics {
         auto dev = input["device"].cast<py::tuple>();
         Device device{dev[0].cast<Id>(), dev[1].cast<Id>(), dev[2].cast<Id>(), dev[3].cast<Id>(),
                       dev[4].cast<bool>(), dev[5].cast<Usage>(), dev[6].cast<Usage>()};
+        Id channels = input.contains("submission_connections") ? input["submission_connections"].cast<Id>() : 1;
+        require(channels && channels <= 256 && depth, "invalid submission queue");
         for (Id rank = 0; rank < queues.size(); ++rank) {
+            queues[rank].pending.resize(channels);
             arbiter.device(rank, device);
             Id j = 0;
             for (auto amount : input["capacity"]) {
@@ -87,6 +100,8 @@ struct Repeat : Physics {
                 auto grid = p[1].cast<py::tuple>();
                 task.grid = Grid{0, grid[0].cast<Id>(), grid[1].cast<Id>(), grid[2].cast<Id>(),
                     grid[3].cast<Id>(), 0, grid[4].cast<Id>(), NO_ID, grid[5].cast<bool>(), grid[6].cast<bool>()};
+                task.grid->whole_work = true;
+                task.grid->uniform_cta = grid.size() > 7 && grid[7].cast<bool>();
             }
             for (auto step : p[2]) {
                 auto spec = step.cast<py::tuple>();
@@ -117,11 +132,44 @@ struct Repeat : Physics {
                 target = std::move(ids);
             }
         }
-        auto order = input["order"].cast<Index>();
-        require(order.size() == n, "invalid repeat order");
-        for (Id copy = 0; copy < copies; ++copy)
-            for (Id i : order)
-                queues[copy*width+rows.at(i).rank].order.push_back(copy*n+i);
+        auto bind = [&](Id lane, const Index& order) {
+            require(order.size() == n, "invalid repeat order");
+            std::vector<bool> seen(n);
+            for (Id i : order) {
+                require(i < n && !seen[i], "invalid repeat order");
+                seen[i] = true;
+            }
+            for (Id copy = lane; copy < copies; copy += period)
+                for (Id i : order)
+                    queues[copy*width+rows[i].rank].order.push_back(copy*n+i);
+        };
+        auto connect = [&](const Index& streams) {
+            require(streams.size() == n, "missing submission stream");
+            auto& mapping = connections.emplace_back();
+            mapping.reserve(n);
+            for (Id stream : streams) mapping.push_back(stream % channels);
+        };
+        if (input.contains("dispatch")) {
+            period = py::len(input["dispatch"]);
+            require(width == 1 && period && copies % period == 0, "invalid dispatch period");
+            Id lane = 0;
+            for (auto item : input["dispatch"]) {
+                auto spec = item.cast<py::tuple>();
+                bind(lane, spec[0].cast<Index>());
+                if (channels > 1) connect(spec[1].cast<Index>());
+                for (auto delta : spec[2]) {
+                    auto [i, parents] = delta.cast<std::pair<Id, Index>>();
+                    for (Id parent : parents)
+                        require(parent < n && parent != i, "invalid local predecessor");
+                    require(i < n && rows[i].local_by_lane.emplace(lane, std::move(parents)).second,
+                            "invalid dispatch override");
+                }
+                ++lane;
+            }
+        } else {
+            bind(0, input["order"].cast<Index>());
+            if (channels > 1) connect(input["streams"].cast<Index>());
+        }
         for (auto item : input["groups"]) {
             auto spec = item.cast<py::tuple>();
             Id period = spec[0].cast<Id>();
@@ -156,8 +204,17 @@ struct Repeat : Physics {
         if (input.contains("storage_bytes")) {
             for (auto item : input["storage_bytes"]) {
                 auto [id, sizes] = item.cast<std::pair<Id, Index>>();
-                auto& target = buffers.at(id).bytes_by_copy;
+                auto& buffer = buffers.at(id);
+                auto& target = buffer.bytes_by_copy;
                 require(target.empty() && sizes.size() == copies, "invalid replica storage sizes");
+                if (period > 1) {
+                    // The wider lowering allocates a buffer iff its maximum
+                    // over this lane's replicas is positive. Preserve every
+                    // event in the lanes that do declare the shared ID.
+                    buffer.allocated.assign(period, false);
+                    for (Id copy = 0; copy < copies; ++copy)
+                        if (sizes[copy]) buffer.allocated[copy % period] = true;
+                }
                 target = std::move(sizes);
             }
         }
@@ -172,16 +229,20 @@ struct Repeat : Physics {
 
     void reserve(Id copy, Id id) {
         auto& buffer = buffers[id];
+        if (!buffer.present(copy)) return;
         auto rank = copy*width+buffer.rank;
         auto& queue = queues[rank];
         queue.live = add(queue.live, buffer.bytes(copy));
         queue.peak = std::max(queue.live, queue.peak);
         memory.push_back({clock.now, copy*buffers.size()+id, queue.live});
     }
+    Id connection(Id row) const {
+        return connections.empty() ? 0 : connections[row/count % period][row%count];
+    }
     void before_start(Id row, const Admission*) override {
         auto& spec = rows[row%count];
         Id copy = row/count;
-        --queues[copy*width+spec.rank].pending;
+        --queues[copy*width+spec.rank].pending[connection(row)];
         for (auto id : spec.acquire) reserve(copy, id);
     }
     void released(Id row) override {
@@ -190,6 +251,7 @@ struct Repeat : Physics {
             Id index = copy*buffers.size()+id;
             if (--remaining[index]) continue;
             auto& buffer = buffers[id];
+            if (!buffer.present(copy)) continue;
             auto& queue = queues[copy*width+buffer.rank];
             require(queue.live >= buffer.bytes(copy), "release before allocation");
             queue.live -= buffer.bytes(copy);
@@ -199,13 +261,18 @@ struct Repeat : Physics {
     bool running() override { return finishes < times.size(); }
     bool submit() override {
         for (auto& queue : queues) {
-            while (queue.pending < depth && queue.position < queue.order.size()) {
-                Id row = queue.order[queue.position++];
-                ++queue.pending;
+            while (queue.position < queue.order.size()) {
+                Id row = queue.order[queue.position];
+                auto& pending = queue.pending[connection(row)];
+                if (pending == depth) break;
+                ++queue.position;
+                ++pending;
                 auto& spec = rows[row%count];
                 ports.clear();
                 auto attach = [&](Id id) { ports.push_back({id, id}); };
-                for (Id id : spec.parents) attach(row/count*count+id);
+                auto variant = spec.local_by_lane.find(row/count % period);
+                const auto& local = variant == spec.local_by_lane.end() ? spec.parents : variant->second;
+                for (Id id : local) attach(row/count*count+id);
                 for (Id id : spec.global)
                     for (Id copy = 0; copy < copies; ++copy) attach(copy*count+id);
                 deps.join(row, row, ports);
@@ -244,6 +311,9 @@ struct Repeat : Physics {
             }
         }
         return task;
+    }
+    void lookup(Task& task, const Admission& decision) override {
+        apportion_grid(task, decision);
     }
     void observe(Event event, Id row, Observation data) override {
         switch (event) {
@@ -300,7 +370,9 @@ struct Repeat : Physics {
 } // namespace
 
 void bind_repeated(py::module_& module) {
+    module.attr("submission_connections") = 1;
     module.attr("repeated_variants") = 1;
+    module.attr("repeated_dispatch") = 1;
     module.attr("repeated_node_resources") = 1;
     module.def("simulate_repeated", [](py::dict input) {
         Budget budget;

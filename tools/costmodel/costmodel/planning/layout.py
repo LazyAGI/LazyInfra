@@ -19,6 +19,8 @@ from ..task.catalog import matches
 from ..task.prepare import require_bindings
 from .columns import admit, native
 from .mesh import Index, Mesh, split_axis, split_positions
+from .prefetch import DensePrefetch, ExpertPrefetch
+from .vision import image_price, launch_order
 from .vocabulary import member_costs, member_exchange
 
 
@@ -1109,6 +1111,10 @@ class _LeafStorage:
             self.gradient(output, written[producer, member], "row_gradient", size, first(index))
         route = price.get("route")
         for index, move in enumerate(moves):
+            rank = output[-1]
+            node = self.calls[output].node.id
+            if move.get("prefix_bytes") and replay:
+                self.aggregates[rank, ("prefix", node)].add((output, -1))
             if id(move) not in position:
                 continue
             transfer = position[id(move)]
@@ -1124,6 +1130,37 @@ class _LeafStorage:
             decode = move.get("after", ())
             ready = position[id(decode[-1])] if decode else transfer
             traces = price.get("packets", {}).get(index, {})
+            if size := move.get("prefix_bytes"):
+                owner = rank, ("prefix", node)
+                self.available[owner] = output
+                self.add(ready, "cache", size, self.aggregates[owner])
+                continue
+            if pair := move.get("paired_source"):
+                source, consumer = pair
+                owner = rank, ("packet", node)
+                self.available[owner] = output
+                readers = self.aggregates[owner]
+                readers.add(ready)
+                self.add(transfer, "cache", move["bytes"], readers)
+                self.add(first(index), "encode", move["bytes"]//move["group_size"], (transfer,))
+                producer = written[source, member]
+                self.calls[output].uses.add(producer)
+                self.read(producer, first(index))
+                self.read(inputs[price["collect"][1].node], position[id(encode[1])])
+                for receiver, start, size in (
+                    (consumer, position[id(decode[0])], move["decoded_bytes"]),
+                    (node, ready, traces["receive"]["result"]["bytes"]),
+                ):
+                    token = rank, (receiver, False)
+                    self.available[token] = output
+                    self.add(start, "gathered", size, self.aggregates[token])
+                continue
+            if source := move.get("packet_from"):
+                self.aggregates[rank, ("packet", source)].add(transfer)
+                owner = rank, (node, True)
+                self.available[owner] = output
+                self.add(ready, "gathered", traces["receive"]["result"]["bytes"], self.aggregates[owner])
+                continue
             if index in price.get("handoffs", {}):
                 size = traces["receive"]["result"]["bytes"]
                 if "row_tags" in price and price["row_tags"][0] == index:
@@ -1273,6 +1310,8 @@ def _replica_costs(lanes, compute_index):
         records = (lane["ops"][index] for lane in lanes)
         sizes = tuple((op["flops"], op["bytes"], op.get("vector_flops", 0)) for op in records)
         ops[index] = dict(ops[index], replica_work=sizes)
+        if "l2_bytes" in ops[index]:
+            ops[index]["replica_l2"] = tuple(lane["ops"][index]["l2_bytes"] for lane in lanes)
     spans = list(first["spans"])
     kind, _, start, end = spans[-1]
     spans[-1] = kind, max(scratch), start, end
@@ -1449,30 +1488,44 @@ def _regions(ctx, positions):
         route_buffers = {}
         gate_gradients = {}
         route_results = {}
+        features = {}
         pending_selections = []
         checkpoint_queues = defaultdict(list)
         last_compute = {}
+        backward_gate = {}
         readers, remote, norms, complete = defaultdict(list), [], {}, {}
         crossings = defaultdict(set)
         storage = _LeafStorage(calls, caches)
         intake, input_readers = _input_copies(variant, positions, wave, copies, mesh, template, add, storage)
+        dense = DensePrefetch(add, storage) if variant.get("fsdp_copy_buffers") else None
+        packets = None
+        if variant.get("expert_packet_layout"):
+            packets = ExpertPrefetch(variant, add, storage)
+            for stage in packets.banks:
+                for member in range(copies):
+                    rank = mesh.rank(stage, member, 0)
+                    intake[rank] = [packets.prepare(stage, rank, intake[rank])]
         # Per-update setup, repeated waves and final reductions have distinct multiplicities.
         for phase in groups:
             if (phase == "setup" and wave) or (phase in ("sync", "barrier", "optimizer") and wave+1 < len(meta["waves"])):
                 continue
-            for key in groups[phase]:
+            images = variant.get("vision_batches") if phase == "forward" else None
+            for key, sizes in launch_order(groups[phase], images):
                 spec = positions[key]
                 layer = spec["layer"]
-                costs = variant["precision"].get(key, {})
+                common = variant["precision"].get(key, {})
+                if sizes:
+                    common = image_price(common, graph.calls[key.index], variant, sizes)
                 if phase == "barrier":
                     moves = variant["transfers"].get(key, ())
-                    norms = {r:add(key,r,reduced[r],(costs["ops"][mesh.coordinates[r][0]],)) for r in mesh.physical}
+                    norms = {r:add(key,r,reduced[r],(common["ops"][mesh.coordinates[r][0]],)) for r in mesh.physical}
                     if moves:
                         norms = {r:add(key,r,norms.values(),moves) for r in norms}
                     continue
                 for member in range(copies):
                     rank = mesh.rank(spec["pp"],member,0)
                     ident = key, member
+                    costs = common
                     if fused := costs.get("fused_into"):
                         source = fused, member
                         written[ident] = written[source]
@@ -1482,12 +1535,13 @@ def _regions(ctx, positions):
                     for replay in range(1 + (key in needed)):
                         price = costs.get("recompute", costs) if replay else costs
                         if lanes := price.get("context_prices"):
-                            cp = mesh.dims["C"]
+                            cp = variant["cp"]
                             require(len(lanes) in (cp, meta["replicas"]), "context_shards", key)
-                            slot = member if len(lanes) != cp else mesh.coordinates[rank][2]
+                            slot = member % len(lanes)
                             price = dict(price, **lanes[slot])
-                            if template and len(lanes) > cp:
-                                price.update(_replica_costs(lanes[slot::cp], price["compute_index"]))
+                            if template and len(lanes) > copies:
+                                members = tuple(lanes) * (meta["replicas"] // len(lanes))
+                                price.update(_replica_costs(members[member::copies], price["compute_index"]))
                         moves = variant["transfers"].get(key, ())
                         if price.get("member_prices"):
                             price = member_costs(price, member, copies, template)
@@ -1500,6 +1554,20 @@ def _regions(ctx, positions):
                         parents = set(setup[rank, layer])
                         if phase == "forward" and rank in intake:
                             parents.update(intake[rank])
+                        if sizes:
+                            buffers = images["bytes"][member::copies] if template else (images["bytes"][member],)
+                            if rank not in features:
+                                clear = dict(name="vision.zero", dtype="bf16", bytes=max(buffers), flops=0)
+                                if template:
+                                    clear.update(replica_work=tuple((0, n, 0) for n in buffers),
+                                                 replica_workspace=buffers)
+                                features[rank] = add(key, rank, parents, (clear,))
+                            parents.add(features[rank])
+                            if key == images["markers"] and moves:
+                                move, = moves
+                                moves = (dict(move, bytes=max(buffers)),)
+                                if template:
+                                    moves[0]["replica_work"] = tuple((0, n, 0) for n in buffers)
                         sources = {}
                         restore = price.get("checkpoint_restore")
                         if restore:
@@ -1527,6 +1595,16 @@ def _regions(ctx, positions):
                             parents.update(norms.values())
                             if prior := price.get("packet_after"):
                                 parents.add(written[prior, member])
+                            if price.get("packet_window"):
+                                from .expert_update import pipeline_update
+                                require(not moves, "unexpected_expert_packet_transfer", key)
+                                def emit(after, chain, **traits):
+                                    return add(key, rank, after, chain, **traits)
+                                output = pipeline_update(price, parents, emit, storage.add)
+                                written[ident] = output
+                                calls[output].covered.append(key)
+                                readers[rank, layer, phase].append(output)
+                                continue
                         selected = {}
                         ops, reductions = [], {}
                         for i, op in enumerate(price.get("ops", ())):
@@ -1539,6 +1617,25 @@ def _regions(ctx, positions):
                             ops.append(op)
                         if reductions or any(op.get("after_first_wave") for op in ops):
                             parents.add(previous[ident])
+                        issued = set()
+                        if not replay and costs.get("weights") and training.get(phase + "_prefetch"):
+                            entry = rank, layer, phase
+                            gate = intake.get(rank, ()) if phase == "forward" else (
+                                (backward_gate[rank],) if rank in backward_gate else ())
+                            for weight in costs["weights"]:
+                                index = weight["index"]
+                                if packets and weight["group"] == "expert":
+                                    packets.issue(key, entry, None if index is None else moves[index], weight)
+                                elif dense and weight.get("module"):
+                                    dense.issue(key, entry, gate, parents, moves[index], weight)
+                                else:
+                                    continue
+                                issued.add(index)
+                            if issued:
+                                costs = dict(costs, weights=[w for w in costs["weights"] if w["index"] not in issued])
+                                if None in issued:
+                                    costs.pop("gather", None)
+                                price = dict(price, weights=costs["weights"], gather=costs.get("gather", ()))
                         # A backward entry may consume its own checkpoint replay.
                         # Weight materialization must precede that replay, independently
                         # of the gradient kernel that originally carried the fetch.
@@ -1550,9 +1647,16 @@ def _regions(ctx, positions):
                         weights = {w["index"] for w in costs.get("weights", ())} if separate else set()
                         unpack = []
                         for i, move in enumerate(moves):
+                            if i in issued or move.get("replay_only") and not replay:
+                                continue
                             if move["domain"] == "pp" or replay and (
                                     not move.get("replay", True) or
                                     (move["domain"] in ("dp", "edp", "host") and not move.get("repeat_lookup"))):
+                                continue
+                            if move.get("fused_permute"):
+                                # One cooperative grid owns both local reads
+                                # and peer traffic. Preserve its tensor uses.
+                                ops[selected[price["compute_index"]]] = move
                                 continue
                             if copies > 1 and move["domain"] == "cp" and move["collective"] == "p2p":
                                 neighbors.append(move)
@@ -1594,16 +1698,23 @@ def _regions(ctx, positions):
                             dependencies = list(available)
                             if phase == "forward" and rank in intake:
                                 dependencies.extend(intake[rank])
+                            if phase == "backward" and rank in backward_gate:
+                                dependencies.append(backward_gate[rank])
                             if any(op.get("restore") for op in fetch):
                                 dependencies.append(packet_saves[rank, layer])
                             parents.add(fetched := add(key, rank, dependencies, fetch))
-                        elif any(move.get("restore") for move in moves) and not replay:
+                        # The packet stream has its own save/restore chain.
+                        # Only inline restores consume the legacy save token.
+                        elif not replay and any(i not in issued and move.get("restore")
+                                                for i, move in enumerate(moves)):
                             parents.add(packet_saves[rank, layer])
                         before.extend(price.get("row_adapter", ()))
                         for steps in price.get("adapters", {}).values():
                             before.extend(steps)
                         gather = price.get("gather", ())
                         group = rank, layer, "backward" if replay else phase
+                        if spec.get("before_unshard"):
+                            group = rank, layer, "forward"
                         if separate:
                             prior = [p for p in parents if calls[p].kernel["purpose"] != "replay"]
                             owner = add(key, rank, prior, [*unpack, *gather])
@@ -1619,7 +1730,7 @@ def _regions(ctx, positions):
                         # example a projection and a collapse) respect program
                         # order. Fetches and reductions retain their own queues.
                         stream = rank, layer, "replay" if replay else phase
-                        if serial and phase in ("forward", "backward"):
+                        if (serial or sizes) and phase in ("forward", "backward"):
                             if prior := last_compute.get(stream):
                                 parents.add(prior)
                             elif phase == "backward" and (rebuilt := last_compute.get((rank, layer, "replay"))):
@@ -1645,6 +1756,10 @@ def _regions(ctx, positions):
                                 storage.add((branch, start), "workspace", size, ((branch, end),))
                             parallel_results[output] = branch
                         last_compute[stream] = output
+                        if spec.get("before_unshard"):
+                            # Even an asynchronous prefetch needs the module hook
+                            # to have fired. No backward gather may pass this gate.
+                            backward_gate[rank] = output
                         if restore:
                             checkpoint_queues[rank].append((checkpoint_saves[ident], output))
                         if lease:
@@ -1664,6 +1779,11 @@ def _regions(ctx, positions):
                             halos[key,calls[output].kernel["purpose"],move][member] = output
                         offset = len(before) + len(gather)
                         storage.compute(output, price, offset, selected, sources, group, replay)
+                        if sizes:
+                            if key == images["markers"]:
+                                storage.add((features[rank], 0), "workspace", max(buffers), ((output, -1),))
+                            elif key == images["align"][-1]:
+                                storage.read(output, (output, len(chain)-1))
                         if not replay and "pipeline" in variant and (route := price.get("saved_route")):
                             size, last = route
                             route_users = set()
@@ -1728,6 +1848,8 @@ def _regions(ctx, positions):
             recover_streams(graph, groups, positions, checkpoints, copies, storage,
                             written, readers, gradients, add)
         require(not route_buffers, "unreleased_embedding_routes", wave)
+        if packets:
+            packets.finish()
         storage.finish()
         for (rank,layer,phase),items in readers.items():
             if phase != "forward":
@@ -1737,10 +1859,11 @@ def _regions(ctx, positions):
                 uses = tuple((key,-1) for key in readers.get((rank,layer,"backward"),()))
                 scratch.append(("activation",variant["storage"][layer]["activation_bytes"],0,uses))
             if not wave:
-                mailbox = max((size for v in shapes for first, size in v.get("return_mailboxes", {}).values()
-                               if layer == first), default=0)
-                if mailbox:
-                    scratch.append(("workspace", mailbox, 0, None))
+                for bank in ("return_mailboxes", "ep_staging"):
+                    capacity = max((size for v in shapes for first, size in v.get(bank, {}).values()
+                                    if layer == first), default=0)
+                    if capacity:
+                        scratch.append(("workspace", capacity, 0, None))
                 for category in ("parameter","gradient","optimizer","retained_weight","host"):
                     size = max(v["storage"][layer].get(category+"_bytes",0) for v in shapes)
                     if size:

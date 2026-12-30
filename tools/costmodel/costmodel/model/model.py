@@ -1003,6 +1003,9 @@ class ModelAnalyzer:
         """Resolve a structural declaration without constructing work or gradient rules."""
         from .compiler import Compiler
         from .ir import public_blocks
+        if isinstance(model, Mapping) and model.get("schema") == "ModalityDecoder.v1":
+            from .modality import trace_modalities
+            return trace_modalities(model["config"])
         if isinstance(model, ModelBundle):
             graph = model.graph.logical_graph
             validate(graph is not None, "missing_semantics", "trace", required="logical model declaration")

@@ -1391,6 +1391,8 @@ class DependencyBuilder:
                         details = dict(attrs, group=("region", members), serial=serial, runtime=dict(joint=True))
                     if impl["traits"].get("gradient_stream"):
                         details = dict(details, runtime=dict(details.get("runtime", {}), gradient_stream=True))
+                    if queue := impl["traits"].get("prefetch_stream"):
+                        details = dict(details, runtime=dict(details.get("runtime", {}), prefetch_stream=queue))
                 ident = self._add(local.rank,op.get("name",local.op),purpose,meta,kind,layer,
                                   reads=call.reads if not prev else {},writes=call.writes if n+1==len(parts) else {},
                                   stages=() if kp.blocks else part,attrs=details)

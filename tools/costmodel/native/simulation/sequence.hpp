@@ -120,7 +120,9 @@ class Input final : public ProjectionInput {
     std::map<Id, std::vector<Ids>> streams_;
     std::map<Pair, Id> lanes_;
     std::map<Pair, Pair> domains_;
-    std::map<Id, Id> hosts_, threads_;
+    std::map<Id, Ids> hosts_;
+    std::map<Id, Id> threads_;
+    Id host_slot(Id index) const;
     std::vector<Queue> queues_;
     std::set<Id> initial_;
     std::vector<Id> kinds_;

@@ -3,9 +3,10 @@ import argparse
 import json
 from pathlib import Path
 import sys
+from time import monotonic
 
 from costmodel.common.contracts import Failure, loads, unique_object as _unique
-from costmodel.prediction import predict
+from costmodel.prediction import CostModel, predict
 from costmodel.common.deadline import bounded
 from costmodel.planning.archive import _save, load_schedule
 from costmodel.report import readable, summary
@@ -14,7 +15,7 @@ from costmodel.report import readable, summary
 @bounded
 def main():
     parser = argparse.ArgumentParser(prog="costmodel", description=__doc__)
-    parser.add_argument("action", choices=("predict",))
+    parser.add_argument("action", choices=("predict", "modalities"))
     parser.add_argument("--input", type=Path, required=True, help="Task, training, hardware and catalogs JSON")
     parser.add_argument("--bundle", type=Path, help="ModelBundle snapshot instead of task.model")
     parser.add_argument("--allow-static", action="store_true", help="Allow conditional static estimates")
@@ -24,7 +25,17 @@ def main():
     parser.add_argument("--export", type=Path, help="Write the prediction to a new snapshot file")
     args = parser.parse_args()
     try:
+        start = monotonic()
         raw = json.loads(args.input.read_text(encoding="utf-8"), object_pairs_hook=_unique)
+        if args.action == "modalities":
+            if any((args.bundle, args.records, args.schedule, args.export, args.without_services)):
+                parser.error("modalities accepts a complete input JSON and --allow-static")
+            if not args.allow_static:
+                parser.error("conditional modality estimates require --allow-static")
+            result = CostModel().predict_modalities(raw)
+            print(json.dumps(readable(result), ensure_ascii=False, indent=2), flush=True)
+            print(f"End-to-end seconds {monotonic()-start:.6f}", file=sys.stderr)
+            return int(isinstance(result, Failure))
         bundle = loads(args.bundle.read_text(encoding="utf-8")) if args.bundle else None
         schedule = load_schedule(args.schedule) if args.schedule else None
         result = predict(raw, bundle=bundle, schedule=schedule, allow_static=args.allow_static,

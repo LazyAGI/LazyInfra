@@ -74,6 +74,8 @@ class Importer {
             p.grid = Grid{v[0].cast<Id>(), v[1].cast<Id>(), v[2].cast<Id>(), v[3].cast<Id>(),
                 v[4].cast<Id>(), v[5].cast<Id>(), v[6].cast<Id>(), v[7].cast<Id>(),
                 v[8].cast<bool>(), v[9].cast<bool>(), v[10].cast<Usage>(), v[11].cast<Ids>()};
+            p.grid->whole_work = v.size() > 12 && v[12].cast<bool>();
+            p.grid->uniform_cta = v.size() > 13 && v[13].cast<bool>();
         }
         if (d.contains("variants")) {
             for (auto value : d["variants"]) {

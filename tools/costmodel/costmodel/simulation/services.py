@@ -61,6 +61,8 @@ def hardware(sim, plan, devices):
         slots["host", rank] = plan.schedule.devices[rank].depth
         if rank < len(devices):
             spec = devices[rank]
+            for connection in range(1, spec["capabilities"].get("submission_connections", 1)):
+                slots["host", rank, connection] = plan.schedule.devices[rank].depth
             slots["compute", rank] = spec["capabilities"].get("concurrency", 1)
             for engine, depth in spec.get("dma", {}).items():
                 slots[rank, engine] = depth
@@ -187,9 +189,14 @@ class Services:
         shared = (declaration.get("shared", declaration.get("static", 0)) +
                   declaration.get("dynamic", 0) + declaration.get("reserved", 0)
                   if declaration else usage["shared"])
+        # A duration-only control, or a calibrated wave, already names the
+        # cost of one admission. Only whole-grid counters are divisible.
+        stages = state.bound.stages
+        whole = bool(stages) and all("totals" in stage for stage in stages)
         return (self.symbols(launch.device), launch.remaining, threads, registers, shared, launch.first,
                 optional(launch.sm_count), optional(launch.grid_peak), launch.cooperative, exclusive,
-                [declaration.get("limits", {}).get(k, NONE) for k in USAGE], launch.calibrated)
+                [declaration.get("limits", {}).get(k, NONE) for k in USAGE], launch.calibrated,
+                whole, whole and declaration.get("uniform_cta", False))
 
     def fixed_steps(self, stages):
         """Compile constant theoretical work without allocating transient Stage objects."""
@@ -581,4 +588,7 @@ class Services:
                                  errors=self.errors, updates=updates, terminals=plan.terminals,
                                  initial=tuple(s.ordinal for s in plan.base.packed.states.values())
                                  if plan.base.packed else ())
+        connections = [d["capabilities"].get("submission_connections", 1) for d in by_rank]
+        if any(n > 1 for n in connections):
+            data["documents"]["submission_connections"] = connections
         return data

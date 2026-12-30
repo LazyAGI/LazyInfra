@@ -27,12 +27,14 @@ struct Grid {
     bool cooperative = false, exclusive = false;
     Usage limits = unlimited;
     std::vector<Id> calibrated;
+    bool whole_work = false, uniform_cta = false;
 };
 
 struct Placement {
     Id device, first, issued;
     Usage usage;
     boost::container::small_vector<Id, 8> positions;
+    Id wave_capacity = 0;
     bool operator==(const Placement&) const = default;
 };
 
@@ -100,7 +102,8 @@ class Arbiter {
 
     Budget& budget_;
     std::vector<Link> links_;
-    std::vector<Id> available_;
+    struct Lane { Id free, id; };
+    std::vector<Lane> available_;
     Id free_link_ = NO_ID;
     std::pmr::unordered_map<Id, Hold> held_;
     std::unordered_map<Id, Slot> slots_;

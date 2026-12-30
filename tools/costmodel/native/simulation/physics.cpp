@@ -401,6 +401,29 @@ void Physics::start(Candidate& candidate, const Admission& decision) {
     }
 }
 
+// Fixed profiles price the entire grid. The arbiter still admits each
+// wave independently. Only body work is divisible, in proportion to
+// the issued CTA count. Launch and tail remain once per kernel.
+void Physics::apportion_grid(Task& task, const Admission& decision) {
+    if (!task.grid || !task.grid->whole_work) return;
+    const auto& grid = *task.grid;
+    const auto& placement = decision.placements.at(task.placement);
+    const Id issued = placement.issued;
+    if (!grid.first && issued == grid.remaining && !grid.uniform_cta) return;
+    auto& math = clock.math;
+    const auto fraction = math.make(issued, add(grid.first, grid.remaining));
+    for (auto& step : task.steps) {
+        if (step.part != Part::body) continue;
+        step.duration = math.mul(step.duration, fraction);
+        step.service.lower = math.mul(step.service.lower, fraction);
+        // Uniform waves cannot inject work faster than their resident
+        // CTAs. The next admission rechecks the live SM footprint. Scaling
+        // the speed leaves the exact integrated work of every port intact.
+        if (grid.uniform_cta && issued < placement.wave_capacity)
+            step.service.cap = math.mul(step.service.cap, math.make(issued, placement.wave_capacity));
+    }
+}
+
 void Physics::stages(InFlight& flight, const Admission& decision) {
     auto& task = flight.task;
     bool first = !task.grid || !task.grid->first;

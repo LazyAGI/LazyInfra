@@ -269,6 +269,7 @@ public:
     virtual void configure(Request&, std::span<const Task>) {}
     virtual const Fetch* fetch(Id) { return nullptr; }
     virtual Guard prefetch(const Request&) { return {}; }
+    void apportion_grid(Task& task, const Admission& decision);
     virtual void lookup(Task&, const Admission&) {}
     virtual void released(Id) {}
 };

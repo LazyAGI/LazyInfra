@@ -4,7 +4,7 @@ from hashlib import sha256
 from time import monotonic
 
 from ..common.contracts import Failure, FrozenRecord, digest
-from ..planning.repeated import compile_repeat
+from ..planning.repeated import batch_collections, compile_repeat
 from ..simulation.repeated import execute, native_input
 from .capacity import Capacity
 from .evaluation import Evaluation
@@ -46,11 +46,13 @@ def supported(raw, schedule, without_services):
             or raw.get("evidence", "theory") != "theory" or raw.get("microbenchmarks")
             or raw.get("budget") != {"candidates": 1}
             or {"mapping", "row_block", "schedule"} & training.keys()
-            or {"device", "implementations", "host_service", "host_queues"} & hw.keys()
+            or {"device", "host_service", "host_queues"} & hw.keys()
             or raw.get("model", {}).get("engram_offload", "none") != "none"):
         return False
     cp = training.get("cp", 1)
-    return (isinstance(cp, int) and cp > 0 and hw.get("gpus_per_node", 8) % cp == 0
+    node = hw.get("gpus_per_node", 8)
+    return (isinstance(cp, int) and cp > 0 and isinstance(node, int) and node > 0
+            and (node % cp == 0 or (cp % node == 0 and raw.get("model", {}).get("halo_all_gather")))
             and all(q == cp for q in training.get("packed", {}).get("microbatch_cp", ())))
 
 
@@ -66,7 +68,10 @@ def drain(bundle, prepared, training, registry, started):
     if isinstance(template, Failure):
         return template
     compiled_at = monotonic()
-    data = native_input(prepared, template, reference.devices)
+    # The profile lists, member overrides and predecessor arrays also live
+    # until native execution completes. Group collection by the bound rows.
+    with batch_collections(len(template.base.columns.rank)):
+        data = native_input(prepared, template, reference.devices)
     priced_at = monotonic()
     try:
         result = execute(data)
@@ -75,6 +80,8 @@ def drain(bundle, prepared, training, registry, started):
     simulated_at = monotonic()
     n = reference.devices
     key = digest(("RepeatedPlan.v1", template.fingerprint, prepared.keys.prediction, n))
+    if "dispatch" in data:
+        key = digest((key, data["dispatch"]))
     plan = RepeatedPlan(template, data, key, tuple(range(n)))
     fingerprint = sha256(key.encode())
     for name in ("times", "prices", "blocked", "memory"):

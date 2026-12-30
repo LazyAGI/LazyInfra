@@ -119,6 +119,67 @@ class Arithmetic {
 #if defined(__SIZEOF_INT128__)
     using Product = __int128;
 
+    // Durations and their resource rates often share a large factor.
+    // Read at most 127 magnitude bits without allocating a temporary
+    // cpp_int. Keep the heap path and its budget check for larger work.
+    struct Fraction {
+        Product num, den;
+
+        static bool read_part(const auto& part, Product& target) {
+            using Limb = boost::multiprecision::limb_type;
+            constexpr auto width = std::numeric_limits<Limb>::digits;
+            if (part.size() > 128 / width) return false;
+            unsigned __int128 value = 0;
+            for (auto i = part.size(); i > 0; --i)
+                value = (value << width) | part.limbs()[i-1];
+            if (value >> 127) return false;
+            target = static_cast<Product>(value);
+            if (part.sign()) target = -target;
+            return true;
+        }
+
+        bool read(const Exact& value) {
+            if (auto s = value.small()) {
+                num = s->num;
+                den = s->den;
+                return true;
+            }
+            const auto& r = std::get<Exact::Wide>(value.value_)->backend();
+            return read_part(r.num(), num) && read_part(r.denom(), den);
+        }
+    };
+
+    static Product factor(Product num, Product den) {
+        if (num < 0) num = -num;
+        while (den) {
+            auto rem = num % den;
+            num = den;
+            den = rem;
+        }
+        return num;
+    }
+
+    // Cross-cancel first. Return only if the reduced result can be
+    // represented by Small; otherwise the normal wide guards still apply.
+    bool compact_product(const Exact& left, const Exact& right, bool divide, Exact& out) {
+        Fraction a, b;
+        if (!a.read(left) || !b.read(right)) return false;
+        if (divide) {
+            std::swap(b.num, b.den);
+            if (b.den < 0) {
+                b.num = -b.num;
+                b.den = -b.den;
+            }
+        }
+        Product first = factor(a.num, b.den);
+        Product second = factor(b.num, a.den);
+        int64_t num, den;
+        if (__builtin_mul_overflow(a.num / first, b.num / second, &num) || num < -limit ||
+            __builtin_mul_overflow(a.den / second, b.den / first, &den)) return false;
+        out = reduced(num, den);
+        return true;
+    }
+
     Exact reduced(Product num, Product den) {
         if (num >= -limit && num <= limit && den <= limit)
             return reduced(static_cast<int64_t>(num), static_cast<int64_t>(den));
@@ -174,12 +235,14 @@ class Arithmetic {
             return reduced(Product(a->num / first) * (num / second),
                            Product(a->den / second) * (den / first));
         }
+        Exact value;
+        if (compact_product(left, right, divide, value)) return value;
 #endif
         WideScope timer{*this, left.limbs()+right.limbs()};
-        Rational value = left.rational();
-        if (divide) value /= right.rational();
-        else value *= right.rational();
-        return pack(std::move(value));
+        Rational result = left.rational();
+        if (divide) result /= right.rational();
+        else result *= right.rational();
+        return pack(std::move(result));
     }
 
 public:
@@ -239,6 +302,11 @@ public:
             Product y = Product(b->num) * a->den;
             return (x > y) - (x < y);
         }
+        Fraction x, y;
+        Product lhs, rhs;
+        if (x.read(left) && y.read(right) &&
+            !__builtin_mul_overflow(x.num, y.den, &lhs) && !__builtin_mul_overflow(y.num, x.den, &rhs))
+            return (lhs > rhs) - (lhs < rhs);
 #endif
         WideScope timer{*this, left.limbs()+right.limbs()};
         return left.rational().compare(right.rational());
@@ -249,6 +317,14 @@ public:
             // A positive remainder implies den >= 2, leaving room for +1.
             return reduced(s->num / s->den + (s->num % s->den > 0), int64_t{1});
         }
+#if defined(__SIZEOF_INT128__)
+        Fraction x;
+        if (x.read(value)) {
+            Product rounded = x.num / x.den + (x.num % x.den > 0);
+            if (rounded >= -limit && rounded <= limit)
+                return reduced(static_cast<int64_t>(rounded), int64_t{1});
+        }
+#endif
         WideScope timer{*this, value.limbs()};
         auto fraction = value.rational();
         Integer quotient, remainder;

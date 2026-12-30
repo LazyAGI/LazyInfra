@@ -1,3 +1,4 @@
+#include <future>
 #include <numeric>
 #include "records/record_values.hpp"
 #include "records/result.hpp"
@@ -132,6 +133,83 @@ std::vector<Value> signal_hashes(Builder& b, Value signals) {
     return pages;
 }
 
+// A draft owns all references until its canonical digest is complete. The
+// worker sees only immutable event data and page-local cache entries. It
+// cannot observe the simulator frontier or mutate the caller's host budget.
+struct DraftPage {
+    struct Entry {
+        Value key, payload;
+        canonical::References refs;
+    };
+
+    Builder builder;
+    Id instances=0;
+    std::vector<Fact> rows;
+    std::vector<Entry> entries;
+    std::array<Ids,std::size(names)> details;
+    std::map<std::pair<Id, Id>,canonical::ReferenceCache> references;
+    bool allow_references=true;
+
+    explicit DraftPage(Budget& budget) : builder(budget,true) {
+        rows.reserve(page_size);
+        entries.reserve(page_size);
+    }
+
+    canonical::References cache(Budget& budget, Kind kind, Value execution, Value payload) {
+        canonical::References refs(shared_types);
+        if (kind==Kind::memory) {
+            auto snapshot=payload.get("snapshot");
+            auto location=std::pair{snapshot.get("device").id,snapshot.get("domain").id};
+            auto it=references.find(location);
+            auto size=add(snapshot.get("blocks").size(),snapshot.get("segments").size());
+            if (it==references.end() && size>=16 && allow_references) {
+                try {
+                    it=references.try_emplace(location,budget,payload.store,8*std::min<Id>(1024,size),shared_types).first;
+                } catch (const columns::MemoryLimit&) {
+                    allow_references=false;  // Retry at the next page boundary.
+                }
+            }
+            if (it!=references.end()) {
+                refs=canonical::References(it->second);
+            }
+        }
+        if (execution) {
+            // One page may refer to the same execution on dozens of signals.
+            // Use the draft-local identity while encoding the original D01 bytes.
+            constexpr std::pair<Id,Id> events{columns::NO_ID,columns::NO_ID};
+            auto it=references.find(events);
+            if (it==references.end() && allow_references) {
+                try {
+                    it=references.try_emplace(events,budget,payload.store,1024,shared_types).first;
+                } catch (const columns::MemoryLimit&) {
+                    allow_references=false;
+                }
+            }
+            if (it!=references.end()) refs=canonical::References(it->second);
+        }
+        return refs;
+    }
+
+    std::string digest() const {
+        Digest hash;
+        canonical::Text scratch;
+        hash.update(list_start);
+        for (size_t i=0; i<rows.size(); ++i) {
+            auto& event=rows[i];
+            auto& entry=entries[i];
+            if (i) hash.update(",");
+            scratch.data.clear();
+            auto* cache=entry.refs.cache;
+            if (cache && event.detail.kind==Kind::memory)
+                cache->observe(entry.payload.get("snapshot"));
+            change(scratch,event.time_ns,event.ordinal,event.detail.kind,entry.key,entry.payload,entry.refs);
+            hash.update(scratch.data);
+        }
+        hash.update(list_end);
+        return hash.hex();
+    }
+};
+
 }  // namespace
 
 struct Writer::State {
@@ -139,9 +217,8 @@ struct Writer::State {
     sim::Recording mode;
     std::shared_ptr<Store> store;
     Builder root;
-    std::optional<Builder> tail;
-    std::vector<Fact> rows;
-    std::array<Ids,std::size(names)> details;
+    std::unique_ptr<DraftPage> tail, pending;
+    std::future<std::string> fingerprint;
     Id count=0, last=0;
     Ids keys;
     std::unordered_map<Id,Id> ids;
@@ -150,13 +227,8 @@ struct Writer::State {
     std::unordered_map<Id,Value> activity;
     std::vector<Value> boundaries, change_hashes;
     std::string block_hashes;
-    Digest journal, page_digest;
+    Digest journal;
     JournalCounts counters{};
-    canonical::Text scratch;
-    // Dictionary IDs and borrowed wire ranges live for a single writer page.
-    // Alternating GPUs must not evict each other's almost-identical snapshots.
-    std::map<std::pair<Id, Id>,canonical::ReferenceCache> references;
-    bool allow_references=true;
     Statistics stats;
     std::optional<Meter> meter;
 
@@ -164,32 +236,33 @@ struct Writer::State {
         : budget(b), mode(recording),
           store(std::make_shared<Store>(b,recording.destination==sim::Destination::mapped)),
           root(b,true) {
-        rows.reserve(page_size);
         if (mode.journal==sim::JournalMode::extended) journal.update("R43.journal.v2");
     }
 
-    Builder& draft() { return tail ? *tail : tail.emplace(budget,true); }
+    Builder& draft() {
+        if (!tail) tail=std::make_unique<DraftPage>(budget);
+        return tail->builder;
+    }
 
     void signal(Value key, Id time) {
         columns::make_room(signals,budget,"D08.signals");
         signals.emplace_back(root.copy(key),root.integer(time));
     }
 
-    void flush() {
-        if (rows.empty()) return;
-        page_digest.update(list_end);
-        change_hashes.push_back(root.text(page_digest.hex()));
-        page_digest = Digest{};
-        FactPage page(budget,count-rows.size(),keys.size(),rows);
+    void publish() {
+        if (!pending) return;
+        auto hash=fingerprint.valid() ? fingerprint.get() : pending->digest();
+        change_hashes.push_back(root.text(hash));
+        auto& rows=pending->rows;
+        FactPage page(budget,rows.front().ordinal,pending->instances,rows);
         Layout fields;
-        references.clear();
-        allow_references=true;
-        auto values = tail->seal();
+        pending->references.clear();
+        auto values = pending->builder.seal();
         dictionary(fields,*values);
         Id col = Column::time_ns;
         page.layout([&](string_view, const Dense& column) { fields[col++] = column.view(); });
         Ids bases{0}, payloads;
-        for (auto& group : details) {
+        for (auto& group : pending->details) {
             payloads.insert(payloads.end(),group.begin(),group.end());
             bases.push_back(payloads.size());
             group.clear();
@@ -201,8 +274,21 @@ struct Writer::State {
         auto bytes = pack(budget,number,rows.size(),fields);
         block_hashes.append(bytes.data()+bytes.size()-32,32);
         store->append(number,std::move(bytes));
-        rows.clear();
-        tail.reset();
+        pending.reset();
+    }
+
+    void flush() {
+        publish();
+        if (!tail || tail->rows.empty()) return;
+        pending=std::move(tail);
+        pending->instances=keys.size();
+        // At most one additional draft in flight. Retain synchronous
+        // publication for metered, in-memory and small-budget replays.
+        if (!meter && mode.destination==sim::Destination::mapped && mode.detail &&
+            budget.limit >= (Id{1}<<30) && pending->rows.size()==page_size) {
+            fingerprint=std::async(std::launch::async | std::launch::deferred,
+                                   &DraftPage::digest, pending.get());
+        } else publish();
     }
 
     void append(Id now, Kind kind, Value execution, Value detail) {
@@ -231,49 +317,14 @@ struct Writer::State {
         if (kind==Kind::publish) signal(detail.get("signal"),now);
         if (meter) meter->event(now,count,kind,key,detail,index_id ? index[*index_id].size() : 0,keys.size());
         stats.observe(root,count,now,kind,key,detail);
-        auto& table = details[Id(kind)];
         auto payload = draft().copy(detail);
-        rows.push_back({now,count,index_id,{kind,table.size()}});
+        auto& table = tail->details[Id(kind)];
+        tail->rows.push_back({now,count,index_id,{kind,table.size()}});
         table.push_back(payload.id);
-        page_digest.update(rows.size()>1 ? "," : list_start);
-        scratch.data.clear();
-        canonical::References refs(shared_types);
-        if (kind==Kind::memory) {
-            auto snapshot=payload.get("snapshot");
-            auto location=std::pair{snapshot.get("device").id,snapshot.get("domain").id};
-            auto it=references.find(location);
-            auto size=add(snapshot.get("blocks").size(),snapshot.get("segments").size());
-            if (it==references.end() && size>=16 && allow_references) {
-                try {
-                    it=references.try_emplace(location,budget,payload.store,8*std::min<Id>(1024,size),shared_types).first;
-                } catch (const columns::MemoryLimit&) {
-                    allow_references=false;  // Retry at the next page boundary.
-                }
-            }
-            if (it!=references.end()) {
-                it->second.observe(snapshot);
-                refs=canonical::References(it->second);
-            }
-        }
-        if (execution && execution.store == payload.store) {
-            // One page may refer to the same execution on dozens of signals.
-            // Use the draft-local identity while encoding the original D01 bytes.
-            constexpr std::pair<Id,Id> events{columns::NO_ID,columns::NO_ID};
-            auto it=references.find(events);
-            if (it==references.end() && allow_references) {
-                try {
-                    it=references.try_emplace(events,budget,payload.store,1024,shared_types).first;
-                } catch (const columns::MemoryLimit&) {
-                    allow_references=false;
-                }
-            }
-            if (it!=references.end()) refs=canonical::References(it->second);
-            key=execution;
-        }
-        change(scratch,now,count,kind,key,payload,refs);
-        page_digest.update(scratch.data);
+        auto local=execution ? draft().copy(execution) : Value{};
+        tail->entries.push_back({local,payload,tail->cache(budget,kind,local,payload)});
         count = add(count,1);
-        if (rows.size()==page_size) flush();
+        if (tail->rows.size()==page_size) flush();
     }
 
     Handle finish(Value meta) {
@@ -281,6 +332,7 @@ struct Writer::State {
         for (auto name : {"plan","sequence","source","peaks","stats","time_ns","failure"})
             info.emplace_back(root.text(name),root.copy(meta.get(name)));
         flush();
+        publish();
         decltype(ids){}.swap(ids);
         auto published = root.map(std::move(signals));
         info.emplace_back(root.text("signals"),published);

@@ -75,6 +75,50 @@ class CountedTests(FieldChecks):
                     self.assertEqual(actual, (expected["flops"], expected["bytes"]))
         self.assertEqual(move(meta, 40, "forward", "head.hidden")["row_width"], 4*5120)
 
+    def test_local_projection_retains_rank_skew_and_an_ignored_row(self):
+        train = dict(sequence_length=1024)
+        counts = [0, 17, 23, 256]*16
+        meta = workload(train, head_source_rows=counts, redistribute_head=False, output_precision="fp32")
+        self.assertEqual(meta["head_balance"]["targets"], (1, 17, 23, 256)*16)
+        self.assertFalse(any(meta["head_balance"]["peers"]))
+        packets = moves(meta, 40, "forward") + moves(meta, 40, "backward")
+        self.assertFalse(any(op["name"] in ("head.counts", "head.hidden", "head.restore") for op in packets))
+        for phase in ("forward", "backward"):
+            for _, price in records(meta, 40, phase):
+                if price["audit"]["name"] == "head.output":
+                    work = price["ops"][price["compute_index"]]["member_work"]
+                    self.assertEqual([item[0] for item in work[:4]],
+                                     [2*r*129280*5120 for r in (1, 17, 23, 256)])
+
+    def test_unfused_loss_distinguishes_saved_scores_and_tiled_nll_gradient(self):
+        from costmodel.planning.vocabulary import member_costs
+        meta = workload(dict(sequence_length=1024), head_source_rows=[0, 96, 128, 191]*16,
+                        redistribute_head=False, output_precision="fp32", ce_chunk_rows=64)
+        row = 4*129280
+        for phase, name in (("forward", "loss.cross_entropy"), ("backward", "loss.grad")):
+            price = next(p for _, p in records(meta, 40, phase) if p["audit"]["name"] == name)
+            forward = phase == "forward"
+            for member, rows in enumerate((1, 96, 128, 191)):
+                local = member_costs(price, member, 64, False)
+                self.assertEqual(local["spans"][0][1], (rows if forward else min(rows, 64))*row)
+                scans = [x for x in local["ops"] if x["name"] == name and x["bytes"]]
+                self.assertEqual(len(scans), (rows+63)//64)
+                self.assertEqual(sum(x["l2_bytes"] for x in scans), 4*rows*row)
+                if not forward:
+                    self.assertEqual(local["material_bytes"], rows*row)
+                    clear = sum(op["bytes"] for op in local["ops"] if op["name"] == "loss.clear")
+                    self.assertEqual(clear, rows*row)
+
+    def test_softmax_reuses_small_rows_and_rescans_oversized_working_sets(self):
+        from costmodel.planning.vocabulary import _log_softmax
+        size = 16*4*32768
+        for forward in (True, False):
+            hit = _log_softmax(16, 32768, (32, size), forward)
+            miss = _log_softmax(16, 32768, (32, size-1), forward)
+            self.assertEqual(hit["bytes"], (2 if forward else 3)*size)
+            self.assertEqual(hit["l2_bytes"], miss["l2_bytes"])
+            self.assertEqual(miss["bytes"], 4*size)
+
     def test_dense_owners_keep_blocks_and_return_the_original_shards(self):
         from costmodel.model.graph import NodeId
         from costmodel.planning.dense_update import dense_packet
@@ -113,6 +157,63 @@ class CountedTests(FieldChecks):
             self.assertEqual([op["bytes"] for op in packet["ops"] if "collective" in op], [4*amount, 2*amount])
             work = sum(op["flops"] for op in packet["ops"] if op.get("dtype") == "bf16")
             self.assertEqual(work, packet["audit"]["matrices"]*3*2*5*5*(7+5+7))
+
+    def test_owner_pipeline_orders_both_directions_and_joins_before_apply(self):
+        from costmodel.model.graph import NodeId
+        from costmodel.planning.expert_update import expert_packets, pipeline_update
+
+        banks = {(0, i, "down"): [(NodeId(i), "down", (6, 5, 7))] for i in range(7)}
+        prices = {}
+        expert_packets(prices, banks, 2, 3, 2, 1, 4, pipeline=3)
+        window = prices[NodeId(0)]
+        self.assertEqual(prices[NodeId(6)]["packet_after"], NodeId(0))
+        self.assertNotIn("packet_window", prices[NodeId(6)])
+        submitted, buffers = [], []
+
+        def emit(parents, ops, *, gradient_stream):
+            submitted.append((parents, ops, gradient_stream))
+            return len(submitted)-1
+
+        last = pipeline_update(window, {-1}, emit, lambda *args: buffers.append(args))
+        transfers = [i for i, (_, _, wire) in enumerate(submitted) if wire]
+        self.assertEqual([submitted[i][1][0]["name"].split(".")[-1] for i in transfers],
+                         ["assemble", "assemble", "scatter", "assemble", "scatter", "scatter"])
+        for first, second in zip(transfers, transfers[1:]):
+            self.assertIn(first, submitted[second][0])
+        bodies = [i for i, (_, ops, _) in enumerate(submitted) if ops[0]["name"].endswith(".unpack")]
+        self.assertEqual(len(bodies), 3)
+        self.assertIn(transfers[0], submitted[bodies[0]][0])
+        self.assertNotIn(transfers[1], submitted[bodies[0]][0])
+        self.assertIn(bodies[0], submitted[transfers[3]-1][0])
+        self.assertIn(transfers[-1], submitted[last-2][0])
+        self.assertEqual(submitted[last][0], {last-1})
+        self.assertEqual(len(buffers), len(window["spans"]))
+        for ((a, i), kind, size, ((b, j),)), (_, amount, start, stop) in zip(buffers, window["spans"]):
+            self.assertEqual(size, amount)
+            self.assertIs(submitted[a][1][i], window["ops"][start])
+            self.assertIs(submitted[b][1][j], window["ops"][stop])
+
+    def test_joint_expert_ownership_and_symmetric_residual_products(self):
+        from costmodel.model.graph import NodeId
+        from costmodel.planning.expert_update import expert_packets
+
+        # A layer alone has fewer experts than owners. A complete packet
+        # has six experts and each of the two matrices is assigned once.
+        banks = {(0, layer, "gate_up"): [(NodeId(2*layer+i), role, (3, 5, 7))
+                                        for i, role in enumerate(("gate", "up"))] for layer in range(2)}
+        for recipe, terms in (("bf16x3", 3), ("bf16x3_symmetric", 2)):
+            prices = {}
+            expert_packets(prices, banks, 2, 6, 2, 3, 4, compute=recipe)
+            packet = prices[NodeId(0)]
+            self.assertEqual(packet["audit"]["matrices"], 2)
+            volume = 2*5*7*4
+            self.assertEqual([op["bytes"] for op in packet["ops"] if "collective" in op], [volume]*2)
+            products = [op for op in packet["ops"] if op.get("gemm")]
+            self.assertEqual(len(products), 2*3*(terms+3+3))
+            self.assertEqual(sum(p["flops"] for p in products), 2*3*2*5*5*(terms*7+3*5+3*7))
+            self.assertTrue(all(0<=a<=b<len(packet["ops"]) for _,_,a,b in packet["spans"]))
+        with self.assertRaises(ValueError):
+            expert_packets({}, banks, 1, 6, 2, 3, 4)
 
     def test_table_optimizer_handles_owner_padding_and_global_reductions(self):
         from costmodel.planning.table_update import sinkhorn_update
@@ -174,6 +275,29 @@ class CountedTests(FieldChecks):
         self.assertEqual(sum(s[6] for s in stats), 2+4+5)
         self.assertEqual(stats[0][-1], 16*(5*136+28*4))
 
+    def test_indexer_full_grid_masks_after_gemm_and_skips_all_padding(self):
+        from costmodel.planning.attention import _window_counts, index_tiles
+        # Two documents with a one-row hole. The first rank gets 5+3
+        # queries, the second gets 6 and ends with 3 padding rows.
+        def run(lane):
+            return index_tiles((5, 9), 1, 2, lane, 8, 4, 8, 1, 18, score_bytes=2,
+                               sms=132, full_query_rows=4, alignment=2)
+        left, right = run(0), run(1)
+        self.assertEqual([left[0], right[0]], [5*5+3*9, 6*9])
+        self.assertEqual([left[1], right[1]], [3*4*128, 2*4*128])
+        self.assertEqual(left[2]+right[2], 5**2+9**2)
+        self.assertEqual(left[10]+right[10], 14)
+        self.assertEqual(left[11]+right[11], 2*5+3*9)
+        self.assertEqual(_window_counts((5, 9), 9, 0, 8, 4, 3, 1, 4, 2)[0], 12+6)
+        meta = workload(dict(sequence_length=1024), index_query_tile_rows=512,
+                        index_score_dtype="bf16", index_score_kernel="full")
+        index, = [v for _, v in records(meta, 2, "forward") if "context_prices" in v]
+        self.assertFalse(index["audit"]["causal_pruning"])
+        for lane in index["context_prices"]:
+            mask, score = lane["ops"][-5:-3]
+            self.assertEqual(mask["bytes"], score["score_elements"])
+            self.assertGreaterEqual(score["issued_pairs"], score["score_elements"])
+
     def test_index_score_precision_is_independent_of_accumulators(self):
         from costmodel.planning.attention import index_tiles
         args = ((24, 136), 1, 2, 0, 16, 4, 8, 1, 176)
@@ -188,6 +312,89 @@ class CountedTests(FieldChecks):
             self.assertEqual(mask["bytes"], 3*score["score_elements"])
             self.assertEqual(order["bytes"], 56*order["shape"][0])
             self.assertEqual(remap["bytes"], 58*order["shape"][0]+index["material_bytes"])
+
+    def test_sparse_cache_counts_preserve_document_and_launch_boundaries(self):
+        from costmodel.planning.attention import _window_counts, index_tiles
+        docs = (7, 11, 1)
+        for wave in (1, 3, 5):
+            for lane in range(2):
+                raw = selected = union = 0
+                for start in range(lane*10, (lane+1)*10, 5):
+                    for first in range(start, start+5, wave):
+                        keys = set()
+                        for row in range(first, min(first+wave, start+5, sum(docs))):
+                            left = max(i for i in accumulate(docs, initial=0) if i <= row)
+                            live = range(max(row-3, left), row+1)
+                            keys.update(live)
+                            raw += len(live)
+                            selected += min((row+1-left)//2, 3)
+                        union += len(keys)
+                self.assertEqual(_window_counts(docs, 10, lane, 5, wave, 4, 2, 3), (raw, union, selected))
+        narrow = index_tiles((8193,), 1, 1, 0, 2048, 512, 64, 32, score_bytes=2, sms=132)
+        self.assertEqual(narrow[10], 8193*2)
+        self.assertGreater(narrow[11], narrow[8])
+        self.assertGreater(narrow[12], 0)
+
+    def test_radix_latency_keeps_cta_tails_and_serial_launches(self):
+        from costmodel.hardware.performance import dependent_loop_ns, stages
+        from costmodel.hardware.specification import hardware
+        from costmodel.planning.attention import index_tiles
+
+        kernels = {"histogram.bf16.i32": {"blocks_per_sm": 8},
+                   "gather.bf16.i32": {"blocks_per_sm": 4, "dependent_cycles": 50},
+                   "sort.i64.1024": {"blocks_per_sm": 8, "sm_cycles": 256}}
+        device = hardware(dict(gpu="H200", sm_count=128, l2_bytes=2**20, l2_GBps=9000,
+                               loop_limits=dict(clock_MHz=2000, dram_cycles=400, l2_cycles=200, kernels=kernels)))
+        # Two full launches of 2048 rows. Each row has two CTAs with 64
+        # loops and one short CTA with one iteration.
+        stats = index_tiles((32769,), 1, 8, 0, 2048, 512, 64, 32, 32776, 2, 128)
+        scans, sorts, ranges = stats[14:]
+        large = [(grid, n) for grid, n in scans if grid[1] == 4096]
+        self.assertEqual(len(large), 2)
+        for grid, copies in large:
+            self.assertEqual(grid[2:], (64, 2048, 1, 2048*32769*2))
+        # No rounding down to a single launch, no full-wave tail padding.
+        expected = 2*(2*258*400 + 516*450)//2
+        self.assertEqual(dependent_loop_ns(large, device, 128), expected)
+        self.assertEqual(dependent_loop_ns(large, dict(device, l2_bytes=2**30), 128), expected-206400)
+        self.assertEqual(dependent_loop_ns(sorts, device, 128), 4097*16)
+        self.assertEqual(ranges, 3*512*8)
+        op = dict(name="select", bytes=2048*32769*2, flops=0, dtype="fp32", loop_grids=large)
+        stage, = stages(0, [op], dict(world_size=1, pp=1), device)
+        self.assertEqual(stage["totals"]["g0.hbm"], op["bytes"])
+        self.assertEqual(stage["totals"]["g0.hbm"]/stage["effective"]["g0.hbm"], expected)
+
+    def test_masked_mqa_predicates_whole_words_only(self):
+        from costmodel.planning.attention import _word_prefix, _live_slots
+        for n in (0, 1, 32, 33, 129, 271):
+            for ratio in (1, 2, 7):
+                expected = sum((min(i//ratio, 63)+31)//32 for i in range(1, n+1))
+                self.assertEqual(_word_prefix(n, ratio, 63), expected)
+        # Each valid query activates one raw block and at most one
+        # compressed block. There is an alignment hole after position 4.
+        self.assertEqual(_live_slots((5, 11), 8, 0, 32, 2, 32, 4), 9*32)
+        self.assertEqual(_live_slots((5, 11), 8, 3, 32, 2, 32, 4), 0)
+
+    def test_window_pricing_retains_per_rank_cache_and_hbm(self):
+        from costmodel.planning.vocabulary import member_costs
+        train = dict(framework="titan", world_size=8, sequence_length=2048, global_batch_size=2, cp=4, ep=4)
+        model = dict(attention_padding=True, fused_sparse_backward=True, sparse_query_tile_rows=256,
+                     sparse_kv_access="window", materialize_rotary=True, recompute="full",
+                     index_query_tile_rows=128, index_documents_by_dp=[[2048], [1152, 712]])
+        device = dict(gpu="H800", l2_bytes=50*2**20, l2_GBps=5100)
+        task, _ = packed_task(dict(training=train, model=model, hardware=device))
+        meta = ANALYZER.bind(bundle(freeze(task["model"])), freeze(task), task["load"]).metadata
+        for phase in ("forward", "recompute", "backward"):
+            price, = [p for _, p in records(meta, 2, phase) if "member_hbm" in p.get("audit", {})]
+            at = price["compute_index"]
+            op = member_costs(price, 3, 4, True)["ops"][at]
+            self.assertEqual(len(op["replica_l2"]), 2)
+            self.assertNotEqual(*op["replica_l2"])
+            for i in range(2):
+                full = member_costs(price, 3+4*i, 1, False)["ops"][at]
+                self.assertEqual(op["replica_l2"][i], full["l2_bytes"])
+                self.assertEqual(op["replica_work"][i][1], full["bytes"])
+                self.assertGreater(full["l2_bytes"], full["bytes"])
 
     def test_checkpoint_exponent_allocation(self):
         from costmodel.planning.stream_checkpoint import exponent_packet
@@ -221,6 +428,14 @@ class CountedTests(FieldChecks):
                         stream_checkpoint_layers=[1, 2], stream_checkpoint_depth=2,
                         stream_factor_cache_bytes=MIB)
         self.assertEqual(meta["stream_checkpoints"]["resident"], MIB)
+        for node in model.graph.calls:
+            if node.op == "AttentionSinkGrad":
+                source = meta["precision"][node.id]["fused_into"]
+                price = meta["precision"][source]
+                self.assertEqual(price["audit"]["gradient_shapes"]["sink"], (64,))
+                main = price["ops"][price["compute_index"]]
+                rotary = 3*8192*65*64
+                self.assertEqual(main["flops"], 10*512*64*main["issued_slots"]+rotary)
         index, = [v for _, v in records(meta, 2, "forward") if "context_prices" in v]
         self.assertEqual(index["audit"]["storage_dtype"], "int64")
         for lane in index["context_prices"]:
@@ -252,6 +467,59 @@ class CountedTests(FieldChecks):
                 self.assertEqual(m["after"][0]["bytes"], 2*m["bytes"])
         self.assertEqual(move(meta, 3, "forward", "dense.weights")["collective"], "all_gather")
 
+    def test_loss_gradient_precedes_backward_parameter_hook(self):
+        unordered = workload(fsdp=8)
+        first, state = next(records(unordered, 40, "backward"))
+        self.assertTrue(state.get("weights"))
+        self.assertFalse(unordered["placement"][first].get("before_unshard"))
+        for joint in (False, True):
+            model = workload(joint_ce=joint, fsdp=8, ordered_sublayers=True)
+            early = []
+            for key, record in records(model, 40, "backward"):
+                if record.get("weights"):
+                    break
+                self.assertTrue(model["placement"][key]["before_unshard"])
+                early.append(record["audit"]["name"])
+            self.assertEqual(early, ["loss.grad"] + ["head.output"] * (2 if joint else 0))
+            self.assertEqual(record["audit"]["name"], "head.Segment" if joint else "head.output")
+
+    def test_packet_differences_use_aligned_offsets_and_fall_back_without_reuse(self):
+        from costmodel.planning.prefetch import delta_packet
+
+        changes = dict(max_changed=[0, 1, 2, 3, 4, 5])
+        for layer, size in enumerate((0, 12, 16, 20, 24, 28)):
+            self.assertEqual(delta_packet(28, layer, changes), (layer, size, size == 28))
+        self.assertEqual(delta_packet(95, 0, dict(changed=3, sampled=80)), (4, 24, False))
+        self.assertRaises(ValueError, delta_packet, 4, 5, changes)
+        self.assertRaises(ValueError, workload, expert_packet_changes=changes)
+
+    def test_released_projection_reads_native_packet_and_bf16_gradient_bank(self):
+        train = dict(forward_prefetch=True, backward_prefetch=True)
+        code = dict(format="fp4", group=32, scale_dtype="ue8m0", fuse=True)
+        rules = {name: dict(forward=dict(compute="fp8", inputs=dict(w=code)))
+                 for name in ("expert.gate", "expert.up", "expert.down")}
+        model = workload(train, expert_packet_layout="mma", expert_prefetch_slots=2, expert_gate_up=True,
+                         expert_weight_comm="fp4", precision_policy=dict(operators=rules), recompute="full")
+        wire = move(model, 3, "forward", "expert.weights")
+        self.assertEqual(wire["encoding"]["group"], 32)
+        for phase in ("forward", "recompute", "dx"):
+            price = audit(model, 3, "expert.gate_up", phase)
+            w = price["inputs"]["w"]
+            self.assertEqual(w["target"], "bf16" if phase == "dx" else "fp4")
+            self.assertEqual(w["target"], w["source"])
+
+    def test_replay_uses_one_paired_gather_and_no_halo_transfer(self):
+        meta = workload(index_projection="latent", recompute="full", index_cache=True,
+                        halo_all_gather=True, retain_window_prefix=True, paired_fp4_cache=True)
+        stage = moves(meta, 2, "forward")
+        pair, = [m for m in stage if m["name"] == "context.paired"]
+        self.assertEqual(pair["bytes"], sum(op["shape"][0] * (288 if op["shape"][1] == 512 else 68)
+                                               for op in pair["after"]))
+        self.assertEqual([op["name"] for op in pair["after"]], ["compressed.kv.decode", "index.keys.decode"])
+        replay = [m["name"] for m in moves(meta, 2, "recompute")]
+        self.assertIn("compressed.kv.decode", replay)
+        self.assertFalse(set(replay).intersection(("window.halo", "context.paired", "index.keys")))
+
     def test_hybrid_reduction_omits_frozen_parameters(self):
         units = [dict(forward=2, backward=2, dtype="bf16", shapes=[[9, 4], [13, 8]],
                       trainable=[True, False])]
@@ -272,6 +540,22 @@ class CountedTests(FieldChecks):
         reduce, cast = exchange["after"]
         self.assertEqual((reduce["bytes"], reduce["flops"]), (amount+shard, (amount-shard)//2))
         self.assertEqual(cast["bytes"], 3*shard)
+
+    def test_native_owner_send_and_fp32_reduction(self):
+        for packing in ("direct", "direct_accumulate"):
+            meta = workload(expert_owner_exchange=True, gradient_dtype="fp32",
+                            expert_gradient_comm="bf16", expert_owner_packing=packing)
+            exchange = move(meta, 0, "backward", "expert.gradients")
+            pack, = exchange["before"]
+            self.assertEqual(pack["name"], "expert.owner.pack")
+            size = exchange["bytes"]
+            self.assertEqual(pack["bytes"], 2*size)
+            shard = size // exchange["group_size"]
+            fused = packing == "direct_accumulate"
+            reduce, *tail = exchange["after"]
+            self.assertEqual(reduce["bytes"], size + (2 if fused else 1)*shard)
+            self.assertEqual(reduce["output"], "fp32" if fused else "bf16")
+            self.assertEqual([op["bytes"] for op in tail], [] if fused else [3*shard])
 
     def test_gradient_stream_requires_ready_owner_shards(self):
         for overlap in (False, True):
@@ -436,6 +720,79 @@ class CountedTests(FieldChecks):
             self.assertEqual(layout[1]["temporary_bytes"], meta["experts"]["padded"]*4)
         self.assertEqual(audit(meta, 0, "expert.gate_up", "dw")["inputs"]["x"]["source"], "bf16")
 
+    def test_weighted_swiglu_has_one_forward_and_two_gradient_kernels(self):
+        with self.assertRaisesRegex(ValueError, "weighting before down"):
+            workload(expert_gate_up=True, fused_weighted_swiglu=True)
+        model = workload(dict(sequence_length=4096), dual_mhc=True, recompute="full", expert_gate_up=True,
+                         fused_weighted_swiglu=True, expert_alignment=16)
+        for phase in ("forward", "recompute", "backward"):
+            calls = [x for _, x in records(model, 0, phase) if x.get("audit", {}).get("name")
+                     in ("expert.swiglu", "expert.swiglu.grad", "expert.scale")]
+            kernels = [op for call in calls for op in call["ops"]]
+            self.assertEqual(sum(bool(c.get("alias")) for c in calls), 1)
+            self.assertTrue(all(c["material_bytes"] == 0 for c in calls if c.get("alias")))
+            names = [op["kernel_variant"].split(".")[-1] for op in kernels]
+            self.assertEqual(names, ["scores", "pair"] if phase == "backward" else ["forward"])
+            rows = 1024*6
+            n = rows*2304
+            self.assertEqual(kernels[0]["bytes"], 6*n+4*rows)
+            if phase == "backward":
+                self.assertEqual(kernels[1]["bytes"], 10*n+4*rows)
+                self.assertEqual(kernels[1]["l2_bytes"], 24*n)
+
+    def test_batched_projection_strides_and_shared_mask_gradient(self):
+        from costmodel.planning.elementwise import grouped_transpose
+
+        chunks = list(grouped_transpose((32768, 16, 4096), "bf16", 2))
+        self.assertEqual([op["shape"] for op in chunks], [(16384, 8, 4096)]*4)
+        self.assertEqual(sum(op["bytes"] for op in chunks), 4*32768*16*4096)
+        self.assertEqual(chunks[0]["source_strides"], (4096, 32768*4096, 1))
+        self.assertEqual(chunks[0]["target_strides"], (65536, 4096, 1))
+        self.assertEqual(list(grouped_transpose((8, 1, 128), "bf16", 2)), [])
+
+        model = workload(dict(sequence_length=4096), recompute="full",
+                         attention_group_bmm=True, attention_output_mask=True)
+        for phase in ("forward", "recompute", "backward"):
+            prices = [x for _, x in records(model, 0, phase) if "ops" in x]
+            ops = [op for x in prices for op in x["ops"]]
+            # Both matrix adjoints consume one clone/fill; only dX and dW
+            # need distinct transpositions.
+            self.assertEqual(sum(x["name"] == "layout.transpose" for x in ops), 2 if phase == "backward" else 1)
+            for name in ("layout.clone", "layout.masked_fill"):
+                self.assertEqual(sum(x["name"] == name for x in ops), 1)
+            price, = [x for x in prices if x["ops"] and x["ops"][-1]["name"] == "layout.masked_fill"]
+            self.assertEqual(price["ops"][price["write_index"]]["name"], "layout.clone")
+            self.assertEqual(price["ops"][-1]["bytes"], 2*price["material_bytes"]+1024)
+            self.assertGreaterEqual(price["workspace_bytes"], price["material_bytes"])
+
+    def test_fused_ep_peer_staging_preserves_vectors_probabilities_and_local_adds(self):
+        rule = {"forward": {"compute": "fp8"}}
+        options = dict(ep_protocol="rank", dual_mhc=True, expert_gate_up=True, expert_alignment=16, ep_dispatch="fp8",
+                       recompute="full", precision_policy={"operators": {"expert.gate": rule, "expert.up": rule}},
+                       reuse_dispatch_fp8=True, hybrid_ep_metadata=True, compact_ep_metadata=True,
+                       reuse_dispatch_handle=True, expert_checkpoint_tail=2, dispatch_checkpoint_tail=0,
+                       combine_host_layers=38,
+                       combine_host_bytes=4096*MIB, expert_return_tile_columns=256, moe_output_in_fp32=True)
+        from math import ceil, comb
+        rows, hidden, experts, ep = 257, 5120, 384, 4
+        vectors = ceil(rows*ep*(1-comb(288, 6)/comb(384, 6)))
+        for layout, probs in (("rank", 96), ("group", 384)):
+            meta = workload(dict(sequence_length=4*rows), ep_permute_buffer=layout, **options)
+            self.assertEqual(dict(meta["ep_staging"]), {0: (0, 260*ep*(2*hidden+4*experts+160))})
+            fwd = move(meta, 0, "forward", "expert.dispatch")
+            self.assertEqual(fwd["bytes"], vectors*(hidden+160+4*probs))
+            self.assertEqual(fwd["l2_bytes"]-fwd["hbm_bytes"], vectors*(hidden+160+4*experts))
+            gather = move(meta, 0, "backward", "expert.combine.grad")
+            scatter = move(meta, 0, "backward", "expert.dispatch.grad")
+            for item in (gather, scatter):
+                self.assertTrue(item["fused_permute"])
+                self.assertEqual(item["bytes"], 2*hidden*vectors)
+                self.assertEqual(item["l2_bytes"] - item["hbm_bytes"], item["bytes"])
+            self.assertEqual(gather["vector_flops"], 0)
+            self.assertEqual(scatter["vector_flops"], (rows*6+vectors)*hidden)
+            self.assertEqual(gather["hbm_bytes"]-scatter["hbm_bytes"],
+                             2*hidden*(meta["experts"]["padded"]-6*rows))
+
     def test_shared_gate_up_charges_one_input_and_one_dx(self):
         train = dict(sequence_length=1024)
         opts = dict(recompute="full", dual_mhc=True, precision_policy={"operators": {
@@ -530,6 +887,27 @@ class CountedTests(FieldChecks):
             for phase in ("forward", "recompute", "backward"):
                 self.assertEqual(sum(c["bytes"] for c in moves(meta,0,phase) if c["name"].startswith("window.halo")),
                                  max(map(len, rows.values()), default=0)*1024)
+
+    def test_tiled_requests_cover_partial_panels_and_split_k(self):
+        from costmodel.planning.matrix import tiled_gemm
+
+        shape = (9, 11, 13)
+        tile = (4, 4, 8)
+        op = tiled_gemm(shape, tile, 2, split_k=2, accumulate=True, capacity=128, panel_rows=2,
+                        multicast=(2, 1))
+        self.assertEqual(op.blocks, 18)
+        self.assertEqual(op.issued, 2*12*12*16)
+        self.assertEqual(op.working_set, 2*9*11*4)
+        self.assertEqual(op.request_bytes, 2*(9*13*3 + 13*11*2 + 9*11*2) + 2*op.working_set)
+        self.assertEqual(op.compulsory_bytes, 2*(9*13 + 13*11 + 9*11*2) + 2*13*11-128)
+        plain = tiled_gemm(shape, tile, 2)
+        self.assertEqual(plain.issued, op.issued)
+        self.assertEqual(plain.compulsory_bytes, 2*(9*13 + 13*11 + 9*11))
+        self.assertEqual(plain.request_bytes, 2*(9*13*3 + 13*11*3 + 9*11))
+        serial = tiled_gemm(shape, tile, 2, split_k=2, serial_split=True)
+        self.assertEqual(serial.request_bytes, plain.request_bytes + 2*2*9*11)
+        self.assertEqual(serial.issued, plain.issued)
+        self.assertEqual(serial.working_set, 0)
 
     def test_design_cp4_cp8(self):
         totals = []
@@ -635,6 +1013,36 @@ class CountedTests(FieldChecks):
             if not frozen:
                 backward = audit(meta, -1, "vision.0.attention", "backward")
                 self.assertEqual(backward["flops"], 10*1024*(36**2 + 9**2))
+
+    def test_variable_image_grids_share_the_tower_but_charge_each_owner(self):
+        from costmodel.planning.vision import image_price, launch_order
+
+        grid = [[6, 7], [7, 6], [3, 3], [3, 3], [6, 7], [7, 6]]
+        packs = [grid, [[8, 8]], [[6, 6]], [[9, 9]]]
+        cfg = dict(world_size=8, cp=2, global_batch_size=4, sequence_length=2048)
+        params = dict(dual_mhc=True, vision_grids_by_dp=packs, vision_batch=dict(patches=84, images=2))
+        meta = workload(cfg, **params)
+        batches = meta["vision_batches"]
+        self.assertEqual(batches["owners"][0], ((42, (6, 6)), (9, (1,))))
+        self.assertEqual(batches["owners"][3], ())
+        self.assertEqual(batches["totals"], (26, 26, 9, 9, 4, 4, 9, 9))
+        self.assertEqual(batches["bytes"], tuple(10240*n for n in batches["totals"]))
+        keys = [k for k, p in meta["placement"].items() if p.get("visual")]
+        graph = bundle(freeze(dict(kind="flash", dual_mhc=True, vision_enabled=True))).graph
+        charges = [0] * 8
+        launches = [0] * 8
+        for key, slots in launch_order(keys, batches):
+            if meta["placement"][key]["role"] == "vision.0.attention":
+                price = image_price(meta["precision"][key], graph.calls[key.index], meta, slots)
+                for rank, (flops, size, _) in enumerate(price["ops"][1]["member_work"]):
+                    charges[rank] += flops
+                    launches[rank] += int(size > 0)
+        self.assertEqual(charges[0], 4*1024*(2*42**2 + 9**2))
+        self.assertEqual(charges[2], 4*1024*64**2)
+        self.assertEqual(charges[3], 0)
+        self.assertEqual(launches, [2, 2, 1, 0, 1, 0, 1, 0])
+        self.assertEqual(move(meta, -1, "forward", "vision.features")["timing"], "before")
+        self.assertRaises(ValueError, workload, cfg, **params, vision_local=dict(patches=9, merged_rows=1))
 
     def test_vision_recompute_and_frozen_index(self):
         grids = [[6,6],[3,3]]

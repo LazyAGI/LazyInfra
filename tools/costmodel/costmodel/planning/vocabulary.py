@@ -2,11 +2,17 @@
 from ..common.contracts import check
 
 
-def balance_rows(counts, size):
-    """Keep local rows first, then assign excess rows to deficits in rank order."""
+def balance_rows(counts, size, *, redistribute=True):
+    """Resolve projected rows and peers for a local or redistributed head.
+
+    A local compact projection uses one ignored position on empty ranks
+    so every participant still runs the weight gather and gradient sync.
+    """
     check(size > 0 and not len(counts) % size, "head replica group does not divide row counts")
-    targets = []
     peers = [[] for _ in counts]
+    if not redistribute:
+        return [max(1, n) for n in counts], peers
+    targets = []
     for start in range(0, len(counts), size):
         group = counts[start:start+size]
         if max(group)-min(group) <= 1:
@@ -69,6 +75,78 @@ def head_geometry(caps, phase, inputs, shape, cost, extra, old, rows):
     return shape, cost, extra
 
 
+def _log_softmax(rows, columns, cache, forward):
+    """Large-row ATen CUDA path. Each CTA traverses one contiguous row.
+
+    Forward reads logits for max, exp-sum and normalization. Backward
+    reduces dlogp, then reads dlogp and logp to produce dlogits. Model
+    repeated scans as cyclic LRU over concurrently resident rows.
+    """
+    sms, capacity = cache
+    threads = 1024 if forward else 512
+    rereads = 2 if forward else 1
+    row_bytes = 4 * columns
+    # Two full warps-of-warps per SM in the 1024-thread path. Limit
+    # residency by threads, assuming 32 registers per CUDA thread.
+    resident = sms * (2048 // threads)
+    waves, tail = divmod(rows, resident)
+    misses = waves * resident if resident * row_bytes > capacity else 0
+    if tail * row_bytes > capacity:
+        misses += tail
+    return dict(dtype="fp32", shape=(rows, columns), scalar_issue=True,
+                parallel_ctas=rows, cta_threads=threads, l2_bytes=4*rows*row_bytes,
+                bytes=((4-rereads)*rows + rereads*misses)*row_bytes,
+                flops=rows*((6 if forward else 4)*columns-1))
+
+
+def bounded_loss(price, rows, maximum, policy, phase):
+    """FP32 log-softmax + NLL with separate limits on logits and dlogp.
+
+    A joint head streams both derivatives inside each projection tile.
+    With a standalone loss only the dense NLL gradient is tiled. Logits
+    and logp coexist in forward; logp takes their place in backward.
+    """
+    audit = price["audit"]
+    limit = policy["ce_chunk_rows"]
+    joint = policy["joint_ce"]
+    columns, rem = divmod(audit["inputs"]["x"]["source_bytes"], 4*rows)
+    check(not rem and columns and len(price["ops"]) == 1 and not price["spans"],
+          "bounded log-softmax needs native FP32 logits and gradients")
+    forward = phase == "forward"
+    ops = []
+
+    def nll(count):
+        # FP32 selected score/gradient and an int64 target per row.
+        name = "loss.nll" if forward else "loss.nll_grad"
+        return dict(name=name, dtype="fp32", shape=(count,), flops=count,
+                    bytes=12*count+(4*count if joint else 4*int(count > 0)))
+
+    for start in range(0, maximum, limit):
+        count = max(0, min(limit, rows-start))
+        if not forward:
+            # ATen zeroes the entire tile before scattering one entry per row.
+            ops.append(dict(name="loss.clear", dtype="fp32", shape=(count, columns),
+                            flops=0, bytes=4*count*columns))
+            ops.append(nll(count))
+        ops.append(dict(name=audit["name"], **_log_softmax(count, columns, policy["ce_cache"], forward)))
+        if forward and joint:
+            ops.append(nll(count))
+            # Copy detached losses to the home-order vector and sum for backward.
+            ops.append(dict(name="loss.rows", dtype="fp32", shape=(count,),
+                            flops=max(0, count-1), bytes=12*count+4*int(count > 0)))
+    if forward and not joint:
+        ops.append(nll(rows))
+    tile = min(rows, limit)*4*columns
+    scratch = (tile if joint else rows*4*columns) if forward else tile*(1+int(joint))
+    last = len(ops)-1
+    for reads in price["input_reads"].values():
+        reads[:] = [last]
+    price.update(ops=ops, write_index=last if forward else 0,
+                 spans=[("workspace", scratch, 0, last)], workspace_bytes=scratch)
+    audit.update(bytes=sum(op["bytes"] for op in ops), flops=sum(op["flops"] for op in ops),
+                 workspace_bytes=scratch, ce_chunks=(rows+limit-1)//limit)
+
+
 def attach_row_costs(price, alternatives, counts):
     """Attach exact per-member compute prices to a shared launch topology."""
     for index, op in enumerate(price["ops"]):
@@ -80,6 +158,16 @@ def attach_row_costs(price, alternatives, counts):
             variants.append((lane[index]["flops"], lane[index]["bytes"], lane[index].get("vector_flops", 0)))
         if len(set(variants)) > 1:
             op["member_work"] = tuple(variants)
+        for name, field in (("l2_bytes", "member_l2"), ("parallel_ctas", "member_ctas")):
+            if name in op:
+                values = tuple(alternatives[count]["ops"][index][name] for count in counts)
+                if len(set(values)) > 1:
+                    op[field] = values
+    for i, (kind, _, first, _) in enumerate(price.get("spans", ())):
+        if kind == "workspace":
+            sizes = tuple(alternatives[count]["spans"][i][1] for count in counts)
+            if len(set(sizes)) > 1:
+                price["ops"][first]["member_workspace"] = sizes
     if price.get("material_bytes"):
         volumes = tuple(alternatives[count]["material_bytes"] for count in counts)
         if len(set(volumes)) > 1:
@@ -115,6 +203,15 @@ def member_costs(price, member, stride, template):
             ops[index] = dict(op, flops=flops, bytes=volume, vector_flops=vector)
             if template:
                 ops[index]["replica_work"] = work[member::stride]
+            if traffic := op.get("member_l2"):
+                ops[index]["l2_bytes"] = traffic[member]
+                if template:
+                    ops[index]["replica_l2"] = traffic[member::stride]
+            if ctas := op.get("member_ctas"):
+                # Zero-work padding is a dependency token in a ragged batch.
+                ops[index]["parallel_ctas"] = max(1, ctas[member])
+                if template:
+                    ops[index]["replica_ctas"] = ctas[member::stride]
     result = dict(price, ops=ops)
     if spans := price.get("spans"):
         result["spans"] = list(spans)

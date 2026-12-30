@@ -10,10 +10,18 @@ from collections.abc import Mapping
 
 # Decimal TFLOP/s, GB/s and GB. NVLink and PCIe figures are one-way.
 DEVICES = {
+    "H800": dict(sm_count=132, bf16_tflops=989.5, fp8_tflops=1979, fp32_tflops=67,
+                 memory_gb=80, hbm_GBps=3350, nvlink_GBps=200,
+                 pcie_GBps=64, nic_gbps=400),
+    "H100": dict(sm_count=132, bf16_tflops=989.5, fp8_tflops=1979, fp32_tflops=67,
+                 memory_gb=80, hbm_GBps=3350, nvlink_GBps=450,
+                 pcie_GBps=64, nic_gbps=400),
     "H200": dict(sm_count=132, bf16_tflops=989.5, fp8_tflops=1979, fp32_tflops=67,
                  memory_gb=141, hbm_GBps=4800, nvlink_GBps=450,
                  pcie_GBps=64, nic_gbps=400),
-    "B300": dict(sm_count=148, bf16_tflops=2250, fp8_tflops=4500, fp4_tflops=14000, fp32_tflops=75,
+    # NVIDIA HGX B300 baseboard: 108 dense FP4 PFLOP/s across 8 GPUs.
+    # Unlike FP8/BF16, this column already lists both sparse and dense.
+    "B300": dict(sm_count=148, bf16_tflops=2250, fp8_tflops=4500, fp4_tflops=13500, fp32_tflops=75,
                  memory_gb=270, hbm_GBps=7700, nvlink_GBps=900,
                  # HGX B300 exposes eight Gen5 x16 host links. Use raw
                  # one-way bandwidth here, like the other device presets.
@@ -35,12 +43,18 @@ def hardware(data):
                     network_efficiency=0.9, reserve_gib=4, gpus_per_node=8, queue_depth=2)
     required = DEVICES["H200"].keys() - defaults.keys()
     optional = {"node_nic_gbps", "shared_node_nic", "dense_tflops", "shared_hbm", "device_id", "software_id", "condition_id",
-                "host_service", "host_queues", "implementations", "sm_limits", "block_limits", "streams", "dma"}
-    if gpu != "H200":
+                "host_service", "host_queues", "submission_connections", "implementations",
+                "sm_limits", "block_limits", "streams", "dma",
+                "gemm_tflops", "l2_GBps", "l2_bytes", "fp32_lanes_per_sm", "scalar_tops", "sfu_tops", "cta_GBps",
+                "node_pcie_GBps", "kernel_launch_ns", "shared_tensor_cores", "loop_limits"}
+    hopper = gpu in ("H100", "H200", "H800")
+    if not hopper:
         optional.add("fp4_tflops")
-    fields(data, "hardware", ("gpu", *required), optional | defaults.keys(), flags=("shared_hbm", "shared_node_nic"))
+    fields(data, "hardware", ("gpu", *required), optional | defaults.keys(),
+           flags=("shared_hbm", "shared_node_nic", "shared_tensor_cores"))
     check(data.get("shared_hbm", True), "shared_hbm=false requires separate read/write resources in MachineSpec")
     positive(data.get("host_queues", 1), "hardware.host_queues", integer=True)
+    positive(data.get("submission_connections", 1), "hardware.submission_connections", integer=True, maximum=256)
     host = data.get("host_service", {})
     if "host_service" in data:
         fields(host, "hardware.host_service", ("fp32_Gflops", "memory_GBps"))
@@ -48,8 +62,38 @@ def hardware(data):
     # Conversion and packing proxies remain on the device's vector FP32 rate.
     combinations = data.get("dense_tflops", {})
     allowed = {f"{compute}+{accumulate}" for compute in (*BITS, "tf32")
-               for accumulate in ACCUMULATORS if compute != "fp4" or gpu != "H200"}
+               for accumulate in ACCUMULATORS if compute != "fp4" or not hopper}
     fields(combinations, "hardware.dense_tflops", (), allowed)
+    # Sustained matrix limits apply to physical implementations, never to
+    # vector operations merely stored in the same dtype.
+    for key in ("l2_bytes", "l2_GBps", "fp32_lanes_per_sm", "scalar_tops", "sfu_tops", "cta_GBps",
+                "kernel_launch_ns"):
+        if key in data:
+            positive(data[key], "hardware."+key, integer=key in ("l2_bytes", "fp32_lanes_per_sm", "kernel_launch_ns"))
+    if "node_pcie_GBps" in data:
+        rates = data["node_pcie_GBps"]
+        fields(rates, "hardware.node_pcie_GBps", ("H2D", "D2H"))
+        for direction, rate in rates.items():
+            positive(rate, "hardware.node_pcie_GBps."+direction)
+    if "loop_limits" in data:
+        limits = data["loop_limits"]
+        fields(limits, "loop_limits", ("clock_MHz", "l2_cycles", "dram_cycles", "kernels"))
+        for key in ("clock_MHz", "l2_cycles", "dram_cycles"):
+            positive(limits[key], "loop_limits."+key)
+        kernels = limits["kernels"]
+        check(isinstance(kernels, Mapping) and kernels, "missing loop implementations")
+        for name, loop in kernels.items():
+            fields(loop, name, ("blocks_per_sm",), ("dependent_cycles", "sm_cycles"))
+            positive(loop["blocks_per_sm"], name+".blocks_per_sm", integer=True)
+            for key in ("dependent_cycles", "sm_cycles"):
+                if key in loop:
+                    positive(loop[key], name+"."+key)
+    formats = {*BITS, "bf16x3", "bf16x9", "tf32"}
+    grouped = {f"grouped.{fmt}.{p}" for fmt in formats for p in ("forward", "dx", "dw")}
+    limits = data.get("gemm_tflops", {})
+    fields(limits, "hardware.gemm_tflops", (), formats | grouped)
+    for kind, limit in limits.items():
+        positive(limit, "hardware.gemm_tflops."+kind)
     for group, rates in (("host_service", host), ("dense_tflops", combinations)):
         for key, rate in rates.items():
             positive(rate, f"{group}.{key}")

@@ -1,6 +1,7 @@
 """Exact static drain for a periodic placement on a homogeneous mesh."""
 from collections import Counter, defaultdict
 from fractions import Fraction
+from functools import lru_cache
 from math import lcm
 
 from ..common.contracts import validate
@@ -62,6 +63,8 @@ class Profiles:
         if "blocks" in declaration:
             grid = tuple(declaration[key] for key in ("blocks", "threads", "registers", "shared",
                                                        "sm", "cooperative", "exclusive_sm"))
+            if declaration.get("uniform_cta"):
+                grid += (True,)
         index = self.prices[identity] = len(self.items)
         self.items.append((needs, grid, steps))
         return index
@@ -93,9 +96,25 @@ def native_input(prepared, plan, world):
     width = len(plan.ranks)
     validate(world % width == 0 and not schedule.gate_parents and not plan.multiqueue,
              "unsupported schedule", "repeat")
-    node_size = base.training["gpus_per_node"] if prepared.task["hardware"].get("shared_node_nic") else None
+    hw = prepared.task["hardware"]
+    node_size = base.training["gpus_per_node"] if hw.get("shared_node_nic") or hw.get("node_pcie_GBps") else None
     profiles = Profiles(prepared.machine, width, node_size)
+
+    @lru_cache(maxsize=65536)
+    def variant_price(rank, phase, declaration, work, l2, endpoints, ctas):
+        flops, volume, vector = work
+        op = dict(declaration, flops=flops, bytes=volume, vector_flops=vector)
+        if l2 is not None:
+            op["l2_bytes"] = l2
+        if endpoints is not None:
+            op["endpoint_bytes"] = endpoints
+        if ctas is not None:
+            op["parallel_ctas"] = ctas
+        service, = stages(rank, (op,), prepared.task["placement"], hw, phase)
+        return profiles.price(rank, service)
+
     rows, storage = [], []
+    host_inputs = set()
     teams = defaultdict(dict)
     static = Counter()
     replica_rows, workspace, material, sizes = [], {}, {}, []
@@ -115,26 +134,34 @@ def native_input(prepared, plan, world):
             static[rank] += nominal
             if buffers := primitive.get("replica_material"):
                 material[i] = buffers
+            if scratch := primitive.get("replica_workspace"):
+                workspace[i] = scratch
             if variants := primitive.get("replica_work"):
                 ids = []
+                if primitive.get("domain") == "host":
+                    host_inputs.add(i)
                 validate(len(variants) == world//width, "replica_count", key)
-                for copy, (flops, volume, vector) in enumerate(variants):
+                # Cache the resolved operation, excluding only the tables
+                # of other ranks' alternatives and allocation descriptors.
+                declaration = tuple((k, v) for k, v in primitive.items()
+                                    if not k.startswith(("replica_", "member_")))
+                traffic = primitive.get("replica_l2")
+                endpoints = primitive.get("replica_endpoints")
+                ctas = primitive.get("replica_ctas")
+                for copy, work in enumerate(variants):
+                    flops, volume, vector = work
                     if not (flops or volume or vector) and not primitive.get("replica_endpoints"):
                         # Empty owner slots and absent transfers reserve no engines.
                         # A zero-byte endpoint still joins a collective rendezvous.
                         ids.append(0)
                         adjustment[copy*width+rank] -= nominal
                         continue
-                    op = dict(primitive, flops=flops, bytes=volume, vector_flops=vector)
-                    if endpoints := primitive.get("replica_endpoints"):
-                        op["endpoint_bytes"] = endpoints[copy]
-                    service, = stages(rank, (op,), prepared.task["placement"], prepared.task["hardware"],
-                                      stage["key"]["stage"])
-                    ids.append(profiles.price(rank, service))
+                    ids.append(variant_price(rank, stage["key"]["stage"], declaration, work,
+                                             traffic[copy] if traffic else None,
+                                             endpoints[copy] if endpoints else None,
+                                             ctas[copy] if ctas else None))
                     adjustment[copy*width+rank] += flops+vector-nominal
                 replica_rows.append((i, ids))
-                if scratch := primitive.get("replica_workspace"):
-                    workspace[i] = scratch
             if template.attrs.get("runtime", {}).get("joint"):
                 serial = template.attrs["serial"]
                 team = teams[primitive["group_size"], primitive["stride"], serial]
@@ -151,6 +178,7 @@ def native_input(prepared, plan, world):
         if template.stages and primitive.get("domain") == "host":
             activity = 2
         rows.append((rank, price, activity, local, global_deps))
+    variant_price.cache_clear()
     initial = set(plan.storage.initial)
     pinned = Counter()
     for sid, obj in plan.storage.objects.items():
@@ -170,19 +198,33 @@ def native_input(prepared, plan, world):
             validate(max(actual) == obj.size, "replica_material", acquire)
             sizes.append((len(storage), actual))
         storage.append((sid.device, obj.size, acquire, [c.index[x] for x in obj.release]))
-    return dict(width=width, repeat=world//width, depth=schedule.devices[0].depth,
+    data = dict(width=width, repeat=world//width, depth=schedule.devices[0].depth,
                 profiles=profiles.items, groups=list(_groups(teams, width, len(rows))), rows=rows,
                 order=list(memoryview(schedule.order).cast("I")), storage=storage,
                 limit=budget_options(True)["limit"], static=[static[r] for r in range(width)],
                 **(dict(profile_rows=replica_rows, storage_bytes=sizes,
                         rank_static=[static[r%width]+adjustment[r] for r in range(world)])
-                   if replica_rows else {}),
+                   if replica_rows or sizes else {}),
                 **(dict(pinned_host=[pinned[r] for r in range(width)]) if pinned else {}),
                 **profiles.hardware())
+    if width < base.training["cp"]:
+        from ..planning.periodic import dispatch
+        data["dispatch"] = dispatch(prepared, plan, data, host_inputs)
+    if hw.get("submission_connections", 1) > 1:
+        data["submission_connections"] = hw["submission_connections"]
+        if "dispatch" not in data:
+            data["streams"] = list(schedule.lanes)
+    return data
 
 
 def execute(data):
     import _lazyinfra_costmodel as native
+    if data.get("submission_connections", 1) > 1:
+        validate(getattr(native, "submission_connections", 0) == 1, "version", "native.submission_connections",
+                 required="rebuild native extension")
+    if "dispatch" in data:
+        validate(getattr(native, "repeated_dispatch", 0) == 1, "version", "native.repeated_dispatch",
+                 required="rebuild native extension")
     if data.get("profile_rows") or data.get("storage_bytes"):
         validate(getattr(native, "repeated_variants", 0) == 1, "version", "native.repeated_variants",
                  required="rebuild native extension")

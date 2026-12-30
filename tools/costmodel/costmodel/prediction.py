@@ -38,6 +38,35 @@ def gain(before, after):
 
 class CostModel(ReplayModel):
     @bounded
+    def predict_modalities(self, raw):
+        """Bind a weighted two-branch decoder to a complete packed update."""
+        from .planning.modality import plan_modalities
+
+        start = monotonic()
+        graph = self.trace(raw["model"])
+        if isinstance(graph, Failure):
+            return graph
+        validate(raw["model"].get("schema") == "ModalityDecoder.v1", "schema", "model")
+        traced = monotonic()
+        plan = plan_modalities(graph, raw["training"], raw["hardware"], raw["batches"])
+        planned = monotonic()
+        result = plan.execute()
+        evaluated = monotonic()
+        tokens = sum(row.get("effective_tokens", row["tokens"]) for batch in raw["batches"] for row in batch)
+        elapsed = result["step_ns"]
+        cache = plan.cache_info()
+        available = plan.device["memory_gb"]*10**9 - plan.device["reserve_gib"]*2**30
+        report = dict(status="OOM" if max(result["peaks"]) > available else "ESTIMATED",
+                      structure=graph.fingerprint, step_ns=elapsed, tokens=tokens, ranks=plan.world,
+                      tgs=tokens*1e9/(elapsed*plan.world), peaks=result["peaks"], starts=result["starts"],
+                      finishes=result["finishes"], profiles=len(plan.profiles.items),
+                      cache=dict(hits=cache.hits, misses=cache.misses),
+                      consumed={k:str(v) for k,v in result["consumed"].items()},
+                      stages_seconds=dict(trace=traced-start, plan=planned-traced, native=evaluated-planned))
+        report["stages_seconds"]["summary"] = monotonic()-evaluated
+        return report
+
+    @bounded
     def optimize(self, prepared, constraints=None, budget=None):
         from .search.search import SearchSession
 

@@ -787,6 +787,8 @@ public:
         // The reactor adds synchronization at either end of these steps.
         task.steps.reserve(variant.steps.size() + bool(task.wait) + bool(task.record || task.barrier));
         task.steps = variant.steps;
+        // Nonzero variant keys already describe one issued wave.
+        if (it->first.first == 0) apportion_grid(task, decision);
         for (auto& step : task.steps) {
             step.service.profile.priority = task.priority;
             if (step.service.owner != NO_ID) {

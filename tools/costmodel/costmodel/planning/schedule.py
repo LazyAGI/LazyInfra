@@ -401,6 +401,8 @@ class Domain:
         self.leases = {}
         self.eager_copies = set()
         self.reductions = set()
+        self.prefetch = {}
+        self.engines = {r: {s.engine for s in device.streams} for r, device in devices.items()}
         self.gradient_ranks = {r for r, device in devices.items()
                                if any(s.engine == "gradient" for s in device.streams)}
         families = defaultdict(list)
@@ -463,6 +465,8 @@ class Domain:
                 self.eager_copies.add(i)
             if runtime.get("gradient_stream") and k.rank in self.gradient_ranks:
                 self.reductions.add(i)
+            if (queue := runtime.get("prefetch_stream")) in self.engines[k.rank]:
+                self.prefetch[i] = queue
             if "lease_until" in runtime:
                 resource = runtime["discrete"]
                 token = k.rank, resource.get("engines", resource.get("transport", "compute"))
@@ -586,7 +590,7 @@ class Domain:
         if i in self.allowed:
             return self.allowed[i]
         c = self.columns
-        kind = "gradient" if i in self.reductions else c.kind[i]
+        kind = "gradient" if i in self.reductions else self.prefetch.get(i, c.kind[i])
         return self._legal(c.rank[i], kind, c.allowed[i])
 
     def _restrict(self, unit):
@@ -1034,6 +1038,8 @@ class Domain:
                 length[p] = max(length[p], length[i])
         chosen = bytearray(len(self.ids))
 
+        call_order = c.node if self.index else getattr(c, "call_order", self.ids)
+
         def prefer_head(i):
             rank = c.rank[i]
             sync = min(sum(c.rank[p] != rank or chosen[p] != lane for p in self.parents(i))
@@ -1042,7 +1048,7 @@ class Domain:
             # An async checkpoint copy is enqueued as its input becomes
             # available. Its completion still competes for DMA and bandwidth.
             eager = i in self.eager_copies or i in self.reductions
-            return not eager, -critical, -c.released[i], sync, rank, c.node[i] if self.index else i
+            return not eager, -critical, -c.released[i], sync, rank, call_order[i]
 
         limits, pressure = self._limits(), set()
         heads = self._dispatch(self._graph(leader), prefer_head, limits, pressure)

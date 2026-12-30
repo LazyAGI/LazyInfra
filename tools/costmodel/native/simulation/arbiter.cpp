@@ -139,6 +139,7 @@ bool Arbiter::place(Admission& result, const Grid& grid, std::vector<Usage>* sta
         per_sm = 1;
     }
     Id full = per_sm > grid.remaining / count ? grid.remaining : per_sm * count;
+    const Id max_sms = count;
     if (grid.cooperative && grid.remaining > full)
         return result.fail("REJECTED", "cooperative", resource, grid.remaining, full);
     Id peak = grid.grid_peak;
@@ -154,23 +155,36 @@ bool Arbiter::place(Admission& result, const Grid& grid, std::vector<Usage>* sta
         *staged = device.lanes;
     }
     const auto& lanes = staged ? *staged : device.lanes;
-    if (count > available_.size()) {
-        auto bytes = product(count, sizeof(Id));
+    if (spec.count > available_.size()) {
+        auto bytes = product(spec.count, sizeof(Lane));
         auto guard = budget_.allocate("arbiter.placement", bytes);
-        std::vector<Id>(count).swap(available_);
+        std::vector<Lane>(spec.count).swap(available_);
         budget_.allocated = add(budget_.allocated, bytes);
     }
     Id total = 0;
     for (Id i = 0; i < count; ++i) {
-        available_[i] = quota(spec.sm_limits, lanes[i], usage);
-        total += std::min(available_[i], full-total);
+        available_[i] = {quota(spec.sm_limits, lanes[i], usage), i};
+        total += std::min(available_[i].free, full-total);
     }
     Id size = peak == NO_ID ? full : peak;
+    // The SM limit is a width, not an affinity mask. If the first lanes
+    // conflict, search the device before blocking on their current owners.
+    if (size > total && count < spec.count) {
+        for (Id i = count; i < spec.count; ++i)
+            available_[i] = {quota(spec.sm_limits, lanes[i], usage), i};
+        std::partial_sort(available_.begin(), available_.begin()+count, available_.begin()+spec.count,
+                          [](Lane a, Lane b) { return a.free != b.free ? a.free > b.free : a.id < b.id; });
+        total = 0;
+        for (Id i = 0; i < count; ++i) total += std::min(available_[i].free, full-total);
+    }
     if (size > total) {
         size = 0;
         if (peak == NO_ID && !grid.cooperative)
             for (Id n : grid.calibrated)
                 if (n <= total) size = std::max(size, n);
+        // Fixed uniform CTAs carry their own per-block work. A measured
+        // service without such a contract can only use calibrated sizes.
+        if (grid.uniform_cta && !grid.cooperative && peak == NO_ID) size = total;
     }
     if (!size) return blocked(result, resource);
     // One position list is returned to the caller, one is retained by the
@@ -182,13 +196,15 @@ bool Arbiter::place(Admission& result, const Grid& grid, std::vector<Usage>* sta
     if (growth) guard = budget_.allocate("arbiter.positions", growth);
     auto& chosen = result.placements.emplace_back(Placement{
         grid.device, grid.first, peak == NO_ID ? size : grid.remaining, usage, {}});
+    if (grid.uniform_cta) chosen.wave_capacity = product(per_sm, max_sms);
     chosen.positions.reserve(size);
     for (Id turn = 0; chosen.positions.size() < size; ++turn) {
         for (Id i = 0; i < count && chosen.positions.size() < size; ++i) {
-            if (turn >= available_[i]) continue;
-            chosen.positions.push_back(i);
+            const auto [free, lane] = available_[i];
+            if (turn >= free) continue;
+            chosen.positions.push_back(lane);
             if (staged)
-                for (Id j = 0; j < fields; ++j) (*staged)[i][j] += usage[j];
+                for (Id j = 0; j < fields; ++j) (*staged)[lane][j] += usage[j];
         }
     }
     return true;

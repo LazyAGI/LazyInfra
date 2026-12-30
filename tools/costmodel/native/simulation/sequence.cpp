@@ -96,6 +96,11 @@ Id Input::ordinal(Value key) const {
     return positions_[pos];
 }
 
+Id Input::host_slot(Id index) const {
+    const auto& slots = hosts_.at(base().rank[index]);
+    return slots[plan.rows->stream(index) % slots.size()];
+}
+
 void Input::index_plan() {
     const auto& bound = *plan.rows;
     const auto& graph = base().graph;
@@ -107,8 +112,14 @@ void Input::index_plan() {
             final_.emplace(signal.get("instruction").get("call").number(), signal);
         }
     }
+    auto connections = doc.get("submission_connections");
     for (Id r = 0; r < bound.plan.ranks(); ++r) {
-        hosts_[r] = intern(names_.tuple({names_.text("host"), names_.integer(r)}));
+        auto& slots = hosts_[r];
+        slots.push_back(intern(names_.tuple({names_.text("host"), names_.integer(r)})));
+        Id count = r < connections.size() ? connections.item(r).number() : 1;
+        require(count && count <= 256, "submission connections");
+        for (Id j = 1; j < count; ++j)
+            slots.push_back(intern(names_.tuple({names_.text("host"), names_.integer(r), names_.integer(j)})));
     }
     for (Id t = 0; t < bound.plan.queues(); ++t) {
         auto queue = bound.plan.queue(t);
@@ -756,7 +767,7 @@ void Input::launch(Id row, Launch& state) {
     state.cost = add(submit ? submit : p.extra, sync[0]);
     state.submitted = default_signal_+row;
     state.started = started_+row;
-    state.slot = hosts_.at(task.rank);
+    state.slot = host_slot(i);
     state.thread = threads_.at(bound.issuer(i));
     state.lane = lanes_.try_emplace({task.rank,bound.stream(i)},lanes_.size()).first->second;
     for (Id parent : bound.host(i)) state.host.push_back(id(f,parent));
@@ -935,7 +946,7 @@ RowInfo Input::read(Builder& b, Id row, RowPart part) const {
     if (!member) member = eid;
     auto opts = service.options;
     auto slot = opts.get("host_slot");
-    auto symbol = slot ? ids_.at(slot) : hosts_.at(base().rank[i]);
+    auto symbol = slot ? ids_.at(slot) : host_slot(i);
     records::Pairs ports;
     std::span<const Id> group;
     if (auto found = frontier.find(row); found != frontier.end()) {

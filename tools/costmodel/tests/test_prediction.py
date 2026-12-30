@@ -1,7 +1,9 @@
 """End-to-end synthetic predictions, packed workloads and resource bounds."""
 from collections import Counter
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import replace
 from fractions import Fraction
+from multiprocessing import get_context
 import json
 
 from costmodel.__main__ import _unique
@@ -350,6 +352,37 @@ class PredictionTests(SyntheticCase):
             dense = audit(meta, obj.acquire.layer, "dense.weights", "backward")
             self.assertEqual(obj.size, dense["wire"]["bytes"])
 
+    def test_spilled_experts_use_one_restore_after_a_changed_packet(self):
+        training = dict(framework="titan", world_size=16, sequence_length=1024, global_batch_size=4,
+                        cp=4, ep=4, expand_replicas=True, forward_prefetch=True, backward_prefetch=True,
+                        overlap_grad_reduce=True)
+        model = dict(halo_all_gather=True, recompute="full", expert_packet_layout="packed",
+                     expert_weight_comm="fp4", expert_packet_host_bytes=10*2**30,
+                     expert_packet_changes=dict(max_changed=[1]*40), expert_prefetch_slots=2,
+                     expert_gate_up=True)
+        hw = dict(gpu="H200", gpus_per_node=4, memory_gb=1024, submission_connections=4,
+                  streams=dict(generic=2, packet=1, prefetch=1, offload=1, gradient=1))
+        raw = dict(hardware=hw, training=training, model=model, budget=dict(candidates=1))
+        result = predict(raw, allow_static=True)
+        self.assertEqual(result.status, "ESTIMATED")
+        keys = result.plan.template.base.columns.keys
+        operations = ("history", "delta", "save", "restore")
+        layers = {}
+        for i, key in enumerate(keys):
+            if key.operation.startswith("expert.weights."):
+                name = key.operation.split(".")[-1]
+                if name in operations:
+                    entries = layers.setdefault((key.rank, key.layer), {})
+                    self.assertNotIn(name, entries)
+                    entries[name] = i
+        self.assertTrue(layers)
+        times = memoryview(result.evaluation.records[0].columns["times"]).cast("Q")
+        for entries in layers.values():
+            self.assertEqual(set(entries), set(operations))
+            for start in range(0, len(times), len(keys)*4):
+                for a, b in zip(operations, operations[1:]):
+                    self.assertLessEqual(times[start+4*entries[a]+3], times[start+4*entries[b]+2])
+
     def test_balanced_packs_conserve_actual_positions(self):
         self.raw["hardware"]["gpu"] = "B300"
         self.raw["model"].update(precision="fp8", engram_offload="full")
@@ -448,36 +481,51 @@ class PredictionTests(SyntheticCase):
                           global_batch_size=24, sequence_length=8192,
                           overlap_grad_reduce=True, overlap_param_gather=True)
         self.raw["model"].update(precision="fp8", optimizer_shard=True, fsdp=1)
-        steps, loads = [], []
-        for enabled in (False, True):
-            self.train["overlap_p2p_comm_warmup_flush"] = enabled
-            result = estimate(self.raw, candidates=2)
-            plan = result.plan.base
-            steps.append(result.evaluation.step_ns)
-            loads.append(plan.work)
-            sends = {k: s["discrete"]["slots"] for k, t in plan.instructions.items()
-                     for s in t.stages if k.purpose == "send" and s["key"]["kernel"] == "pipeline"}
-            if enabled:
-                self.assertEqual(sends, dict.fromkeys(serial, 0))
-            else:
-                serial = sends
-                boundary = {k for k in sends if sends[k]}
-                # 20 virtual stages: fill sends span 19..1 downstream stages and drain sends 18..0.
-                self.assertEqual(len(sends), 2*19*12)
-                self.assertEqual(len(boundary), sum(min(12, n) + min(12, n-1) for n in range(1, 20)))
-            self.assertFields(result.coverage, evaluated=2)
-            self.assertEqual(len(plan.ranks), 10)
-            self.assertEqual(plan.training["wave_count"], 12)
-            for rank in plan.ranks.values():
-                self.assertEqual({t.wave for t in rank.instructions if t.id.purpose == "send"}, set(range(12)))
-            run = result.evaluation.records[0]
-            active = {rank: [] for rank in plan.ranks}
-            for span in segments(result.plan, run):
-                key = span.event.instruction
-                if key in boundary or "compute" in span.tags:
-                    active[key.rank].append(span)
-            covered = sum(overlap(rows, 0, run.time_ns).overlap_ns for rows in active.values())
-            self.assertEqual(covered > 0, enabled)
-            del result, plan, run, active
-        self.assertEqual(*loads)
-        self.assertLess(steps[1], steps[0])
+        # These are independent predictions with two candidate schedules each.
+        # Keep the enclosing invocation and its deadline around both processes.
+        with ProcessPoolExecutor(2, mp_context=get_context("spawn")) as pool:
+            results = pool.map(_interleaved_run, (self.raw, self.raw), (False, True))
+            serial, concurrent = results
+        boundary = {k for k, slots in serial["sends"].items() if slots}
+        # 20 virtual stages: fill sends span 19..1 downstream stages and drain sends 18..0.
+        self.assertEqual(len(serial["sends"]), 2*19*12)
+        self.assertEqual(len(boundary), sum(min(12, n) + min(12, n-1) for n in range(1, 20)))
+        self.assertEqual(concurrent["sends"], dict.fromkeys(serial["sends"], 0))
+        for enabled, result in enumerate((serial, concurrent)):
+            self.assertFields(result["coverage"], evaluated=2)
+            self.assertEqual(len(result["waves"]), 10)
+            self.assertEqual(result["count"], 12)
+            for waves in result["waves"]:
+                self.assertEqual(waves, set(range(12)))
+            covered = 0
+            for spans in result["active"].values():
+                rows = (s for s in spans if s.event.instruction in boundary or "compute" in s.tags)
+                covered += overlap(rows, 0, result["duration"]).overlap_ns
+            self.assertEqual(covered > 0, bool(enabled))
+        self.assertEqual(serial["work"], concurrent["work"])
+        self.assertLess(concurrent["step"], serial["step"])
+
+
+def _interleaved_run(raw, enabled):
+    raw["training"]["overlap_p2p_comm_warmup_flush"] = enabled
+    result = estimate(raw, candidates=2)
+    plan = result.plan.base
+    # Filter by identity before expanding the stage and cost dictionaries.
+    sends = {}
+    waves = {rank: set() for rank in plan.ranks}
+    for key in plan.instructions:
+        if key.purpose != "send":
+            continue
+        item = plan.instructions[key]
+        waves[key.rank].add(item.wave)
+        for stage in item.stages:
+            if stage["key"]["kernel"] == "pipeline":
+                sends[key] = stage["discrete"]["slots"]
+    run = result.evaluation.records[0]
+    active = {rank: [] for rank in plan.ranks}
+    for span in segments(result.plan, run):
+        key = span.event.instruction
+        if key in sends or "compute" in span.tags:
+            active[key.rank].append(span)
+    return dict(step=result.evaluation.step_ns, work=plan.work, coverage=result.coverage, sends=sends,
+                waves=list(waves.values()), count=plan.training["wave_count"], active=active, duration=run.time_ns)

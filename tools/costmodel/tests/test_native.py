@@ -27,6 +27,11 @@ def vectors():
     yield (limit, limit - 1), (-limit, limit - 2), limit
     yield (-limit - 1, -1), (-1, -limit - 1), -limit - 1
     yield (1, 1 << 300), (1 << 300, 1), (0, 1 << 300)
+    # Exact cancellation across a wide duration and a narrow resource rate.
+    yield (41 << 70, 97), (97, 1 << 55), 0
+    yield (-1 << 100, 37), (1 << 72, 37), -1
+    yield (1 << 126, 57), (53, 1 << 62), limit
+    yield ((1 << 127)-1, 3), (3, (1 << 127)-1), 0
     rng = random.Random(SEED)
     for index in range(10_000):
         bits = rng.choice((8, 16, 24, 32, 63, 64, 127, 128, 191, 256))

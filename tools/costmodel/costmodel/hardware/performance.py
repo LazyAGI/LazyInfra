@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from dataclasses import replace
 from fractions import Fraction
 from itertools import chain
+from math import prod
 from statistics import median
 
 from ..common.contracts import (Failure, Incompatible, InputError, FrozenRecord, count, digest, dumps, freeze,
@@ -447,7 +448,7 @@ class PerformanceModel(FrozenRecord):
 
 def _peaks(device, training):
     compute = {k[:-7]: ratio(v) * 1000 for k, v in device.items()
-               if k.endswith("_tflops") and k != "dense_tflops"}
+               if k.endswith("_tflops") and k not in ("dense_tflops", "gemm_tflops")}
     compute.update({k: ratio(v) * 1000 for k, v in device.get("dense_tflops", {}).items()})
     occupancy = min(training["world_size"], device["gpus_per_node"])
     nic = ratio(device["nic_gbps"])
@@ -516,6 +517,7 @@ def theoretical_environment(raw, training):
     caps = dict(priorities=[0], scope="launch", record_ns=0, wait_ns=0, switch_ns=0, capture=False,
                 preemption=False, kernels=(), protocols=(), channels=1)
     limits = dict(threads=1024, warps=32, registers=65536, shared=65536)
+    register_unit = shared_unit = 1
     hw = raw["hardware"]
     if "device" in hw:
         device, net = _catalog(hw, training)
@@ -540,10 +542,21 @@ def theoretical_environment(raw, training):
         peaks["BF16"] = peaks["bf16"]
         ports = {f"{link}.{direction}": rate for link, rate in links.items() for direction in ("tx", "rx")}
         ports.update(host)
+        if device.get("shared_tensor_cores"):
+            ports["tensor.ns"] = 1
+        if "sfu_tops" in device:
+            ports["sfu"] = ratio(device["sfu_tops"])*1000
         memory, bandwidth = int(ratio(device["memory_gb"]) * 10**9), device["hbm_GBps"]
         node_size, host_rate, sms = device["gpus_per_node"], device["pcie_GBps"], device["sm_count"]
         dma = device.get("dma", DMA.copy())
         sm_limits = dict(limits, blocks=32, threads=2048, warps=64)
+        # CUDA compute capabilities 9.0 and 10.0 / 10.3. Allocation
+        # granularity is per warp for registers, per CTA for shared
+        # memory (cuda_occupancy.h). Preserve explicit device overrides.
+        if device["gpu"] in ("H100", "H200", "H800", "B300"):
+            register_unit, shared_unit = 256, 128
+            sm_limits["shared"] = 228 * 1024
+            limits["shared"] = 227 * 1024
         sm_limits.update(device.get("sm_limits", {}))
         limits.update(device.get("block_limits", {}))
         streams = {"generic": 2}
@@ -551,6 +564,8 @@ def theoretical_environment(raw, training):
             streams["gradient"] = 1
         caps.update(streams=device.get("streams", streams), concurrency=device["concurrency"],
                     queue_depth=device["queue_depth"])
+        if device.get("submission_connections", 1) > 1:
+            caps["submission_connections"] = device["submission_connections"]
     caps["types"] = tuple(peaks)
     for r in range(count_gpu):
         uid, node = f"g{r}", r // node_size
@@ -564,10 +579,13 @@ def theoretical_environment(raw, training):
             info = dict(caps, host_queues=width, host_threads=assigned)
         hosts[cpu] = dict(id=cpu, host=node, numa=node, cores=len(threads), threads=threads,
                           memory=2**63-1, pinned=2**63-1, bandwidth=host_rate)
+        l2 = device.get("l2_GBps")
         devices.append(dict(id=uid, bus=r, host=node, numa=cpu, memory=memory, peaks=peaks,
                             hbm=dict(read=bandwidth, write=bandwidth, shared=True),
-                            cache=dict(bytes=0, line=1, partitions=(), read=bandwidth, write=bandwidth, shared=False),
-                            sm_count=sms, warp_width=32, register_scope="warp", register_unit=1, shared_unit=1,
+                            cache=dict(bytes=device.get("l2_bytes", 0), line=1, partitions=(),
+                                       read=l2 or bandwidth, write=l2 or bandwidth, shared=bool(l2)),
+                            sm_count=sms, warp_width=32, register_scope="warp", register_unit=register_unit,
+                            shared_unit=shared_unit,
                             sm_limits=sm_limits.copy(), block_limits=limits, dma=dma, capabilities=info))
         resources.update({f"{uid}.{name}": rate for name, rate in ports.items()})
         if "device" in hw:
@@ -575,6 +593,8 @@ def theoretical_environment(raw, training):
         elif device.get("shared_node_nic"):
             for direction in ("send", "recv"):
                 resources[f"n{node}.uplink.{direction}"] = ratio(device["node_nic_gbps"])/8
+        for direction, cap in device.get("node_pcie_GBps", {}).items():
+            resources[f"n{node}.pcie.{direction}"] = ratio(cap)
     meta = dict(source="synthetic", time="static", version="envelope.v2", units={"rate":"B/ns"})
     hardware = dict(devices=devices, hosts=tuple(hosts.values()), meta=meta, resources=resources, complete=True)
     samples = _observations(raw.get("microbenchmarks"), device)
@@ -583,12 +603,169 @@ def theoretical_environment(raw, training):
     return dict(hardware=hardware, catalogs=dict(rules=dict(version="regions.v1"), performance=performance))
 
 
-def _implementation(hw, op, engine=None):
-    """Implementation names override family defaults. DMA never occupies an SM."""
+def reduction_grid(rows, width, sms, sm_threads=2048):
+    """ATen CUDA Reduce.cuh, contiguous FP32 innermost sum, one reduce axis.
+
+    Return the grid dimensions and threads per CTA. The vector load width
+    affects thread selection, not the logical elements being reduced.
+    """
+    for name, n in (("rows", rows), ("width", width), ("sm_count", sms), ("sm_threads", sm_threads)):
+        positive(n, name, integer=True)
+    columns = width//4 if width > 128 else width
+    max_x = min(512, 1 << (columns.bit_length()-1))
+    y = min(512//min(32, max_x), 1 << (rows.bit_length()-1))
+    x = min(max_x, 512//y)
+    threads = x*y
+    if (width+x-1)//x < min(y*16, 256):
+        return (rows+y-1)//y, 1, threads
+    values = (width+threads-1)//threads
+    target = sms*(sm_threads//threads)
+    splits = 1
+    if values >= 256 and rows <= target:
+        splits = max((values+255)//256, min((target+rows-1)//rows, (values+15)//16))
+    return rows, splits, threads
+
+
+def _wave_utilization(grid, sms, lanes):
+    """Useful lane cycles divided by available cycles for separate launches.
+
+    Rows contain (launches, output CTAs, threads, issued FLOPs per launch).
+    K-steps can differ on the last launch, hence the FLOP weighting. Within
+    a wave independent blocks can fill distinct FP32 scheduler partitions.
+    """
+    total = cycles = 0
+    for copies, blocks, threads, issued in grid:
+        check(min(copies, blocks, threads, issued) > 0, "invalid matrix grid")
+        slots = sms*max(1, lanes//threads)
+        waves = (blocks+slots-1)//slots
+        total += copies*issued
+        cycles += Fraction(copies*issued*waves*slots*lanes, blocks*min(lanes, threads*max(1, lanes//threads)))
+    return total/cycles
+
+
+def dependent_loop_ns(grids, hw, sms):
+    """Bound a sequence of grids with a load-use chain per CTA iteration.
+
+    The dependency clock of one resident CTA is independent of aggregate
+    SM throughput. A full block wave has to fit, as does the longest
+    single block and the combined work including all short final blocks.
+    A working set larger than L2 is modeled as a streaming scan. Smaller
+    repeated scans optimistically keep all lines. No additive HBM penalty.
+    """
+    limits = hw["loop_limits"]
+    cycles = 0
+    for (kind, full, steps, tail, last, span), copies in grids:
+        kernel = limits["kernels"].get(kind)
+        if kernel is None:
+            continue
+        seats = sms*kernel["blocks_per_sm"]
+        total = full*steps + tail*last
+        serial = max((full+seats-1)//seats*steps, (tail+seats-1)//seats*last, (total+seats-1)//seats)
+        latency = ratio(kernel.get("dependent_cycles", 0))
+        if span:
+            level = "l2_cycles" if span <= hw.get("l2_bytes", 0) else "dram_cycles"
+            latency += ratio(limits[level])
+        occupancy = ratio(kernel.get("sm_cycles", 0))*total/sms
+        cycles += copies*max(latency*serial, occupancy)
+    return cycles*1000/ratio(limits["clock_MHz"])
+
+
+def _simt_rule(op, loops):
+    """Match a declared steady-state FP32 mainloop by complete launch geometry.
+
+    A paired FFMA issues once but counts as two scalar FMAs. A wavefront
+    here means a shared-memory service of up to 32 words for a warp. Use
+    explicit counts after broadcasts, never infer them from operand bytes.
+    """
+    check(isinstance(loops, (list, tuple)) and loops, "missing SIMT mainloops")
+    selected = {}
+    for loop in loops:
+        fields(loop, "simt_loop", ("direction", "tile", "threads", "registers", "shared",
+                                   "ffma", "ffma2", "issued"),
+               ("shared_wavefronts", "outside_issue", "warp_cycles"))
+        tile = loop["tile"]
+        check(isinstance(tile, (tuple, list)) and len(tile) == 3 and
+              all(type(x) is int and x > 0 for x in tile), "invalid SIMT tile")
+        threads = positive(loop["threads"], "threads", integer=True)
+        issued = positive(loop["issued"], "issued", integer=True)
+        fma = count(loop["ffma"], "ffma") + 2*count(loop["ffma2"], "ffma2")
+        check(fma*threads == prod(tile) and loop["ffma"]+loop["ffma2"] <= issued,
+              "inconsistent per-thread SIMT mainloop")
+        waves = count(loop.get("shared_wavefronts", 0), "shared_wavefronts")
+        outside = count(loop.get("outside_issue",0), "outside_issue")
+        serial = count(loop.get("warp_cycles", issued), "warp_cycles")
+        check(serial >= issued, "invalid per-warp issue span")
+        grid = op.get("gemm_grid")
+        if (not grid or op.get("simt_direction") != loop["direction"]
+                or tuple(tile) != tuple(op.get("simt_tile", ()))
+                or any(row[2] != threads for row in grid)):
+            continue
+        check(not selected and op["dtype"] == "fp32", "ambiguous or non-FP32 SIMT mainloop")
+        selected = dict(threads=threads, registers=loop["registers"], shared=loop["shared"],
+                        simt_loop=(fma, issued, outside, waves, serial))
+    return selected
+
+
+def _simt_rate(grid, sms, loop, rate, ceiling):
+    """Amortize prologue and epilogue independently for each grid launch.
+
+    Four warp schedulers, 128 FP32 lanes and one 128-byte shared
+    wavefront per SM cycle. Compare the resulting limits with the
+    sustained ceiling before charging the partially filled wave.
+    """
+    fma, issued, outside, waves, serial = loop
+    work = duration = 0
+    for launch in grid:
+        copies, blocks, threads, flops = launch
+        fill = _wave_utilization((launch,), sms, 128)
+        steps, remainder = divmod(flops,2*blocks*threads*fma)
+        check(steps and not remainder, "incomplete SIMT mainloop")
+        cost = max(fma*steps, issued*steps+outside, 4*waves*steps)
+        available = min(ceiling, rate*Fraction(fma*steps,cost))
+        work += copies*flops
+        # A mandatory issue gap is local to the warp. Other warps may
+        # fill it. A second wave therefore does not necessarily pay the
+        # first wave's delay again. Convert one warp's issue span to ns
+        # using 128 lanes x two FLOPs per FMA at the declared SM clock.
+        longest = (serial*steps+outside)*256*sms/rate
+        duration += copies*max(flops/(available*fill), longest)
+    return work/duration
+
+
+def _kernel_rule(hw, op, engine):
     catalog = hw.get("implementations", {})
     kind = op.get("collective", "compute")
     family = "compute" if not engine else "p2p" if kind in ("p2p", "Send") else "collective"
-    rule = op.get("discrete", catalog.get(op["name"], catalog.get(kind, catalog.get(family, {}))))
+    default = catalog.get(op["name"], catalog.get(kind, catalog.get(family, {})))
+    rule = op.get("discrete", catalog.get(op.get("kernel_variant"), default))
+    if "simt_loops" in rule:
+        fields(rule, "SIMT catalog", ("simt_loops",))
+        check(not engine and hw.get("fp32_lanes_per_sm") == 128, "incompatible SIMT issue width")
+        return _simt_rule(op, rule["simt_loops"])
+    if "barrier_loop" in rule:
+        loop = rule["barrier_loop"]
+        fields(loop, "barrier_loop", ("dtype", "tile", "sm_cycles", "clock_MHz"))
+        tile = loop["tile"]
+        check(isinstance(tile, (tuple, list)) and len(tile) == 3 and
+              all(type(x) is int and x > 0 for x in tile), "invalid barrier_loop tile")
+        positive(loop["sm_cycles"], "barrier_loop.sm_cycles")
+        positive(loop["clock_MHz"], "barrier_loop.clock_MHz")
+        if tuple(tile) != tuple(op.get("mma_tile", ())) or op.get("dtype") != loop["dtype"]:
+            return {}
+    if "group_size" in rule:
+        positive(rule["group_size"], "group_size", integer=True)
+        positive(rule.get("stride", 1), "stride", integer=True)
+        if (rule["group_size"], rule.get("stride", 1)) != (op.get("group_size"), op.get("stride", 1)):
+            return catalog.get(kind, {}) if op["name"] in catalog and kind != op["name"] else {}
+    return rule
+
+
+def _implementation(hw, op, engine=None, *, rule=None):
+    """Implementation names override family defaults. DMA never occupies an SM."""
+    kind = op.get("collective", "compute")
+    family = "compute" if not engine else "p2p" if kind in ("p2p", "Send") else "collective"
+    if rule is None:
+        rule = _kernel_rule(hw, op, engine)
     slots = hw["concurrency"] if op.get("slots") else 0
     mode = rule.get("transport", "dma" if family == "p2p" else "kernel")
     if mode == "dma" and engine:
@@ -598,11 +775,34 @@ def _implementation(hw, op, engine=None):
             raise Incompatible("missing_service", (op["name"], selected), pending=True)
         return dict(transport=mode, engines=selected, slots=slots)
     check(mode == "kernel", f"invalid transport {mode}")
-    sms = rule.get("sm", 1 if engine else hw["sm_count"])
-    grid = dict(transport=mode, sm=sms, blocks=sms, threads=128, registers=32, shared=4096,
+    active = min(hw["sm_count"], op.get("parallel_ctas", hw["sm_count"]))
+    sms = rule.get("sm", 1 if engine else active)
+    grid = dict(transport=mode, sm=sms, blocks=sms, threads=op.get("cta_threads", 128), registers=32, shared=4096,
                 cooperative=True, exclusive_sm=False)
-    fields(rule, "kernel", (), grid, flags=("exclusive_sm", "cooperative"))
-    grid.update(rule)
+    fields(rule, "kernel", (), (*grid, "bus_GBps", "startup_ns", "group_size", "stride", "algorithm", "barrier_loop",
+                                "uniform_cta", "simt_loop", "issued_tflops", "payload_GBps", "cta_GBps"),
+           flags=("exclusive_sm", "cooperative", "uniform_cta"))
+    for key in ("issued_tflops", "payload_GBps", "cta_GBps"):
+        if key in rule:
+            positive(rule[key], key)
+            check(not engine and "discrete" not in op and op.get("kernel_variant") in hw.get("implementations", {}),
+                  f"{key} requires a matching compute kernel variant")
+    if "cta_GBps" in rule:
+        positive(op.get("parallel_ctas"), "parallel_ctas", integer=True)
+    grid.update((k, v) for k, v in rule.items() if k in grid)
+    if rule.get("uniform_cta"):
+        check(not engine and not grid["cooperative"] and "blocks" in rule and not op.get("gemm_grid"),
+              "uniform_cta requires an explicit non-cooperative compute grid without prior wave pricing")
+        grid["uniform_cta"] = True
+    if "startup_ns" in rule:
+        positive(rule["startup_ns"], "startup_ns", integer=True)
+        check(family == "collective", "startup_ns requires a collective")
+    if "algorithm" in rule:
+        check(kind == "all_reduce" and rule["algorithm"] == "nvls", "unsupported collective algorithm")
+    if "bus_GBps" in rule:
+        check(family == "collective" and kind in ("all_gather", "reduce_scatter", "all_reduce"),
+              "bus_GBps requires a symmetric reduction or gather")
+        positive(rule["bus_GBps"], "bus_GBps")
     positive(sms, "sm", integer=True, maximum=hw["sm_count"])
     for name in ("blocks", "threads"):
         positive(grid[name], name, integer=True)
@@ -704,7 +904,21 @@ def stages(device, operations, training, hardware, phase="body", *, participants
                 totals[uplink] = amount
                 peaks[uplink] = ratio(hw["node_nic_gbps"])/8
                 effective[uplink] = peaks[uplink] * efficiency_ratio
+            if resource.startswith("pcie.") and hw.get("node_pcie_GBps"):
+                direction = "H2D" if resource.endswith(".rx") else "D2H"
+                port = f"n{rank // hw['gpus_per_node']}.pcie.{direction}"
+                totals[port] = amount
+                effective[port] = peaks[port] = ratio(hw["node_pcie_GBps"][direction])
 
+        if op.get("reduce_shape") and hw.get("cta_GBps"):
+            check(op["dtype"]=="fp32", "reduce_shape requires a contiguous FP32 reduction")
+            size, splits, threads = reduction_grid(*op["reduce_shape"], hw["sm_count"],
+                                                   hw.get("sm_limits", {}).get("threads", 2048))
+            op = dict(op, parallel_ctas=size*splits, cta_threads=threads, scalar_issue=True)
+            if splits > 1:
+                # One FP32 partial read and write plus a 32-bit semaphore
+                # read-modify-write per CTA. The semaphore is cleared once.
+                op["l2_bytes"] = op.get("l2_bytes", op["bytes"]) + 16*size*splits + 4*size
         key = dict(common, kernel=op["name"], primitive=op, precision=op.get("dtype", "bytes"))
         if op.get("host"):
             if not op["bytes"] and not op["flops"]:
@@ -716,6 +930,8 @@ def stages(device, operations, training, hardware, phase="body", *, participants
             key.update(kind="operator", topology="host", accumulate="fp32")
             result.append(dict(key=key, totals=totals, peaks=rates, effective=rates, discrete={}))
             continue
+        engine = None
+        startup = None
         if "collective" in op:
             expanded = training.get("expand_replicas")
             cp = op.get("cp_size", training.get("cp", 1))
@@ -738,6 +954,16 @@ def stages(device, operations, training, hardware, phase="body", *, participants
             duplex = op["collective"] not in ("p2p", "Send") or (
                 op["domain"] == "cp" and "destination" not in op and cp > 2)
             engine = op.get("direction", "").upper() if op["domain"] == "host" else "transfer"
+            rule = _kernel_rule(hw, op, engine)
+            multicast = rule.get("algorithm") == "nvls"
+            if multicast:
+                check(op["collective"] == "all_reduce" and set(traffic_by_link) == {"nvlink"},
+                      "NVLS requires an intra-node AllReduce")
+                # Switch reduction reads S from each rank and delivers S/N
+                # to it. Multicast sends S/N and receives S. These are real
+                # directional bytes, distinct from NCCL tests' ring busbw.
+                team_size = op["group_size"]
+                traffic_by_link = {"nvlink": ratio(op["bytes"])*(team_size+1)/team_size}
             for link, load in traffic_by_link.items():
                 tx, rx = load if endpoints else (load, load)
                 if engine != "H2D" and tx:
@@ -750,25 +976,127 @@ def stages(device, operations, training, hardware, phase="body", *, participants
                 amount = sum(traffic_by_link.values())
                 if destination != device:
                     add(destination, "hbm", amount, hw["hbm_GBps"], "memory")
+                if multicast:
+                    amount = op["bytes"]
                 amount = op.get("hbm_bytes", amount * (2 if duplex else 1))
-            discrete = _implementation(hw, op, engine)
+            discrete = _implementation(hw, op, engine, rule=rule)
+            if vector := op.get("vector_flops"):
+                check(discrete["transport"] == "kernel", "DMA cannot issue vector arithmetic")
+                active = ratio(discrete["sm"]) / hw["sm_count"]
+                add(device, "fp32", vector, compute["fp32"]*active, "compute")
+                if hw.get("scalar_tops"):
+                    effective[uid+".fp32"] = min(effective[uid+".fp32"], ratio(hw["scalar_tops"])*1000*active)
+            # A measured bus rate covers both link classes. Limit the rate
+            # of this endpoint while keeping every directional byte in the
+            # shared resources for the native concurrent scheduler.
+            if traffic_by_link:
+                startup = rule.get("startup_ns")
+            if bound := rule.get("bus_GBps"):
+                duration = sum(traffic_by_link.values()) / ratio(bound)
+                if duration:
+                    for name in effective:
+                        effective[name] = min(effective[name], totals[name]/duration)
         else:
             dtype, accumulator = op["dtype"].lower(), op.get("accumulate", "fp32").lower()
             pair = f"{dtype}+{accumulator}"
             resource = pair if pair in compute or accumulator != "fp32" else dtype
             validate(resource in compute, "dense_tflops", op["name"], pair)
             key.update(kind="operator", topology="local", accumulate=accumulator)
-            discrete = _implementation(hw, op)
+            rule = _kernel_rule(hw, op, None)
+            discrete = _implementation(hw, op, rule=rule)
             rate = compute[resource] * discrete["sm"] / hw["sm_count"]
             add(device, resource.upper() if catalog else resource, op["flops"], rate, "compute")
+            if not catalog:
+                if hw.get("shared_tensor_cores") and dtype in ("bf16", "fp16", "fp8", "fp4", "tf32"):
+                    # All MMA formats issue on the same physical units.
+                    # Charge the busy time at the device peak. A measured
+                    # kernel ceiling can add stalls, not extra MMA work.
+                    port = uid + ".tensor.ns"
+                    totals[port] = op["flops"] / compute[resource]
+                    effective[port] = peaks[port] = 1
+                cap = hw.get("gemm_tflops", {}).get(op.get("gemm"))
+                if "issued_tflops" in rule:
+                    cap = min(cap, rule["issued_tflops"]) if cap else rule["issued_tflops"]
+                if cap:
+                    # The sustained ceiling already includes implementation
+                    # losses. Do not multiply it by the generic efficiency.
+                    bound = ratio(cap)*1000*discrete["sm"]/hw["sm_count"]
+                    effective[f"{uid}.{resource}"] = min(rate, bound)
+                if loop := rule.get("barrier_loop"):
+                    # One resident CTA per SM. Its collective load and
+                    # dependent epilogue cannot issue across the MMA
+                    # completion barrier. Compare this serial lower bound
+                    # with the sustained ceiling and memory ports.
+                    tile = 2*prod(loop["tile"])
+                    check(op["flops"] % tile == 0, "incomplete barrier_loop tile")
+                    cycles = ratio(loop["sm_cycles"])
+                    extra = cycles*1000/(ratio(loop["clock_MHz"])*discrete["sm"])
+                    limit = tile/(tile/rate + extra)
+                    port = uid + "." + resource
+                    effective[port] = min(effective[port], limit)
+                if loop := rule.get("simt_loop"):
+                    check(resource == "fp32", "SIMT catalog requires FP32")
+                    key_rate = uid + ".fp32"
+                    effective[key_rate] = _simt_rate(op["gemm_grid"], discrete["sm"], loop, rate, effective[key_rate])
+                elif loop := op.get("simt_issue"):
+                    # A warp scheduler issues a load OR an FFMA in a cycle.
+                    # Bound the implementation separately from any measured
+                    # throughput ceiling, then account for empty wave slots.
+                    fma, instructions = loop
+                    check(resource == "fp32" and 0 < fma <= instructions, "invalid SIMT issue counts")
+                    key_rate = uid + ".fp32"
+                    effective[key_rate] = min(effective[key_rate], rate * Fraction(fma, instructions))
+                if op.get("gemm_grid") and hw.get("fp32_lanes_per_sm") and "simt_loop" not in rule:
+                    effective[f"{uid}.{resource}"] *= _wave_utilization(
+                        op["gemm_grid"], discrete["sm"], hw["fp32_lanes_per_sm"])
             # Fused matrix kernels may also issue independent scalar work
             # (e.g. per-head activation, weighting and reductions).
             if vector := op.get("vector_flops"):
                 validate(resource != "fp32", "vector_flops", op["name"])
                 add(device, "fp32", vector, compute["fp32"] * discrete["sm"] / hw["sm_count"], "compute")
+            if op.get("scalar_issue") and "scalar_tops" in hw and uid+".fp32" in effective:
+                scalar = f"{uid}.fp32"
+                effective[scalar] = min(effective[scalar], ratio(hw["scalar_tops"])*1000*discrete["sm"]/hw["sm_count"])
+            if "sfu_tops" in hw and "sfu_ops" in op:
+                # Native EX2, LG2 and reciprocal instructions use the same
+                # special function units. They also occupy issue slots. The
+                # two limits apply concurrently, never as serial penalties.
+                special = count(op["sfu_ops"], "sfu_ops")
+                if "sfu_flops_per_op" in op:
+                    divisor = positive(op["sfu_flops_per_op"], "sfu_flops_per_op", integer=True)
+                    n, rem = divmod(op["flops"], divisor)
+                    check(not rem, "fractional special function instruction count")
+                    special += n
+                if special:
+                    port = uid+".sfu"
+                    totals[port] = special
+                    peaks[port] = effective[port] = ratio(hw["sfu_tops"])*1000*discrete["sm"]/hw["sm_count"]
             amount = op["bytes"]
         key.update(implementation=discrete, sm_count=hw["sm_count"])
         add(device, "hbm", amount, hw["hbm_GBps"], "memory")
+        if not catalog and hw.get("l2_GBps") and op.get("l2_bytes"):
+            # Fused collectives also use the shared L2 port.
+            name = uid+".cache"
+            totals[name] = op["l2_bytes"]
+            effective[name] = peaks[name] = ratio(hw["l2_GBps"])
+        if not engine and not catalog:
+            if "payload_GBps" in rule:
+                # An isolated implementation can sustain fewer logical
+                # bytes/s than the physical DRAM port, e.g. due to spills.
+                # Preserve the peak for global contention accounting.
+                effective[uid+".hbm"] = min(ratio(hw["hbm_GBps"]), ratio(rule["payload_GBps"]))
+            cta_rate = rule.get("cta_GBps", hw.get("cta_GBps"))
+            if op.get("parallel_ctas") and cta_rate:
+                # Bound by aggregate single-block issue, then by the shared
+                # device port. An additional CTA need not require a free SM.
+                effective[uid+".hbm"] = min(effective[uid+".hbm"], op["parallel_ctas"]*ratio(cta_rate))
+            if amount and op.get("loop_grids") and hw.get("loop_limits"):
+                # Limit injection by the slower of load-use latency and
+                # aggregate bandwidth. Preserve physical traffic exactly.
+                bound = dependent_loop_ns(op["loop_grids"], hw, discrete["sm"])
+                if bound:
+                    effective[uid+".hbm"] = min(effective[uid+".hbm"], amount/bound)
+        launch = (startup or hw.get("kernel_launch_ns", 0)) if discrete.get("transport") == "kernel" else 0
         result.append(dict(key=key, totals=totals, peaks=peaks, effective=effective, discrete=discrete,
-                           launch_ns=op["launch_ns"] if catalog else 0))
+                           launch_ns=op["launch_ns"] if catalog else launch))
     return tuple(result)

@@ -333,6 +333,10 @@ class PrecisionCompiler:
             native = compute in BITS and rule.get("native_inputs") and "format" not in spec
             if native or (compute in BF16_PRODUCTS and port == "bias"):
                 target = spec.get("storage", _dtype(tensor["dtype"]))
+            if tensor.get("prepared"):
+                check(matrix and compute in ("fp8", "fp4") and spec.get("format") == tensor["dtype"]
+                      and not spec.get("materialize_qdq"), "prepared operand requires matching native MMA input")
+                target = tensor["dtype"]
             conversions, trace = self._operand(
                 name, port, tensor, spec, rule, target, buffers=buffers, slots=slots, cache=cache)
             traces[port] = trace
@@ -357,6 +361,8 @@ class PrecisionCompiler:
                     bytes=total + written["access_bytes"],
                     dtype="bf16" if compute in BF16_PRODUCTS else compute,
                     accumulate=rule["accumulate"], output=emitted, precision_id=self.serial)
+        if matrix:
+            main["gemm"] = compute
         compute_index = len(ops)
         reads = {port: compute_index if i is None else i for port, i in reads.items()}
         spans = [(kind, n, i, compute_index if j is None else j) for kind, n, i, j in spans]
