@@ -101,7 +101,7 @@ def native_input(prepared, plan, world):
     profiles = Profiles(prepared.machine, width, node_size)
 
     @lru_cache(maxsize=65536)
-    def variant_price(rank, phase, declaration, work, l2, endpoints, ctas):
+    def variant_price(rank, phase, declaration, work, l2, endpoints, ctas, loop_grids):
         flops, volume, vector = work
         op = dict(declaration, flops=flops, bytes=volume, vector_flops=vector)
         if l2 is not None:
@@ -110,11 +110,12 @@ def native_input(prepared, plan, world):
             op["endpoint_bytes"] = endpoints
         if ctas is not None:
             op["parallel_ctas"] = ctas
+        if loop_grids is not None:
+            op["loop_grids"] = loop_grids
         service, = stages(rank, (op,), prepared.task["placement"], hw, phase)
         return profiles.price(rank, service)
 
     rows, storage = [], []
-    host_inputs = set()
     teams = defaultdict(dict)
     static = Counter()
     replica_rows, workspace, material, sizes = [], {}, {}, []
@@ -138,8 +139,6 @@ def native_input(prepared, plan, world):
                 workspace[i] = scratch
             if variants := primitive.get("replica_work"):
                 ids = []
-                if primitive.get("domain") == "host":
-                    host_inputs.add(i)
                 validate(len(variants) == world//width, "replica_count", key)
                 # Cache the resolved operation, excluding only the tables
                 # of other ranks' alternatives and allocation descriptors.
@@ -148,6 +147,7 @@ def native_input(prepared, plan, world):
                 traffic = primitive.get("replica_l2")
                 endpoints = primitive.get("replica_endpoints")
                 ctas = primitive.get("replica_ctas")
+                grids = primitive.get("replica_loop_grids")
                 for copy, work in enumerate(variants):
                     flops, volume, vector = work
                     if not (flops or volume or vector) and not primitive.get("replica_endpoints"):
@@ -159,7 +159,8 @@ def native_input(prepared, plan, world):
                     ids.append(variant_price(rank, stage["key"]["stage"], declaration, work,
                                              traffic[copy] if traffic else None,
                                              endpoints[copy] if endpoints else None,
-                                             ctas[copy] if ctas else None))
+                                             ctas[copy] if ctas else None,
+                                             grids[copy] if grids else None))
                     adjustment[copy*width+rank] += flops+vector-nominal
                 replica_rows.append((i, ids))
             if template.attrs.get("runtime", {}).get("joint"):
@@ -207,9 +208,9 @@ def native_input(prepared, plan, world):
                    if replica_rows or sizes else {}),
                 **(dict(pinned_host=[pinned[r] for r in range(width)]) if pinned else {}),
                 **profiles.hardware())
-    if width < base.training["cp"]:
+    if world > width and len(rows) > 1 and (width < base.training["cp"] or replica_rows or sizes):
         from ..planning.periodic import dispatch
-        data["dispatch"] = dispatch(prepared, plan, data, host_inputs)
+        data["dispatch"] = dispatch(prepared, plan, data)
     if hw.get("submission_connections", 1) > 1:
         data["submission_connections"] = hw["submission_connections"]
         if "dispatch" not in data:

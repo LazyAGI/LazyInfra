@@ -1312,6 +1312,12 @@ def _replica_costs(lanes, compute_index):
         ops[index] = dict(ops[index], replica_work=sizes)
         if "l2_bytes" in ops[index]:
             ops[index]["replica_l2"] = tuple(lane["ops"][index]["l2_bytes"] for lane in lanes)
+        if "loop_grids" in ops[index]:
+            # Equal score volumes need not have equal row lengths, tail
+            # CTAs or dependencies. An empty grid is also a valid override.
+            grids = tuple(lane["ops"][index]["loop_grids"] for lane in lanes)
+            if any(grid != grids[0] for grid in grids[1:]):
+                ops[index]["replica_loop_grids"] = grids
     spans = list(first["spans"])
     kind, _, start, end = spans[-1]
     spans[-1] = kind, max(scratch), start, end

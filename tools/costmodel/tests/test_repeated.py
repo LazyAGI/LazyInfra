@@ -127,6 +127,48 @@ class RepeatTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "repeat order"):
             execute(template)
 
+    def test_asymmetric_templates_recompute_joint_order_and_local_stream_edges(self):
+        import _lazyinfra_costmodel as native
+
+        # The second DP copy swaps the long and short branches. Both
+        # members of both templates still rendezvous in the same team.
+        data = fixture()
+        data["storage"] = []
+        data["profile_rows"] = [(0, [0, 1]), (1, [1, 0])]
+        data["rows"][1][3].append(0)  # A stream tail, not a model edge.
+        prices = [12, 4, 3, 1]
+        descriptors = []
+        for i, (rank, price, kind, deps, _) in enumerate(data["rows"]):
+            parents = [] if i == 1 else deps
+            descriptors.append((rank, i, prices[price], 0, False, False, kind == 1, [0], parents, ()))
+        data["dispatch"] = native.rank_dispatch(data, descriptors, prices, [], 100, [0, 0])
+        first, second = data["dispatch"]
+        self.assertEqual(first, ([0, 1, 2, 3, 4], [0]*5, []))
+        self.assertEqual(second, ([1, 0, 2, 3, 4], [0]*5, [(1, []), (0, [1])]))
+        clocks = list(memoryview(execute(data)["times"]).cast("Q"))
+        self.assertEqual(clocks[3::4], [12, 16, 3, 17, 17, 16, 12, 3, 17, 17])
+
+    def test_rank_dispatch_projects_real_storage_pressure_and_global_fences(self):
+        import _lazyinfra_costmodel as native
+
+        # Two branches with distinct lifetimes. Only the larger replica
+        # needs to consume the first allocation before starting the next.
+        data = dict(width=1, repeat=2, limit=8 << 30, groups=[],
+                    rows=[(0, 0, 0, deps, []) for deps in ([], [], [0], [1])],
+                    storage=[(0, 8, 0, [2]), (0, 8, 1, [3])],
+                    storage_bytes=[(0, [8, 2]), (1, [8, 2])])
+        data["rows"].append((0, 0, 0, [], [2, 3]))
+        descriptors = [(0, i, ns, 8 if i in (2, 3) else 0, False, False, False, [0], row[3], ())
+                       for i, (ns, row) in enumerate(zip((40, 30, 1, 1, 1), data["rows"], strict=True))]
+        large, small = native.rank_dispatch(data, descriptors, [], [False, False], 14, [16])
+        self.assertEqual(large[0], [0, 2, 1, 3, 4])
+        self.assertEqual(small[0], [0, 1, 2, 3, 4])
+        self.assertEqual(large[2], [(1, [2])])
+        self.assertEqual(small[2], [(1, [0]), (2, [0, 1]), (3, [1, 2])])
+        data["rows"][-1][4].append(4)
+        with self.assertRaisesRegex(ValueError, "non-topological"):
+            native.rank_dispatch(data, descriptors, [], [False, False], 14, [16])
+
     def test_only_regular_collectives_share_a_context_template(self):
         from costmodel.planning.repeated import _template_width
         move = dict(domain="cp", collective="all_gather", group_size=4, stride=1)
@@ -139,6 +181,42 @@ class RepeatTests(unittest.TestCase):
         move.update(group_size=4)
         graph["host_inputs"] = {0: ("x", [[1, 1, 0, 1]*4])}
         self.assertEqual(_template_width(graph, 4, 8), 4)
+
+    def test_same_replica_bytes_with_distinct_serial_grids(self):
+        from collections import namedtuple
+        from costmodel.planning.layout import _replica_costs
+        from costmodel.simulation.repeated import native_input
+
+        # Equal bytes with one, three or no dependent passes. The fourth
+        # rank may reuse the first price, but has an independent clock.
+        def lane(passes):
+            grid = ((("scan", 1, passes, 0, 0, 0), 1),) if passes else ()
+            op = dict(name="sort", dtype="fp32", flops=0, bytes=100, loop_grids=grid)
+            return dict(ops=[op], spans=[("workspace", 1, 0, 0)])
+
+        lanes = [lane(n) for n in (1, 3, 0, 1)]
+        op, = _replica_costs(lanes, 1)["ops"]
+        train = dict(world_size=4, pp=1, cp=1, expand_replicas=True)
+        hw = dict(gpu="H200", sm_count=1, hbm_GBps=100, memory_efficiency=1,
+                  loop_limits=dict(clock_MHz=1000, dram_cycles=400, l2_cycles=200,
+                                   kernels=dict(scan=dict(blocks_per_sm=1, dependent_cycles=100))))
+        machine = HardwareModel.build(theoretical_environment({"hardware": hw}, train)["hardware"])
+        prepared = SimpleNamespace(machine=machine, task=dict(placement=train, hardware=hw))
+        template = SimpleNamespace(stages=stages(0, [op], train, hw), kind="compute", attrs={}, expression=None)
+        key = namedtuple("Key", "rank stage")(0, "forward")
+        columns = SimpleNamespace(keys=[key], handle=None)
+        plan = SimpleNamespace(base=SimpleNamespace(training=train, columns=columns), ranks=[0],
+                               schedule=SimpleNamespace(gate_parents=(), devices=[SimpleNamespace(depth=1)],
+                                                        order=bytes(4), lanes=[0]),
+                               multiqueue=False, predecessors={key: ()},
+                               storage=SimpleNamespace(initial=(), objects={}))
+        with patch("costmodel.simulation.repeated.ServiceTemplate", return_value=template):
+            data = native_input(prepared, plan, train["world_size"])
+        ids = data["profile_rows"][0][1]
+        self.assertEqual(ids[0], ids[3])
+        self.assertEqual(len(set(ids)), 3)
+        run = execute(data)
+        self.assertEqual(list(memoryview(run["times"]).cast("Q"))[3::4], [100, 300, 1, 100])
 
     def test_variable_head_splits_use_directed_ports_and_local_copies(self):
         from costmodel.planning.vocabulary import balance_rows, endpoint_rows

@@ -134,6 +134,7 @@ void bind_simulation(py::module_& module);
 namespace sim { void bind_repeated(py::module_& module); }
 void bind_columns(py::module_& module);
 void bind_proofs(py::module_& module);
+void bind_rank_dispatch(py::module_& module);
 
 PYBIND11_MODULE(_lazyinfra_costmodel, module) {
     auto stats = std::make_shared<ColumnStats>();
@@ -162,6 +163,7 @@ PYBIND11_MODULE(_lazyinfra_costmodel, module) {
     bind_report(module);
     bind_simulation(module);
     sim::bind_repeated(module);
+    bind_rank_dispatch(module);
 }
 
 }  // namespace costmodel

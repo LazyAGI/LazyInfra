@@ -151,7 +151,7 @@ struct Repeat : Physics {
         };
         if (input.contains("dispatch")) {
             period = py::len(input["dispatch"]);
-            require(width == 1 && period && copies % period == 0, "invalid dispatch period");
+            require(period && copies % period == 0, "invalid dispatch period");
             Id lane = 0;
             for (auto item : input["dispatch"]) {
                 auto spec = item.cast<py::tuple>();
