@@ -1,7 +1,6 @@
 """Bind Flow IR to the specified mesh and compute local work."""
 
-from costmodel.compiler.analysis import backward_reads, saved_capacity
-from costmodel.compiler.lowering import compile_model
+from costmodel.compiler.lowering import Lowering
 from costmodel.ir import GradientTargets, ModelIR, differentiate
 from costmodel.ir.contracts import require
 
@@ -21,8 +20,4 @@ def distribute(model, mesh, training=None):
     for name, values in vars(model.goals).items():
         if values != getattr(defaults, name):
             training.setdefault(name, list(values))
-    ir = compile_model(model, mesh, training)
-    saved = backward_reads(ir)
-    ir["backward_reads"] = saved
-    ir["summary"]["saved_candidate_bytes"] = saved_capacity(ir, saved)
-    return ir
+    return Lowering(model, mesh, training).lower()

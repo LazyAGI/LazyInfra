@@ -1,6 +1,0 @@
-flow ParallelAttention [q,k,v] -> [y] {
-    (q,k,v) -> ContextShard -> (qs,ks,vs)
-    (qs,ks,vs) -> Ulysses<to:head> -> (qh,kh,vh)
-    mask = none
-    [qh,kh,vh,mask] -> FlashAttention<head:64> -> Ulysses<to:sequence> -> [y]
-}

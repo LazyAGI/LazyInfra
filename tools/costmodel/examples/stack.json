@@ -1,4 +1,0 @@
-{
-  "inputs": {"x": {"shape": [4,4096,4096], "sequence_parallel": true}},
-  "training": {"inputs": ["x"], "recompute": ["ResidualMLP"]}
-}

@@ -177,9 +177,3 @@ def bind_forward(source, inputs, *, arguments=None, symbols=None):
         "arguments": arguments or {},
     }
     return model, kernels
-
-
-def build(source, inputs, *, arguments=None, symbols=None):
-    """Return the portable forward tables for Flow IR 2 tooling."""
-    model, _ = bind_forward(source, inputs, arguments=arguments, symbols=symbols)
-    return model

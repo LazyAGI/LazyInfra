@@ -1,8 +1,8 @@
 # 训练 CostModel 的类图与时序图
 
-[项目入口](../README.md) · [逻辑建图](#逻辑建图) · [初筛与计划](#初筛与计划) · [仿真与评估](#仿真与评估) · [完整预测](#完整预测) · [双流执行示例](#双流执行示例)
+[项目入口](../README.md) · [逻辑建图](#逻辑建图) · [初筛与计划](#初筛与计划) · [仿真与评估](#仿真与评估) · [完整预测](#完整预测)
 
-实心菱形表示持有数据，空心菱形表示共享引用，虚线表示调用或构建。图中的 `interface` 对应 Python Protocol 或 C++ 纯虚接口，`abstract` 表示抽象基类。已有代码可以执行逻辑建图和静态分布式推导。完整预测和双流执行两张时序图描述后续实现应满足的行为。
+实心菱形表示持有数据，空心菱形表示共享引用，虚线表示调用或构建。图中的 `interface` 对应 Python Protocol 或 C++ 纯虚接口，`abstract` 表示抽象基类。完整预测时序图描述各模块的接口约定。
 
 ## 逻辑建图
 
@@ -37,9 +37,6 @@ classDiagram
         +forward(need, dy)
         +backward(need, dy)
     }
-    class Linear {
-        +backward(need, dy)
-    }
     class ModelIR {
         forward
         backward
@@ -53,13 +50,9 @@ classDiagram
     IR ..> Op : 绑定端口和阶段
     IR ..> ModelIR : 逻辑求导
     ModelIR o-- GradientTargets : goals
-    Op <|-- Contract
-    Contract <|-- Linear
     Op ..> Spec : 规格
     Op ..> Phase : 读写声明
 ```
-
-以 `g → Linear` 为例，Dgrad 读 dY 和 W，Wgrad 读 X 和 dY。二者共享 dY。冻结 W 时，求导路径会去掉 Wgrad 及其对 X 的读取。[建图入口](../costmodel/ir/autograd.py) · [Linear 声明](../costmodel/ir/ops.py) · [联合图检查](../tests/unit_checks.py)
 
 ## 初筛与计划
 
@@ -210,33 +203,3 @@ sequenceDiagram
 ```
 
 同一负载的可行方案按完整步时从短到长排列。理论吞吐上限为每步有效 token 数除以步时（秒）。显存超限只淘汰对应计划。[预测接口](../costmodel/api.py) · [评估接口](../costmodel/evaluation.py)
-
-## 双流执行示例
-
-沿用架构方案中 TP2 与序列并行同时开启的 Linear 反向片段。图 D 的示例假定 Wgrad 写入 32 MiB。Flow IR 2 的参数梯度使用 FP32，同样的 4096 × 4096 个元素实际写入 64 MiB。下图采用图 D 的假设展示事件顺序，静态验收按 64 MiB 校验。
-
-```mermaid
-sequenceDiagram
-    participant R0 as Rank 0
-    participant D as Simulator
-    participant X as ReduceScatter
-    participant R1 as Rank 1
-    R0->>D: t = 2，Dgrad 完成
-    D->>R0: 资源允许，启动 Wgrad
-    R0->>X: 本地 dX 就绪
-    Note over X,R1: 等待另一端，暂不占用链路
-    R1->>D: t = 3，Dgrad 完成
-    R1->>X: 本地 dX 就绪
-    X->>D: 参与方到齐
-    D->>D: 检查各卡显存与 SM 配额
-    D->>R1: 启动 Wgrad
-    D->>X: 启动通信
-    Note over R0,R1: 每卡的 Wgrad 和通信平分 HBM 带宽
-    D->>D: 按剩余工作量和速率推进到 t = 5
-    D-->>X: 通信完成，释放链路
-    D-->>R0: dH0 可用，Wgrad 完成，释放 X 与 dY0
-    D-->>R1: dH1 可用，Wgrad 恢复全部 HBM 带宽
-    R1->>D: t = 6，Wgrad 完成，释放 X 与 dY1
-```
-
-这个片段中，单流和双流都需要 6 刻，峰值分别为 144 MiB 和 176 MiB。若单卡容量介于两者之间，同一候选仍有可行的单流计划。

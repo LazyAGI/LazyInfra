@@ -53,7 +53,7 @@ def communication(desc, mesh):
     }
 
 
-def summarize(ir):
+def summarize(ir, memory):
     compute = Counter()
     totals = Counter()
     kinds = Counter()
@@ -62,8 +62,17 @@ def summarize(ir):
         k: {"compute": Counter(), "read_bytes": 0, "write_bytes": 0, "send_bytes": 0, "phases": 0}
         for k in ("forward", "recompute", "backward")
     }
-    for phase in ir["phases"].values():
+    saved = {}
+    for pid, phase in ir["phases"].items():
         direction = phase["period"].lower()
+        if direction != "forward" and not phase["name"].startswith(("GatherWeight.", "SendWeight.")):
+            # Preserve port order in the portable IR even when multiple ports read the same value.
+            refs = dict.fromkeys(read["ref"] for read in phase["reads"])
+            refs.update(dict.fromkeys(phase["aliases"].values()))
+            for ref in refs:
+                origin = ir["values"][ref]["producer"]
+                if origin == "input" or origin.endswith("/Forward"):
+                    saved.setdefault(ref, []).append(pid)
         directional = directions["backward" if direction == "wgrad" else direction]
         directional["phases"] += 1
         directional["compute"].update(phase["compute"])
@@ -80,7 +89,8 @@ def summarize(ir):
         for p in ir["phases"].values():
             by_stage[str(p["stage"])] += p["send_bytes"]
         totals["send_bytes_per_stage"] = by_stage
-    return {
+    storages = {ir["values"][ref]["storage"] for ref in saved}
+    summary = {
         **totals,
         "compute": dict(compute),
         "collectives": dict(kinds),
@@ -90,11 +100,14 @@ def summarize(ir):
         "resident_weight_bytes": sum(ir["values"][i]["bytes"] for i in ir["parameters"]),
         "phases": len(ir["phases"]),
         "nodes": len(ir["nodes"]),
+        **memory,
+        "saved_candidate_bytes": sum(ir["storage"][sid]["capacity"] for sid in storages),
     }
+    return summary, saved
 
 
 class Lowering:
-    def __init__(self, graph: ModelIR, mesh, training):
+    def __init__(self, graph: ModelIR, mesh: Mesh, training):
         self.model = graph.forward
         self.backward = graph.backward
         self.seeds = graph.seeds
@@ -111,15 +124,9 @@ class Lowering:
         self.counter = 0
         self.grad_targets = {}
         self.weights = Weights(self)
-        self.policy = {key for p in self.model["communications"] for key in communication_rules(*p)}
-        self.policy_sites = {key: [] for key in self.policy}
-
-    def declare(self, role, kind, group, period):
-        key = (role, kind, group, period)
-        require(
-            key in self.policy,
-            f"missing explicit declaration: comm {role}:{kind} on {group} for {period}",
-        )
+        self.policy_sites = {
+            key: [] for rule in self.model["communications"] for key in communication_rules(*rule)
+        }
 
     def new_grad(self, target, spec):
         ref = f"d{self.counter}"
@@ -243,10 +250,14 @@ class Lowering:
                     )
                 else:
                     role = "weight" if phase.name.startswith(("GatherWeight", "SendWeight.")) else "grad"
-                    self.declare(role, kind, group, period)
+                    key = (role, kind, group, period)
+                    require(
+                        key in self.policy_sites,
+                        f"missing explicit declaration: comm {role}:{kind} on {group} for {period}",
+                    )
                     comm["role"] = role
                     comm["communicator"] = group + "." + kind
-                    self.policy_sites[role, kind, group, period].append(pid)
+                    self.policy_sites[key].append(pid)
                 comm.update(source=[r["ref"] for r in reads], destination=[w["ref"] for w in writes])
                 if comm["kind"] == "SendRecv":
                     comm["from_stage"] = self.specs[reads[0]["ref"]].stage
@@ -429,9 +440,5 @@ class Lowering:
             "policies": policy,
             "outputs": self.model["outputs"],
         }
-        ir["summary"] = summarize(ir) | memory
+        ir["summary"], ir["backward_reads"] = summarize(ir, memory)
         return ir
-
-
-def compile_model(model: ModelIR, mesh: Mesh, training):
-    return Lowering(model, mesh, training).lower()

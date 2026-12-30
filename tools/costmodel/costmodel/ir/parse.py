@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import argparse
 import json
 from dataclasses import dataclass
 from itertools import count
@@ -600,16 +599,3 @@ def parse(text, **arguments):
     graph.layers = layers
     validate(graph)
     return graph.build(arguments)
-
-
-if __name__ == "__main__":
-    cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("ir", type=Path)
-    cli.add_argument("-o", "--output", type=Path)
-    args = cli.parse_args()
-    graph = parse(args.ir.read_text(encoding="utf-8"))
-    data = json.dumps(graph, ensure_ascii=False, indent=2)
-    if args.output:
-        args.output.write_text(data + "\n", encoding="utf-8")
-    else:
-        print(data)

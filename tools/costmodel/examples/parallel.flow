@@ -1,8 +1,0 @@
-# Data movement and its reverse are declared at the call boundary.
-comm grad:AllReduce on cp
-comm weight:SendRecv on pp
-comm grad:SendRecv on pp
-flow Parallel [x] -> [y] {
-    [x] -> ContextShard -> Linear<out:64> -> ContextGather -> norm:RMSNorm -> SendRecv<stage:1>
-        -> RMSNorm<share:@norm.W> -> SendRecv<stage:0> -> [y]
-}
