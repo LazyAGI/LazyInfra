@@ -2,17 +2,10 @@
 
 #include "bindings/convert.hpp"
 #include "bindings/domain.hpp"
-#include "predict.hpp"
+#include "bindings/models.hpp"
 
 namespace costmodel {
 namespace {
-
-// Preserve the immutable reuse hint when an override delegates to super().compile().
-struct BoundModels : flow::ModelSet {
-    Graph previous;
-    // Python exception translation only carries the message. Keep native work on this call's handle.
-    std::vector<flow::Stats> attempts;
-};
 
 struct PythonPlanner : ParallelPlanner, py::trampoline_self_life_support {
     std::vector<ParallelCandidate> search(const flow::ModelSet& graphs,

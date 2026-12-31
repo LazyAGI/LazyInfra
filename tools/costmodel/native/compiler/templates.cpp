@@ -1,5 +1,6 @@
 #include "compiler/templates.hpp"
 #include "ir/key.hpp"
+#include "rank/observe.hpp"
 
 namespace costmodel::flow {
 
@@ -44,8 +45,13 @@ static void check_partition(const PartitionContext& c, PartitionResult& r, Int s
         if (r.grad_groups.contains(port)) continue;
         auto& axes = r.grad_groups[port];
         auto data = c.mesh.data_axes();
-        for (auto& group : data)
-            if (c.x().at(group).starts_with("S") && w.at(group) == "R") axes.push_back(group);
+        for (auto& group : data) {
+            // An assigned microbatch is already local to one DP replica. An
+            // explicit gradient collective still applies to its parameters.
+            auto* scope = rank::Observe::active;
+            if (w.at(group) == "R" && (c.x().at(group).starts_with("S") ||
+                (scope && scope->synchronize(c.mesh, group)))) axes.push_back(group);
+        }
         for (auto& [group, p] : c.x().layout)
             if (!has(data, group) && p.starts_with("S") && w.at(group) == "R" && c.mesh.degree(group) > 1)
                 axes.push_back(group);
@@ -86,13 +92,16 @@ std::shared_ptr<const Plan> Templates::bind(const Node& n, const Ports<LocalTens
     }
     auto result = std::make_shared<Plan>();
     stats.partition.run(n.callbacks & Partition);
-    result->local = n.rule->partition(c);
+    auto* scope = rank::Observe::active;
+    result->local = scope && (n.callbacks & Partition) ? scope->partition(n, c) : n.rule->partition(c);
     result->stage = stage;
     check_partition(c, result->local, stage, !n.builtin);
     auto bound = n.callbacks & Workload ? n.rule->bind_workload(c, result->local) : Op::Profiler{};
     auto profile = [&](const Phase& declaration) {
         stats.workload.run(n.callbacks & Workload);
-        auto p = bound ? bound(declaration) : n.rule->workload({c, result->local, declaration});
+        WorkloadContext work{c, result->local, declaration};
+        auto p = scope && (n.callbacks & Workload) ? scope->workload(n, work, bound)
+                                                   : bound ? bound(declaration) : n.rule->workload(work);
         CM_CHECK(p.name == declaration.name && p.workspace >= 0, "invalid phase ", p.name);
         if (!n.schema->reverse.empty() && declaration.name == "Forward" &&
             (result->local.communication == "NoOp" || result->local.communication == "Slice")) {

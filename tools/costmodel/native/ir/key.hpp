@@ -8,11 +8,26 @@ namespace costmodel::flow {
 class Key {
     std::string data;
 
+    // A runtime-sized append can grow the string inside libc++ after a fixed-size
+    // append allocated it in the extension. Keep both ends of each growth local
+    // so the allocator can release its lease. take() still moves the final buffer.
+    void append(const char* bytes, size_t count) {
+        if (count > data.capacity() - data.size()) {
+            CM_CHECK(count <= data.max_size() - data.size(), "key size overflow");
+            size_t growth = data.capacity() <= data.max_size() / 2 ? data.capacity() * 2 : data.max_size();
+            std::string larger(std::max(data.size() + count, growth), '\0');
+            data.copy(larger.data(), data.size());
+            larger.resize(data.size());
+            data.swap(larger);
+        }
+        data.append(bytes, count);
+    }
+
 public:
-    void add(Int value) { data.append(reinterpret_cast<const char*>(&value), sizeof(value)); }
+    void add(Int value) { append(reinterpret_cast<const char*>(&value), sizeof(value)); }
     void add(const std::string& value) {
         add(value.size());
-        data.append(value);
+        append(value.data(), value.size());
     }
     template <class T> void add(const std::vector<T>& values) {
         add(values.size());
