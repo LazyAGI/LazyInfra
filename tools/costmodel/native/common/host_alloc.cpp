@@ -31,7 +31,11 @@ struct Bucket {
 };
 
 Bucket& bucket(void* address) {
-    static std::array<Bucket, 16384> table;
+    // operator delete also runs from static objects constructed before the first
+    // tracked allocation. Their destructors still need the table and its locks.
+    using Table = std::array<Bucket, 16384>;
+    alignas(Table) static unsigned char storage[sizeof(Table)];
+    static Table& table = *::new (storage) Table{};
     auto mixed = reinterpret_cast<uintptr_t>(address) / alignof(std::max_align_t);
     return table[(mixed ^ (mixed >> 14)) % table.size()];
 }
@@ -99,10 +103,7 @@ void* allocate(size_t n, size_t alignment = alignof(std::max_align_t)) {
         auto& slot = bucket(data);
         std::lock_guard guard(slot.lock);
         slot.head = ::new (metadata) Block{data, slot.head, std::move(storage), mapping, size};
-        if (scope->account) {
-            ++scope->account->allocations;
-            scope->account->allocated += occupied;
-        }
+        scope->record(occupied);
     } catch (...) {
         std::free(metadata);
         if (mapping) munmap(mapping, size);

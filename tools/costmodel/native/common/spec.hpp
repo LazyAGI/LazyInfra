@@ -8,9 +8,8 @@
 #include <string>
 #include <vector>
 
-#include <nlohmann/json.hpp>
-
 #include "common/check.hpp"
+#include "common/json.hpp"
 
 namespace costmodel::flow {
 

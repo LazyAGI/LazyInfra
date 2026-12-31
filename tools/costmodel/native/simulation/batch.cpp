@@ -1,14 +1,10 @@
 #include "simulation/execution.hpp"
 
 #include <chrono>
-#include <future>
-#include <thread>
-
-#if defined(__unix__) || defined(__APPLE__)
-#include <pthread.h>
-#endif
 
 #include "common/request.hpp"
+#include "common/thread.hpp"
+#include "common/workers.hpp"
 #include "progress.hpp"
 
 namespace costmodel {
@@ -21,20 +17,6 @@ struct Batch {
     std::vector<Counters> counters;
 };
 
-Bytes stack_size() {
-#if defined(__unix__) || defined(__APPLE__)
-    pthread_attr_t attributes;
-    if (pthread_attr_init(&attributes)) throw HostLimit();
-    size_t bytes = 0;
-    const int result = pthread_attr_getstacksize(&attributes, &bytes);
-    pthread_attr_destroy(&attributes);
-    if (result || bytes == 0) throw HostLimit();
-    return bytes;
-#else
-    throw HostLimit();  // Retry serially if the worker stack cannot be accounted for.
-#endif
-}
-
 Batch attempt(std::span<const Plan> plans, std::span<const Prepared> specs, size_t workers,
               const BatchStorage* storage, Index number, bool cache, const std::shared_ptr<Account>& account) {
     Batch batch;
@@ -46,8 +28,8 @@ Batch attempt(std::span<const Plan> plans, std::span<const Prepared> specs, size
     std::atomic<bool> stopped{false};
     std::vector<std::exception_ptr> errors(workers);
     auto worker = [&](size_t id) {
-        BudgetScope scope(account, {}, ledger);
         try {
+            BudgetScope scope(account, {}, ledger);
             while (!stopped.load()) {
                 const auto i = next.fetch_add(1);
                 if (i >= plans.size()) break;
@@ -74,19 +56,14 @@ Batch attempt(std::span<const Plan> plans, std::span<const Prepared> specs, size
         }
     };
 
-    Lease stacks;
-    std::vector<std::future<void>> tasks;
-    if (workers > 1) {
-        const auto bytes = host_bytes(workers - 1, stack_size());
-        stacks = commit(reserve(bytes), bytes);
-        tasks.reserve(workers - 1);
-        try {
-            for (size_t id = 1; id < workers; ++id)
-                tasks.push_back(std::async(std::launch::async, worker, id));
-        } catch (...) {
-            stopped.store(true);
-            errors[0] = std::current_exception();
-        }
+    std::vector<WorkerThread> tasks;
+    tasks.reserve(workers - 1);
+    try {
+        for (size_t id = 1; id < workers && !stopped.load(); ++id)
+            tasks.emplace_back([&, id] { worker(id); });
+    } catch (...) {
+        stopped.store(true);
+        errors[0] = std::current_exception();
     }
     if (!errors[0]) worker(0);
     for (auto& task : tasks) task.get();
@@ -147,7 +124,7 @@ std::vector<SimulationResult> run(std::span<const Plan> plans, RequestContext* c
     BudgetScope scope(account, {}, active_ledger());
     const bool cache = !ctx || ctx->report.cache;
     auto specs = simulation::prepare(plans, cache, ctx ? &ctx->report : nullptr);
-    const size_t limit = ctx ? ctx->workers : std::thread::hardware_concurrency();
+    const size_t limit = ctx ? ctx->workers : worker_limit();
     const size_t workers = std::max<size_t>(1, std::min(plans.size(), limit));
     auto timed = [&](size_t threads, Index number) {
         using namespace std::chrono;

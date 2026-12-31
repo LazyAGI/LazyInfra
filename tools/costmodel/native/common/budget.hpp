@@ -8,6 +8,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <utility>
 
 #include <fcntl.h>
@@ -26,7 +27,10 @@ inline Bytes host_bytes(Bytes count, Bytes width, Bytes extra = 0) {
     return count * width + extra;
 }
 
+class Ledger;
+
 struct Account {
+    Ledger* ledger;
     Index id;
     std::atomic<Index> allocations{0};
     std::atomic<Bytes> allocated{0};
@@ -61,7 +65,6 @@ struct HostQuota {
     }
 };
 
-class Ledger;
 class Ticket;
 class Lease;
 
@@ -90,6 +93,7 @@ class Ledger {
     explicit Ledger(Bytes bytes, HostQuota* quota = nullptr) : quota(quota), limit(bytes) {}
     std::shared_ptr<Account> open() {
         auto account = std::make_shared<Account>();
+        account->ledger = this;
         account->id = next_id++;
         return account;
     }
@@ -174,7 +178,10 @@ inline Lease Ledger::commit(Ticket&& piece, Bytes actual) {
 }
 
 inline Ledger& process_ledger() {
-    static Ledger ledger([]() -> Bytes {
+    // A lease may be held by an object whose static destructor runs after this
+    // function's first use. Keep the ledger, like the block table, until exit.
+    alignas(Ledger) static unsigned char storage[sizeof(Ledger)];
+    static Ledger& ledger = *::new (storage) Ledger([]() -> Bytes {
         auto value = std::getenv("COSTMODEL_HOST_BYTES");
         if (!value) return Bytes(4) << 30;
         Bytes bytes = 0;
@@ -189,6 +196,9 @@ inline Ledger& process_ledger() {
 class BudgetScope {
     static inline thread_local BudgetScope* top = nullptr;
     BudgetScope* previous = top;
+    Index pending_allocations = 0;
+    Bytes pending_allocated = 0;
+
   public:
     Ledger& ledger;
     std::shared_ptr<Account> account;
@@ -197,8 +207,30 @@ class BudgetScope {
     explicit BudgetScope(std::shared_ptr<Account> account = {}, Ticket ticket = {},
                          Ledger& ledger = process_ledger())
         : ledger(ledger), account(std::move(account)), ticket(std::move(ticket)) {
+        if (this->account && this->account->ledger != &ledger) throw HostLimit();
         top = this;
     }
+
+    // The first scheduler slot can identify its request after a foreign thread
+    // has already converted some of its arguments. The ledger was charged then.
+    void bind_account(std::shared_ptr<Account> owner) {
+        if (!owner || owner->ledger != &ledger || (account && account != owner)) throw HostLimit();
+        if (account) return;
+        account = std::move(owner);
+        account->allocations += std::exchange(pending_allocations, 0);
+        account->allocated += std::exchange(pending_allocated, 0);
+    }
+
+    void record(Bytes bytes) noexcept {
+        if (account) {
+            ++account->allocations;
+            account->allocated += bytes;
+        } else {
+            ++pending_allocations;
+            pending_allocated += bytes;
+        }
+    }
+
     BudgetScope(const BudgetScope&) = delete;
     ~BudgetScope() { top = previous; }
     static BudgetScope* current() { return top; }

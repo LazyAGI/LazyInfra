@@ -31,7 +31,9 @@ set_target_properties(costmodel PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_compile_features(costmodel PUBLIC cxx_std_20)
 target_include_directories(costmodel PUBLIC native)
 target_include_directories(costmodel SYSTEM PUBLIC "${nlohmann_json_INCLUDE_DIR}" "${boost_headers_INCLUDE_DIR}")
-target_precompile_headers(costmodel PRIVATE <nlohmann/json.hpp>)
+# Make the JSON specializations visible before first use in the library, its
+# bindings and downstream C++ targets, including users of <nlohmann/json.hpp>.
+target_precompile_headers(costmodel PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/native/common/json.hpp>")
 
 if(COSTMODEL_PYTHON)
   file(GLOB bindings CONFIGURE_DEPENDS native/bindings/*.cpp)
