@@ -1,5 +1,6 @@
 #include "bindings/domain.hpp"
 #include "bindings/convert.hpp"
+#include "common/budget.hpp"
 #include "planning/search.hpp"
 #include "simulation/evaluation.hpp"
 
@@ -7,6 +8,12 @@ namespace costmodel {
 
 void bind_domain(pybind11::module_& m) {
     using namespace binding;
+    py::class_<Lease>(m, "_HostLease").def_property_readonly("bytes", &Lease::bytes);
+    m.def("_hold", [](Bytes bytes) { return commit(reserve(bytes), bytes); });
+    m.def("_host_usage", [] {
+        auto usage = active_ledger().usage();
+        return py::make_tuple(usage.limit, usage.live, usage.pending, usage.peak);
+    });
     record(m, "Device", CM_FIELD(Device, device_id), CM_FIELD(Device, nvlink_domain),
            CM_FIELD(Device, available_bytes), CM_FIELD(Device, sm_count),
            CM_FIELD(Device, ops_per_ns), CM_FIELD(Device, hbm_bytes_per_ns));
