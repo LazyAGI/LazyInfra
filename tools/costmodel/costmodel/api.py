@@ -290,7 +290,13 @@ def _definition(source, config, models, cache, ctx=None):
                     source, arguments, ctx.budget, prior
                 )
                 ctx.expansion_storage = ctx.budget.reserve(counts.bytes)
-        with ctx.stage("expand") if ctx else nullcontext():
+        stage = ctx.stage("expand") if ctx else nullcontext()
+        workspace = (
+            extraction._preflight.workspace(ctx.expansion_storage)
+            if ctx
+            else nullcontext()
+        )
+        with stage, workspace:
             program = expand(source, arguments)
     if program is None and not models:
         raise ValueError("missing Flow definition or ModelIR")
