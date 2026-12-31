@@ -1,4 +1,5 @@
 #include "bindings/convert.hpp"
+#include "bindings/stack.hpp"
 #include "ir/model.hpp"
 #include "bindings/views.hpp"
 
@@ -6,6 +7,7 @@ namespace costmodel::flow {
 
 void bind_types(py::module_& m) {
     using namespace py::literals;
+    m.def("_stack_available", &binding::stack_available);
     py::class_<Mesh>(m, "Mesh")
         .def(py::init([](py::kwargs args) { return Mesh(parse(args)); }))
         .def_static("option_names", &Mesh::option_names)
