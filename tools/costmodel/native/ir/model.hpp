@@ -120,6 +120,8 @@ template <class F> decltype(auto) at_node(const Node& node, F&& action) {
         CM_THROW(Error, node.path, " (line ", node.line, ", ", node.op, "): ", e.what());
     } catch (const std::out_of_range& e) {
         CM_THROW(ShapeError, node.path, " (line ", node.line, ", ", node.op, "): ", e.what());
+    } catch (const std::bad_alloc&) {
+        throw;
     } catch (const std::exception& e) {
         CM_THROW(Error, node.path, " (line ", node.line, ", ", node.op, "): ", e.what());
     }

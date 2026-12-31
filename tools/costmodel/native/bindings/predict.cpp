@@ -3,6 +3,10 @@
 #include "bindings/delegate.hpp"
 
 #include "bindings/convert.hpp"
+#include "bindings/publish.hpp"
+#if __has_include("bindings/eval.hpp")
+#include "bindings/eval.hpp"
+#endif
 #include "bindings/domain.hpp"
 #include "bindings/models.hpp"
 
@@ -19,7 +23,7 @@ struct PythonPlanner : ParallelPlanner, py::trampoline_self_life_support {
         if (auto fn = py::get_override(this, "search")) {
             binding::Frame frame(this, graphs, w, h, &space, nullptr);
             try {
-                auto result = fn(frame.models, w, h, binding::Candidates(space));
+                auto result = fn(frame.models, w, h, binding::publish_rows(space));
                 frame.check();
                 return result.cast<binding::Candidates>();
             } catch (...) {
@@ -40,7 +44,7 @@ struct PythonCompiler : DistributedCompiler, py::trampoline_self_life_support {
         if (auto fn = py::get_override(this, "compile")) {
             binding::Frame frame(this, graphs, w, h, nullptr, &candidate, std::move(previous));
             try {
-                auto result = fn(frame.models, w, h, ParallelCandidate(candidate));
+                auto result = fn(frame.models, w, h, binding::publish(candidate));
                 frame.check();
                 return result.cast<Graph>();
             } catch (py::error_already_set& e) {
@@ -67,10 +71,22 @@ struct PythonScheduler : Scheduler, py::trampoline_self_life_support {
 
 struct PythonEvaluator : PlanEvaluator, py::trampoline_self_life_support {
     void add_rejection(Outcome record) override {
-        PYBIND11_OVERRIDE(void, PlanEvaluator, add_rejection, std::move(record));
+        py::gil_scoped_acquire lock;
+        if (auto fn = py::get_override(this, "add_rejection")) {
+            fn(binding::publish(std::move(record)));
+            return;
+        }
+        py::gil_scoped_release release;
+        PlanEvaluator::add_rejection(std::move(record));
     }
     void add_results(std::vector<Outcome> records) override {
-        PYBIND11_OVERRIDE(void, PlanEvaluator, add_results, std::move(records));
+        py::gil_scoped_acquire lock;
+        if (auto fn = py::get_override(this, "add_results")) {
+            fn(binding::publish_rows(std::move(records)));
+            return;
+        }
+        py::gil_scoped_release release;
+        PlanEvaluator::add_results(std::move(records));
     }
     Prediction finish() override { PYBIND11_OVERRIDE(Prediction, PlanEvaluator, finish); }
 };
@@ -120,11 +136,19 @@ void bind_predict(py::module_& m, std::shared_ptr<flow::Registry> registry) {
     py::classh<MockStrategy, ScheduleStrategy>(m, "MockStrategy").def(py::init<std::string>());
     py::classh<MockSimulator, Simulator>(m, "MockSimulator").def(py::init<>());
     py::classh<PlanEvaluator, PythonEvaluator>(m, "PlanEvaluator")
-        .def(py::init<>())
+        .def(py::init([] { return construct(PlanEvaluator{}); },
+                      [] { return construct(PythonEvaluator{}); }))
+#if __has_include("bindings/eval.hpp")
+        .def("add_rejection", &binding::add_rejection)
+        .def("add_rejections", &binding::add_rejections)
+        .def("add_results", &binding::add_results)
+        .def("finish", &binding::finish);
+#else
         .def("add_rejection", &PlanEvaluator::add_rejection)
         .def("add_rejections", &PlanEvaluator::add_rejections)
         .def("add_results", &PlanEvaluator::add_results)
         .def("finish", &PlanEvaluator::finish);
+#endif
     py::classh<CostModel>(m, "CostModel")
         .def_static(
             "mock",
@@ -142,7 +166,14 @@ void bind_predict(py::module_& m, std::shared_ptr<flow::Registry> registry) {
             },
             "planner"_a = py::none(), "compiler"_a = py::none(), "scheduler"_a = py::none(),
             "simulator"_a = py::none(), "make_evaluator"_a = py::none())
-        .def("predict", &CostModel::predict, Release());
+        .def("predict", [](const CostModel& driver, const PredictRequest& request) {
+            Prediction result;
+            {
+                py::gil_scoped_release release;
+                result = driver.predict(request);
+            }
+            return construct(std::move(result));
+        });
 }
 
 } // namespace costmodel

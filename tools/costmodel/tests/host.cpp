@@ -5,7 +5,70 @@
 
 using namespace costmodel;
 
+namespace {
+
+// This object predates initialization of both the block table and the ledger.
+struct LastOwner {
+    void* data = nullptr;
+    ~LastOwner() { ::operator delete(data); }
+} owner;
+
+void check_json_release() {
+    // Both ordinary scope exit and unwinding must be safe at zero headroom.
+    using flow::Json;
+    static_assert(std::is_same_v<Json, nlohmann::json>);
+    Ledger ledger(32 * 1024 * 1024);
+    BudgetScope scope({}, {}, ledger);
+    for (bool fail : {false, true}) {
+        Json value = Json::array({1, "leaf", Json::binary({1, 0, 2})});
+        for (int i = 0; i < 1024; ++i) {
+            Json next = i % 2 ? Json::array() : Json::object();
+            if (next.is_array()) next.push_back(std::move(value));
+            else next["child"] = std::move(value);
+            value = std::move(next);
+        }
+        Json batch = Json::array();
+        batch.push_back(std::move(value));
+        batch.get_ref<Json::array_t&>().resize(65536);
+        batch[1] = "S";
+        batch[2] = "";
+        batch[3] = std::string("a\0z", 3);
+        auto before = ledger.usage();
+        auto remaining = reserve(before.limit - before.live);
+        CM_CHECK("S" == batch[1] && batch[2] == "" && !(batch[3] == "a") && !(batch[4] == "null"),
+                 "JSON string comparison changed");
+        CM_CHECK(flow::has(batch, "S"), "symbolic dimension lookup failed");
+        try {
+            Json stored = std::move(batch);
+            if (fail) {
+                auto copy = stored;
+                CM_CHECK(false, "unexpected JSON copy at zero headroom");
+            }
+        } catch (const HostLimit&) {
+            CM_CHECK(fail, "failed to destroy JSON");
+        }
+        auto after = ledger.usage();
+        CM_CHECK(!after.live && after.pending == remaining.bytes(), "JSON release leaked storage");
+    }
+}
+
+} // namespace
+
 int main() {
+    {
+        BudgetScope scope;
+        owner.data = ::operator new(32);
+    }
+    check_json_release();
+    {
+        bool refused = false;
+        try {
+            flow::at_node(flow::Node{}, [] { throw HostLimit(); });
+        } catch (const HostLimit&) {
+            refused = true;
+        }
+        CM_CHECK(refused, "node context obscured host quota failure");
+    }
     {
         flow::Int id = -3;
         std::string value(320, 'x');

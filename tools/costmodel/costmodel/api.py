@@ -408,19 +408,21 @@ def _real_source(source, options, ctx):
 
 
 def _real_hardware(options, ctx):
+    from . import hardware as calibration
+
     hardware = options["hardware"]
-    if hardware is None:
-        specification = options["specification"]
-        if not isinstance(specification, n.HardwareModel) or specification.mock:
-            raise ValueError("real prediction requires a hardware specification")
-        calibrator = options["calibrator"]
-        if calibrator is None:
-            calibrator = n._cal()
-        with ctx.stage("calibrate"):
-            hardware = calibrator.calibrate(specification, options["measurements"])
-    if not isinstance(hardware, n.HardwareModel) or hardware.mock:
-        raise ValueError("real prediction requires non-mock hardware")
-    return hardware
+    resolve = getattr(calibration, "_real_hardware", None)
+    if resolve is None:
+        if not isinstance(hardware, n.HardwareModel) or hardware.mock:
+            raise ValueError("real prediction requires non-mock hardware")
+        return hardware
+    with ctx.stage("calibrate") if hardware is None else nullcontext():
+        return resolve(
+            hardware,
+            options["specification"],
+            options["measurements"],
+            options["calibrator"],
+        )
 
 
 def _assemble(source, config, options, constraints):

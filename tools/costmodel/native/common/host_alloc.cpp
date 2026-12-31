@@ -31,7 +31,11 @@ struct Bucket {
 };
 
 Bucket& bucket(void* address) {
-    static std::array<Bucket, 16384> table;
+    // operator delete also runs from static objects constructed before the first
+    // tracked allocation. Their destructors still need the table and its locks.
+    using Table = std::array<Bucket, 16384>;
+    alignas(Table) static unsigned char storage[sizeof(Table)];
+    static Table& table = *::new (storage) Table{};
     auto mixed = reinterpret_cast<uintptr_t>(address) / alignof(std::max_align_t);
     return table[(mixed ^ (mixed >> 14)) % table.size()];
 }

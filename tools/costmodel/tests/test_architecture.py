@@ -283,6 +283,50 @@ class DriverBoundaryTest(unittest.TestCase):
             retained.append(live)
         self.assertLessEqual(max(retained[1:]), retained[0])
 
+    def test_registration_failure_returns_constructor_storage(self):
+        for create in (
+            lambda: n._hold(512),
+            lambda: n.Microbatch([1], 1),
+            lambda: n.Workload("step", []),
+            lambda: n.GradientTargets.from_training({"targets": ["x"]}),
+            n.PlanEvaluator,
+        ):
+            n._request_boundary(create)
+            gc.collect()
+            limit, live, pending, _ = n._host_usage()
+            failed = succeeded = False
+            for available in range(0, 4096, 16):
+                held = n._hold(limit - live - pending - available)
+                try:
+                    n._request_boundary(create)
+                except MemoryError:
+                    failed = True
+                else:
+                    succeeded = True
+                finally:
+                    del held
+                self.assertEqual(n._host_usage()[1:3], (live, pending))
+            self.assertTrue(failed and succeeded)
+            n._request_boundary(create)
+
+    def test_large_measurement_reserves_python_and_native_hex_digits(self):
+        class Integer(int):
+            def bit_length(self):
+                raise AssertionError("the conversion must use the integer value")
+
+        value = Integer(1 << 32767)
+        gc.collect()
+        limit, live, pending, _ = n._host_usage()
+        # Each hexadecimal spelling needs 8192 digits, plus its own storage.
+        for exact in (value, Fraction(1, value + 3)):
+            held = n._hold(limit - live - pending - 2 * 8192)
+            with self.assertRaises(MemoryError):
+                n.Measurement("gpu", "op", 1, exact)
+            del held
+            self.assertEqual(n._host_usage()[1:3], (live, pending))
+            self.assertEqual(n.Measurement("gpu", "op", 1, exact).elapsed_ns, exact)
+            self.assertEqual(n._host_usage()[1:3], (live, pending))
+
     def test_retained_result_and_oversized_copy(self):
         plan = two_rank_step()
         event = n.TimelineEvent(Fraction(1, 10**700 + 1), 0, 1, "start")

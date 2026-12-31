@@ -3,6 +3,7 @@
 #include "bindings/convert.hpp"
 #include "bindings/domain.hpp"
 #include "bindings/models.hpp"
+#include "bindings/publish.hpp"
 #include "common/inputs.hpp"
 #include "common/workers.hpp"
 #include "driver.hpp"
@@ -81,7 +82,7 @@ void bind_assembly_impl(py::module_& m, std::shared_ptr<flow::Registry> registry
         BudgetScope scope(current ? current->account : nullptr, reserve(upper), active_ledger());
         return convert();
     });
-    py::class_<InputResolver>(m, "_InputResolver").def("check", &InputResolver::check, Release());
+    py::classh<InputResolver>(m, "_InputResolver").def("check", &InputResolver::check, Release());
     m.def("_input_resolver", [registry](const flow::Json& program, const std::vector<flow::Model>& models) {
         InputResolver result;
         if (!program.is_null()) result.program = port_facts(program, *registry);
@@ -91,7 +92,8 @@ void bind_assembly_impl(py::module_& m, std::shared_ptr<flow::Registry> registry
                 result.prebuilt.emplace(flow::input_key(model->input_specs, model->symbols), port_facts(*model));
             }
         }
-        return result;
+        py::gil_scoped_acquire lock;
+        return binding::publish(std::move(result));
     }, Release());
     m.def("_build_many_real", [registry](const PredictRequest& request) {
         BudgetScope scope;
@@ -100,7 +102,8 @@ void bind_assembly_impl(py::module_& m, std::shared_ptr<flow::Registry> registry
         RequestContext ctx;
         ctx.account = scope.account;
         prepare_models(request, *registry, ctx);
-        return BoundModels{std::move(ctx.models)};
+        py::gil_scoped_acquire lock;
+        return binding::publish(BoundModels{std::move(ctx.models)});
     }, Release());
     m.def("_submit_real", [](py::object workload, py::object plans, py::object simulator) {
         BudgetScope scope;
@@ -111,8 +114,12 @@ void bind_assembly_impl(py::module_& m, std::shared_ptr<flow::Registry> registry
         auto input = workload.cast<std::shared_ptr<const Workload>>();
         auto batch = plans.cast<std::vector<Plan>>();
         auto backend = simulator.cast<std::shared_ptr<const Simulator>>();
-        py::gil_scoped_release release;
-        return submit_plans(std::move(input), std::move(batch), std::move(backend), ctx);
+        Prediction result;
+        {
+            py::gil_scoped_release release;
+            result = submit_plans(std::move(input), std::move(batch), std::move(backend), ctx);
+        }
+        return binding::publish(std::move(result));
     }, py::arg("workload"), py::arg("plans"), py::arg("simulator") = py::none());
     m.def("_request_boundary", [](py::function call) {
         BudgetScope scope;
@@ -150,7 +157,7 @@ void bind_assembly_impl(py::module_& m, std::shared_ptr<flow::Registry> registry
             py::gil_scoped_release release;
             result = drive(request, b, ctx);
         }
-        return py::cast(std::move(result));
+        return binding::publish(std::move(result));
     });
 }
 

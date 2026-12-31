@@ -1,3 +1,4 @@
+#include "bindings/publish.hpp"
 #include "bindings/convert.hpp"
 #include "compiler/compiler.hpp"
 #include "bindings/views.hpp"
@@ -90,14 +91,18 @@ PYBIND11_MODULE(native, m) {
     binding::bind_views(m);
     bind_rows(m);
 
-    py::class_<GradientTargets>(m, "GradientTargets")
-        .def(py::init<std::optional<Names>, Names, Names, Names>(), "targets"_a = py::none(),
-             "inputs"_a = Names{}, "freeze"_a = Names{}, "stop"_a = Names{})
+    py::classh<GradientTargets>(m, "GradientTargets")
+        .def(py::init([](std::optional<Names> targets, Names inputs, Names freeze, Names stop) {
+                 return binding::construct(GradientTargets{std::move(targets), std::move(inputs),
+                                                           std::move(freeze), std::move(stop)});
+             }), "targets"_a = py::none(), "inputs"_a = Names{}, "freeze"_a = Names{}, "stop"_a = Names{})
         .def_readonly("targets", &GradientTargets::targets)
         .def_readonly("inputs", &GradientTargets::inputs)
         .def_readonly("freeze", &GradientTargets::freeze)
         .def_readonly("stop", &GradientTargets::stop)
-        .def_static("from_training", &GradientTargets::from_training)
+        .def_static("from_training", [](const Json& training) {
+            return binding::construct(GradientTargets::from_training(training));
+        })
         .def("portable", &GradientTargets::portable)
         .def("__eq__", &GradientTargets::operator==, py::is_operator());
 

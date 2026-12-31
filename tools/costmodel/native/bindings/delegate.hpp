@@ -2,12 +2,19 @@
 
 #include "bindings/convert.hpp"
 #include "bindings/models.hpp"
+#include "bindings/publish.hpp"
 #include "driver.hpp"
 
 namespace costmodel::binding {
 
 using Candidates = std::vector<ParallelCandidate>;
 using Load = std::shared_ptr<const Workload>;
+
+template <class T> py::list publish_rows(std::vector<T> rows) {
+    py::list result(rows.size());
+    for (size_t i = 0; i < rows.size(); ++i) result[i] = publish(std::move(rows[i]));
+    return result;
+}
 
 // Never store a live request, hint or delegation authority on a shared Python backend.
 struct Frame {
@@ -106,7 +113,7 @@ inline py::object delegate_search(const ParallelPlanner& planner, py::object mod
             if (frame) rows = search(planner, graphs, std::move(w), std::move(h), space);
             else rows = planner.ParallelPlanner::search(graphs, std::move(w), std::move(h), space);
         }
-        return py::cast(std::move(rows));
+        return publish_rows(std::move(rows));
     });
 }
 
