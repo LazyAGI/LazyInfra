@@ -309,6 +309,58 @@ class DriverBoundaryTest(unittest.TestCase):
             self.assertTrue(failed and succeeded)
             n._request_boundary(create)
 
+    def test_plan_transfer_and_batch_publication_under_quota(self):
+        graph = two_rank_step().graph
+
+        class Simulator(n.Simulator):
+            def run_batch(self, plans):
+                self.calls += 1
+                self.batch = type(plans)
+                return [n.SimulationResult(p, n.Status.FEASIBLE, 1) for p in plans]
+
+        simulator = Simulator()
+
+        def invoke(available=None):
+            plans = [n.ExecutablePlan(graph, name, "fifo") for name in ("a", "b")]
+            # Once pybind has the native vector, the original Python wrappers
+            # must be gone. Re-wrapping either shared plan can hit the limit.
+            items = (plans.pop() for _ in range(2))
+            simulator.calls = 0
+            # Keep the same number of registry entries during warmup and retry.
+            limit, live, pending, _ = n._host_usage()
+            occupied = 0 if available is None else limit - live - pending - available
+            held = n._hold(occupied)
+            try:
+                rows = n._request_boundary(
+                    lambda: n.Simulator.run_batch(simulator, items)
+                )
+            finally:
+                del held
+            self.assertEqual(simulator.calls, 1)
+            self.assertIs(simulator.batch, tuple)
+            self.assertIs(type(rows), list)
+            self.assertEqual([r.plan.plan_id for r in rows], ["b", "a"])
+            self.assertEqual([r.step_ns for r in rows], [1, 1])
+            self.assertTrue(all(r.plan.graph is graph for r in rows))
+
+        invoke()
+        gc.collect()
+        balance = n._host_usage()[1:3]
+        failures = set()
+        for available in range(0, 16384, 16):
+            try:
+                invoke(available)
+            except MemoryError:
+                failures.add(simulator.calls)
+            else:
+                break
+            self.assertEqual(n._host_usage()[1:3], balance)
+        else:
+            self.fail("batch never fit the budget")
+        self.assertEqual(failures, {0, 1})
+        invoke()
+        self.assertEqual(n._host_usage()[1:3], balance)
+
     def test_large_measurement_reserves_python_and_native_hex_digits(self):
         class Integer(int):
             def bit_length(self):

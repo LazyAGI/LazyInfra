@@ -4,6 +4,8 @@
 #include "bindings/results.hpp"
 #include "planning/search.hpp"
 
+#include <pybind11/typing.h>
+
 namespace costmodel::binding {
 namespace {
 
@@ -20,9 +22,17 @@ struct PythonStrategy : ScheduleStrategy, py::trampoline_self_life_support {
     }
 };
 
+Lease sequence_storage(size_t count, Bytes header) {
+    auto* scope = BudgetScope::current();
+    if (!scope) return {};
+    auto bytes = host_bytes(count, sizeof(PyObject*), header + 2 * sizeof(void*));
+    return commit(split(scope->ticket, bytes), bytes);
+}
+
 struct PythonSimulator : Simulator, py::trampoline_self_life_support {
     std::vector<SimulationResult> run_batch(std::span<const Plan> plans) const override {
         py::gil_scoped_acquire lock;
+        auto storage = sequence_storage(plans.size(), sizeof(PyTupleObject));
         py::tuple batch(plans.size());
         for (size_t i = 0; i < plans.size(); ++i) batch[i] = py::cast(plans[i]);
         auto fn = py::get_override(this, "run_batch");
@@ -158,8 +168,19 @@ void bind_runtime(py::module_& m) {
     py::classh<Simulator, PythonSimulator>(m, "Simulator")
         .def(py::init<>())
         .def("run_batch", [](const Simulator& simulator, const std::vector<Plan>& plans) {
-            return simulator.run_batch(plans);
-        }, py::arg("plans"), py::call_guard<py::gil_scoped_release>());
+            std::vector<SimulationResult> rows;
+            {
+                py::gil_scoped_release release;
+                rows = simulator.run_batch(plans);
+            }
+            auto storage = sequence_storage(rows.size(), sizeof(PyListObject));
+            py::typing::List<SimulationResult> results(rows.size());
+            for (size_t i = 0; i < rows.size(); ++i) {
+                if (BudgetScope::current()) results[i] = publish(std::move(rows[i]));
+                else results[i] = py::cast(std::move(rows[i]));
+            }
+            return results;
+        }, py::arg("plans"));
 }
 
 }  // namespace costmodel::binding

@@ -39,6 +39,9 @@ if(COSTMODEL_PYTHON)
   file(GLOB bindings CONFIGURE_DEPENDS native/bindings/*.cpp)
   pybind11_add_module(native NO_EXTRAS ${bindings})
   target_link_libraries(native PRIVATE costmodel)
+  # All bindings must see the same shared-handle caster, also in builds without PCH.
+  set_property(SOURCE ${bindings} APPEND PROPERTY COMPILE_OPTIONS
+               "-include${CMAKE_CURRENT_SOURCE_DIR}/native/bindings/handles.hpp")
   set_source_files_properties(native/bindings/predict.cpp PROPERTIES OBJECT_DEPENDS "${backend_manifest}")
   install(TARGETS native DESTINATION costmodel)
 endif()
