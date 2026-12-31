@@ -66,7 +66,9 @@ struct LocalPhase {
     Int send_bytes = 0, comm_scratch_bytes = 0;
 
     std::string id() const { return owner + "/" + name; }
-    bool barrier() const { return send_bytes && comm.kind != "SendRecv"; }
+    bool route_gather = false;
+    bool communicates() const { return !comm.kind.empty() && comm.count > 0; }
+    bool barrier() const { return communicates() && comm.kind != "SendRecv"; }
     bool operator==(const LocalPhase&) const = default;
 };
 
@@ -141,6 +143,8 @@ private:
   mutable Queries queries;
 };
 
+Json effective_policy(const ModelIR&, Json policy);
+std::shared_ptr<const PartitionedIR> partition_traced(Model, const Mesh&, const Json&, bool cache, Stats&);
 std::shared_ptr<const PartitionedIR> partition(std::shared_ptr<const ModelIR> model, const Mesh& mesh,
                                            const Json& training, bool cache = true);
 

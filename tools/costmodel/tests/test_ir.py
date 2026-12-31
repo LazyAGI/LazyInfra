@@ -107,6 +107,32 @@ class LinearTest(unittest.TestCase):
         self.assertEqual(ir.phases["n1/Dgrad"].reads[0].port, "W")
         self.assertEqual(ir._dump(), distribute(graph, Mesh(), cache=False)._dump())
 
+    def test_restored_declarations_are_checked_before_reuse(self):
+        for value in (0.5, False, -1):
+            saved = self.graph.portable()
+            saved["logic"]["topology"][0][1] = value
+            with self.subTest(index=value), self.assertRaisesRegex(ValueError, "invalid declaration"):
+                native.load(saved)
+        saved = self.graph.portable()
+        saved["autograd"]["nodes"]["n1"]["phases"]["Dgrad"]["reads"].remove("dY")
+        with self.assertRaises(ValueError):
+            native.load(saved)
+
+    def test_partition_batch_reports_first_faulty_mesh(self):
+        with self.assertRaisesRegex(ValueError, r"mesh\[1\]"):
+            distribute_batch(self.graph, [Mesh(), Mesh(tp=3), Mesh(tp=5)])
+
+    def test_index_scores_uses_complete_keys_and_fp32_adjoint(self):
+        flow = "flow Net [x,k] -> [y] { [x,k] -> IndexScores<head:4> -> [y] }"
+        inputs = {"x": {"shape": [2, 4, 8], "dtype": "fp8"}, "k": {"shape": [2, 4, 4], "dtype": "fp8"}}
+        goals = GradientTargets(inputs=["x", "k"])
+        ir = distribute(trace(flow, inputs, goals=goals), Mesh())
+        compute = ir["phases"]["n0/Backward"]["compute"]
+        self.assertEqual(compute["TensorCore.fp32xfp8.fp32"], 2 * 2 * 4 * 4 * 2 * 4 * 2)
+        inputs["k"]["sequence_parallel"] = True
+        with self.assertRaisesRegex(ValueError, "complete keys"):
+            distribute(trace(flow, inputs, goals=goals), Mesh(tp=2, sp=True))
+
     def test_invalid_partition(self):
         with self.assertRaisesRegex(ValueError, "cannot evenly partition"):
             distribute(self.graph, Mesh(tp=3))

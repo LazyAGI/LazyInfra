@@ -5,7 +5,7 @@ namespace {
 
 LocalTensorSpec gradient(LocalTensorSpec spec) {
     auto& dtype = spec.logical.dtype;
-    if (dtype == "fp4" || dtype == "fp8") dtype = "bf16";
+    dtype = grad_dtype(dtype);
     std::erase_if(spec.layout, [](const auto& p) { return p.second == "P"; });
     return spec;
 }

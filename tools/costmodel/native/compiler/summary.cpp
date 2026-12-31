@@ -58,6 +58,8 @@ struct WeightReport {
             const auto& v = ir.value(w.resident);
             parameters = checked_add(parameters, prod(w.operand.logical.shape));
             resident = checked_add(resident, v.bytes);
+            if (w.retain || w.group.empty())
+                for (auto ref : w.copies) pinned = checked_add(pinned, ir.value(ref).bytes);
             if (v.gradient) gradients = checked_add(gradients, ir.value(v.gradient).bytes);
             optimizer = checked_add(optimizer, checked_mul(w.optimizer_elements, 8));
             gathers = checked_add(gathers, w.restorations.size());
@@ -170,9 +172,10 @@ Json PartitionedIR::summarize(Json* details) const {
         else if (p.period == Period::Recompute) recompute.add(p);
         else backward.add(p);
         if (p.node) weights.add(*this, p);
-        if (p.name.starts_with("Sync.")) largest = std::max(largest, p.read_bytes);
+        if (!p.node && p.period == Period::Wgrad && p.name.starts_with("Sync."))
+            largest = std::max(largest, p.read_bytes);
         scratch = std::max(scratch, p.comm_scratch_bytes);
-        if (p.send_bytes) {
+        if (p.communicates()) {
             auto& count = kinds[p.comm.kind];
             auto& bytes = traffic[p.comm.group];
             auto& stage = per_stage.at(p.stage);
@@ -180,8 +183,7 @@ Json PartitionedIR::summarize(Json* details) const {
             bytes = checked_add(bytes, p.send_bytes);
             stage = checked_add(stage, p.send_bytes);
         }
-        if (p.period == Period::Forward || p.name.starts_with("GatherWeight.") ||
-            p.name.starts_with("SendWeight.")) continue;
+        if (p.period == Period::Forward || (!p.node && p.period == Period::Recompute)) continue;
         // Dependencies include alias sources and de-duplicate repeated reads of the same value.
         for (auto id : p.dependencies) {
             const auto& v = value(id);

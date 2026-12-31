@@ -27,6 +27,7 @@ public:
         add(t.logical);
         add(t.stage);
         add(t.padded);
+        add(t.row_segments);
         add(t.layout.size());
         for (const auto& [group, layout] : t.layout) {
             add(group);

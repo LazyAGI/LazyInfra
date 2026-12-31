@@ -18,6 +18,7 @@ struct PredictRequest {
     Scheduler::Strategies strategies;
     Index batch_size = 4;
     bool cache = true;
+    flow::Model prepared; // Loaded by this request, including any required legacy gradient upgrade.
 };
 
 struct MockStrategy : ScheduleStrategy {

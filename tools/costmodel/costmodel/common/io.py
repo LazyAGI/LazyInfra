@@ -4,7 +4,7 @@ import gzip
 import json
 import os
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 
 def read(path):
@@ -40,3 +40,33 @@ def write(path, obj):
             os.replace(tmp, path)
         finally:
             tmp.unlink(missing_ok=True)
+
+
+def write_pair(path, model, target, ir):
+    """Stage both artifacts before replacing either. Roll back on publication failure."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=path.parent) as stage:
+        temp = Path(stage)
+        write(temp / path.name, model)
+        write(temp / target.name, ir)
+        backup = temp / "previous"
+        directory = os.open(path.parent, os.O_RDONLY) if os.name == "posix" else None
+        try:
+            if directory is not None:
+                import fcntl
+
+                fcntl.flock(directory, fcntl.LOCK_EX)
+            if path.exists():
+                os.link(path, backup)
+            (temp / path.name).replace(path)
+            try:
+                (temp / target.name).replace(target)
+            except BaseException:
+                if backup.exists():
+                    backup.replace(path)
+                else:
+                    path.unlink()
+                raise
+        finally:
+            if directory is not None:
+                os.close(directory)

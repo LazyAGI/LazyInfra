@@ -43,8 +43,11 @@ template <class T> struct type_caster<costmodel::flow::Ports<T>> {
     PYBIND11_TYPE_CASTER(costmodel::flow::Ports<T>, const_name("dict"));
     bool load(handle src, bool) {
         if (!isinstance<dict>(src)) return false;
-        for (auto item : reinterpret_borrow<dict>(src))
-            value[py::cast<std::string>(item.first)] = py::cast<T>(item.second);
+        for (auto item : reinterpret_borrow<dict>(src)) {
+            auto name = py::cast<std::string>(item.first);
+            if (value.contains(name)) throw py::value_error("duplicate port " + name);
+            value[name] = py::cast<T>(item.second);
+        }
         return true;
     }
     static handle cast(const costmodel::flow::Ports<T>& ports, return_value_policy, handle) {

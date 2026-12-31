@@ -6,7 +6,9 @@ Registry::Registry() {
     auto install = [this](Schema schema) {
         auto rule = schema.reverse.empty() ? basic_op(schema.name) : boundary_op();
         if (!rule) rule = backbone_op(schema.name);
+        auto name = schema.name;
         add(std::move(schema), std::move(rule));
+        entries.at(name).builtin = true;
     };
     install({.name = "g",
              .group = "tp",

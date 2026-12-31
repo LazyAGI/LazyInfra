@@ -44,6 +44,16 @@ struct SimulationResult {
     std::vector<TimelineEvent> timeline;
     std::string diagnostic;
     bool mock = false;
+
+    void check() const {
+        CM_CHECK(plan && plan->graph, "simulation result has no plan");
+        if (status == Status::feasible)
+            CM_CHECK(step_ns && *step_ns > 0, "feasible simulation requires positive step_ns");
+        else
+            CM_CHECK(!step_ns && !diagnostic.empty(), "failed simulation needs a diagnostic and no step_ns");
+        if (status == Status::incomplete)
+            CM_CHECK(peak_bytes.empty() && timeline.empty(), "incomplete simulation has measurements");
+    }
 };
 
 class Simulator {

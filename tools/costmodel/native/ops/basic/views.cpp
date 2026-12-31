@@ -3,11 +3,6 @@
 namespace costmodel::flow {
 namespace {
 
-bool sharded_on(const LocalTensorSpec& x, const std::string& axis) {
-    return std::any_of(x.layout.begin(), x.layout.end(),
-                       [&](const auto& entry) { return entry.second == axis; });
-}
-
 void move_axis(LocalTensorSpec& x, const std::string& from, const std::string& to) {
     for (auto& [group, placement] : x.layout)
         if (placement == from) placement = to;
@@ -68,7 +63,7 @@ struct Split final : Slice {
     }
 
     PartitionResult partition(const PartitionContext& c) const override {
-        if (sharded_on(c.x(), "S-1")) {
+        if (c.x().shards(-1)) {
             Shape widths;
             for (const auto& [key, spec] : c.op.logical.outputs) widths.push_back(spec.width());
             CM_REQUIRE(PartitionError, widths == c.x().logical.segments,
@@ -103,6 +98,8 @@ struct SplitAxes final : Slice {
 
     PartitionResult partition(const PartitionContext& c) const override {
         auto r = Op::partition(c);
+        CM_REQUIRE(PartitionError, c.x().whole_groups(c.mesh, c.op.op.args.at("head")),
+                   "SplitAxes needs complete heads");
         for (auto& [key, y] : r.outputs) move_axis(y, "S-1", "S-2");
         return r;
     }
@@ -142,8 +139,7 @@ struct TokenSlice final : Slice {
     }
 
     PartitionResult partition(const PartitionContext& c) const override {
-        if (c.op.logical.outputs.contains("Y"))
-            CM_REQUIRE(PartitionError, !sharded_on(c.x(), "S1"), "LastToken needs full nonempty sequence");
+        CM_REQUIRE(PartitionError, !c.x().shards(1), "token slice needs complete sequence");
         return Op::partition(c);
     }
 
@@ -151,8 +147,7 @@ struct TokenSlice final : Slice {
         for (auto& [key, view] : aliases) view.strides = stride;
         const Int step = stride.at(1);
         if (aliases.contains("Right")) {
-            const auto prefix = c.op.inputs.at("Prefix").local(c.op.mesh);
-            aliases.at("Right").offset = checked_mul(prefix.at(1), step);
+            aliases.at("Right").offset = checked_mul(c.local.outputs.at("Left").logical.shape.at(1), step);
         } else if (aliases.contains("Tail")) {
             aliases.at("Tail").offset = step;
         } else {
@@ -182,6 +177,7 @@ struct FlattenHeads final : Rearrange {
     PartitionResult partition(const PartitionContext& c) const override {
         if (c.inputs.contains("Z")) check_aligned(c, "Z");
         auto r = Op::partition(c);
+        CM_REQUIRE(PartitionError, !c.x().shards(-1), "flatten needs complete head width");
         move_axis(r.outputs.at("Y"), "S-2", "S-1");
         return r;
     }
@@ -200,6 +196,8 @@ struct Concat : Rearrange {
     }
 
     PartitionResult partition(const PartitionContext& c) const override {
+        const bool pack = c.op.op.schema.implementation == "Pack";
+        CM_REQUIRE(PartitionError, !c.x().shards(pack ? 1 : -1), "concatenation axis must be complete");
         for (const auto& [key, spec] : c.inputs) check_aligned(c, key);
         return Op::partition(c);
     }
@@ -217,7 +215,9 @@ struct Pack final : Concat {
         CM_CHECK(x.dtype == z.dtype || low_bits, "Pack dtype mismatch");
         shape.at(1) = checked_add(x.shape.at(1), z.shape.at(1));
         LogicalResult r;
-        r.outputs["Y"] = x.with_shape(std::move(shape), low_bits ? "fp8" : x.dtype);
+        auto& y = r.outputs["Y"];
+        y = x.with_shape(std::move(shape), low_bits ? "fp8" : x.dtype);
+        if (x.segments != z.segments) y.segments.clear();
         return r;
     }
 
@@ -225,7 +225,8 @@ struct Pack final : Concat {
         auto p = c.phase;
         const auto& z = c.op.inputs.at("Z");
         if (p.name == "Forward" && c.op.x().logical.dtype != z.logical.dtype) {
-            p.compute = cuda(0, "fp32", {{"Convert", z.size(c.op.mesh)}});
+            const auto& narrow = z.logical.dtype == "fp4" ? z : c.op.x();
+            p.compute = cuda(0, "fp32", {{"Convert", narrow.size(c.op.mesh)}});
             p.estimate = "convert packed low-bit branch to wider format";
         }
         return p;

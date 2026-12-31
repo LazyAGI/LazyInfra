@@ -129,26 +129,76 @@ LocalTensorSpec LocalTensorSpec::place(const std::string& group, const std::stri
     return result;
 }
 
+static Int shard_axis(const std::string& placement, Int rank) {
+    Int axis = 0;
+    auto end = placement.data() + placement.size();
+    CM_CHECK(placement.starts_with("S"), "unknown placement ", placement);
+    auto [ptr, err] = std::from_chars(placement.data() + 1, end, axis);
+    CM_CHECK(err == std::errc{} && ptr == end && axis >= -rank && axis < rank, "invalid axis ", placement);
+    return axis < 0 ? axis + rank : axis;
+}
+
+// Extension layouts may spell a channel/head axis from the front. Use
+// the same spelling as native activation rules before downstream matching.
+void LocalTensorSpec::normalize_axes() {
+    const Int rank = logical.shape.size();
+    for (auto& [group, placement] : layout) {
+        if (placement == "P") continue;
+        Int axis = shard_axis(placement, rank);
+        if (axis >= 2 || (axis == 1 && rank == 2 && floating(logical.dtype))) axis -= rank;
+        placement = "S" + std::to_string(axis);
+    }
+}
+
+bool LocalTensorSpec::shards(Int axis) const {
+    const Int rank = logical.shape.size();
+    for (auto& [group, p] : layout)
+        if (p != "P" && shard_axis(p, rank) == (axis < 0 ? axis + rank : axis)) return true;
+    return false;
+}
+
+bool LocalTensorSpec::whole_groups(const Mesh& m, Int width) const {
+    CM_CHECK(width > 0, "bad group width");
+    const Int n = local(m).back();
+    if (n % width) return false;
+    if (logical.segments.empty() || n == logical.width()) return true;
+    const Int degree = divide(logical.width(), n);
+    return std::ranges::all_of(logical.segments, [&](Int w) { return divide(w, degree) % width == 0; });
+}
+
 Shape LocalTensorSpec::local(const Mesh& m) const {
     Shape dims = padded.empty() ? logical.shape : padded;
-    CM_CHECK(!layout.contains("tp") || (!layout.contains("etp") && !layout.contains("expert_replica")),
-             "TP and its subgroups cannot independently partition the same tensor");
-    Int rank = dims.size();
+    const Int rank = dims.size();
     CM_CHECK(dims.size() == logical.shape.size(), "invalid padding rank");
     for (size_t i = 0; i < padded.size(); ++i) CM_CHECK(dims[i] >= logical.shape[i], "shrinking padding");
+    unsigned used = 0;
+    Int feature_degree = 1, row_degree = 1;
     for (auto& [group, p] : layout) {
         const Int count = m.degree(group);
+        // TP and DP can each be factored into two subgroups. GTP spans TP and the restore group.
+        if (count > 1) {
+            constexpr unsigned expert = 1, copy = 2, restore = 4, outer = 8;
+            constexpr unsigned tp = expert | copy;
+            unsigned mask = 0;
+            if (group == "tp") mask = tp;
+            if (group == "etp") mask = expert;
+            if (group == "expert_replica") mask = copy;
+            if (group == "dp") mask = restore | outer;
+            if (group == "fsdp" || group == "gtp_remat") mask = restore;
+            if (group == "replica") mask = outer;
+            if (group == "gtp") mask = (m.tp > 1 ? tp : 0) | (m.gtp_remat() > 1 ? restore : 0);
+            CM_CHECK(!(mask & used), "overlapping mesh axes at ", group);
+            used |= mask;
+        }
         if (p == "P") continue;
-        CM_CHECK(p.starts_with("S"), "unknown placement ", p);
-        Int axis = 0;
-        auto end = p.data() + p.size();
-        auto [ptr, err] = std::from_chars(p.data() + 1, end, axis);
-        CM_CHECK(err == std::errc{} && ptr == end && axis >= -rank && axis < rank, "invalid axis ", p);
-        if (axis < 0) axis += rank;
+        Int axis = shard_axis(p, rank);
         dims[axis] = divide(dims[axis], count);
-        if (axis == rank - 1)
-            for (auto w : logical.segments) CM_CHECK_DIVISIBLE(w, count);
+        if (axis == 0) row_degree = checked_mul(row_degree, count);
+        if (axis == rank - 1) feature_degree = checked_mul(feature_degree, count);
     }
+    for (auto rows : row_segments) CM_CHECK_DIVISIBLE(rows, row_degree);
+    if (feature_degree > 1)
+        for (auto w : logical.segments) CM_CHECK_DIVISIBLE(w, feature_degree);
     return dims;
 }
 
@@ -160,6 +210,7 @@ Json LocalTensorSpec::desc(const Mesh& m) const {
                  {"layout", layout},
                  {"bytes", nbytes(prod(dims), logical.dtype)},
                  {"stage", stage}};
+    if (!row_segments.empty()) info["row_segments"] = row_segments;
     if (!padded.empty()) info["padded"] = padded;
     if (!logical.segments.empty()) info["segments"] = logical.segments;
     return info;

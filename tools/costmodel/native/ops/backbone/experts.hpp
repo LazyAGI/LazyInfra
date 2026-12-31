@@ -1,7 +1,6 @@
 #pragma once
 
 #include "ops/backbone/rules.hpp"
-#include "ops/common/gemm.hpp"
 
 namespace costmodel::flow::backbone {
 
@@ -12,7 +11,7 @@ struct Router : Op {
         CM_CHECK(k <= e, "top exceeds experts");
         LogicalResult result;
         if (c.inputs.contains("Mask")) {
-            CM_CHECK(same_tokens(c.x(), c.inputs.at("Mask")), "router mask layout");
+            CM_CHECK(token_scalar(c.x(), c.inputs.at("Mask")), "router mask layout");
             result.params["Bias"] = {{2, e}, "fp32"};
         }
         result.params["W"] = {{c.x().width(), e}};
@@ -26,6 +25,7 @@ struct Router : Op {
     }
 
     PartitionResult partition(const PartitionContext& c) const override {
+        CM_REQUIRE(PartitionError, !c.x().shards(-1), "router needs complete features");
         if (c.inputs.contains("Mask")) {
             CM_REQUIRE(PartitionError, c.x().layout == c.inputs.at("Mask").layout, "router mask layout");
         }
@@ -39,10 +39,17 @@ struct Router : Op {
         if (c.phase.name == "Forward") {
             Int scores = checked_mul(rows(x.local(c.op.mesh)), experts);
             auto select = cuda(checked_mul(4, scores), "fp32", {{"Exp", scores}, {"Compare", scores}});
-            return profile(c, combine(tc(ops), select));
+            if (c.logical_op().args.at("score") == "sqrtsoftplus") {
+                select["Special.Log.fp32"] = scores;
+                select["Special.Sqrt.fp32"] = scores;
+            }
+            return profile(c,
+                           combine(tc(ops, x.logical.dtype, c.local.params.at("W").logical.dtype), select));
         }
         Int n = c.local.outputs.at("Weights").size(c.op.mesh);
-        auto grad = combine(tc(checked_mul(ops, c.op.op.need.size())), cuda(checked_mul(6, n)));
+        auto grad = cuda(checked_mul(6, n));
+        if (has(c.op.op.need, "X")) grad = combine(std::move(grad), tc(ops, "fp32", "bf16"));
+        if (has(c.op.op.need, "W")) grad = combine(std::move(grad), tc(ops, x.logical.dtype, "fp32"));
         return profile(c, std::move(grad), "selected scores, dense router gradient estimate");
     }
 };
@@ -84,6 +91,7 @@ struct Dispatch : Exchange {
         const auto& ids = c.inputs.at("Ids");
         CM_CHECK(x.shape.size() == 3 && w.shape == ids.shape && same_prefix(x, w) && ids.dtype == "i32",
                  "route dimensions or layout mismatch");
+        CM_CHECK(w.width() > 0 && w.width() <= c.args.at("experts"), "invalid route count");
         auto t = x.with_shape({x.shape.at(0), checked_mul(x.shape.at(1), w.width()), x.width()});
         LogicalResult result;
         result.outputs = {{"Tokens", t}, {"P", t.width(1, w.dtype)}, {"Route", t.width(2, "i32")}};
@@ -103,6 +111,8 @@ struct Dispatch : Exchange {
                    "route dimensions or layout mismatch");
         CM_CHECK_DIVISIBLE(c.op.op.args.at("experts").get<Int>(), c.mesh.ep);
         auto result = Op::partition(c);
+        CM_REQUIRE(PartitionError, c.x().at("expert_replica") == "R" && !c.x().shards(-1),
+                   "Dispatch requires original token shards");
         if (c.mesh.etp > 1 && c.x().at("tp") == "S1") {
             for (auto& [key, y] : result.outputs) y = y.place("tp", "R").place("expert_replica", "S1");
         }
@@ -125,7 +135,9 @@ struct Dispatch : Exchange {
         Int bytes = 0;
         for (const auto& [key, y] : c.local.outputs) {
             if (p.name == "Forward" || has(c.op.op.dy, "d" + key)) {
-                bytes = checked_add(bytes, nbytes(routed(y, mesh), y.logical.dtype));
+                bytes = checked_add(bytes, nbytes(routed(y, mesh), p.name == "Forward"
+                                                                       ? y.logical.dtype
+                                                                       : grad_dtype(y.logical.dtype)));
             }
         }
         p.comm = traffic(mesh, bytes);
@@ -134,10 +146,17 @@ struct Dispatch : Exchange {
     }
 };
 
+inline void check_route(const InferContext& c) {
+    const auto& route = c.inputs.at("Route");
+    CM_CHECK(c.x().shape.size() == 3 && same_prefix(c.x(), route) && route.width() == 2 &&
+                 route.dtype == "i32",
+             "expected an i32 route pair per expert token");
+}
+
 struct Combine : Exchange {
     LogicalResult infer(const InferContext& c) const override {
         const auto& x = c.x();
-        CM_CHECK(x.shape.size() == 3 && same_tokens(x, c.inputs.at("Route")), "combine routing mismatch");
+        check_route(c);
         Int tokens = divide(x.shape.at(1), c.args.at("top"));
         return output(x.with_shape({x.shape.at(0), tokens, x.width()}, "bf16"));
     }
@@ -159,7 +178,8 @@ struct Combine : Exchange {
         if (c.op.x().at("expert_replica") == "S1") route(p, c, p.name == "Backward");
         Int n = routed(c.op.x(), c.op.mesh);
         if (p.name == "Forward") p.compute = cuda(n - c.local.outputs.at("Y").size(c.op.mesh));
-        p.comm = traffic(c.op.mesh, nbytes(n, c.op.x().logical.dtype));
+        const auto& dtype = c.op.x().logical.dtype;
+        p.comm = traffic(c.op.mesh, nbytes(n, p.name == "Forward" ? dtype : grad_dtype(dtype)));
         p.estimate = c.logical_op().schema.estimate;
         return p;
     }
@@ -167,7 +187,8 @@ struct Combine : Exchange {
 
 struct GroupedLinear : Op {
     LogicalResult infer(const InferContext& c) const override {
-        CM_CHECK(same_tokens(c.x(), c.inputs.at("Route")), "expert token range mismatch");
+        check_route(c);
+        CM_CHECK(floating(c.x().dtype), "expert projection needs floating point input");
         Int experts = c.args.at("experts");
         Int n = c.args.at("out");
         auto y = c.x().width(n);
@@ -187,6 +208,7 @@ struct GroupedLinear : Op {
 
     PartitionResult partition(const PartitionContext& c) const override {
         auto result = Op::partition(c);
+        check_tokens(c, "Route");
         partition_contraction(c, result, "etp");
         if (c.mesh.ep > 1) result.params.at("W").layout["ep"] = "S0";
         return result;
@@ -197,8 +219,7 @@ struct GroupedLinear : Op {
         const auto& x = c.op.x();
         const auto& y = c.local.outputs.at("Y");
         const auto& w = c.local.params.at("W");
-        const auto& rhs = p.name == "Wgrad" ? y : w;
-        p.compute = tc(gemm(x, y, c.op.mesh), x.logical.dtype, rhs.logical.dtype);
+        p.compute = projection(c, gemm(x, y, c.op.mesh));
         if (p.name == "Wgrad") {
             p.estimate = "dense expert gradient storage, balanced routes";
         } else {

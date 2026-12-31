@@ -15,7 +15,7 @@ else()
   find_path(boost_headers_INCLUDE_DIR boost/multiprecision/cpp_int.hpp REQUIRED)
 endif()
 
-file(GLOB_RECURSE core CONFIGURE_DEPENDS native/*.cpp)
+file(GLOB_RECURSE core RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}" CONFIGURE_DEPENDS native/*.cpp)
 list(FILTER core EXCLUDE REGEX "/bindings/")
 find_package(Threads REQUIRED)
 add_library(costmodel STATIC ${core})

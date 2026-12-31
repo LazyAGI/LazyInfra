@@ -3,19 +3,43 @@
 
 namespace costmodel::flow {
 
-static void check_partition(const PartitionContext& c, PartitionResult& r) {
+static void check_partition(const PartitionContext& c, PartitionResult& r, Int stage, bool extension) {
     const auto& logical = c.op.logical;
-    auto check = [&](const auto& locals, const auto& specs) {
+    auto check = [&](auto& locals, const auto& specs, bool activation) {
         CM_CHECK_EQ(locals.keys(), specs.keys(), "partition changed port order");
-        for (const auto& [key, t] : locals) {
+        for (auto& [key, t] : locals) {
+            if (activation && extension) t.normalize_axes();
             CM_CHECK_EQ(t.logical, specs.at(key), "partition changed global spec ", key);
             CM_CHECK(t.stage >= 0 && t.stage < c.mesh.pp, "stage outside mesh");
+            CM_REQUIRE(PartitionError,
+                       t.stage == stage ||
+                           (c.op.op.schema.reverse == "send" && r.communication == "SendRecv"),
+                       "undeclared inter-stage output ", key);
             t.local(c.mesh);
         }
     };
-    check(r.outputs, logical.outputs);
-    check(r.params, logical.params);
-    check(r.aux, logical.aux);
+    check(r.outputs, logical.outputs, true);
+    check(r.params, logical.params, false);
+    check(r.aux, logical.aux, true);
+    for (auto& [port, layout] : r.grad_layout) {
+        CM_CHECK(c.inputs.contains(port), "unknown gradient input ", port);
+        auto grad = c.inputs.at(port);
+        grad.layout = layout;
+        if (extension) {
+            grad.normalize_axes();
+            layout = grad.layout;
+        }
+        grad.local(c.mesh);
+    }
+    for (const auto& [port, groups] : r.grad_groups) {
+        CM_CHECK(r.params.contains(port), "unknown gradient parameter ", port);
+        auto grad = r.params.at(port);
+        for (const auto& group : groups) {
+            CM_CHECK(grad.at(group) == "R", "cannot reduce a sharded parameter on ", group);
+            grad.layout[group] = "P";
+        }
+        grad.local(c.mesh);
+    }
     for (auto& [port, w] : r.params) {
         if (r.grad_groups.contains(port)) continue;
         auto& axes = r.grad_groups[port];
@@ -48,24 +72,34 @@ std::shared_ptr<const Plan> Templates::bind(const Node& n, const Ports<LocalTens
     InferContext logical{*n.schema, n.args, specs, n.schema};
     BackwardContext gradients{logical, *n.logical, n.need, n.dy, n.logical};
     PartitionContext c{gradients, mesh, inputs};
+    const auto data = logical.data_inputs();
+    CM_CHECK(!inputs.empty(), "missing all partition inputs");
+    const Int stage = (data.empty() ? inputs.begin()->second : inputs.at(data.front())).stage;
     for (auto& [name, t] : inputs) {
-        CM_REQUIRE(PartitionError, t.stage == c.x().stage, "device mismatch, declare SendRecv");
+        if (!has(data, name)) continue;
+        CM_REQUIRE(PartitionError, t.stage == stage, "device mismatch, declare SendRecv");
         t.local(mesh);
         for (auto& [group, p] : t.layout)
-            if (p == "P" && has(logical.data_inputs(), name))
+            if (p == "P")
                 CM_REQUIRE(PartitionError, n.schema->accepts_partial && group == n.schema->group, name,
                            " requires reduced input");
     }
     auto result = std::make_shared<Plan>();
     stats.partition.run(n.callbacks & Partition);
     result->local = n.rule->partition(c);
-    check_partition(c, result->local);
+    result->stage = stage;
+    check_partition(c, result->local, stage, !n.builtin);
     auto bound = n.callbacks & Workload ? n.rule->bind_workload(c, result->local) : Op::Profiler{};
     auto profile = [&](const Phase& declaration) {
         stats.workload.run(n.callbacks & Workload);
         auto p = bound ? bound(declaration) : n.rule->workload({c, result->local, declaration});
         CM_CHECK(p.name == declaration.name && p.workspace >= 0, "invalid phase ", p.name);
-        if (n.callbacks & Workload && n.schema->reverse.empty()) {
+        if (!n.schema->reverse.empty() && declaration.name == "Forward" &&
+            (result->local.communication == "NoOp" || result->local.communication == "Slice")) {
+            CM_CHECK(p.comm.kind == result->local.communication && p.reads.empty() && p.writes.empty() &&
+                         p.aliases.size() == 1 && p.aliases.at("Y").source == "X",
+                     "invalid boundary alias");
+        } else {
             auto same = [](const auto& a, const auto& b) {
                 return a.size() == b.size() &&
                        std::equal(a.begin(), a.end(), b.begin(),
@@ -77,6 +111,8 @@ std::shared_ptr<const Plan> Templates::bind(const Node& n, const Ports<LocalTens
             for (auto& [key, v] : p.aliases)
                 CM_CHECK_EQ(v.source, declaration.aliases.at(key).source, "workload changed alias ", key);
         }
+        if (declaration.name == "Forward" && !n.schema->reverse.empty())
+            CM_CHECK(p.comm.kind == result->local.communication, "boundary transfer mismatch");
         for (auto& [name, count] : p.compute) CM_CHECK(count >= 0, "negative workload ", name);
         if (p.estimate.empty() && p.name == "Forward") p.estimate = n.schema->estimate;
         if (p.estimate.empty() && p.name == "Backward" && n.schema->fused_backward)

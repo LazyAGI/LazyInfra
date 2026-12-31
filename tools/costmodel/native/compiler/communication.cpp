@@ -26,7 +26,6 @@ PolicySites declared_sites(const ModelIR& model, const Mesh& mesh) {
     }
     PolicySites policies;
     for (const auto& rule : model.communications) {
-        CM_CHECK(rule.is_array() && rule.size() == 4, "invalid communication declaration");
         Policy key{rule.at(0), rule.at(1), rule.at(2), rule.at(3)};
         CM_CHECK(policies.try_emplace(key).second, "duplicate communication declaration");
         if (mesh.sequence() && mesh.etp > 1 && mesh.tp > mesh.etp && key.group == "tp" &&
@@ -42,7 +41,7 @@ static std::optional<Policy> authorize(const PartitionedIR& ir, const LocalPhase
     const auto& comm = step.comm;
     if (step.node) {
         const auto& schema = *ir.model->nodes.at(step.node.index).schema;
-        if (comm.group == schema.gather_group && comm.kind == "AllGather") return {};
+        if (step.route_gather && comm.group == schema.gather_group && comm.kind == "AllGather") return {};
         const auto& allowed =
             step.period == Period::Backward ? schema.collective_backward : schema.collective_forward;
         CM_CHECK(comm.group == schema.group && has(allowed, comm.kind), step.id(), " has no explicit ",
@@ -75,7 +74,11 @@ std::optional<Policy> bind_communication(const PartitionedIR& ir, LocalPhase& st
     const auto& op = step.comm;
     const Int p = ir.mesh.degree(op.group);
     CM_CHECK(op.bytes >= 0 && op.count >= 0, step.id(), ": invalid communication volume");
-    if (op.kind == "NoOp" || op.kind == "Slice" || p == 1 || !op.count || !op.bytes) return {};
+    if (op.kind == "NoOp" || op.kind == "Slice" || p == 1) {
+        step.comm.count = 0;
+        return {};
+    }
+    CM_CHECK(op.count > 0, step.id(), ": missing collective participation");
     CM_CHECK(!step.reads.empty() && !step.writes.empty(), step.id(), ": missing endpoints");
     auto policy = authorize(ir, step);
     // ceil(x * (p - 1) / p) = x - floor(x / p), without an overflowing product.
@@ -90,7 +93,7 @@ std::optional<Policy> bind_communication(const PartitionedIR& ir, LocalPhase& st
         if (policy && op.kind == "ReduceScatter") {
             elements = checked_mul(ir.value(step.writes.front().ref).elements, p);
         }
-        step.compute = cuda(checked_mul(elements - elements / p, op.count));
+        step.compute = combine(std::move(step.compute), cuda(checked_mul(elements - elements / p, op.count)));
     }
     return policy;
 }

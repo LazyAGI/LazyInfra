@@ -246,6 +246,10 @@ class PredictionTest(unittest.TestCase):
         self.assertIs(p.graphs[0].hardware, hardware)
         self.assertIs(seen[1].result, p.outcomes[0].result)
         self.assertEqual(p.outcomes[-1].reason, "SP disabled")
+        conflict = n.ParallelCandidate("split", n.Mesh(), stage_by_layer={"Layer": 1})
+        failed = driver.predict(request(candidates=[conflict]))
+        self.assertEqual(failed.outcomes[0].stage, "compile")
+        self.assertEqual(failed.calls["op_partition"], 2)
         tp = n.Mesh(tp=2)
         p = driver.predict(request(candidates=[tp, tp]))
         self.assertIs(p.graphs[0].static_ir, p.graphs[1].static_ir)
@@ -309,6 +313,29 @@ class PredictionTest(unittest.TestCase):
 
         with self.assertRaisesRegex(RuntimeError, "bad implementation"):
             CostModel.mock().predict(request(strategies=[Bug()]))
+
+    def test_evaluator_retries_are_atomic(self):
+        class Feasible(n.Simulator):
+            def run_batch(self, plans):
+                return [n.SimulationResult(plan, n.Status.FEASIBLE, 2, mock=True) for plan in plans]
+
+        result = CostModel.mock(simulator=Feasible()).predict(request())
+        self.assertEqual(len(result.ranking.feasible), len(result.outcomes))
+        first = result.outcomes[0]
+        self.assertTrue(first.result.mock)
+        evaluator = n.PlanEvaluator()
+        with self.assertRaises(ValueError):
+            evaluator.add_results([first, first])
+        evaluator.add_results([first])
+        self.assertEqual(len(evaluator.finish().outcomes), 1)
+
+    def test_planner_must_account_for_every_candidate(self):
+        class DropFirst(n.ParallelPlanner):
+            def search(self, graphs, workload, hardware, space):
+                return super().search(graphs, workload, hardware, space)[1:]
+
+        with self.assertRaisesRegex(ValueError, "one decision per candidate"):
+            CostModel.mock(planner=DropFirst()).predict(request())
 
     def test_formal_models(self):
         root = Path(__file__).resolve().parents[1] / "models"

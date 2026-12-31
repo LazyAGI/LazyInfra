@@ -5,6 +5,7 @@
 namespace costmodel::flow {
 
 struct Plan {
+    Int stage = 0;
     PartitionResult local;
     Phase forward;
     std::vector<Phase> backward;

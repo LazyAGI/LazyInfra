@@ -15,12 +15,12 @@ Movement redistribute(const PartitionContext& c) {
     const auto& action = op.schema.reverse;
     const auto& x = c.x();
     const auto source = x.at(group);
-    const std::string axis = x.logical.shape.size() >= 3 ? "S1" : "S0";
+    const std::string axis = x.logical.sequence_axis();
     if (action == "heads") {
         CM_REQUIRE(PartitionError, source == "S-1", "head repair requires a column projection");
         const Int head = args.at("head");
         CM_CHECK_DIVISIBLE(x.logical.width(), head);
-        if (x.local(c.mesh).back() % head) return {"AllGather", "R"};
+        if (!x.whole_groups(c.mesh, head)) return {"AllGather", "R"};
     } else if (action == "headcopy") {
         CM_REQUIRE(PartitionError, source == "S-1" || source == "R", "invalid KV layout");
     } else if (action == "g") {
@@ -125,6 +125,8 @@ std::pair<LocalTensorSpec, Phase> transpose(const Schema& schema, const std::str
     const auto reverse = reverse_kind(schema, kind, x, grad);
     const auto& group = schema.group;
     auto dx = x.at(group) == "P" ? x.place(group, "R") : x;
+    for (const auto& [axis, placement] : grad.layout)
+        if (axis != group && placement == "P") dx.layout[axis] = "P";
     if (schema.reverse == "identity") dx = grad;
     auto phase = transfer(declaration, group, reverse, grad, dx, mesh);
     return {std::move(dx), std::move(phase)};

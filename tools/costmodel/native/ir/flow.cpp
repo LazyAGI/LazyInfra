@@ -97,6 +97,7 @@ Json ModelIR::portable(bool include_autograd) const {
     for (auto& id : inputs) {
         auto& x = value(id);
         auto& row = vs[id] = describe(x.spec);
+        if (!x.spec.segments.empty()) logic["segments"][id] = x.spec.segments;
         row.update({{"origin", "input"}, {"batch", x.batch}, {"sequence_parallel", x.sequence_parallel}});
     }
     for (auto& [id, p] : parameters) {

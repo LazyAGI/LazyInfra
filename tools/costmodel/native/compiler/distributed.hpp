@@ -7,6 +7,7 @@ namespace costmodel {
 
 struct CandidateRejected : flow::Error {
     using Error::Error;
+    std::vector<flow::Stats> attempts;
 };
 
 struct DistributedCompiler {

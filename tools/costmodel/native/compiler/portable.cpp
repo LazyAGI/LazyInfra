@@ -29,7 +29,7 @@ Json value_record(const PartitionedIR& ir, const LocalValue& v) {
     row["storage"] = storage_name(v.storage.index);
     row["offset"] = v.offset;
     row["strides"] = v.strides;
-    row["version"] = v.parameter ? ir.storage.at(v.storage.index).version : 0;
+    row["version"] = ir.storage.at(v.storage.index).version;
     if (v.alias_of) row["alias_of"] = ir.value(v.alias_of).name;
     if (v.gradient_of) row["gradient_of"] = ir.value(v.gradient_of).name;
     if (v.parameter) row["parameter"] = ir.value(v.parameter).name;
@@ -66,7 +66,7 @@ Json accesses(const PartitionedIR& ir, const std::vector<LocalAccess>& items) {
 
 Json communication(const PartitionedIR& ir, const LocalPhase& p) {
     const auto& op = p.comm;
-    bool active = p.send_bytes > 0;
+    bool active = p.communicates();
     Json row;
     row["kind"] = active ? op.kind : "NoOp";
     row["group"] = op.group;

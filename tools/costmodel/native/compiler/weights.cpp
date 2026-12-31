@@ -72,8 +72,8 @@ LocalId Weights::register_owner(const Node& node, const std::string& port, const
     if (unsharded.contains(id) || (param.group == "gtp_remat" && !axis)) param.group.clear();
     if (param.group == "gtp_remat") {
         const Int rank = spec.logical.shape.size();
-        CM_CHECK(rank > 0 && axis, "invalid GTP axis for ", id);
-        param.axis = (*axis % rank + rank) % rank;
+        CM_CHECK(axis && *axis >= -rank && *axis < rank, "invalid GTP axis for ", id);
+        param.axis = *axis < 0 ? *axis + rank : *axis;
     }
     const bool sharded = !param.group.empty();
     auto resident = sharded ? partition(spec, mesh, param.group, param.axis) : spec;
@@ -130,13 +130,16 @@ LocalId Weights::restore(LocalParameter& param, const std::string& layer, Period
 void Weights::bind_reads(NodeId id, Int stage, const Phase& phase, Bindings& refs, Period period) {
     const auto& node = builder.graph().model->nodes.at(id.index);
     if (node.params.empty()) return;
-    for (const auto& read : phase.reads) {
-        if (!read.count || !node.params.contains(read.ref)) continue;
-        auto& param = parameters.at(indices.at(node.params.at(read.ref)));
+    auto bind = [&](const std::string& port) {
+        if (!node.params.contains(port)) return;
+        auto& param = parameters.at(indices.at(node.params.at(port)));
         auto ref = restore(param, node.layer, period, stage);
-        refs.at(read.ref) = ref;
+        refs.at(port) = ref;
         if (period == Period::Forward && !param.compute) param.compute = ref;
-    }
+    };
+    for (const auto& read : phase.reads)
+        if (read.count) bind(read.ref);
+    for (const auto& [key, view] : phase.aliases) bind(view.source);
 }
 
 LocalId Weights::synchronize(LocalId owner, LocalId grad, Names groups) {

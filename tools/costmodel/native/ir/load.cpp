@@ -8,7 +8,7 @@ namespace costmodel::flow {
 
 namespace {
 TensorSpec read_spec(const Json& row, const Shape& segments = {}) {
-    TensorSpec spec{row.at("shape").get<Shape>(), row.at("dtype"), segments};
+    TensorSpec spec{read_shape(row.at("shape")), row.at("dtype"), segments};
     spec.check();
     return spec;
 }
@@ -37,7 +37,8 @@ Phase read_phase(const std::string& name, const Json& row, const Json& views) {
     auto reads = row.at("reads").get<Names>(), writes = row.at("writes").get<Names>();
     for (const auto& item : views) {
         auto dest = item.at(0).get<std::string>();
-        p.aliases[dest] = {item.at(1), item.at(2), item.at(3).get<Shape>()};
+        CM_CHECK(!p.aliases.contains(dest), "duplicate view ", dest);
+        p.aliases[dest] = {item.at(1), read_count(item.at(2), "view offset"), read_shape(item.at(3))};
     }
     CM_CHECK(reads.size() >= p.aliases.size() && writes.size() >= p.aliases.size(), "bad aliases");
     size_t r = reads.size() - p.aliases.size(), w = writes.size() - p.aliases.size();
@@ -94,6 +95,7 @@ void restore_backward(Node& n, const Json& g, const Json& d) {
     }
     n.backward = std::make_shared<const BackwardResult>(std::move(result));
     finalize(n);
+    if (n.builtin && dynamic_cast<const Linear*>(n.rule.get())) check_projection_gradients(*n.backward);
     size_t i = 0;
     for (auto& name : order)
         CM_CHECK(phases.at(name).at("forward_reads") == n.forward_reads.at(i++), "bad forward_reads at ",
@@ -105,24 +107,33 @@ struct Reader {
     const Json& vs;
     const Json& ps;
     const Json& segments_by_ref;
+    ParameterBinding binding{m};
 
     TensorSpec add_value(const std::string& ref, const std::string& origin, Shape widths = {}) {
         const auto& row = vs.at(ref);
         CM_CHECK(row.at("origin") == origin, "producer mismatch ", ref);
         CM_CHECK(m.ids.emplace(ref, ValueId{m.tensors.size()}).second, "duplicate value ", ref);
-        auto spec = read_spec(row, segments_by_ref.value(ref, widths));
+        auto spec =
+            read_spec(row, segments_by_ref.contains(ref) ? read_shape(segments_by_ref.at(ref)) : widths);
         Value v{spec};
         if (origin == "input") {
             v.batch = row.at("batch");
             v.sequence_parallel = row.at("sequence_parallel");
-        } else
+            auto expected = input_value(m, ref);
+            CM_CHECK(v.spec == expected.spec && v.batch == expected.batch &&
+                         v.sequence_parallel == expected.sequence_parallel,
+                     "inconsistent input spec ", ref);
+        } else {
+            CM_CHECK(ref.starts_with("v"), "invalid activation name ", ref);
             v.producer = NodeId{m.nodes.size()};
+        }
         m.tensors.push_back(std::move(v));
         return spec;
     }
 
     void bind(Node& n, const Json& row, const Json& d) {
         const auto& s = *n.schema;
+        CM_CHECK(!d.is_null() || n.builtin, "missing extension schema for ", n.op);
         if (!d.is_null()) {
             CM_CHECK(d.at("version") == s.version && d.at("inputs") == s.inputs &&
                          d.at("outputs") == s.outputs,
@@ -138,6 +149,8 @@ struct Reader {
             } else {
                 auto v = src.at(k).get<std::string>();
                 CM_CHECK(m.ids.contains(v), n.id, " unordered edge ", k, "=", v);
+                CM_CHECK(vs.at(v).at("origin") == "input" || vs.at(v).at("kind") == "outputs",
+                         "auxiliary cannot be a graph input ", v);
                 n.inputs[k] = v;
                 n.sources.push_back(m.ids.at(v));
             }
@@ -161,19 +174,16 @@ struct Reader {
                 else if (slot == "W")
                     widths = segments(n.args);
             }
-            auto t = read_spec(p, segments_by_ref.value(id, widths));
-            if (!m.parameters.contains(id)) {
-                CM_CHECK(p.at("owner") == n.id && id == "p" + std::to_string(m.owners.size()),
-                         "invalid parameter owner ", id);
-                auto axis = slot == s.primary ? s.remat_axis : std::nullopt;
-                CM_CHECK(p.at("remat_axis") == (axis ? Json(*axis) : Json(nullptr)), "invalid remat axis ",
-                         id);
-                m.parameters[id] = {t, n.id, slot, p.at("share"), p.at("version"), axis};
-                m.owners.push_back(id);
-            }
-            CM_CHECK(p.at("slot") == slot && t == m.parameters.at(id).spec, "invalid parameter slot ", slot);
-            n.params[slot] = id;
-            n.weights.push_back({std::stoull(id.substr(1))});
+            auto t = read_spec(p, segments_by_ref.contains(id) ? read_shape(segments_by_ref.at(id)) : widths);
+            binding.parameter(n, slot, t);
+            CM_CHECK_EQ(n.params.at(slot), id, "parameter sharing mismatch ", id);
+            auto& meta = m.parameters.at(id);
+            auto axis = meta.remat_axis;
+            CM_CHECK(p.at("slot") == slot && p.at("owner") == meta.owner && p.at("share") == meta.share &&
+                         (!axis || p.at("remat_axis").is_number_integer()) &&
+                         p.at("remat_axis") == (axis ? Json(*axis) : Json(nullptr)),
+                     "invalid parameter ", id);
+            meta.version = read_count(p.at("version"), "version");
             r.params[slot] = t;
         }
         auto emit = [&](const std::string& kind, const Names& order, auto& refs, auto& specs) {
@@ -189,6 +199,7 @@ struct Reader {
                         if (vs.at(ref).at("shape") == x.shape) widths = x.segments;
                     }
                 }
+                CM_CHECK(vs.at(ref).at("kind") == kind && vs.at(ref).at("port") == k, "invalid port ", ref);
                 refs[k] = ref;
                 specs[k] = add_value(ref, n.id, widths);
                 n.results.push_back(m.ids.at(ref));
@@ -200,6 +211,14 @@ struct Reader {
         r.forward = d.is_null() ? legacy_forward(n, m)
                                 : read_phase("Forward", d.at("forward"),
                                              d.at("aliases").value("Forward", Json::array()));
+        const auto xs = logical_inputs(m, n);
+        InferContext c{s, n.args, xs};
+        complete(r, c, true);
+        if (n.builtin) {
+            auto expected = legacy_forward(n, m);
+            CM_CHECK(expected == r.forward, "invalid saved forward dependencies");
+            if (dynamic_cast<const Linear*>(n.rule.get())) check_projection(c, r);
+        }
         n.logical = std::make_shared<const LogicalResult>(std::move(r));
     }
 };
@@ -229,7 +248,12 @@ Model ModelIRBuilder::load(Json data, std::optional<GradientTargets> target, boo
     const Json empty = Json::object();
     Reader reader{m, data.at("values"), data.at("parameters"),
                   logic.is_null() ? empty : logic.at("segments")};
-    for (auto& ref : m.inputs) reader.add_value(ref, "input");
+    for (auto& ref : m.inputs) {
+        auto& spec = m.input_specs.at(ref.substr(1));
+        if (!spec.contains("segments") && reader.segments_by_ref.contains(ref))
+            spec["segments"] = reader.segments_by_ref.at(ref);
+        reader.add_value(ref, "input");
+    }
     if (!logic.is_null()) CM_CHECK_EQ(logic.at("topology").size(), rows.size(), "invalid topology");
     m.nodes.reserve(rows.size());
     TemplatesByKey<LogicalResult> logical;
@@ -238,13 +262,17 @@ Model ModelIRBuilder::load(Json data, std::optional<GradientTargets> target, boo
         Node n;
         const Json missing;
         const auto& entry = logic.is_null() ? missing : logic.at("topology").at(i);
-        n.id = entry.is_null() ? "n" + std::to_string(i) : entry.at(0).get<std::string>();
-        const auto& d = entry.is_null() ? missing : logic.at("declarations").at(entry.at(1).get<size_t>());
+        n.id = logic.is_null() ? "n" + std::to_string(i) : entry.at(0).get<std::string>();
+        const auto& d =
+            logic.is_null() ? missing : logic.at("declarations").at(read_count(entry.at(1), "declaration"));
+        CM_CHECK(logic.is_null() || d.is_object(), "missing declaration ", n.id);
         const auto& row = rows.at(n.id);
         n.path = row.at("path");
         n.layer = row.at("layer");
+        CM_CHECK_EQ(Json(n.layer), m.flows.at(n.path.substr(0, n.path.rfind('/'))).at("layer"),
+                    "invalid layer");
         n.op = row.at("op");
-        n.line = row.at("line");
+        n.line = read_count(row.at("line"), "source line");
         static_cast<Definition&>(n) = registry.lookup(n.op);
         n.args = n.schema->bind(row.at("args"));
         at_node(n, [&] {
@@ -257,12 +285,12 @@ Model ModelIRBuilder::load(Json data, std::optional<GradientTargets> target, boo
         m.nodes.push_back(std::move(n));
     }
     CM_CHECK(m.ids.size() == reader.vs.size() && m.parameters.size() == reader.ps.size(), "unbound values");
+    check_model(m);
     if (restore) {
+        CM_CHECK_EQ(g.at("nodes").size(), m.nodes.size(), "invalid adjoint table");
         m.goals = GradientTargets::from_training(g.at("goals"));
         m.seeds = g.at("seeds").get<Names>();
-        auto outputs = flatten(m.outputs);
-        for (auto& id : m.seeds)
-            CM_CHECK(has(outputs, id) && floating(m.spec(id).dtype), "invalid seed ", id);
+        validate_gradients(m);
     } else
         differentiate(m, target.value_or(GradientTargets{}), cache);
     return model;

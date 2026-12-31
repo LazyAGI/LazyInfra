@@ -7,7 +7,7 @@ namespace costmodel::flow::backbone {
 struct LogDecay : Op {
     LogicalResult infer(const InferContext& c) const override {
         auto result = output(c.x());
-        result.params["W"] = {{2, c.x().width()}, "fp32"};
+        result.params["W"] = {{2, c.x().width()}, "fp32", c.x().segments};
         return result;
     }
 
@@ -38,7 +38,8 @@ struct GatedDeltaRule : Op {
         Int h = c.args.at("head");
         CM_CHECK(q == c.inputs.at("K") && decay == c.inputs.at("Beta"), "GatedDeltaRule input mismatch");
         for (const auto& [key, input] : c.inputs) {
-            CM_CHECK(same_tokens(q, input), "GatedDeltaRule input mismatch ", key);
+            CM_CHECK(input.shape.size() == 3 && floating(input.dtype) && same_tokens(q, input),
+                     "GatedDeltaRule input mismatch ", key);
         }
         CM_CHECK_EQ(v.width(), checked_mul(decay.width(), h), "GQA value heads");
         CM_CHECK_DIVISIBLE(v.width(), q.width());
@@ -50,7 +51,11 @@ struct GatedDeltaRule : Op {
         for (const auto& [key, input] : c.inputs) {
             CM_REQUIRE(PartitionError, input.layout == c.x().layout, "GatedDeltaRule input mismatch ", key);
         }
-        CM_CHECK_DIVISIBLE(width(c.x().local(c.mesh)), c.op.op.args.at("head").get<Int>());
+        Int h = c.op.op.args.at("head");
+        CM_REQUIRE(PartitionError,
+                   !c.x().shards(1) && c.x().whole_groups(c.mesh, h) &&
+                       c.inputs.at("V").whole_groups(c.mesh, h),
+                   "recurrent attention needs complete sequences and heads");
         return Op::partition(c);
     }
 
@@ -73,6 +78,24 @@ struct Attention : Op {
                  k == c.inputs.at("V").shape && q.at(0) == k.at(0), "attention head layouts");
         if (q.size() == 4) CM_CHECK(width(q) == h && width(k) == h, "invalid head dim");
         CM_CHECK_DIVISIBLE(heads(q, h), heads(k, h));
+        if (c.inputs.contains("Mask")) {
+            const auto& mask = c.inputs.at("Mask").shape;
+            Shape scores{q[0], heads(q, h), q[1], k[1]};
+            CM_CHECK(mask.size() <= scores.size(), "attention mask rank");
+            for (size_t i = 0; i < mask.size(); ++i)
+                CM_CHECK(mask[i] == 1 || mask[i] == scores[scores.size() - mask.size() + i],
+                         "attention mask cannot broadcast");
+        }
+        if (c.inputs.contains("QRanges")) {
+            const auto& qr = c.inputs.at("QRanges");
+            const auto& types = c.inputs.at("Types");
+            CM_CHECK(qr == c.inputs.at("KRanges") && qr.width() == 2 && qr.shape.size() >= 2,
+                     "packed attention range table mismatch");
+            auto shape = qr.shape;
+            shape.pop_back();
+            CM_CHECK(types.shape == shape || (same_prefix(qr, types) && types.width() == 1),
+                     "packed attention type table mismatch");
+        }
     }
 
     static void partition_dense(const PartitionContext& c, PartitionResult& result) {
@@ -93,6 +116,8 @@ struct Attention : Op {
                        "attention needs complete sequence and reduced values");
         }
         Int h = c.op.op.args.at("head");
+        CM_REQUIRE(PartitionError, k.whole_groups(c.mesh, h) && v.whole_groups(c.mesh, h),
+                   "attention requires complete K/V heads");
         Int count = heads(q.local(c.mesh), h);
         CM_CHECK_DIVISIBLE(shared ? checked_mul(count, c.mesh.tp) : count, heads(k.local(c.mesh), h));
     }
@@ -100,18 +125,26 @@ struct Attention : Op {
     LogicalResult infer(const InferContext& c) const override {
         const auto& q = c.x();
         Int h = c.args.at("head");
+        CM_CHECK(q.shape.size() == 3 || (q.shape.size() == 4 && q.width() == h), "attention query shape");
+        for (auto& [key, input] : c.inputs)
+            if (key == "Q" || key == "K" || key == "V" || key == "KV")
+                CM_CHECK(floating(input.dtype), "attention requires floating point ", key);
+        if (c.inputs.contains("Index")) {
+            const auto& idx = c.inputs.at("Index");
+            CM_CHECK(idx.shape.size() == 3 && same_tokens(q, idx) &&
+                         (idx.dtype == "i32" || idx.dtype == "i64"),
+                     "attention index shape or type");
+        }
         auto result = output(q);
         if (c.inputs.contains("KV")) {
             const auto& kv = c.inputs.at("KV");
-            CM_CHECK(kv.width() == h && same_tokens(q, c.inputs.at("Index")) &&
-                     kv.shape.at(0) == q.shape.at(0), "sparse attention shapes");
-            result.params["Sink"] = {{divide(q.width(), h)}, "fp32"};
+            CM_CHECK(kv.shape.size() == 3 && kv.width() == h && kv.shape.at(0) == q.shape.at(0),
+                     "sparse attention shapes");
+            result.params["Sink"] = {{heads(q.shape, h)}, "fp32"};
         } else {
             check_dense(c, h);
         }
-        CM_CHECK(q.shape.size() >= 2, "missing sequence dimension");
-        Int channels = prod(Shape(q.shape.begin() + 2, q.shape.end()));
-        result.aux["LSE"] = q.with_shape({q.shape.at(0), q.shape.at(1), channels / h}, "fp32");
+        result.aux["LSE"] = {{q.shape[0], q.shape[1], heads(q.shape, h)}, "fp32"};
         return result;
     }
 
@@ -124,14 +157,20 @@ struct Attention : Op {
 
     PartitionResult partition(const PartitionContext& c) const override {
         auto result = Op::partition(c);
+        CM_REQUIRE(PartitionError, c.x().whole_groups(c.mesh, c.op.op.args.at("head")),
+                   "attention requires complete query heads");
+        if (c.inputs.contains("Index")) check_tokens(c, "Index");
         if (c.inputs.contains("KV")) {
             const auto& kv = c.inputs.at("KV");
-            CM_REQUIRE(PartitionError, kv.at("tp") == "R", "sparse attention shapes");
-            CM_CHECK_DIVISIBLE(width(c.x().local(c.mesh)), c.op.op.args.at("head").get<Int>());
-            if (c.x().at("tp") == "S-1") {
-                result.grad_layout["KV"] = kv.place("tp", "P").layout;
-                result.params.at("Sink").layout["tp"] = "S-1";
+            auto layout = token_layout(c.x());
+            std::erase_if(layout, [](const auto& p) { return p.second == "S1"; });
+            CM_REQUIRE(PartitionError, kv.layout == layout, "sparse attention needs accessible keys");
+            for (auto& [group, place] : c.x().layout) {
+                if (place == "S0") continue;
+                if (place != "S1") result.params.at("Sink").layout[group] = "S-1";
+                layout[group] = "P";
             }
+            if (layout != kv.layout) result.grad_layout["KV"] = std::move(layout);
         } else {
             partition_dense(c, result);
         }
@@ -149,25 +188,41 @@ struct Attention : Op {
         Int window = args.value("window", Int{0});
         Int span = std::min(length, window ? window : length);
         if (c.inputs.contains("Index")) span = std::min(length, c.inputs.at("Index").logical.width());
-        Int tokens = q.logical.shape.at(1);
-        Int pairs = checked_mul(tokens, span);
-        if (args.value("causal", false) && tokens == length && span > 1) {
-            pairs -= checked_mul(span, span - 1) / 2;
-        }
         auto local = q.local(c.mesh);
-        Int count = sparse ? divide(width(local), h) : heads(local, h);
-        return prod({local.at(0), count, pairs});
+        Int tokens = local.at(1);
+        Int pairs = checked_mul(tokens, span);
+        if (args.value("causal", false)) {
+            // Last query aligns with the last key, including cached prefixes.
+            const Int active = std::min(length, tokens);
+            const Int ramp = std::max<Int>(0, span - 1 - (length - active));
+            pairs = checked_mul(active, span) - checked_mul(ramp, ramp + 1) / 2;
+        }
+        return prod({local[0], heads(local, h), pairs});
     }
 
     WorkProfile workload(const WorkloadContext& c) const override {
         Int h = c.logical_op().args.at("head");
         Int e = pairs(c.op, h);
         const auto& q = c.op.x();
+        const auto& inputs = c.op.inputs;
+        const auto& k = inputs.at(inputs.contains("KV") ? "KV" : "K").logical.dtype;
+        const auto& v = inputs.contains("KV") ? k : inputs.at("V").logical.dtype;
         const auto& dtype = q.logical.dtype;
+        const auto dy = grad_dtype(dtype);
         auto p = c.phase;
         bool forward = p.name == "Forward";
-        p.compute = combine(tc(prod({forward ? 4 : 10, e, h}), dtype, dtype),
-                            cuda(checked_mul(forward ? 5 : 10, e), "fp32", {{"Exp", e}}));
+        Int ops = prod({2, e, h});
+        // Backward replays QK, then multiplies dY by V, P by dY, and dS by K and Q.
+        auto work = tc(ops, dtype, k);
+        if (forward)
+            work = combine(std::move(work), tc(ops, dtype, v));
+        else {
+            work = combine(std::move(work), tc(ops, dy, v));
+            work = combine(std::move(work), tc(ops, dtype, dy));
+            work = combine(std::move(work), tc(ops, dy, k));
+            work = combine(std::move(work), tc(ops, dy, dtype));
+        }
+        p.compute = combine(std::move(work), cuda(checked_mul(forward ? 5 : 10, e), "fp32", {{"Exp", e}}));
         if (forward && c.logical_op().schema.estimate.empty()) {
             p.estimate = "fused attention, one pass over each operand";
         }
@@ -190,18 +245,19 @@ struct GroupLinear : PairedGradient {
 
     PartitionResult partition(const PartitionContext& c) const override {
         auto result = Op::partition(c);
-        if (c.x().at("tp") == "S-1") result.params.at("W").layout["tp"] = "S0";
+        CM_REQUIRE(PartitionError,
+                   c.x().whole_groups(c.mesh, c.op.logical.params.at("W").shape[1]) &&
+                       (!c.x().shards(-1) || c.x().logical.segments.empty()),
+                   "GroupLinear needs contiguous groups");
+        for (auto& [group, p] : c.x().layout)
+            if (p == "S-1") result.params.at("W").layout[group] = "S0";
         return result;
     }
 
     WorkProfile workload(const WorkloadContext& c) const override {
         const auto& x = c.op.x();
         const auto& w = c.local.params.at("W").logical;
-        const auto& y = c.local.outputs.at("Y").logical;
-        Int ops = prod({2, x.size(c.op.mesh), w.width()});
-        const auto& lhs = c.phase.name == "GradX" ? y : x.logical;
-        const auto& rhs = c.phase.name == "GradW" ? y : w;
-        return profile(c, tc(ops, lhs.dtype, rhs.dtype));
+        return profile(c, projection(c, prod({2, x.size(c.op.mesh), w.width()})));
     }
 };
 

@@ -38,7 +38,12 @@ template <class T> class Ports {
 
 public:
     Ports() = default;
-    Ports(std::initializer_list<std::pair<std::string, T>> pairs) : entries(pairs) {}
+    Ports(std::initializer_list<std::pair<std::string, T>> pairs) {
+        for (auto& [key, item] : pairs) {
+            CM_CHECK(!contains(key), "duplicate port ", key);
+            entries.emplace_back(key, item);
+        }
+    }
     auto begin() { return entries.begin(); }
     auto end() { return entries.end(); }
     auto begin() const { return entries.begin(); }
@@ -72,6 +77,9 @@ Int checked_add(Int a, Int b);
 Int bits(const std::string& dtype);
 Int nbytes(Int elements, const std::string& dtype);
 bool floating(const std::string& dtype);
+inline std::string grad_dtype(const std::string& dtype) {
+    return dtype == "fp4" || dtype == "fp8" ? "bf16" : dtype;
+}
 Shape strides(const Shape&);
 
 struct TensorSpec {
@@ -83,6 +91,9 @@ struct TensorSpec {
     Int width() const {
         CM_CHECK(!shape.empty(), "expected a feature dimension");
         return shape.back();
+    }
+    std::string sequence_axis() const {
+        return shape.size() >= 3 || (shape.size() == 2 && !floating(dtype)) ? "S1" : "S0";
     }
     TensorSpec with_shape(Shape dims, std::string type = "") const;
     TensorSpec width(Int n, std::string type = "") const;

@@ -29,7 +29,7 @@ static std::string resolve(const Node& n, const std::string& port) {
 
 static void check_declaration(const Phase& p) {
     CM_CHECK(!p.name.empty() && p.compute.empty() && p.estimate.empty() && !p.workspace &&
-                 p.comm.kind.empty() && !p.pre_gather_layout,
+                 p.comm == Transfer{} && !p.pre_gather_layout,
              "physical work in logical phase ", p.name);
     for (auto ports : {&p.reads, &p.writes})
         for (auto& a : *ports)
@@ -43,7 +43,12 @@ void finalize(Node& n) {
     check_declaration(n.forward);
     if (n.need.empty() && n.schema->conditional_aux)
         std::erase_if(n.forward.writes, [&](auto& a) { return n.aux.contains(a.ref); });
+    auto data = [&](const std::string& key) {
+        for (auto index : n.schema->metadata)
+            CM_CHECK(n.schema->inputs.at(index) != key, n.path, " metadata used as data ", key);
+    };
     auto source = [&](const auto& key) {
+        data(key);
         CM_CHECK((n.inputs.contains(key) && !n.inputs.at(key).empty()) || n.params.contains(key), n.path,
                  " missing forward input ", key);
     };
@@ -61,14 +66,25 @@ void finalize(Node& n) {
     }
     for (auto& [key, ref] : n.outputs) CM_CHECK(has(produced, key), n.path, " missing output ", key);
     std::unordered_set<std::string> written;
-    Names phases{"Forward"};
+    if (!n.schema->reverse.empty() && !n.need.empty()) {
+        CM_CHECK(n.backward->size() == 1 && n.need == Names{"X"} && n.dy == Names{"dY"} &&
+                     n.backward->front().reads == accesses({"dY"}) &&
+                     n.backward->front().writes == accesses({"dX"}),
+                 n.path, " invalid boundary transpose");
+    }
+    Names phases{"Forward", "Recompute", "Recompute.Route"};
     for (auto& phase : *n.backward) {
         check_declaration(phase);
         CM_CHECK(!has(phases, phase.name), n.path, " duplicate phase ", phase.name);
         phases.push_back(phase.name);
         Names refs;
         auto read = [&](const std::string& key) {
-            if (!has(n.dy, key)) refs.push_back(resolve(n, key));
+            if (has(n.dy, key)) return;
+            data(key);
+            CM_CHECK(!n.aux.contains(key) || has(produced, key), n.path, " undefined auxiliary ", key);
+            auto ref = resolve(n, key);
+            CM_CHECK(!ref.empty(), n.path, " absent input ", key);
+            refs.push_back(std::move(ref));
         };
         auto write = [&](const std::string& key) {
             CM_CHECK(key.starts_with("d") && has(n.need, key.substr(1)) && written.insert(key).second, n.path,
@@ -92,9 +108,9 @@ Model ModelIR::with_goals(const GradientTargets& target, bool cache) const {
     return model;
 }
 
-void differentiate(ModelIR& m, const GradientTargets& goals, bool cache) {
-    m.goals = goals;
-    m.seeds.clear();
+// The same reachability rules validate a saved graph without invoking any op rule.
+static Names walk_targets(ModelIR& m, const GradientTargets& goals, auto visit) {
+    Names seeds;
     using Set = std::unordered_set<std::string>;
     Set active, required, stopped(goals.stop.begin(), goals.stop.end());
     for (auto& v : goals.stop) CM_CHECK(m.ids.contains(v), "unknown stop-gradient value ", v);
@@ -119,32 +135,48 @@ void differentiate(ModelIR& m, const GradientTargets& goals, bool cache) {
         CM_CHECK(m.outputs.contains(target), "unknown gradient target ", target);
         auto refs = flatten(m.outputs.at(target));
         auto can_seed = [&](const auto& v) { return floating(m.spec(v).dtype); };
-        if (!goals.targets && std::none_of(refs.begin(), refs.end(), can_seed)) continue;
+
         for (auto& ref : refs) {
+            if (!goals.targets && !can_seed(ref)) continue;
             CM_CHECK(can_seed(ref), "gradient seed must be floating point");
-            if (live(ref) && required.insert(ref).second) m.seeds.push_back(ref);
+            if (live(ref) && required.insert(ref).second) seeds.push_back(ref);
         }
     }
-    TemplatesByKey<BackwardResult> results;
-    auto empty = std::make_shared<const BackwardResult>();
     for (auto it = m.nodes.rbegin(); it != m.nodes.rend(); ++it) {
         auto& n = *it;
-        n.need.clear();
-        n.dy.clear();
-        n.forward_reads.clear();
-        Names candidates;
+        Names candidates, need, dy;
         for (auto& [port, v] : n.outputs)
             if (required.contains(v)) {
-                n.dy.push_back("d" + port);
+                dy.push_back("d" + port);
                 append(candidates, n.logical->routes.at(port));
             }
         for (const auto* table : {&n.inputs, &n.params}) {
             for (auto& [port, v] : *table)
                 if (has(candidates, port) && live(v)) {
-                    n.need.push_back(port);
+                    need.push_back(port);
                     required.insert(v);
                 }
         }
+        visit(n, std::move(need), std::move(dy));
+    }
+    return seeds;
+}
+
+void validate_gradients(ModelIR& m) {
+    auto seeds = walk_targets(m, m.goals, [](const Node& n, const Names& need, const Names& dy) {
+        CM_CHECK(n.need == need && n.dy == dy, "inconsistent gradient routes at ", n.path);
+    });
+    CM_CHECK_EQ(seeds, m.seeds, "inconsistent gradient seeds");
+}
+
+void differentiate(ModelIR& m, const GradientTargets& goals, bool cache) {
+    m.goals = goals;
+    TemplatesByKey<BackwardResult> results;
+    auto empty = std::make_shared<const BackwardResult>();
+    m.seeds = walk_targets(m, goals, [&](Node& n, Names need, Names dy) {
+        n.need = std::move(need);
+        n.dy = std::move(dy);
+        n.forward_reads.clear();
         bool reuse = cache && n.logical_id && !(n.callbacks & (Infer | Backward));
         if (n.need.empty()) {
             n.backward = empty;
@@ -160,7 +192,7 @@ void differentiate(ModelIR& m, const GradientTargets& goals, bool cache) {
             });
         }
         finalize(n);
-    }
+    });
 }
 
 } // namespace costmodel::flow

@@ -13,6 +13,7 @@ struct Definition {
     std::shared_ptr<const Op> rule;
     unsigned callbacks = 0;
     std::shared_ptr<const Composition> components;
+    bool builtin = false;
 };
 
 class Registry {

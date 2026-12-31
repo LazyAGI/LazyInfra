@@ -25,43 +25,140 @@ Names flatten(const Json& outputs) {
     return refs;
 }
 
+static void check_routing(const ModelIR& m, const Node& n) {
+    if (n.op != "Combine" && n.op != "GroupedLinear" && n.op != "Dispatch") return;
+    const auto& input = n.inputs.at(n.op == "Dispatch" ? "Ids" : "Route");
+    auto producer = m.value(input).producer;
+    if (!producer) return;
+    const auto& source = m.nodes.at(producer->index);
+    if (n.op == "Combine" && source.op == "Dispatch") {
+        CM_CHECK_EQ(n.args.at("top"), m.spec(source.inputs.at("Weights")).width(), "route count");
+    } else if (n.args.contains("experts") && source.args.contains("experts")) {
+        CM_CHECK_EQ(n.args.at("experts"), source.args.at("experts"), "expert count");
+    }
+}
+
 Ports<TensorSpec> logical_inputs(const ModelIR& m, const Node& n) {
+    check_routing(m, n);
     Ports<TensorSpec> specs;
     for (size_t i = 0; i < n.sources.size(); ++i)
         if (auto v = n.sources[i]) specs[n.schema->inputs.at(i)] = m.tensors.at(v->index).spec;
     return specs;
 }
 
-static void complete(LogicalResult& r, const InferContext& c) {
+void complete(LogicalResult& r, const InferContext& c, bool restoring) {
     CM_CHECK_EQ(r.outputs.keys(), c.schema.outputs, "invalid output ports for ", c.schema.name);
     auto candidates = c.data_inputs();
-    if (r.forward.reads.empty() && r.forward.writes.empty() && r.forward.aliases.empty()) {
+    if (!restoring && r.forward.reads.empty() && r.forward.writes.empty() && r.forward.aliases.empty()) {
         auto reads = candidates, writes = r.outputs.keys();
         append(reads, r.params.keys());
         append(writes, r.aux.keys());
         r.forward.reads = accesses(reads);
         r.forward.writes = accesses(writes);
     }
-    if (r.routes.empty() && !c.schema.no_grad) {
-        std::erase_if(candidates,
-                      [&](auto& k) { return has(c.schema.nondiff, k) || !floating(c.inputs.at(k).dtype); });
-        append(candidates, r.params.keys());
+    std::erase_if(candidates,
+                  [&](auto& k) { return has(c.schema.nondiff, k) || !floating(c.inputs.at(k).dtype); });
+    for (auto& [key, t] : r.params)
+        if (floating(t.dtype)) candidates.push_back(key);
+    if (!restoring && r.routes.empty() && !c.schema.no_grad)
         for (auto& [key, t] : r.outputs)
             if (floating(t.dtype)) r.routes[key] = candidates;
-    }
     for (auto& [key, ports] : r.routes) {
-        CM_CHECK(r.outputs.contains(key), "unknown gradient output ", key);
-        for (auto& p : ports)
-            CM_CHECK(c.inputs.contains(p) || r.params.contains(p), "unknown gradient input ", p);
+        CM_CHECK(!c.schema.no_grad && r.outputs.contains(key) && floating(r.outputs.at(key).dtype),
+                 "invalid gradient output ", key);
+        for (auto& p : ports) CM_CHECK(has(candidates, p), "invalid gradient input ", p);
     }
     Names ports = c.schema.inputs;
     for (auto* table : {&r.outputs, &r.params, &r.aux}) {
         for (auto& [key, t] : *table) {
             CM_CHECK(!key.empty() && !has(ports, key), "duplicate port ", key);
+            CM_CHECK(!has(ports, "d" + key) && (!key.starts_with("d") || !has(ports, key.substr(1))),
+                     "ambiguous gradient port ", key);
             ports.push_back(key);
             t.check();
         }
     }
+}
+
+void ParameterBinding::parameter(Node& n, const std::string& slot, const TensorSpec& t) {
+    Json share = nullptr;
+    std::optional<Int> axis;
+    std::string id;
+    if (slot == n.schema->primary) {
+        if (n.schema->remat_axis) axis = *n.schema->remat_axis;
+        if (n.args.contains("share")) share = n.args.at("share");
+        if (share == "") share = nullptr;
+        if (share.is_object()) {
+            auto it = owners.find({share.at("owner"), share.at("slot")});
+            CM_CHECK(it != owners.end(), "unknown parameter slot ", share);
+            id = it->second;
+        } else if (!share.is_null())
+            id = shared[share.get<std::string>()];
+    }
+    if (id.empty()) {
+        id = "p" + std::to_string(m.owners.size());
+        m.owners.push_back(id);
+        m.parameters[id] = {t, n.id, slot, share, 0, axis};
+        if (share.is_string()) shared[share.get<std::string>()] = id;
+    }
+    auto& original = m.parameters.at(id);
+    CM_CHECK(original.spec == t && original.slot == slot && original.remat_axis == axis,
+             "shared parameter conflict ", share);
+    owners[{n.path, slot}] = id;
+    n.params[slot] = id;
+    n.weights.push_back({std::stoull(id.substr(1))});
+}
+
+Shape read_shape(const Json& dims, const Json& symbols) {
+    CM_CHECK(dims.is_array(), "invalid shape ", dims);
+    Shape shape;
+    for (const auto& dim : dims) {
+        const auto& v = dim.is_string() ? symbols.at(dim.get<std::string>()) : dim;
+        shape.push_back(read_count(v, "dimension"));
+    }
+    return shape;
+}
+
+Value input_value(const ModelIR& m, const std::string& ref) {
+    CM_CHECK(ref.starts_with("@") && ref.size() > 1, "invalid input ", ref);
+    auto& desc = m.input_specs.at(ref.substr(1));
+    TensorSpec t{read_shape(desc.at("shape"), m.symbols), desc.value("dtype", "bf16")};
+    if (desc.contains("segments")) t.segments = read_shape(desc.at("segments"));
+    t.check();
+    return {t, {}, desc.value("batch", true), desc.value("sequence_parallel", false)};
+}
+
+void check_model(const ModelIR& m) {
+    CM_CHECK(m.arguments.is_object() && m.symbols.is_object() && m.input_specs.is_object() &&
+                 m.inputs.size() == m.input_specs.size(),
+             "invalid input bindings");
+    CM_CHECK(m.flows.contains(m.entry) && m.outputs.size() == m.exports.size(), "invalid entry or exports");
+    CM_CHECK(m.communications.is_array(), "invalid communications");
+    for (const auto& rule : m.communications) {
+        CM_CHECK(rule.is_array() && rule.size() == 4, "invalid communication declaration");
+        communication_rules(rule.at(0), rule.at(1), rule.at(2), {rule.at(3)});
+    }
+    auto& root = m.flows.at(m.entry);
+    for (auto& [key, value] : m.arguments.items())
+        CM_CHECK(root.at("args").at(key).dump() == value.dump(), "conflicting argument ", key);
+    CM_CHECK_EQ(root.at("outputs").size(), m.exports.size(), "invalid root outputs");
+    for (size_t i = 0; i < m.exports.size(); ++i) {
+        auto& value = m.outputs.at(m.exports[i]);
+        CM_CHECK(!value.is_null() && value == root.at("outputs").at(i), "invalid export ", m.exports[i]);
+    }
+    for (auto& flow : m.flows)
+        for (auto key : {"wires", "inputs", "outputs"})
+            for (auto& ref : flatten(flow.at(key))) CM_CHECK(m.ids.contains(ref), "unknown wire ", ref);
+}
+
+std::string input_key(Json inputs, const Json& symbols) {
+    CM_CHECK(inputs.is_object() && symbols.is_object(), "missing logical inputs or symbols");
+    for (auto& row : inputs) {
+        if (row.value("dtype", "") == "bf16") row.erase("dtype");
+        if (row.value("batch", false)) row.erase("batch");
+        if (!row.value("sequence_parallel", true)) row.erase("sequence_parallel");
+    }
+    return inputs.dump() + symbols.dump();
 }
 
 namespace {
@@ -84,11 +181,8 @@ struct Wiring {
     }
 };
 
-struct Build : Wiring {
-    explicit Build(ModelIR& model) : m(model) {}
-    ModelIR& m;
-    std::unordered_map<std::string, std::string> shared;
-    std::map<std::pair<std::string, std::string>, std::string> owners;
+struct Build : Wiring, ParameterBinding {
+    explicit Build(ModelIR& model) : ParameterBinding{model} {}
     TemplatesByKey<LogicalResult> inferred;
 
     void value(const std::string& ref, Value value) {
@@ -99,48 +193,9 @@ struct Build : Wiring {
     void inputs() {
         CM_CHECK(m.input_specs.size() == m.inputs.size(), "input names must match the entry signature");
         for (auto& ref : m.inputs) {
-            auto& desc = m.input_specs.at(ref.substr(1));
-            TensorSpec t;
-            t.dtype = desc.value("dtype", "bf16");
-            CM_CHECK(desc.at("shape").is_array(), "invalid shape for ", ref);
-            for (auto& dim : desc.at("shape")) {
-                const auto& v = dim.is_string() ? m.symbols.at(dim.get<std::string>()) : dim;
-                CM_CHECK(v.is_number_integer(), "invalid dimension ", dim, " of ", ref);
-                t.shape.push_back(v.get<Int>());
-            }
-            t.check();
             wires.emplace(ref, ref);
-            value(ref, {t, {}, desc.value("batch", true), desc.value("sequence_parallel", false)});
+            value(ref, input_value(m, ref));
         }
-    }
-
-    void parameter(Node& n, const std::string& slot, const TensorSpec& t) {
-        Json share = nullptr;
-        std::optional<Int> axis;
-        std::string id;
-        if (slot == n.schema->primary) {
-            if (n.schema->remat_axis) axis = *n.schema->remat_axis;
-            if (n.args.contains("share")) share = n.args.at("share");
-            if (share == "") share = nullptr;
-            if (share.is_object()) {
-                auto it = owners.find({share.at("owner"), share.at("slot")});
-                CM_CHECK(it != owners.end(), "unknown parameter slot ", share);
-                id = it->second;
-            } else if (!share.is_null())
-                id = shared[share.get<std::string>()];
-        }
-        if (id.empty()) {
-            id = "p" + std::to_string(m.owners.size());
-            m.owners.push_back(id);
-            m.parameters[id] = {t, n.id, slot, share, 0, axis};
-            if (share.is_string()) shared[share.get<std::string>()] = id;
-        }
-        auto& original = m.parameters.at(id);
-        CM_CHECK(original.spec == t && original.slot == slot && original.remat_axis == axis,
-                 "shared parameter conflict ", share);
-        owners[{n.path, slot}] = id;
-        n.params[slot] = id;
-        n.weights.push_back({std::stoull(id.substr(1))});
     }
 
     void bind(Node& n, const Json& call, bool cache) {
@@ -164,6 +219,7 @@ struct Build : Wiring {
             xs[name] = m.spec(ref);
         }
         n.args = s.bind(call.at("args"));
+        check_routing(m, n);
         n.logical_id = inferred.resolve(logical_key(n, xs), n.logical, cache && !(n.callbacks & Infer),
                                         m.stats.infer, [&] {
                                             InferContext c{s, n.args, xs, n.schema};
@@ -215,13 +271,14 @@ Model ModelIRBuilder::build(Json program, Json inputs, const GradientTargets& go
         n.id = "n" + std::to_string(m.nodes.size());
         n.path = call.at("path");
         n.op = call.at("op");
-        n.line = call.at("line");
+        n.line = read_count(call.at("line"), "source line");
         n.layer = m.flows.at(n.path.substr(0, n.path.rfind('/'))).at("layer");
         static_cast<Definition&>(n) = registry.lookup(n.op);
         at_node(n, [&] { build.bind(n, call, cache); });
         m.nodes.push_back(std::move(n));
     }
     build.resolve(m.flows, m.outputs);
+    check_model(m);
     differentiate(m, goals, cache);
     return model;
 }
@@ -247,7 +304,8 @@ static void check_definition(const ModelIR& graph, const Json& program, const Re
         auto inputs = call.at("inputs");
         binding.translate(inputs);
         CM_CHECK(Json(node.path) == call.at("path") && Json(node.op) == call.at("op") &&
-                     node.line == call.at("line") && node.schema->bind(call.at("args")) == node.args &&
+                     node.line == read_count(call.at("line"), "source line") &&
+                     node.schema->bind(call.at("args")).dump() == node.args.dump() &&
                      inputs.size() == node.inputs.size(),
                  node.path, ": different ModelIR definition");
         for (size_t j = 0; j < inputs.size(); ++j) {
@@ -272,7 +330,7 @@ static void check_same_model(const ModelIR& a, const ModelIR& b) {
     for (size_t i = 0; i < a.nodes.size(); ++i) {
         const auto& x = a.nodes[i];
         const auto& y = b.nodes[i];
-        CM_CHECK(x.path == y.path && x.line == y.line && x.op == y.op && x.args == y.args &&
+        CM_CHECK(x.path == y.path && x.line == y.line && x.op == y.op && x.args.dump() == y.args.dump() &&
                      x.inputs == y.inputs && x.outputs == y.outputs &&
                      x.schema->version == y.schema->version &&
                      x.schema->implementation == y.schema->implementation,
@@ -286,32 +344,32 @@ ModelSet ModelIRBuilder::build_many(const Json& program, const std::vector<Logic
     CM_CHECK(!batches.empty(), "missing microbatches");
     ModelSet graphs{{}, {}, cache};
     // The program, registry, arguments and targets are fixed for this request.
+    std::unordered_map<std::string, Model> supplied;
     for (const auto& graph : existing) {
         CM_CHECK(graph && graph->goals == goals && graph->arguments.dump() == arguments.dump(),
                  "ModelIR arguments or gradient targets differ from request");
         if (graph != existing.front()) check_same_model(*existing.front(), *graph);
+        CM_CHECK(supplied.emplace(input_key(graph->input_specs, graph->symbols), graph).second,
+                 "ambiguous prebuilt ModelIR");
     }
     if (!program.is_null() && !existing.empty()) check_definition(*existing.front(), program, registry);
-    std::map<std::pair<std::string, std::string>, size_t> built;
+    std::unordered_map<std::string, size_t> built;
     for (const auto& [inputs, symbols] : batches) {
-        CM_CHECK(inputs.is_object() && symbols.is_object(), "missing logical inputs or symbols");
-        auto key = std::pair{inputs.dump(), symbols.dump()};
+        auto key = input_key(inputs, symbols);
         if (auto it = built.find(key); it != built.end()) {
             graphs.by_microbatch.push_back(it->second);
             continue;
         }
         Model model;
-        for (const auto& graph : existing) {
-            if (graph->input_specs.dump() == key.first && graph->symbols.dump() == key.second) {
-                CM_CHECK(!model, "ambiguous prebuilt ModelIR for microbatch ", graphs.by_microbatch.size());
-                model = graph;
-            }
-        }
+        if (auto it = supplied.find(key); it != supplied.end()) model = it->second;
         if (!model) {
             CM_CHECK(!program.is_null(), "missing ModelIR or definition for microbatch ",
                      graphs.by_microbatch.size());
             model = build(program, inputs, goals, symbols, arguments, cache);
         }
+        if (!graphs.models.empty() && graphs.models.front() != model)
+            CM_CHECK(graphs.models.front()->parameters == model->parameters,
+                     "inconsistent microbatch parameters");
         if (cache && std::none_of(model->nodes.begin(), model->nodes.end(),
                                   [](const Node& n) { return n.callbacks != 0; }))
             built.emplace(std::move(key), graphs.models.size());

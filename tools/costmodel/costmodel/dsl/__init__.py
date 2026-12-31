@@ -15,6 +15,8 @@ from costmodel import native
 GRAMMAR = Path(__file__).with_name("flow.lark")
 PARSER = Lark.open(GRAMMAR, parser="lalr", propagate_positions=True)
 MISSING = object()
+TENSOR = object()
+ABSENT = object()
 
 
 @dataclass(frozen=True)
@@ -64,7 +66,7 @@ class Signature:
         key = tuple((k, type(v), v) for k, v in options.items())
         if key not in self.bound:
             self.bound[key] = self.schema.bind(args)
-        return self.bound[key]
+        return {k: v.copy() if isinstance(v, dict) else v for k, v in self.bound[key].items()}
 
 
 @dataclass(frozen=True)
@@ -340,14 +342,14 @@ class Graph:
 
     def call(self, step, path, sources, env, stack, named):
         args = {k: resolve(v, env, path) for k, v in step.options.items()}
-        if step.name in self.definitions:
-            return self.expand(self.definitions[step.name], path, sources, args, stack)
-        op = self.signature(step.name)
-        for key, v in args.items():
+        for key, v in step.options.items():
             if isinstance(v, OwnerRef):
                 if key != "share" or v.alias not in named:
                     raise ValueError(f"{path}: unknown local parameter owner {v}")
                 args[key] = OwnerRef(named[v.alias], v.slot)
+        if step.name in self.definitions:
+            return self.expand(self.definitions[step.name], path, sources, args, stack)
+        op = self.signature(step.name)
         if op is None:
             raise ValueError(f"{path} line {step.line}: unknown Op/Flow {step.name}")
         try:
@@ -376,7 +378,10 @@ class Graph:
         self.flows[path] = {
             "layer": scope,
             "flow": flow.name,
-            "args": env,
+            "args": {
+                k: {"owner": v.alias, "slot": v.slot} if isinstance(v, OwnerRef) else v
+                for k, v in env.items()
+            },
             "inputs": sources,
             "children": children,
             "wires": wires,
@@ -508,6 +513,13 @@ def validate(graph):
                 raise ValueError(f"{name}: undefined template ${ref.name}")
             return flow.params[ref.name]
 
+        def param_type(value):
+            if not isinstance(value, Ref):
+                return type(value)
+            param = formal(value)
+            sample = param.choices[0] if param.choices else param.default
+            return None if sample is MISSING else type(sample)
+
         def check_body(body, scope, aliases):
             def lookup(wire):
                 base, _, field = wire.partition(".")
@@ -515,10 +527,10 @@ def validate(graph):
                     raise ValueError(f"{name}: unbound {wire}")
                 kind = scope[base]
                 if field and (
-                    kind == "tensor" or kind in graph.records and field not in graph.records[kind].fields
+                    kind in (TENSOR, ABSENT) or kind in graph.records and field not in graph.records[kind].fields
                 ):
                     raise ValueError(f"{name}: unknown field {wire}")
-                return "tensor" if field else kind
+                return TENSOR if field else kind
 
             for kind, start, steps, end in body:
                 refs = [lookup(w) for w in start]
@@ -531,32 +543,36 @@ def validate(graph):
                     f = formal(ref)
                     domain = f.choices or ((True, False) if type(f.default) is bool else ())
                     seen = set()
-                    branches = []
+                    branches, local_names = [], set()
                     for labels, block in arms:
                         for value in labels:
                             if not any(equal(value, v) for v in domain) or value in seen:
                                 raise ValueError(f"{name}: duplicate or invalid arm {value}")
                             seen.add(value)
                         inside = scope.copy()
-                        check_body(block, inside, aliases.copy())
+                        inner = aliases.copy()
+                        check_body(block, inside, inner)
+                        local_names.update(inner.keys() - aliases.keys())
                         if not set(end) <= inside.keys() - scope.keys():
                             raise ValueError(f"{name}: missing branch output {end}")
                         branches.append([inside[x] for x in end])
+                    # Branch aliases occupy instance paths, but do not escape as owners.
+                    aliases.update(dict.fromkeys(local_names, False))
                     if seen != set(domain):
                         raise ValueError(f"{name}: incomplete match")
                     refs = []
                     for col in zip(*branches):
-                        types = set(col) - {None}
+                        types = set(col) - {None, ABSENT}
                         if len(types) > 1:
                             raise ValueError(f"{name}: inconsistent branch outputs")
-                        refs.append(next(iter(types), None))
+                        refs.append(ABSENT if all(t is ABSENT for t in col) else next(iter(types), None))
                 elif kind == "absent":
-                    refs = ["tensor"]
+                    refs = [ABSENT]
                 elif kind == "construct":
                     record = graph.records.get(steps)
                     if not record or any(r in graph.records for r in refs):
                         raise ValueError(f"{name}: invalid record {steps}")
-                    record.construct(name, ["ref"] * len(refs))
+                    record.construct(name, [None if t is ABSENT else "ref" for t in refs])
                     refs = [steps]
                 elif kind in ("pipeline", "simd"):
                     for step in steps:
@@ -564,7 +580,8 @@ def validate(graph):
                         if repeated:
                             count_value, step = step
                             if isinstance(count_value, Ref):
-                                formal(count_value)
+                                if param_type(count_value) not in (None, int):
+                                    raise ValueError(f"{name} line {step.line}: repeat needs an integer")
                             elif count_value < 1:
                                 raise ValueError(f"{name}: invalid repeat")
                         if step.alias in aliases:
@@ -573,11 +590,13 @@ def validate(graph):
                             if isinstance(value, Ref):
                                 formal(value)
                             elif isinstance(value, OwnerRef) and (
-                                key != "share" or value.alias not in aliases
+                                key != "share" or not aliases.get(value.alias)
                             ):
                                 raise ValueError(f"{name}: invalid parameter owner")
                         if step.alias:
-                            aliases.add(step.alias)
+                            aliases[step.alias] = not repeated and kind != "simd"
+                        optional = ()
+                        where = f"{name} line {step.line} {step.name}"
                         if step.name in graph.definitions:
                             sub = graph.definitions[step.name]
                             visit(step.name)
@@ -585,28 +604,50 @@ def validate(graph):
                             outs = output_types[step.name].copy()
                             for key, f in sub.params.items():
                                 val = step.options.get(key, f.default)
-                                if not isinstance(val, Ref):
-                                    f.check(step.name, val)
+                                if isinstance(val, Ref):
+                                    expected = param_type(f.choices[0] if f.choices else f.default)
+                                    if f.default is not MISSING or f.choices:
+                                        if param_type(val) not in (None, expected):
+                                            raise ValueError(f"{where}: invalid type for {key}")
+                                else:
+                                    f.check(where, val)
                             if step.options.keys() - sub.params.keys():
                                 raise ValueError(f"{name}: unknown flow option")
                         else:
                             op = graph.signature(step.name)
                             if not op:
                                 raise ValueError(f"{name}:{step.line}: unknown {step.name}")
-                            op.bind(step.options, deferred=Ref)
-                            ins = ["tensor"] * op.n_in
-                            outs = ["tensor"] * op.n_out
+                            try:
+                                op.bind(step.options, deferred=Ref)
+                                for key, value in step.options.items():
+                                    if not isinstance(value, Ref):
+                                        continue
+                                    rule = op.options[key]
+                                    expected = int if rule is None else type(rule)
+                                    if expected in (bool, int) and param_type(value) not in (None, expected):
+                                        raise ValueError(f"invalid type for {key}")
+                            except ValueError as exc:
+                                raise ValueError(f"{where}: {exc}") from exc
+                            optional = op.optional
+                            ins = [TENSOR] * op.n_in
+                            outs = [TENSOR] * op.n_out
                         if kind == "simd":
                             if len(ins) != 1 or len(outs) != 1:
                                 raise ValueError(f"{name}: lane arity")
                             ins *= len(refs)
                             outs *= len(refs)
                         arity(name, refs, len(ins))
-                        for actual, expected in zip(refs, ins):
+                        for i, (actual, expected) in enumerate(zip(refs, ins)):
+                            if actual is ABSENT:
+                                if (0 if kind == "simd" else i) not in optional:
+                                    raise ValueError(f"{where}: missing required tensor")
+                                continue
                             if actual and expected and actual != expected:
                                 raise ValueError(f"{name}: port type conflict at {step.name}")
                         if repeated:
                             arity(name, outs, len(refs))
+                            if any(a and b and a != b for a, b in zip(refs, outs)):
+                                raise ValueError(f"{where}: repeat changes port types")
                         refs = outs
                 arity(name, refs, len(end))
                 for key, typ in zip(end, refs):
@@ -615,9 +656,11 @@ def validate(graph):
                     scope[key] = typ
 
         scope = flow.inputs.copy()
-        check_body(flow.statements, scope, set())
+        if name == next(iter(graph.definitions)):
+            scope = {k: kind or TENSOR for k, kind in scope.items()}
+        check_body(flow.statements, scope, {})
         for port, expected in flow.outputs.items():
-            if port not in scope or expected and scope[port] and expected != scope[port]:
+            if port not in scope or scope[port] is ABSENT or expected and scope[port] and expected != scope[port]:
                 raise ValueError(f"{name}: invalid output {port}")
         output_types[name] = [declared or scope[k] for k, declared in flow.outputs.items()]
         active.remove(name)

@@ -16,7 +16,12 @@ inline void check_aligned(const InferContext& c, const std::string& port) {
 }
 
 inline void check_aligned(const PartitionContext& c, const std::string& port) {
-    CM_REQUIRE(PartitionError, c.x().layout == c.inputs.at(port).layout, "layout mismatch at ", port);
+    const auto& x = c.x();
+    const auto& y = c.inputs.at(port);
+    CM_REQUIRE(PartitionError,
+               x.layout == y.layout && x.padded == y.padded &&
+                   (!x.shards(-1) || x.logical.segments == y.logical.segments),
+               "layout mismatch at ", port);
 }
 
 }  // namespace costmodel::flow

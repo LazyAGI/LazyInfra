@@ -127,7 +127,10 @@ class ExtensionTest(unittest.TestCase):
             def strategies(self, graph, hardware):
                 return [Strategy(), Strategy()]
 
-        graph = native.DistributedIR("candidate", "job", [native.Rank("a", 16), native.Rank("b", 32)])
+        graph = native.DistributedIR(
+            "candidate", "job", [native.Rank("a", 16), native.Rank("b", 32)],
+            resources=[native.Resource("sm", native.ResourceKind.SM_SLOTS, 1)],
+        )
         plans = Policies().plans(graph, native.HardwareModel([], []))
         self.assertIsInstance(plans, tuple)
         plan, other = plans
@@ -145,6 +148,8 @@ class ExtensionTest(unittest.TestCase):
         rank.set_remaining_work(0, exact)
         self.assertEqual(a.ranks[1].remaining_work[0], exact)
         self.assertEqual(b.ranks[1].remaining_work, ())
+        with self.assertRaises(ValueError):
+            a.active_phases = []
         a.active_phases = [[1]]
         with self.assertRaises(AttributeError):
             a.active_phases[0].append(2)

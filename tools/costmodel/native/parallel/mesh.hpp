@@ -30,11 +30,15 @@ struct LocalTensorSpec {
     Layout layout;
     Int stage = 0;
     Shape padded;
+    Shape row_segments; // Depthwise kernels follow the input channel segments along axis 0.
 
     bool operator==(const LocalTensorSpec&) const = default;
     std::string at(const std::string& group) const;
     LocalTensorSpec place(const std::string& group, const std::string& how) const;
     Shape local(const Mesh&) const;
+    void normalize_axes();
+    bool shards(Int axis) const;
+    bool whole_groups(const Mesh&, Int width) const;
     Int size(const Mesh& m) const { return prod(local(m)); }
     Json desc(const Mesh&) const;
 };

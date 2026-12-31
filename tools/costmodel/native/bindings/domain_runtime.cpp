@@ -75,10 +75,13 @@ void bind_graph(py::module_& m) {
 }
 
 #define CM_STATE(Type, field)                                                                                \
-    CM_REPLACE(Type, field)                                                                                  \
-        .def("set_" #field, [](Type& self, size_t index, decltype(Type::field)::value_type item) {           \
-            self.field.at(index) = std::move(item);                                                          \
-        })
+    def_property(#field, snapshot(&Type::field), [](Type& self, decltype(Type::field) rows) {                \
+        if constexpr (std::is_same_v<Type, RunState>)                                                        \
+            CM_CHECK_EQ(rows.size(), self.field.size(), "wrong row count for " #field);                      \
+        self.field = std::move(rows);                                                                        \
+    }).def("set_" #field, [](Type& self, size_t index, decltype(Type::field)::value_type item) {             \
+        self.field.at(index) = std::move(item);                                                              \
+    })
 
 void bind_state(py::module_& m) {
     using Indices = std::vector<Index>;
@@ -128,10 +131,10 @@ void bind_runtime(py::module_& m) {
            CM_DEFAULT(TimelineEvent, amount, 0));
     py::classh<SimulationResult>(m, "SimulationResult")
         .def(py::init<Plan, Status, std::optional<TimeNs>, std::vector<Bytes>, std::vector<TimelineEvent>,
-                      std::string>(),
+                      std::string, bool>(),
              py::arg("plan").none(false), py::arg("status"), py::arg("step_ns") = py::none(),
              py::arg("peak_bytes") = py::tuple(), py::arg("timeline") = py::tuple(),
-             py::arg("diagnostic") = "")
+             py::arg("diagnostic") = "", py::arg("mock") = false)
         .def_readonly("mock", &SimulationResult::mock)
         .def_readonly("plan", &SimulationResult::plan)
         .def_readonly("status", &SimulationResult::status)

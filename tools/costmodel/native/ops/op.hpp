@@ -53,7 +53,10 @@ struct InferContext {
     const Json& args;
     const Ports<TensorSpec>& inputs;
     std::shared_ptr<const Schema> definition; // Optional owner for retaining adapters.
-    const TensorSpec& x() const { return inputs.at(schema.inputs.at(0)); }
+    const TensorSpec& x() const {
+        CM_CHECK(!inputs.empty(), "missing input");
+        return inputs.begin()->second;
+    }
     Names data_inputs() const;
 };
 struct LogicalResult {
@@ -75,7 +78,10 @@ struct PartitionContext {
     const BackwardContext& op;
     const Mesh& mesh;
     const Ports<LocalTensorSpec>& inputs;
-    const LocalTensorSpec& x() const { return inputs.at(op.op.schema.inputs.at(0)); }
+    const LocalTensorSpec& x() const {
+        CM_CHECK(!inputs.empty(), "missing input");
+        return inputs.begin()->second;
+    }
 };
 struct PartitionResult {
     Ports<LocalTensorSpec> outputs, params, aux;

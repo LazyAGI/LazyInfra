@@ -16,6 +16,7 @@ void bind_domain(pybind11::module_& m) {
            CM_DEFAULT(HardwareModel, mock, false));
     record(m, "Measurement", CM_FIELD(Measurement, resource_id), CM_FIELD(Measurement, operation),
            CM_FIELD(Measurement, units), CM_FIELD(Measurement, elapsed_ns));
+    m.def("token_capacity", &token_capacity);
     record(m, "Microbatch", CM_FIELD(Microbatch, sequence_lengths), CM_FIELD(Microbatch, effective_tokens),
            CM_DEFAULT(Microbatch, inputs, py::dict()), CM_DEFAULT(Microbatch, symbols, py::dict()));
     py::classh<flow::LogicalInput>(m, "LogicalInput")
@@ -41,15 +42,11 @@ void bind_domain(pybind11::module_& m) {
            CM_FIELD(Ranking, rejected));
     record(m, "Prediction", CM_FIELD(Prediction, ranking), CM_FIELD(Prediction, elapsed_ns),
            CM_FIELD(Prediction, stage_ns), CM_FIELD(Prediction, cache_hits),
-           CM_FIELD(Prediction, cache_misses))
-        .def_readonly("mock", &Prediction::mock)
-        .def_readonly("cache", &Prediction::cache)
-        .def_readonly("calls", &Prediction::calls)
-        .def_property_readonly("models", table(&Prediction::models))
-        .def_property_readonly("by_microbatch", table(&Prediction::by_microbatch))
-        .def_property_readonly("graphs", table(&Prediction::graphs))
-        .def_property_readonly("outcomes", table(&Prediction::outcomes))
-        .def_property_readonly("batch_sizes", table(&Prediction::batch_sizes));
+           CM_FIELD(Prediction, cache_misses), CM_DEFAULT(Prediction, mock, false),
+           CM_DEFAULT(Prediction, cache, true), CM_DEFAULT(Prediction, models, py::tuple()),
+           CM_DEFAULT(Prediction, by_microbatch, py::tuple()), CM_DEFAULT(Prediction, graphs, py::tuple()),
+           CM_DEFAULT(Prediction, outcomes, py::tuple()), CM_DEFAULT(Prediction, batch_sizes, py::tuple()),
+           CM_DEFAULT(Prediction, calls, py::dict()));
 }
 
 }  // namespace costmodel

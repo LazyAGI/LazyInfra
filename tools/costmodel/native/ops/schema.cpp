@@ -11,10 +11,25 @@ void Schema::check() const {
     std::set<std::string> ports;
     for (auto list : {&inputs, &outputs})
         for (auto& p : *list) CM_CHECK(!p.empty() && ports.insert(p).second, name, " duplicate port ", p);
-    for (auto list : {&optional, &metadata})
-        for (auto i : *list) CM_CHECK(i >= 0 && size_t(i) < inputs.size(), name, " invalid port index ", i);
-    for (auto& [key, v] : options.items())
-        CM_CHECK(!v.is_object() && !(v.is_array() && v.empty()), name, " invalid option ", key);
+    for (auto& p : ports) CM_CHECK(!ports.contains("d" + p), name, " gradient port collision d", p);
+    for (auto& p : nondiff) CM_CHECK(has(inputs, p), name, " unknown nondiff input ", p);
+    for (auto list : {&optional, &metadata}) {
+        std::set<int> seen;
+        for (auto i : *list)
+            CM_CHECK(i >= 0 && size_t(i) < inputs.size() && seen.insert(i).second, name,
+                     " invalid or duplicate port index ", i);
+    }
+    if (!reverse.empty())
+        CM_CHECK(inputs == Names{"X"} && outputs == Names{"Y"}, name, " reverse requires X -> Y");
+    Names required;
+    for (auto& [key, v] : options.items()) {
+        CM_CHECK(!v.is_object() &&
+                     !(v.is_array() &&
+                       (v.empty() || !std::ranges::all_of(v, [](const Json& x) { return x.is_string(); }))),
+                 name, " invalid option ", key);
+        if (v.is_null()) required.push_back(key);
+    }
+    bind(Json::object(), required);
 }
 
 // null denotes a required positive integer. Arrays are enums, first spelling is the default.
@@ -25,12 +40,8 @@ Json Schema::bind(const Json& provided, const Names& deferred) const {
     Json args = Json::object();
     for (auto& [key, rule] : options.items()) {
         if (has(deferred, key)) continue;
-        if (!provided.contains(key)) {
-            CM_CHECK(!rule.is_null(), "missing option ", key);
-            args[key] = rule.is_array() ? rule.front() : rule;
-            continue;
-        }
-        const auto& v = provided.at(key);
+        CM_CHECK(provided.contains(key) || !rule.is_null(), "missing option ", key);
+        const auto& v = provided.contains(key) ? provided.at(key) : rule.is_array() ? rule.front() : rule;
         bool ok;
         if (key == "share")
             ok = v.is_string() || (v.is_object() && v.contains("owner") && v.contains("slot") &&

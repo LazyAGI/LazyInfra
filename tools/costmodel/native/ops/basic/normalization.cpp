@@ -11,6 +11,7 @@ Int group_width(const InferContext& c) {
 struct Normalize final : Op {
     LogicalResult infer(const InferContext& c) const override {
         const auto& x = c.x();
+        CM_CHECK(floating(x.dtype), "normalization needs floating point input");
         const auto& name = c.schema.implementation;
         const Int group = group_width(c);
         const Int blocks = divide(x.width(), group);
@@ -19,11 +20,11 @@ struct Normalize final : Op {
         if (name == "GatedNorm") check_aligned(c, "Gate");
 
         const bool channel = c.args.value("affine", "") == "channel";
-        r.params["W"] = {{channel ? x.width() : group}};
+        r.params["W"] = {{channel ? x.width() : group}, "bf16", channel ? x.segments : Shape{}};
         auto shape = x.shape;
         if (group == x.width()) shape.pop_back();
         else shape.back() = blocks;
-        const auto stats = x.with_shape(std::move(shape), "fp32");
+        const TensorSpec stats{std::move(shape), "fp32"};
         if (name == "LayerNorm") {
             r.params["B"] = {{group}};
             r.aux["mean"] = stats;
@@ -41,7 +42,12 @@ struct Normalize final : Op {
             p.reads = {"X", "rstd", "dY"};
             if (has(c.need, "X")) p.reads.emplace_back("W");
         } else if (name == "LayerNorm") {
-            p.reads = {"X", "W", "mean", "rstd", "dY"};
+            if (c.need == Names{"B"})
+                p.reads = {"dY"};
+            else if (has(c.need, "X"))
+                p.reads = {"X", "W", "mean", "rstd", "dY"};
+            else
+                p.reads = {"X", "mean", "rstd", "dY"};
         } else {
             p.reads = {"X", "Gate", "W", "rstd", "dY"};
         }
@@ -51,9 +57,8 @@ struct Normalize final : Op {
     PartitionResult partition(const PartitionContext& c) const override {
         const auto& op = c.op.op;
         if (op.schema.implementation == "GatedNorm") check_aligned(c, "Gate");
-        const auto shape = c.x().local(c.mesh);
-        CM_CHECK(!shape.empty(), "expected a normalization dimension");
-        CM_CHECK_DIVISIBLE(shape.back(), group_width(op));
+        CM_REQUIRE(PartitionError, c.x().whole_groups(c.mesh, group_width(op)),
+                   "normalization group spans shards");
         auto r = Op::partition(c);
         if (op.args.value("affine", "") == "channel") {
             auto& layout = r.params.at("W").layout;
@@ -78,6 +83,10 @@ struct Normalize final : Op {
             p.compute = forward ? cuda(checked_add(checked_mul(4, elements), rows), "fp32", {{"Rsqrt", rows}})
                                 : rms_gradient(c, elements);
         } else if (name == "LayerNorm") {
+            if (!forward && logical.need == Names{"B"}) {
+                p.compute = cuda(std::max<Int>(0, elements - c.local.params.at("B").size(c.op.mesh)));
+                return p;
+            }
             if (!forward) p.estimate = "fused layer normalization";
             p.compute = cuda(checked_mul(forward ? 7 : 12, elements), "fp32", {{"Rsqrt", forward ? rows : 0}});
         } else {

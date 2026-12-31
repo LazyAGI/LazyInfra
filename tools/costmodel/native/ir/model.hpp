@@ -65,6 +65,7 @@ struct Parameter {
     std::string owner, slot;
     Json share;
     Int version;
+    bool operator==(const Parameter&) const = default;
     std::optional<Int> remat_axis;
 };
 
@@ -86,6 +87,23 @@ struct ModelIR {
     std::shared_ptr<const ModelIR> with_goals(const GradientTargets&, bool cache) const;
 };
 
+struct ParameterBinding {
+    ModelIR& m;
+    std::unordered_map<std::string, std::string> shared;
+    std::map<std::pair<std::string, std::string>, std::string> owners;
+    void parameter(Node&, const std::string& slot, const TensorSpec&);
+};
+
+inline Int read_count(const Json& value, const char* field) {
+    CM_CHECK(value.is_number_integer() && value.get<Int>() >= 0, "invalid ", field, " ", value);
+    return value.get<Int>();
+}
+Shape read_shape(const Json& dims, const Json& symbols = Json::object());
+Value input_value(const ModelIR&, const std::string& ref);
+std::string input_key(Json inputs, const Json& symbols);
+void complete(LogicalResult&, const InferContext&, bool restoring = false);
+void check_model(const ModelIR&);
+void validate_gradients(ModelIR&);
 Names flatten(const Json& outputs);
 Ports<TensorSpec> logical_inputs(const ModelIR&, const Node&);
 void differentiate(ModelIR&, const GradientTargets&, bool cache);
@@ -102,7 +120,7 @@ template <class F> decltype(auto) at_node(const Node& node, F&& action) {
         CM_THROW(Error, node.path, " (line ", node.line, ", ", node.op, "): ", e.what());
     } catch (const std::out_of_range& e) {
         CM_THROW(ShapeError, node.path, " (line ", node.line, ", ", node.op, "): ", e.what());
-    } catch (const Json::exception& e) {
+    } catch (const std::exception& e) {
         CM_THROW(Error, node.path, " (line ", node.line, ", ", node.op, "): ", e.what());
     }
 }

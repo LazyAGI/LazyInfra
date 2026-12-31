@@ -10,22 +10,12 @@ from .native import Prediction, PredictRequest
 
 
 def _sequence_lengths(specs, bindings):
-    # Prefer the token axis to other modalities, independent of JSON key order.
-    batched = [spec for spec in specs.values() if spec.get("batch", True)]
-    shapes = [spec["shape"] for spec in batched or specs.values()]
-    sequences = [shape for shape in shapes if "S" in shape]
-    sizes = set()
-    for shape in sequences or shapes:
-        if not shape:
-            continue
-        batch = shape[0] if len(shape) >= 3 or shape[0] == "B" else 1
-        seq = "S" if sequences else shape[max(0, len(shape) - 2)]
-        sizes.add((bindings.get(batch, batch), bindings.get(seq, seq)))
-    if len(sizes) != 1:
+    size = n.token_capacity(specs, bindings)
+    if size is None:
         raise ValueError("ambiguous token dimensions, specify sequence_lengths")
-    batch, seq = sizes.pop()
-    if type(batch) is not int or batch < 1:
-        raise ValueError("expected a positive batch size")
+    batch, seq = size
+    if not batch or not seq:
+        raise ValueError("expected positive batch and sequence sizes")
     return [seq] * batch
 
 
@@ -68,7 +58,7 @@ def _workload(config, model, workload):
     return n.Workload(name, batches)
 
 
-def _candidate(item, index, policy):
+def _candidate(item, index, policy, reserved):
     if isinstance(item, n.ParallelCandidate):
         if not policy:
             return item
@@ -90,7 +80,12 @@ def _candidate(item, index, policy):
     mesh = options.pop("mesh")
     if not isinstance(mesh, n.Mesh):
         mesh = n.Mesh(**mesh)
-    name = options.pop("candidate_id", f"candidate-{index}")
+    name = options.pop("candidate_id", None)
+    if name is None:
+        while f"candidate-{index}" in reserved:
+            index += 1
+        name = f"candidate-{index}"
+        reserved.add(name)
     return n.ParallelCandidate(
         name, mesh, policy={**policy, **options.pop("policy", {})}, **options
     )
@@ -115,7 +110,7 @@ def load_request(
     cache=True,
 ) -> PredictRequest:
     """Accept Flow text/path, an expanded definition, or a bound Flow IR 2 model."""
-    if not mock:
+    if mock is not True:
         raise RuntimeError(
             "prediction requires mock=True until rank compilation and simulation are available"
         )
@@ -139,8 +134,9 @@ def load_request(
         if goal_keys & training.keys()
         else None
     )
+    prepared = None
     if isinstance(source, dict) and source.get("schema") == "flow.model.2":
-        source = n.load(source, goals, cache)
+        prepared = source = n.load(source, None if "autograd" in source else goals, cache)
     if isinstance(source, n.ModelIR):
         models, source = (source, *models), None
     first = models[0] if models else None
@@ -154,9 +150,9 @@ def load_request(
         if specification is None:
             devices = [n.Device(f"mock-{i}", None, 0, 0, {}, 0) for i in range(2)]
             specification = n.HardwareModel(devices, [], mock=True)
-        hardware = (calibrator or HardwareCalibrator()).calibrate(
-            specification, measurements
-        )
+        if calibrator is None:
+            calibrator = HardwareCalibrator()
+        hardware = calibrator.calibrate(specification, measurements)
 
     if candidates is None:
         candidates = cfg.get(
@@ -167,11 +163,20 @@ def load_request(
             ],
         )
     policy = {k: v for k, v in training.items() if k not in goal_keys}
-    if isinstance(candidates, (str, bytes, dict)):
+    if isinstance(candidates, (n.Mesh, n.ParallelCandidate, dict)):
+        candidates = [candidates]
+    if isinstance(candidates, (str, bytes)):
         raise TypeError("candidates must be a sequence of candidates")
-    space = [_candidate(item, i, policy) for i, item in enumerate(candidates)]
+    candidates = list(candidates)
+    reserved = {
+        item.get("candidate_id") if isinstance(item, dict) else getattr(item, "candidate_id", None)
+        for item in candidates
+    }
+    space = [_candidate(item, i, policy, reserved) for i, item in enumerate(candidates)]
     if strategies is None:
         strategies = cfg.get("strategies", ["mock-a", "mock-b"])
+    if isinstance(strategies, n.ScheduleStrategy):
+        strategies = [strategies]
     if isinstance(strategies, (str, bytes, dict)):
         raise TypeError("strategies must be a sequence of strategies")
     selected = [n.MockStrategy(s) if isinstance(s, str) else s for s in strategies]
@@ -186,12 +191,13 @@ def load_request(
         selected,
         capacity,
         cache,
+        prepared,
     )
 
 
 class CostModel:
     def __init__(self, *, mock=False, **backends):
-        if not mock:
+        if mock is not True:
             raise RuntimeError("only CostModel.mock() is available")
         self._driver = n.CostModel.mock(**backends)
 

@@ -1,5 +1,5 @@
 #include "bindings/convert.hpp"
-#include "ops/op.hpp"
+#include "ir/model.hpp"
 #include "bindings/views.hpp"
 
 namespace costmodel::flow {
@@ -33,11 +33,11 @@ void bind_types(py::module_& m) {
         .def_readonly("sp", &Mesh::sp)
         .def_property_readonly("gtp_remat", &Mesh::gtp_remat)
         .def_property_readonly("replica", &Mesh::replica)
-        .def("__eq__", [](const Mesh& a, const Mesh& b) { return a == b; });
+        .def("__eq__", [](const Mesh& a, const Mesh& b) { return a == b; }, py::is_operator());
 
     py::class_<TensorSpec>(m, "TensorSpec")
-        .def(py::init([](Shape dims, std::string dtype, Shape segments) {
-                 TensorSpec t{dims, dtype, segments};
+        .def(py::init([](const Json& dims, std::string dtype, const Json& segments) {
+                 TensorSpec t{read_shape(dims), dtype, read_shape(segments)};
                  t.check();
                  return t;
              }),
@@ -45,9 +45,19 @@ void bind_types(py::module_& m) {
         .def_property_readonly("shape", binding::table(&TensorSpec::shape))
         .def_readonly("dtype", &TensorSpec::dtype)
         .def_property_readonly("segments", binding::table(&TensorSpec::segments))
-        .def("width", py::overload_cast<Int, std::string>(&TensorSpec::width, py::const_), "n"_a,
-             "dtype"_a = "")
-        .def("with_shape", &TensorSpec::with_shape, "shape"_a, "dtype"_a = "");
+        .def(
+            "width",
+            [](const TensorSpec& t, const Json& width, std::string type) {
+                CM_CHECK(width.is_number_integer(), "expected integer width");
+                return t.width(width.get<Int>(), type);
+            },
+            "n"_a, "dtype"_a = "")
+        .def(
+            "with_shape",
+            [](const TensorSpec& t, const Json& shape, std::string type) {
+                return t.with_shape(read_shape(shape), type);
+            },
+            "shape"_a, "dtype"_a = "");
     py::class_<LocalTensorSpec>(m, "LocalTensorSpec")
         .def(py::init<TensorSpec, Layout, Int, Shape>(), "logical"_a, "layout"_a = Layout{}, "stage"_a = 0,
              "padded"_a = Shape{})
@@ -55,6 +65,7 @@ void bind_types(py::module_& m) {
         .def_property_readonly("layout", binding::snapshot(&LocalTensorSpec::layout))
         .def_readonly("stage", &LocalTensorSpec::stage)
         .def_property_readonly("padded", binding::table(&LocalTensorSpec::padded))
+        .def_property_readonly("row_segments", binding::table(&LocalTensorSpec::row_segments))
         .def("at", &LocalTensorSpec::at)
         .def("place", &LocalTensorSpec::place)
         .def("local", &LocalTensorSpec::local)

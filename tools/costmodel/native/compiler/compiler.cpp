@@ -23,13 +23,13 @@ static void bind_inputs(PartitionedIRBuilder& builder) {
     for (const auto& key : model.inputs) {
         const auto& input = model.value(key);
         LocalTensorSpec spec{input.spec};
-        if (input.batch) {
+        if (input.batch && !input.spec.shape.empty()) {
             for (const auto& g : mesh.data_axes()) {
                 if (mesh.degree(g) > 1) spec.layout[g] = "S0";
             }
         }
         if (mesh.sequence() && input.sequence_parallel) {
-            spec.layout["tp"] = spec.logical.shape.size() >= 3 ? "S1" : "S0";
+            spec.layout["tp"] = spec.logical.sequence_axis();
         }
         builder.declare(key, std::move(spec), Origin::Input);
     }
@@ -62,28 +62,53 @@ static std::shared_ptr<const Plan> forward(PartitionedIRBuilder& builder, Templa
     for (const auto& [port, key] : op.aux) {
         if (produced(plan->forward, port)) refs[port] = builder.declare(key, local.aux.at(port));
     }
-    Int stage = inputs.at(op.schema->inputs.at(0)).stage;
+    Int stage = plan->stage;
     weights.bind_reads(id, stage, plan->forward, refs, Period::Forward);
     builder.node(id, stage, std::move(refs));
     builder.emit(id, plan->forward, builder.graph().nodes.at(id.index).ports, Period::Forward);
     return plan;
 }
 
-std::shared_ptr<const PartitionedIR> partition(Model model, const Mesh& mesh, const Json& training, bool cache) {
-    CM_CHECK(model && training.is_object(), "expected ModelIR and training options");
-    mesh.check();
-    Json options = training;
+Json effective_policy(const ModelIR& model, Json options) {
+    CM_CHECK(options.is_object(), "expected training options");
     auto defaults = GradientTargets{}.portable();
-    auto goals = model->goals.portable();
-    for (auto& [key, value] : goals.items()) {
-        CM_CHECK(!training.contains(key) || training.at(key) == value,
-                 "gradient targets changed, rebuild the logical graph");
-        if (defaults.at(key) != value) options[key] = value;
+    auto goals = model.goals.portable();
+    for (auto& [key, value] : options.items()) {
+        if (defaults.contains(key)) continue;
+        CM_CHECK(key == "recompute" || key == "replay_rng" || key == "unsharded" || key == "retain_forward" ||
+                     key == "release_after_recompute",
+                 "unknown training option ", key);
+        auto selected = selection(options, key);
+        Names names(selected.begin(), selected.end());
+        std::sort(names.begin(), names.end());
+        value = std::move(names);
     }
+    for (auto& [key, value] : goals.items()) {
+        CM_REQUIRE(PartitionError, !options.contains(key) || options.at(key) == value,
+                   "gradient targets changed, rebuild the logical graph");
+        if (defaults.at(key) != value) options[key] = value;
+        else
+            options.erase(key);
+    }
+    for (auto key : {"recompute", "replay_rng", "unsharded", "retain_forward", "release_after_recompute"})
+        if (options.contains(key) && options.at(key).empty()) options.erase(key);
+    return options;
+}
+
+std::shared_ptr<const PartitionedIR> partition(Model model, const Mesh& mesh, const Json& training,
+                                               bool cache) {
+    Stats stats;
+    return partition_traced(std::move(model), mesh, training, cache, stats);
+}
+
+std::shared_ptr<const PartitionedIR> partition_traced(Model model, const Mesh& mesh, const Json& training,
+                                                      bool cache, Stats& stats) {
+    CM_CHECK(model, "expected ModelIR");
+    mesh.check();
+    auto options = effective_policy(*model, training);
     PartitionedIRBuilder builder(model, mesh, options);
     Weights weights(builder);
     bind_inputs(builder);
-    Stats stats;
     Templates templates(mesh, cache, stats);
     Plans plans;
     plans.reserve(model->nodes.size());
@@ -110,14 +135,31 @@ std::vector<std::shared_ptr<const PartitionedIR>> partition_batch(Model model, c
     if (workers < 2 ||
         std::any_of(model->nodes.begin(), model->nodes.end(), [](auto& n) { return n.callbacks != 0; }))
         workers = 1;
+    std::vector<std::exception_ptr> errors(meshes.size());
     auto compile = [&](size_t first) {
-        for (size_t i = first; i < meshes.size(); i += workers)
-            results[i] = partition(model, meshes[i], training, cache);
+        for (size_t i = first; i < meshes.size(); i += workers) {
+            try {
+                results[i] = partition(model, meshes[i], training, cache);
+            } catch (...) {
+                errors[i] = std::current_exception();
+                break;
+            }
+        }
     };
     std::vector<std::future<void>> tasks;
     for (size_t i = 1; i < workers; ++i) tasks.push_back(std::async(std::launch::async, compile, i));
     compile(0);
     for (auto& task : tasks) task.get();
+    for (size_t i = 0; i < errors.size(); ++i) {
+        if (!errors[i]) continue;
+        try {
+            std::rethrow_exception(errors[i]);
+        } catch (const PartitionError& e) {
+            CM_THROW(PartitionError, "mesh[", i, "]: ", e.what());
+        } catch (const Error& e) {
+            CM_THROW(Error, "mesh[", i, "]: ", e.what());
+        }
+    }
     return results;
 }
 

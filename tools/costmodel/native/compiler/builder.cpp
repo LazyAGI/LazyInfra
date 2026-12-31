@@ -98,32 +98,42 @@ void PartitionedIRBuilder::alias(LocalId ref, LocalId source, const View& view, 
     CM_CHECK(!out.storage, "multiple writes to ", out.name);
     CM_CHECK_EQ(out.spec.logical.dtype, src.spec.logical.dtype, "view dtype mismatch");
     CM_CHECK_EQ(out.spec.stage, src.spec.stage, "cross-stage view");
-    out.strides = view.strides.empty() ? src.strides : view.strides;
+    const auto dense = strides(src.local);
+    out.strides = view.strides.empty() ? dense : view.strides;
     CM_CHECK_EQ(out.strides.size(), out.local.size(), "view rank mismatch");
-    out.offset = checked_add(src.offset, view.offset);
-    if (!view.strides.empty()) {
-        auto dense = strides(src.local);
-        if (src.strides != dense) {
-            // A slice offset is in the parent's logical coordinates. Translate each
-            // coordinate with the inherited physical pitch, preserving the base.
-            CM_CHECK(view.strides == dense, "non-contiguous rank change requires Copy");
-            out.strides = src.strides;
-            out.offset = src.offset;
-            Int delta = view.offset;
-            for (size_t i = 0; i < dense.size(); ++i) {
-                Int pitch = std::max<Int>(1, dense.at(i));
-                out.offset = checked_add(out.offset, checked_mul(delta / pitch, out.strides.at(i)));
-                delta %= pitch;
-            }
-        }
+    CM_CHECK(view.offset >= 0, "negative view offset");
+    Int last = view.offset;
+    for (size_t i = 0; i < out.local.size(); ++i) {
+        CM_CHECK(out.strides[i] >= 0, "negative view stride");
+        if (out.elements) last = checked_add(last, checked_mul(out.local[i] - 1, out.strides[i]));
     }
-    if (out.bytes) {
-        Int stop = checked_add(out.offset, 1);
-        for (size_t i = 0; i < out.local.size(); ++i) {
-            stop = checked_add(stop, checked_mul(out.local.at(i) - 1, out.strides.at(i)));
+    CM_CHECK(!out.elements || last < src.elements, "view exceeds parent ", src.name);
+    out.offset = checked_add(src.offset, view.offset);
+    if (src.elements && src.strides != dense) {
+        // Decode logical steps in the immediate parent. A carry across a pitched
+        // dimension would make the result non-affine and require a copy.
+        Shape extent(dense.size());
+        auto translate = [&](Int delta, Int steps) {
+            Int physical = 0;
+            for (size_t i = 0; i < dense.size(); ++i) {
+                Int coord = delta / dense[i];
+                delta %= dense[i];
+                extent[i] = checked_add(extent[i], checked_mul(steps, coord));
+                CM_CHECK(!out.elements || extent[i] < src.local[i], "view crosses non-contiguous dimension");
+                physical = checked_add(physical, checked_mul(coord, src.strides[i]));
+            }
+            return physical;
+        };
+        out.offset = checked_add(src.offset, translate(view.offset, 1));
+        if (out.strides == dense) {
+            // An unchanged axis inherits its physical pitch even for a singleton or empty slice.
+            for (size_t i = 0; i < out.local.size(); ++i)
+                CM_CHECK(!out.elements || out.local[i] <= src.local[i] - extent[i], "view exceeds parent");
+            out.strides = src.strides;
+        } else if (out.elements) {
+            for (size_t i = 0; i < out.local.size(); ++i)
+                out.strides[i] = translate(out.strides[i], out.local[i] - 1);
         }
-        CM_CHECK(nbytes(stop, out.spec.logical.dtype) <= ir.storage.at(src.storage.index).capacity,
-                 "view exceeds storage for ", out.name);
     }
     out.origin = Origin::Phase;
     out.producer = producer;
@@ -139,6 +149,7 @@ void PartitionedIRBuilder::access(LocalPhase& phase, const Access& a, LocalId re
     auto& item = ir.values.at(ref.index);
     CM_CHECK(item.storage && (write || item.producer != id), phase.id(), ": missing ", item.name);
     Int elements = a.elements.value_or(item.elements);
+    CM_CHECK(!write || a.region != "full" || elements == item.elements, "incomplete write to ", item.name);
     Int bytes = checked_mul(a.count, nbytes(elements, item.spec.logical.dtype));
     auto& list = write ? phase.writes : phase.reads;
     list.push_back({a.ref, ref, a.count, a.region, elements, bytes});
@@ -173,6 +184,7 @@ void PartitionedIRBuilder::emit(PhaseOwner owner, const Phase& phase, const Bind
     if (phase.pre_gather_layout) {
         LocalPhase gather;
         gather.node = step.node;
+        gather.route_gather = true;
         gather.owner = step.owner;
         gather.name = step.name;
         gather.period = period;
@@ -248,9 +260,10 @@ std::shared_ptr<const PartitionedIR> PartitionedIRBuilder::publish(std::vector<L
         if (v.origin != Origin::Phase || v.gradient_of) continue;
         for (const auto& [group, placement] : v.spec.layout) {
             if (placement != "P") continue;
-            CM_CHECK(std::any_of(v.uses.begin(), v.uses.end(),
-                                 [](const auto& use) { return use.kind == UseKind::Read; }),
-                     v.name, ": unresolved Partial output on ", group);
+            CM_REQUIRE(PartitionError,
+                       std::any_of(v.uses.begin(), v.uses.end(),
+                                   [](const auto& use) { return use.kind == UseKind::Read; }),
+                       v.name, ": unresolved Partial output on ", group);
         }
     }
     ir.parameters = std::move(parameters);

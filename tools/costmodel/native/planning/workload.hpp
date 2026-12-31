@@ -9,6 +9,34 @@
 
 namespace costmodel {
 
+// Prefer the symbolic token modality over e.g. a simultaneous image input.
+// A rank-2 floating activation is [T,H] unless B or S identifies a batch.
+inline std::optional<std::pair<Index, Index>> token_capacity(const flow::Json& inputs,
+                                                             const flow::Json& symbols) {
+    std::optional<std::pair<Index, Index>> size;
+    int best = -1;
+    for (auto& spec : inputs) {
+        const auto& dims = spec.at("shape");
+        if (dims.empty()) continue;
+        bool symbolic = flow::has(dims, "S");
+        bool batch = spec.value("batch", true);
+        int priority = 2 * int(batch) + int(symbolic);
+        if (priority < best) continue;
+        auto shape = flow::read_shape(dims, symbols);
+        bool batched = batch && (dims.size() >= 3 ||
+                                 (dims.size() == 2 && (dims[0] == "B" || dims[1] == "S" ||
+                                                       !flow::floating(spec.value("dtype", "bf16")))));
+        auto axis = symbolic ? std::find(dims.begin(), dims.end(), "S") - dims.begin() : int(batched);
+        std::pair<Index, Index> current{batched ? shape[0] : 1, shape.at(axis)};
+        if (priority > best)
+            size = current;
+        else if (size != current)
+            size.reset();
+        best = priority;
+    }
+    return size;
+}
+
 struct Microbatch {
     std::vector<Index> sequence_lengths;
     Index effective_tokens;
@@ -22,9 +50,16 @@ struct Workload {
     bool operator==(const Workload&) const = default;
 
     std::vector<flow::LogicalInput> logical_inputs() const {
+        tokens_per_step();
         std::vector<flow::LogicalInput> result;
         for (const auto& m : microbatches) {
             CM_CHECK(!m.sequence_lengths.empty(), "missing sequence lengths");
+            if (auto capacity = token_capacity(m.inputs, m.symbols)) {
+                CM_CHECK(m.sequence_lengths.size() == capacity->first &&
+                             *std::max_element(m.sequence_lengths.begin(), m.sequence_lengths.end()) <=
+                                 capacity->second,
+                         "sequence lengths exceed input dimensions");
+            }
             Index total = 0;
             for (auto length : m.sequence_lengths) {
                 CM_CHECK(length && length <= std::numeric_limits<Index>::max() - total,

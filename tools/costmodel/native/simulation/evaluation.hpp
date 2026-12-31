@@ -1,6 +1,7 @@
 #pragma once
 
 #include <map>
+#include <set>
 
 #include "planning/workload.hpp"
 #include "simulation/simulator.hpp"
@@ -53,13 +54,12 @@ struct Prediction {
 // A new collector belongs to one prediction. Diagnostics need no placeholder plan.
 class PlanEvaluator {
     Prediction report;
+    std::set<Index> orders;
 
   public:
     virtual ~PlanEvaluator() = default;
     virtual void add_rejection(Outcome record);
-    void add_rejections(std::vector<Outcome> records) {
-        for (auto& record : records) add_rejection(std::move(record));
-    }
+    void add_rejections(std::vector<Outcome> records);
     virtual void add_results(std::vector<Outcome> records);
     virtual Prediction finish();
 };

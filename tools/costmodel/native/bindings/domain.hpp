@@ -35,6 +35,7 @@ template<> struct type_caster<costmodel::Exact> {
     }
 
     bool load(handle src, bool) {
+        if (isinstance<bool_>(src)) return false;
         if (isinstance<int_>(src))
             value = integer(src);
         else if (isinstance(src, module_::import("fractions").attr("Fraction")))
@@ -87,10 +88,28 @@ void expose(py::classh<T>& cls, const char* name, std::map<std::string, std::vec
     });
 }
 
+// pybind11's integral conversion otherwise accepts Python bool as 0/1.
+template <class T>
+using Input =
+    std::conditional_t<std::is_same_v<T, Index> || std::is_same_v<T, std::vector<Index>>, py::object, T>;
+
+template <class T> T field_value(Input<T> value) {
+    if constexpr (std::is_same_v<T, Index>) {
+        if (!PyLong_Check(value.ptr()) || PyBool_Check(value.ptr())) throw py::type_error("expected integer");
+        return value.template cast<Index>();
+    } else if constexpr (std::is_same_v<T, std::vector<Index>>) {
+        T result;
+        for (auto v : value) result.push_back(field_value<Index>(py::reinterpret_borrow<py::object>(v)));
+        return result;
+    } else
+        return value;
+}
+
 template<class T, class... M, class... Arg>
 py::classh<T> record(py::module_& m, const char* name, Field<T, M, Arg>... fields) {
     py::classh<T> cls(m, name);
-    cls.def(py::init<M...>(), fields.argument...);
+    cls.def(py::init([](Input<M>... args) { return T{field_value<M>(std::move(args))...}; }),
+            fields.argument...);
     (expose(cls, fields.argument.name, fields.member), ...);
     if constexpr (requires(const T& a) { a == a; })
         cls.def("__eq__", [](const T& a, const T& b) { return a == b; }, py::is_operator());

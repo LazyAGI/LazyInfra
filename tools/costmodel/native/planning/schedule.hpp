@@ -49,7 +49,9 @@ struct Scheduler {
         result.reserve(selected.size());
         for (const auto& strategy : selected) {
             CM_CHECK(strategy, "missing schedule strategy");
-            result.push_back(strategy->schedule(graph));
+            auto plan = strategy->schedule(graph);
+            CM_CHECK(plan && plan->graph == graph, "strategy returned an invalid plan");
+            result.push_back(std::move(plan));
         }
         return result;
     }

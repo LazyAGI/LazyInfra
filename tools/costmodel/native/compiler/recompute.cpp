@@ -61,8 +61,8 @@ static void prune(const PartitionedIRBuilder& builder, std::vector<bool>& live) 
 void recompute(PartitionedIRBuilder& builder, Weights& weights, const Plans& plans) {
     const auto& ir = builder.graph();
     auto names = selection(ir.training, "recompute");
-    if (names.empty()) return;
     auto rng = selection(ir.training, "replay_rng");
+    if (names.empty() && rng.empty()) return;
     auto live = select_nodes(*ir.model, names, rng);
     prune(builder, live);
     for (size_t i = 0; i < live.size(); ++i) {

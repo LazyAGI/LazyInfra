@@ -27,6 +27,12 @@ struct ParallelCandidate {
     std::optional<TimeNs> estimated_step_ns;
     flow::Json policy = flow::Json::object();
     std::string rejection;
+    void check_replicas(const Workload& workload) const {
+        CM_CHECK_EQ(replica_by_microbatch.size(), workload.microbatches.size(), candidate_id,
+                    ": expected one replica assignment per microbatch");
+        for (auto replica : replica_by_microbatch)
+            CM_CHECK(replica < Index(mesh.dp), "invalid replica for ", candidate_id);
+    }
     bool operator==(const ParallelCandidate&) const = default;
 };
 

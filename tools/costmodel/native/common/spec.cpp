@@ -69,13 +69,19 @@ void TensorSpec::check() const {
 }
 
 TensorSpec TensorSpec::with_shape(Shape dims, std::string type) const {
-    return {std::move(dims), type.empty() ? dtype : std::move(type)};
+    TensorSpec result{std::move(dims), type.empty() ? dtype : std::move(type)};
+    if (!segments.empty() && result.shape.size() == shape.size() && result.width() == width())
+        result.segments = segments;
+    result.check();
+    return result;
 }
 
 TensorSpec TensorSpec::width(Int n, std::string type) const {
-    auto result = with_shape(shape, std::move(type));
     CM_REQUIRE(ShapeError, !shape.empty(), "missing feature axis");
-    result.shape.back() = n;
+    Shape dims = shape;
+    dims.back() = n;
+    TensorSpec result{std::move(dims), type.empty() ? dtype : std::move(type)};
+    result.check();
     return result;
 }
 

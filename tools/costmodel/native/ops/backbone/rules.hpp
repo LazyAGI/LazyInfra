@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ops/common/shape.hpp"
+#include "ops/common/gemm.hpp"
 
 namespace costmodel::flow::backbone {
 
@@ -24,6 +25,22 @@ inline bool same_tokens(const TensorSpec& x, const TensorSpec& y) {
     auto n = std::min<size_t>(2, x.shape.size());
     return n == std::min<size_t>(2, y.shape.size()) &&
            std::equal(x.shape.begin(), x.shape.begin() + n, y.shape.begin());
+}
+
+inline Layout token_layout(const LocalTensorSpec& x) {
+    Layout result;
+    for (auto& [group, placement] : x.layout)
+        if (placement == "S0" || placement == "S1") result.emplace(group, placement);
+    return result;
+}
+
+inline void check_tokens(const PartitionContext& c, const std::string& port) {
+    const auto& other = c.inputs.at(port);
+    CM_REQUIRE(PartitionError, token_layout(c.x()) == other.layout, "local token mismatch at ", port);
+}
+
+inline bool token_scalar(const TensorSpec& x, const TensorSpec& mask) {
+    return same_tokens(x, mask) && (mask.shape.size() == 2 || (mask.shape.size() == 3 && mask.width() == 1));
 }
 
 inline LogicalResult output(TensorSpec y) {

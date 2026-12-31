@@ -7,7 +7,7 @@ from pathlib import Path
 from time import monotonic_ns
 
 from costmodel import CostModel, load_request
-from costmodel.common.io import read, write
+from costmodel.common.io import read, write, write_pair
 from costmodel.compiler import partition
 from costmodel.ir import GradientTargets, Mesh, trace
 
@@ -37,7 +37,7 @@ def prediction_summary(prediction):
         rows.append(row)
     return {
         "mock": prediction.mock,
-        "real_ir": ["ModelIR", "PartitionedIR"],
+        "real_ir": ["ModelIR", "PartitionedIR"] if prediction.graphs else ["ModelIR"],
         "models": [
             {"entry": m.entry, "nodes": m.node_count} for m in prediction.models
         ],
@@ -116,12 +116,11 @@ def main():
                 arguments=config.get("arguments"),
                 goals=GradientTargets.from_training(training),
             )
-            write(args.o / "model.json.gz", model)
         else:
             model = read(args.source)
             for key in ("inputs", "symbols", "arguments"):
                 field = "input_specs" if key == "inputs" else key
-                if key in config and config[key] != model[field]:
+                if key in config and json.dumps(config[key], sort_keys=True) != json.dumps(model[field], sort_keys=True):
                     p.error(
                         f"{key} differ from bound Model IR, rebuild from the Flow source"
                     )
@@ -129,7 +128,11 @@ def main():
             **{a: getattr(args, a) for a in AXES if getattr(args, a) is not None}
         )
         ir = partition(model, mesh, training)
-        write(args.o / "distributed.json.gz", ir)
+        target = args.o / "distributed.json.gz"
+        if args.command == "build":
+            write_pair(args.o / "model.json.gz", model, target, ir)
+        else:
+            write(target, ir)
         result = ir["summary"]
     print(json.dumps(result, indent=2, ensure_ascii=False))
 

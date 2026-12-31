@@ -23,6 +23,18 @@ Graph DistributedCompiler::compile(const flow::ModelSet& graphs, std::shared_ptr
                                    const ParallelCandidate& candidate, Graph previous) const {
     CM_CHECK(workload && hardware && graphs.by_microbatch.size() == workload->microbatches.size(),
              "missing workload, hardware or logical inputs");
+    std::vector<bool> used(graphs.models.size());
+    const auto inputs = workload->logical_inputs();
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        auto index = graphs.by_microbatch[i];
+        CM_CHECK(index < graphs.models.size() && graphs.models[index], "invalid microbatch model index");
+        auto& model = *graphs.models[index];
+        const auto& [spec, symbols] = inputs[i];
+        CM_CHECK(flow::input_key(spec, symbols) == flow::input_key(model.input_specs, model.symbols),
+                 "microbatch input differs from ModelIR");
+        used[index] = true;
+    }
+    CM_CHECK(!used.empty() && !flow::has(used, false), "unused logical model");
     auto graph = std::make_shared<DistributedIR>();
     graph->mock = true;
     graph->candidate_id = candidate.candidate_id;
@@ -31,34 +43,36 @@ Graph DistributedCompiler::compile(const flow::ModelSet& graphs, std::shared_ptr
     graph->workload = std::move(workload);
     graph->candidate = std::make_shared<ParallelCandidate>(candidate);
     graph->by_microbatch = graphs.by_microbatch;
-    for (const auto& model : graphs.models) {
-        CM_CHECK(model, "null ModelIR");
-        auto goals = model->goals.portable();
-        for (const auto& [key, value] : goals.items()) {
-            CM_REQUIRE(CandidateRejected,
-                       !candidate.policy.contains(key) || candidate.policy.at(key) == value,
-                       "candidate policy ", key, " conflicts with ModelIR gradient targets");
-        }
-        try {
+    std::vector<flow::Stats> attempts;
+    try {
+        for (const auto& model : graphs.models) {
+            auto policy = flow::effective_policy(*model, candidate.policy);
             std::shared_ptr<const flow::PartitionedIR> part;
             // Only successful candidates of this request participate. Placement and schedule
             // are outside the static template. A declared stage must still match its boundaries.
             if (graphs.cache && previous && previous->candidate &&
                 previous->partitions.size() == graphs.models.size() &&
-                previous->candidate->mesh == candidate.mesh &&
-                previous->candidate->policy == candidate.policy) {
+                previous->candidate->mesh == candidate.mesh) {
                 const auto& cached = previous->partitions[graph->partitions.size()];
-                if (cached && cached->model == model &&
+                if (cached && cached->model == model && cached->mesh == candidate.mesh &&
+                    cached->training == policy &&
                     std::none_of(model->nodes.begin(), model->nodes.end(),
                                  [](const auto& op) { return op.callbacks; }))
                     part = cached;
             }
-            if (!part) part = partition(model, candidate.mesh, candidate.policy, graphs.cache);
+            if (!part)
+                part = flow::partition_traced(model, candidate.mesh, policy, graphs.cache,
+                                              attempts.emplace_back());
             check_stages(*part, candidate);
             graph->partitions.push_back(std::move(part));
-        } catch (const flow::PartitionError& e) {
-            throw CandidateRejected(e.what());
         }
+    } catch (const flow::PartitionError& e) {
+        CandidateRejected rejection(e.what());
+        rejection.attempts = std::move(attempts);
+        throw rejection;
+    } catch (CandidateRejected& e) {
+        e.attempts = std::move(attempts);
+        throw;
     }
     if (graph->partitions.size() == 1) graph->static_ir = graph->partitions.front();
     return graph;

@@ -10,6 +10,8 @@ namespace {
 // Preserve the immutable reuse hint when an override delegates to super().compile().
 struct BoundModels : flow::ModelSet {
     Graph previous;
+    // Python exception translation only carries the message. Keep native work on this call's handle.
+    std::vector<flow::Stats> attempts;
 };
 
 struct PythonPlanner : ParallelPlanner, py::trampoline_self_life_support {
@@ -29,13 +31,14 @@ struct PythonCompiler : DistributedCompiler, py::trampoline_self_life_support {
                   Graph previous) const override {
         py::gil_scoped_acquire lock;
         if (auto fn = py::get_override(this, "compile")) {
+            auto call = std::make_shared<BoundModels>(graphs, previous);
             try {
-                return fn(BoundModels{graphs, previous}, workload, hardware, ParallelCandidate(candidate))
-                    .cast<Graph>();
+                return fn(call, workload, hardware, ParallelCandidate(candidate)).cast<Graph>();
             } catch (py::error_already_set& e) {
-                if (e.matches(py::module_::import("costmodel.native").attr("CandidateRejected")))
-                    throw CandidateRejected(py::str(e.value()).cast<std::string>());
-                throw;
+                if (!e.matches(py::module_::import("costmodel.native").attr("CandidateRejected"))) throw;
+                CandidateRejected rejection(py::str(e.value()).cast<std::string>());
+                rejection.attempts = std::move(call->attempts);
+                throw rejection;
             }
         }
         py::gil_scoped_release release;
@@ -71,7 +74,8 @@ void bind_predict(py::module_& m, std::shared_ptr<flow::Registry> registry) {
            CM_FIELD(PredictRequest, goals), CM_FIELD(PredictRequest, models),
            CM_FIELD(PredictRequest, workload), CM_FIELD(PredictRequest, hardware),
            CM_FIELD(PredictRequest, search_space), CM_FIELD(PredictRequest, strategies),
-           CM_DEFAULT(PredictRequest, batch_size, 4), CM_DEFAULT(PredictRequest, cache, true));
+           CM_DEFAULT(PredictRequest, batch_size, 4), CM_DEFAULT(PredictRequest, cache, true),
+           CM_DEFAULT(PredictRequest, prepared, py::none()));
     record(m, "Outcome", CM_FIELD(Outcome, order), CM_FIELD(Outcome, candidate_id), CM_FIELD(Outcome, stage),
            CM_FIELD(Outcome, reason), CM_DEFAULT(Outcome, strategy_index, py::none()),
            CM_DEFAULT(Outcome, result, py::none()));
@@ -102,10 +106,16 @@ void bind_predict(py::module_& m, std::shared_ptr<flow::Registry> registry) {
                     "policy"_a = py::dict(), "cache"_a = true, Release())
         .def(
             "compile",
-            [](const DistributedCompiler& c, const BoundModels& graphs, std::shared_ptr<const Workload> w,
+            [](const DistributedCompiler& c, BoundModels& graphs, std::shared_ptr<const Workload> w,
                std::shared_ptr<const HardwareModel> h, const ParallelCandidate& candidate) {
-                return c.DistributedCompiler::compile(graphs, std::move(w), std::move(h), candidate,
-                                                      graphs.previous);
+                try {
+                    return c.DistributedCompiler::compile(graphs, std::move(w), std::move(h), candidate,
+                                                          graphs.previous);
+                } catch (CandidateRejected& e) {
+                    py::gil_scoped_acquire lock;
+                    graphs.attempts = std::move(e.attempts);
+                    throw;
+                }
             },
             Release());
     record(m, "Scheduled", CM_FIELD(Scheduled, plan), CM_FIELD(Scheduled, rejection));

@@ -41,6 +41,7 @@ struct Add final : Elementwise {
 struct Mul final : Elementwise {
     LogicalResult infer(const InferContext& c) const override {
         const auto& z = c.inputs.at("Z");
+        CM_CHECK(floating(c.x().dtype) && floating(z.dtype), "Mul requires floating point operands");
         CM_CHECK(same_prefix(c.x(), z) && (z.width() == 1 || z.width() == c.x().width()),
                  "broadcast mismatch");
         return Op::infer(c);
@@ -58,7 +59,7 @@ struct Mul final : Elementwise {
         const auto& x = c.x();
         const auto& z = c.inputs.at("Z");
         if (z.logical.width() == x.logical.width()) {
-            CM_REQUIRE(PartitionError, x.layout == z.layout, "multiply layouts disagree");
+            check_aligned(c, "Z");
             return r;
         }
         auto gradient = z.layout;
@@ -81,7 +82,7 @@ struct Mul final : Elementwise {
         auto p = c.phase;
         const auto elements = c.op.x().size(c.op.mesh);
         Int work = checked_mul(elements, c.op.op.need.size());
-        if (has(c.op.op.need, "Z"))
+        if (elements && has(c.op.op.need, "Z"))
             work = checked_add(work, elements) - c.op.inputs.at("Z").size(c.op.mesh);
         p.compute = cuda(work);
         return p;
@@ -89,6 +90,11 @@ struct Mul final : Elementwise {
 };
 
 struct Sigmoid final : Op {
+    LogicalResult infer(const InferContext& c) const override {
+        CM_CHECK(floating(c.x().dtype), "expected floating point activation");
+        return Op::infer(c);
+    }
+
     BackwardResult backward(const BackwardContext& c) const override {
         const auto source = c.op.schema.implementation == "SiLU" ? "X" : "Y";
         return {{"Backward", {source, "dY"}, {"dX"}}};

@@ -24,7 +24,9 @@ struct Embedding : Op {
         const auto& args = c.op.op.args;
         bool sharded = args.at("tp") == "vocab" && c.mesh.tp > 1;
         auto& y = result.outputs.at("Y");
-        y = y.place("tp", sharded ? "P" : "R");
+        CM_REQUIRE(PartitionError, !sharded || c.x().at("tp") == "R",
+                   "vocabulary partition needs all token indices");
+        if (sharded) y = y.place("tp", "P");
         if (sharded) {
             auto& w = result.params.at("W");
             w.layout["tp"] = "S0";
@@ -52,7 +54,14 @@ struct Embedding : Op {
 };
 
 struct NGram : Op {
+    PartitionResult partition(const PartitionContext& c) const override {
+        CM_REQUIRE(PartitionError, !c.x().shards(1), "NGram needs sequence history");
+        if (c.inputs.contains("Mask")) check_tokens(c, "Mask");
+        return Op::partition(c);
+    }
+
     LogicalResult infer(const InferContext& c) const override {
+        if (c.inputs.contains("Mask")) CM_CHECK(token_scalar(c.x(), c.inputs.at("Mask")), "NGram mask");
         Int n = checked_mul(c.args.at("order").get<Int>() - 1, c.args.at("heads"));
         LogicalResult result;
         for (const auto& key : c.schema.outputs) result.outputs[key] = c.x().width(n, "i32");
@@ -68,6 +77,16 @@ struct NGram : Op {
 };
 
 struct RoPE : Op {
+    PartitionResult partition(const PartitionContext& c) const override {
+        if (c.inputs.contains("Pos")) check_tokens(c, "Pos");
+        const auto& args = c.op.op.args;
+        if (args.at("dim") != 0 && c.x().shards(-1))
+            CM_REQUIRE(PartitionError,
+                       c.x().whole_groups(c.mesh, divide(c.x().logical.width(), args.at("heads"))),
+                       "RoPE requires whole heads");
+        return Op::partition(c);
+    }
+
     static Int span(Int channels, Int size, Int heads) {
         if (!size) size = channels;
         CM_CHECK(size <= channels && size % 2 == 0, "invalid RoPE width");
@@ -80,6 +99,7 @@ struct RoPE : Op {
         if (c.inputs.contains("Pos")) {
             CM_CHECK(same_tokens(c.x(), c.inputs.at("Pos")), "position length mismatch");
         }
+        CM_CHECK(floating(c.x().dtype), "RoPE needs floating point features");
         span(c.x().width(), c.args.at("dim"), c.args.at("heads"));
         return output(c.x());
     }
@@ -93,7 +113,8 @@ struct RoPE : Op {
     WorkProfile workload(const WorkloadContext& c) const override {
         const auto& args = c.logical_op().args;
         Int heads = args.at("heads");
-        if (heads > 1 && c.op.x().at("tp") == "S-1") heads = divide(heads, c.op.mesh.tp);
+        for (auto& [group, p] : c.op.x().layout)
+            if (heads > 1 && p == "S-1") heads = divide(heads, c.op.mesh.degree(group));
         auto shape = c.op.x().local(c.op.mesh);
         Int rotary = span(width(shape), args.at("dim"), heads);
         return profile(c, cuda(prod({3, rows(std::move(shape)), rotary})));
@@ -125,12 +146,16 @@ struct Cast : UnaryGradient {
     }
 
     WorkProfile workload(const WorkloadContext& c) const override {
-        return profile(c, cuda(0, "fp32", {{"Convert", c.op.x().size(c.op.mesh)}}));
+        auto x = c.op.x().logical.dtype;
+        auto y = c.local.outputs.at("Y").logical.dtype;
+        const bool copy = c.phase.name == "Forward" ? x == y : grad_dtype(x) == grad_dtype(y);
+        return profile(c, cuda(0, "fp32", {{"Convert", copy ? 0 : c.op.x().size(c.op.mesh)}}));
     }
 };
 
 struct PositionAdd : Op {
     LogicalResult infer(const InferContext& c) const override {
+        CM_CHECK(floating(c.x().dtype), "PositionAdd requires floating point features");
         auto result = output(c.x());
         result.params["W"] = {{c.args.at("table").get<Int>(), c.x().width()}};
         return result;

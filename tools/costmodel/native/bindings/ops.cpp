@@ -154,23 +154,31 @@ void bind_ops(py::module_ &m, const std::shared_ptr<Registry> &registry) {
         [registry](const std::string &name, std::shared_ptr<Op> rule, std::optional<Schema> schema,
                    std::string version, Composition components) {
             auto &adapter = dynamic_cast<PythonOp &>(*rule);
-            auto cls = py::type::of(py::cast(rule));
+            auto self = py::cast(rule);
+            auto cls = py::type::of(self);
+            auto attrs = py::getattr(self, "__dict__", py::dict()).cast<py::dict>();
             auto root = py::type::of<Op>();
             unsigned mask = 0;
             for (auto [method, bit] : {std::pair{"infer", Infer},
                                        {"backward", Backward},
                                        {"partition", Partition},
                                        {"workload", Workload}})
-                if (!cls.attr(method).is(root.attr(method))) mask |= bit;
+                if (attrs.contains(method) || !cls.attr(method).is(root.attr(method))) mask |= bit;
             if (!schema && adapter.base.schema) schema = *adapter.base.schema;
             if (!schema) schema = Schema{.name = name};
             if (adapter.base.schema) schema->implementation = adapter.base.schema->implementation;
             schema->name = name;
             schema->version = std::move(version);
             CM_CHECK(!adapter.overrides || adapter.overrides == mask, "changed methods on registered Op");
-            if (!adapter.overrides) adapter.overrides = mask;
-            registry->add(std::move(*schema), mask ? std::move(rule) : adapter.base.rule, mask,
-                          std::move(components));
+            const auto previous = adapter.overrides;
+            if (!previous) adapter.overrides = mask;
+            try {
+                registry->add(std::move(*schema), mask ? rule : adapter.base.rule, mask,
+                              std::move(components));
+            } catch (...) {
+                if (!previous) adapter.overrides = 0;
+                throw;
+            }
         },
         "name"_a, "rule"_a.none(false), "schema"_a = py::none(), "version"_a = "1",
         "components"_a = Composition{});

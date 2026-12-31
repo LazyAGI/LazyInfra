@@ -4,10 +4,19 @@
 
 namespace costmodel::flow::backbone {
 
+inline PartitionResult partition_stream(const PartitionContext& c) {
+    CM_REQUIRE(PartitionError, !c.x().shards(-1), "stream mixing needs complete features");
+    for (const auto& [key, input] : c.inputs)
+        CM_REQUIRE(PartitionError, input.layout == c.x().layout, "stream layout mismatch at ", key);
+    return Op{}.partition(c);
+}
+
 struct ExpandHC : UnaryGradient {
     LogicalResult infer(const InferContext& c) const override {
         return output(c.x().width(checked_mul(c.x().width(), c.args.at("streams"))));
     }
+
+    PartitionResult partition(const PartitionContext& c) const override { return partition_stream(c); }
 
     WorkProfile workload(const WorkloadContext& c) const override {
         if (c.phase.name == "Forward") return c.phase;
@@ -33,6 +42,8 @@ struct HCMixes : Op {
         result.params["Scale"] = {{3}, "fp32"};
         return result;
     }
+
+    PartitionResult partition(const PartitionContext& c) const override { return partition_stream(c); }
 
     WorkProfile workload(const WorkloadContext& c) const override {
         Int h = c.local.outputs.at("Pre").logical.width();
@@ -69,10 +80,7 @@ struct WeightedPair : Op {
         return {derivative(c, reads)};
     }
 
-    PartitionResult partition(const PartitionContext& c) const override {
-        check_aligned(c, c.op.op.schema.inputs.at(1));
-        return Op::partition(c);
-    }
+    PartitionResult partition(const PartitionContext& c) const override { return partition_stream(c); }
 
     WorkProfile workload(const WorkloadContext& c) const override {
         Int x = c.op.x().size(c.op.mesh);
@@ -83,7 +91,7 @@ struct WeightedPair : Op {
         Int work = 0;
         Int pairs = checked_mul(2, std::max(x, y));
         for (const auto& key : c.op.op.need) {
-            work = checked_add(work, pairs - c.op.inputs.at(key).size(c.op.mesh));
+            work = checked_add(work, std::max<Int>(0, pairs - c.op.inputs.at(key).size(c.op.mesh)));
         }
         return profile(c, cuda(work));
     }
@@ -105,12 +113,7 @@ struct HCPost : Op {
         return {derivative(c, {"X", "Residual", "Post", "Matrix", "dY"})};
     }
 
-    PartitionResult partition(const PartitionContext& c) const override {
-        for (const auto& [key, input] : c.inputs) {
-            CM_REQUIRE(PartitionError, input.layout == c.x().layout, "HC expansion ", key);
-        }
-        return Op::partition(c);
-    }
+    PartitionResult partition(const PartitionContext& c) const override { return partition_stream(c); }
 
     WorkProfile workload(const WorkloadContext& c) const override {
         Int n = c.local.outputs.at("Y").size(c.op.mesh);
@@ -130,6 +133,8 @@ struct HCMean : UnaryGradient {
         return output(c.x().width(divide(c.x().width(), c.args.at("streams"))));
     }
 
+    PartitionResult partition(const PartitionContext& c) const override { return partition_stream(c); }
+
     WorkProfile workload(const WorkloadContext& c) const override {
         return profile(c, cuda(c.op.x().size(c.op.mesh)));
     }
@@ -143,10 +148,7 @@ struct SignedRootGate : Op {
         return result;
     }
 
-    PartitionResult partition(const PartitionContext& c) const override {
-        check_aligned(c, "Key");
-        return Op::partition(c);
-    }
+    PartitionResult partition(const PartitionContext& c) const override { return partition_stream(c); }
 
     WorkProfile workload(const WorkloadContext& c) const override {
         Int x = c.op.x().size(c.op.mesh);
@@ -158,7 +160,8 @@ struct SignedRootGate : Op {
 
 struct MaskImageGate : Op {
     LogicalResult infer(const InferContext& c) const override {
-        CM_CHECK(same_tokens(c.x(), c.inputs.at("Mask")), "mask shape");
+        const auto& mask = c.inputs.at("Mask");
+        CM_CHECK(token_scalar(c.x(), mask) || mask.shape == c.x().shape, "mask shape");
         return output(c.x());
     }
 
@@ -184,9 +187,11 @@ struct BranchLinear : PairedGradient {
         return result;
     }
 
+    PartitionResult partition(const PartitionContext& c) const override { return partition_stream(c); }
+
     WorkProfile workload(const WorkloadContext& c) const override {
         Int d = c.local.params.at("W").logical.width();
-        return profile(c, tc(prod({2, c.op.x().size(c.op.mesh), d})));
+        return profile(c, projection(c, prod({2, c.op.x().size(c.op.mesh), d})));
     }
 };
 
@@ -202,10 +207,7 @@ struct BranchAdd : Op {
         return {derivative(c, {"dY"})};
     }
 
-    PartitionResult partition(const PartitionContext& c) const override {
-        CM_REQUIRE(PartitionError, c.x().layout == c.inputs.at("Delta").layout, "branch broadcast");
-        return Op::partition(c);
-    }
+    PartitionResult partition(const PartitionContext& c) const override { return partition_stream(c); }
 
     WorkProfile workload(const WorkloadContext& c) const override {
         Int n = c.op.x().size(c.op.mesh);

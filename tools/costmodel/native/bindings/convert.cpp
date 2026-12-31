@@ -41,7 +41,9 @@ Json convert(py::handle obj, std::vector<PyObject*>& stack) {
     if (PyDict_Check(obj.ptr())) {
         result = Json::object();
         for (auto [key, value] : py::reinterpret_borrow<py::dict>(obj)) {
-            result[object_key(key)] = convert(value, stack);
+            auto name = object_key(key);
+            if (result.contains(name)) throw py::value_error("duplicate JSON key " + name);
+            result[name] = convert(value, stack);
         }
     } else if (PyList_Check(obj.ptr()) || PyTuple_Check(obj.ptr()) || py::isinstance<binding::Sequence>(obj)) {
         Json::array_t items;
