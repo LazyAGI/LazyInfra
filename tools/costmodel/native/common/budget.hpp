@@ -10,6 +10,11 @@
 #include <mutex>
 #include <utility>
 
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 namespace costmodel {
 
 struct HostLimit : std::bad_alloc {
@@ -27,6 +32,35 @@ struct Account {
     std::atomic<Bytes> allocated{0};
 };
 
+// Supervised descendants share one physical budget. A local ledger still owns
+// each ticket, lease and per-request counter. The mapping lasts until process exit.
+struct HostQuota {
+    Bytes limit, used;
+    static_assert(std::atomic_ref<Bytes>::is_always_lock_free);
+
+    static HostQuota* connect() {
+        const char* path = std::getenv("COSTMODEL_HOST_QUOTA");
+        if (!path) return nullptr;
+        int fd = open(path, O_RDWR | O_CLOEXEC);
+        if (fd < 0) throw HostLimit();
+        struct stat info {};
+        void* addr = MAP_FAILED;
+        if (!fstat(fd, &info) && info.st_size >= off_t(sizeof(HostQuota)))
+            addr = mmap(nullptr, sizeof(HostQuota), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        close(fd);
+        if (addr == MAP_FAILED) throw HostLimit();
+        return static_cast<HostQuota*>(addr);
+    }
+
+    void charge(Bytes extra) {
+        std::atomic_ref<Bytes> current(used);
+        Bytes before = current.load();
+        do {
+            if (before > limit || extra > limit - before) throw HostLimit();
+        } while (!current.compare_exchange_weak(before, before + extra));
+    }
+};
+
 class Ledger;
 class Ticket;
 class Lease;
@@ -36,18 +70,24 @@ class Ledger {
     friend class Ticket;
     friend class Lease;
     std::mutex mutex;
+    HostQuota* quota;
     Bytes limit, live = 0, pending = 0, peak = 0;
     std::atomic<Index> next_id{1};
 
     void grow(Bytes extra) {
         if (extra > limit - live - pending) throw HostLimit();
+        if (quota) quota->charge(extra);
         pending += extra;
         peak = std::max(peak, live + pending);
     }
 
+    void refund(Bytes bytes) {
+        if (quota && bytes) std::atomic_ref<Bytes>(quota->used).fetch_sub(bytes);
+    }
+
   public:
     struct Usage { Bytes limit, live, pending, peak; };
-    explicit Ledger(Bytes bytes) : limit(bytes) {}
+    explicit Ledger(Bytes bytes, HostQuota* quota = nullptr) : quota(quota), limit(bytes) {}
     std::shared_ptr<Account> open() {
         auto account = std::make_shared<Account>();
         account->id = next_id++;
@@ -81,6 +121,7 @@ class Ticket {
         if (amount) {
             std::lock_guard guard(ledger->mutex);
             ledger->pending -= amount;
+            ledger->refund(amount);
         }
     }
 };
@@ -104,6 +145,7 @@ class Lease {
         if (amount) {
             std::lock_guard guard(ledger->mutex);
             ledger->live -= amount;
+            ledger->refund(amount);
         }
     }
 };
@@ -125,6 +167,7 @@ inline Ticket Ledger::split(Ticket& ticket, Bytes bytes) {
 inline Lease Ledger::commit(Ticket&& piece, Bytes actual) {
     std::lock_guard guard(mutex);
     if (piece.ledger != this || actual > piece.amount) throw HostLimit();
+    refund(piece.amount - actual);
     pending -= std::exchange(piece.amount, 0);
     live += actual;
     return Lease(*this, actual);
@@ -139,7 +182,7 @@ inline Ledger& process_ledger() {
         auto result = std::from_chars(value, end, bytes);
         if (result.ec != std::errc{} || result.ptr != end) throw HostLimit();
         return bytes;
-    }());
+    }(), HostQuota::connect());
     return ledger;
 }
 
