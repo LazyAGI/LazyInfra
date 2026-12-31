@@ -96,15 +96,30 @@ class SimulatorCase(unittest.TestCase):
         self.assertEqual(result.status, n.Status.FEASIBLE, result.diagnostic)
         return result
 
+    def check_intervals(self, result, expected):
+        # This profile requests a full timeline. Extra resource, allocation
+        # and queue events may coexist with the phase boundaries.
+        self.assertEqual(len(expected), result.plan.graph.phase_count)
+        times = [set() for _ in expected]
+        for event in result.timeline:
+            self.assertLess(event.phase, len(times))
+            times[event.phase].add(event.at_ns)
+        for phase, (start, end) in enumerate(expected):
+            name = result.plan.graph.phases[phase].logical_id
+            self.assertIn(start, times[phase], name)
+            self.assertIn(end, times[phase], name)
+
 
 class SimulatorInterface(SimulatorCase):
     def test_results_correspond_to_plans_even_when_the_same_plan_repeats(self):
         slow = two_rank_step()
         fast = bandwidth_pair(shared=False)
-        plans = [slow, fast, slow]
+        expected = (slow, fast, slow)
+        plans = list(expected)
         results = self.backend.run_batch(plans)
-        self.assertEqual(len(results), len(plans))
-        for plan, result in zip(plans, results):
+        self.assertEqual(tuple(plans), expected)
+        self.assertEqual(len(results), len(expected))
+        for plan, result in zip(expected, results):
             self.assertIsInstance(result, n.SimulationResult)
             self.assertIs(result.plan, plan)
             self.assertEqual(result.status, n.Status.FEASIBLE)
@@ -114,7 +129,16 @@ class SimulatorInterface(SimulatorCase):
     def test_timeline_is_ordered_and_refers_to_the_correct_rank_and_phase(self):
         plan = two_rank_step()
         result = self.feasible(plan)
-        self.assertGreater(result.event_count, 0)
+        self.assertEqual(result.step_ns, 77)
+        # Both exchanges wait for the slower rank to finish dW at 45 ns.
+        tail = [(45, 53), (53, 65), (65, 77)]
+        self.check_intervals(
+            result,
+            [(0, 8), (8, 11), (11, 13), (13, 21), (21, 29)]
+            + tail
+            + [(0, 12), (12, 17), (17, 21), (21, 33), (33, 45)]
+            + tail,
+        )
         previous = 0
         for event in result.timeline:
             self.assertLessEqual(previous, event.at_ns)
@@ -138,9 +162,12 @@ class SimulatorBehavior(SimulatorCase):
         # Shared: first has 8 B left at 1 ns, both progress at 4 B/ns until 3 ns.
         self.assertEqual([r.step_ns for r in results], [4, 3])
         self.assertEqual([r.plan for r in results], [shared, independent])
+        # Serializing both 16 B copies would also take 4 ns on the shared bus.
+        self.check_intervals(results[0], [(0, 3), (0, 1), (1, 4)])
+        self.check_intervals(results[1], [(0, 2), (0, 1), (1, 3)])
         for plan, batched in zip((shared, independent), results):
-            (single,) = self.backend.run_batch([plan])
-            self.assertEqual(single.status, n.Status.FEASIBLE)
+            self.assertEqual(batched.status, n.Status.FEASIBLE)
+            single = self.feasible(plan)
             self.assertEqual(single.step_ns, batched.step_ns)
             self.assertEqual(list(single.peak_bytes), list(batched.peak_bytes))
 
@@ -234,6 +261,8 @@ class SimulatorBoundary(SimulatorCase):
         good = n.ExecutablePlan(graph, "abc", "ordered", ordered)
         cycle = n.ExecutablePlan(graph, "cba", "blocked", ordered[::-1])
         failed, result = self.backend.run_batch([cycle, good])
+        self.assertIs(failed.plan, cycle)
+        self.assertIs(result.plan, good)
         self.assertEqual(failed.status, n.Status.BLOCKED)
         self.assertIsNone(failed.step_ns)
         self.assertTrue(failed.diagnostic)

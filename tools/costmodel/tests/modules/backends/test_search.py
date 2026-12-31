@@ -27,7 +27,7 @@ class SearchReferenceBehavior(unittest.TestCase):
         self,
     ):
         machine = devices(domains=("a", "b", "a", "b"))
-        models, _ = tp_inputs(machine, batch=2)
+        models, _ = tp_inputs(machine, replica_local=True)
         mesh = Mesh(tp=2, dp=2)
         coords = mesh.groups()["coordinates"]
         self.assertEqual((coords["tp"]["stride"], coords["dp"]["stride"]), (1, 2))
@@ -50,15 +50,31 @@ class SearchCase(unittest.TestCase):
     def setUp(self):
         self.backend = backend("SEARCH")
 
-    def screen(self, machine, tp=(2,), *, dp=1, state=0, reserve=64):
+    def inputs(self, machine, tp=(2,), *, dp=1, state=0, reserve=64):
         lengths = (4, 4, 4, 4) if dp > 1 else (4,)
-        models, workload = tp_inputs(machine, lengths, batch=dp)
+        models, workload = tp_inputs(machine, lengths, replica_local=dp > 1)
         constraints = n.SearchConstraints(
             {"tp": list(tp), "dp": [dp]}, ["tp"], state, reserve
         )
-        return list(
-            self.backend.screen(models.models[0], workload, machine, constraints)
-        )
+        return models.models[0], workload, machine, constraints
+
+    def screen(self, machine, tp=(2,), *, dp=1, **options):
+        model, workload, _, constraints = self.inputs(machine, tp, dp=dp, **options)
+        rows = list(self.backend.screen(model, workload, machine, constraints))
+        available = {device.device_id for device in machine.devices}
+        for row in rows:
+            self.assertIsInstance(row, n.ParallelCandidate)
+            if row.rejection:
+                self.assertTrue(row.rejection.strip())
+                continue
+            self.assertIn(row.mesh.tp, tp)
+            self.assertEqual(row.mesh.dp, dp)
+            self.assertEqual(len(row.device_by_rank), row.mesh.groups()["world_size"])
+            self.assertEqual(len(set(row.device_by_rank)), len(row.device_by_rank))
+            self.assertTrue(set(row.device_by_rank) <= available)
+            self.assertEqual(len(row.replica_by_microbatch), len(workload.microbatches))
+            self.assertTrue(all(i < row.mesh.dp for i in row.replica_by_microbatch))
+        return rows
 
     def feasible(self, *args, **kwargs):
         return [row for row in self.screen(*args, **kwargs) if not row.rejection]
@@ -68,30 +84,22 @@ class SearchInterface(SearchCase):
     def test_candidate_ids_are_unique_and_map_every_rank_and_microbatch(self):
         rows = self.screen(devices(), tp=(1, 2))
         self.assertTrue(rows)
-        self.assertTrue(all(isinstance(row, n.ParallelCandidate) for row in rows))
         ids = [row.candidate_id for row in rows]
-        self.assertTrue(all(ids))
+        self.assertTrue(all(name.strip() for name in ids))
         self.assertEqual(len(set(ids)), len(ids))
-        self.assertTrue(any(not row.rejection for row in rows))
-        for row in rows:
-            if row.rejection:
-                self.assertTrue(row.rejection.strip())
-                continue
-            self.assertIn(row.mesh.tp, (1, 2))
-            self.assertEqual(row.mesh.dp, 1)
-            self.assertEqual(len(row.device_by_rank), row.mesh.groups()["world_size"])
-            self.assertEqual(len(set(row.device_by_rank)), len(row.device_by_rank))
-            self.assertTrue(set(row.device_by_rank) <= {"gpu0", "gpu1"})
-            self.assertEqual(list(row.replica_by_microbatch), [0])
+        self.assertEqual({row.mesh.tp for row in rows if not row.rejection}, {1, 2})
 
     def test_estimates_are_per_rank_and_ordered_by_step_time(self):
         rows = self.feasible(devices(), tp=(1, 2))
         self.assertEqual({row.mesh.tp for row in rows}, {1, 2})
         for row in rows:
-            self.assertEqual(len(row.estimated_bytes_by_rank), len(row.device_by_rank))
+            self.assertEqual(
+                len(row.estimated_bytes_by_rank), row.mesh.groups()["world_size"]
+            )
             for size in row.estimated_bytes_by_rank:
                 self.assertGreaterEqual(size, 8 * 16 * 2 // row.mesh.tp)
                 self.assertLessEqual(size, 4096)
+            self.assertIsNotNone(row.estimated_step_ns)
             self.assertGreater(row.estimated_step_ns, 0)
         times = [row.estimated_step_ns for row in rows]
         self.assertEqual(times, sorted(times))
@@ -149,11 +157,13 @@ class SearchBoundary(SearchCase):
         self.assertEqual({row.mesh.tp for row in rows}, {2})
 
     def test_zero_degree_is_rejected_before_ranking(self):
+        args = self.inputs(devices(), tp=(0,))
         with self.assertRaises(ValueError):
-            self.screen(devices(), tp=(0,))
+            list(self.backend.screen(*args))
 
     def test_duplicate_device_ids_cannot_supply_two_distinct_ranks(self):
         card = devices().devices[0]
         hardware = n.HardwareModel([card, card], [])
+        args = self.inputs(hardware)
         with self.assertRaises(ValueError):
-            self.screen(hardware)
+            list(self.backend.screen(*args))

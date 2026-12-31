@@ -2,6 +2,7 @@
 
 import unittest
 from collections import Counter
+from graphlib import TopologicalSorter
 
 from costmodel import native as n
 from costmodel.compiler import partition
@@ -55,12 +56,14 @@ class RankCompilerReferenceBoundary(unittest.TestCase):
     def test_mixed_microbatch_shapes_keep_their_individual_costs_after_deduplication(
         self,
     ):
-        models, _ = tp_inputs(devices(), (2, 3, 2), batch=2, width=4)
+        models, workload = tp_inputs(devices(), (2, 3, 2), replica_local=True, width=4)
         self.assertEqual(list(models.by_microbatch), [0, 1, 0])
         costs = [
             partition(g, Mesh(dp=2)).summary["compute"][GEMM] for g in models.models
         ]
-        self.assertEqual([costs[i] for i in models.by_microbatch], [128, 192, 128])
+        work = [costs[i] for i in models.by_microbatch]
+        self.assertEqual(work, [128, 192, 128])
+        self.assertEqual(sum(work), 2 * workload.tokens_per_step * 8 * 4)
 
 
 class RankCompilerCase(unittest.TestCase):
@@ -88,13 +91,16 @@ class RankCompilerInterface(RankCompilerCase):
         self.assertEqual(graph.candidate_id, graph.candidate.candidate_id)
         self.assertEqual(graph.workload_id, self.workload.workload_id)
         self.assertEqual(list(graph.by_microbatch), [0])
+        self.assertEqual(len(graph.partitions), 1)
         self.assertIs(graph.static_ir, graph.partitions[0])
         self.assertIs(graph.static_ir.model, self.models.models[0])
+        self.assertEqual(graph.static_ir.mesh, graph.candidate.mesh)
         self.assertEqual([r.capacity_bytes for r in graph.ranks], [4096, 4096])
 
     def test_resources_predecessors_and_accesses_are_in_scope(self):
         graph = self.compile_default()
         self.assertGreater(graph.phase_count, 0)
+        self.assertEqual(graph.rank_count, 2)
         self.assertGreater(len(graph.allocations), 0)
         identities = set()
         for index, phase in enumerate(graph.phases):
@@ -104,16 +110,45 @@ class RankCompilerInterface(RankCompilerCase):
             self.assertNotIn(index, phase.predecessors)
             for predecessor in phase.predecessors:
                 self.assertLess(predecessor, graph.phase_count)
+            self.assertLess(phase.profile, len(graph.profiles))
             profile = graph.profiles[phase.profile]
             self.assertEqual(len(profile.demands), len(phase.resources))
             for demand, resource in zip(profile.demands, phase.resources):
+                self.assertLess(resource, len(graph.resources))
                 self.assertEqual(graph.resources[resource].kind, demand.kind)
                 self.assertGreater(graph.resources[resource].capacity, 0)
             for access in (*phase.reads, *phase.writes):
+                self.assertLess(access.allocation, len(graph.allocations))
                 allocation = graph.allocations[access.allocation]
                 self.assertEqual(allocation.rank, phase.rank)
                 self.assertLessEqual(access.offset + access.bytes, allocation.bytes)
         self.assertEqual(len(identities), graph.phase_count)
+
+        # The gather on each rank consumes the local projection. Follow hard
+        # edges through any intermediate phases, independently of table order.
+        dependencies = {i: set(p.predecessors) for i, p in enumerate(graph.phases)}
+        ancestors = {}
+        for index in TopologicalSorter(dependencies).static_order():
+            parents = dependencies[index]
+            ancestors[index] = parents.union(*(ancestors[p] for p in parents))
+        (gather,) = [e for e in graph.exchanges if e.kind == "AllGather"]
+        self.assertCountEqual([graph.phases[i].rank for i in gather.endpoints], [0, 1])
+        for endpoint in gather.endpoints:
+            rank = graph.phases[endpoint].rank
+            producers = [
+                graph.phases[i]
+                for i in ancestors[endpoint]
+                if graph.phases[i].rank == rank
+            ]
+            upstream_compute = sum(
+                demand.amount
+                for phase in producers
+                for demand in graph.profiles[phase.profile].demands
+                if demand.kind == n.ResourceKind.COMPUTE
+            )
+            self.assertGreater(
+                upstream_compute, 0, f"rank {rank} gather has no projection input"
+            )
 
 
 class RankCompilerBehavior(RankCompilerCase):
@@ -172,6 +207,7 @@ class RankCompilerBehavior(RankCompilerCase):
         machine = devices(("a",) * 4)
         models, workload = tp_inputs(machine, (2,), width=4, row_parallel=True)
         graph = self.backend.compile(models, workload, machine, candidate(machine))
+        self.assertEqual(graph.rank_count, 4)
         # Two ring passes, three 4 B chunks per pass on each rank.
         sent = [rank_work(graph, i)[n.ResourceKind.LINK] for i in range(4)]
         self.assertEqual(sent, [24] * 4)
@@ -191,47 +227,50 @@ class RankCompilerBehavior(RankCompilerCase):
             self.assertEqual(totals[n.ResourceKind.LINK], 8 + 16 + 8)
 
     def test_unequal_dp_work_follows_the_explicit_replica_assignments(self):
-        models, workload = tp_inputs(self.machine, (2, 3, 2), batch=2, width=4)
+        models, workload = tp_inputs(
+            self.machine, (2, 3, 2), replica_local=True, width=4
+        )
         for replicas, expected in (((1, 0, 1), [192, 256]), ((0, 1, 0), [256, 192])):
             with self.subTest(replicas=replicas):
                 placement = n.ParallelCandidate(
                     "dp2", Mesh(dp=2), ["gpu0", "gpu1"], replica_by_microbatch=replicas
                 )
                 graph = self.backend.compile(models, workload, self.machine, placement)
+                self.assertEqual(graph.rank_count, 2)
                 work = [rank_work(graph, i)[n.ResourceKind.COMPUTE] for i in range(2)]
                 self.assertEqual(work, expected)
+                self.assertEqual(sum(work), 2 * workload.tokens_per_step * 8 * 4)
 
 
 class RankCompilerBoundary(RankCompilerCase):
     def test_incomplete_unknown_and_duplicate_placements_are_rejected(self):
         for placement in (["gpu0"], ["gpu0", "other"], ["gpu0", "gpu0"]):
+            invalid = candidate(self.machine, placement=placement)
             with self.subTest(placement=placement), self.assertRaises(ValueError):
-                self.compile_default(placement=placement)
+                self.backend.compile(self.models, self.workload, self.machine, invalid)
 
     def test_each_microbatch_must_have_one_existing_replica(self):
         for replicas in ((), (1,), (0, 0)):
+            invalid = candidate(self.machine, replicas=replicas)
             with self.subTest(replicas=replicas), self.assertRaises(ValueError):
-                self.compile_default(replicas=replicas)
+                self.backend.compile(self.models, self.workload, self.machine, invalid)
 
     def test_changed_workload_cannot_reuse_an_incompatible_model(self):
         _, longer = tp_inputs(self.machine, (5,))
+        placement = candidate(self.machine)
         with self.assertRaises(ValueError):
-            self.backend.compile(
-                self.models, longer, self.machine, candidate(self.machine)
-            )
+            self.backend.compile(self.models, longer, self.machine, placement)
         self.assertEqual(self.compile_default().rank_count, 2)
 
     def test_missing_reverse_route_rejects_an_allgather(self):
         machine = n.HardwareModel(self.machine.devices, [self.machine.links[0]])
+        placement = candidate(machine)
         with self.assertRaises(n.CandidateRejected):
-            self.backend.compile(
-                self.models, self.workload, machine, candidate(machine)
-            )
+            self.backend.compile(self.models, self.workload, machine, placement)
 
     def test_non_divisible_feature_shard_rejects_only_that_candidate(self):
         models, workload = tp_inputs(self.machine, width=7)
+        placement = candidate(self.machine)
         with self.assertRaises(n.CandidateRejected):
-            self.backend.compile(
-                models, workload, self.machine, candidate(self.machine)
-            )
+            self.backend.compile(models, workload, self.machine, placement)
         self.assertEqual(self.compile_default().rank_count, 2)

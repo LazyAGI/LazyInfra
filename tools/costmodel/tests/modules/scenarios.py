@@ -25,16 +25,24 @@ def devices(domains=("a", "a"), capacities=None):
     return n.HardwareModel(cards, links)
 
 
-def tp_inputs(hardware, lengths=(4,), *, batch=1, width=16, row_parallel=False):
+def tp_inputs(
+    hardware, lengths=(4,), *, replica_local=False, width=16, row_parallel=False
+):
     if row_parallel:
         layers = f"Linear<out:8,tp:column> -> Linear<out:{width},tp:row> -> f"
     else:
         layers = f"Linear<out:{width},tp:column> -> AllGather<axis:feature>"
     flow = f"flow Net [x] -> [y] {{ [x] -> {layers} -> [y] }}"
-    batches = [
-        n.Microbatch([rows] * batch, batch * rows, {"x": {"shape": [batch, rows, 8]}})
-        for rows in lengths
-    ]
+    batches = []
+    for rows in lengths:
+        # An explicitly assigned microbatch is already local to its DP replica.
+        # A [T, H] activation keeps the token axis intact during partitioning.
+        spec = (
+            {"shape": [rows, 8], "batch": False}
+            if replica_local
+            else {"shape": [1, rows, 8]}
+        )
+        batches.append(n.Microbatch([rows], rows, {"x": spec}))
     workload = n.Workload("projection", batches)
     request = n.PredictRequest(
         expand(flow, {}),

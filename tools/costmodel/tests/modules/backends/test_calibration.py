@@ -57,11 +57,14 @@ class CalibrationInterface(CalibrationCase):
         result = self.backend.calibrate(self.spec, samples)
         self.assertIsInstance(result, n.HardwareModel)
         self.assertEqual(len(result.devices), 2)
+        self.assertEqual(result.devices[1].ops_per_ns[GEMM], 12)
+        self.assertEqual(result.devices[0], self.spec.devices[0])
         for original, card in zip(self.spec.devices, result.devices):
             self.assertEqual(card.device_id, original.device_id)
             self.assertEqual(card.nvlink_domain, original.nvlink_domain)
             self.assertEqual(card.available_bytes, original.available_bytes)
             self.assertEqual(card.sm_count, original.sm_count)
+            self.assertEqual(card.hbm_bytes_per_ns, original.hbm_bytes_per_ns)
         self.assertEqual(list(result.links), list(self.spec.links))
 
     def test_a_later_calibration_preserves_the_first_result_and_specification(self):
@@ -117,6 +120,7 @@ class CalibrationBoundary(CalibrationCase):
                 ]
                 with self.assertRaises(ValueError):
                     self.backend.calibrate(self.spec, samples)
+                self.assertEqual(self.spec, devices())
                 retry = self.backend.calibrate(
                     self.spec, [n.Measurement("gpu1", GEMM, 9, 1)]
                 )
@@ -125,17 +129,19 @@ class CalibrationBoundary(CalibrationCase):
 
     def test_unknown_device_or_operation_rejects_the_sample(self):
         for device, pipe in (("gpu2", GEMM), ("gpu0", "unknown")):
+            sample = n.Measurement(device, pipe, 8, 1)
             with self.subTest(device=device, pipe=pipe), self.assertRaises(ValueError):
-                self.backend.calibrate(self.spec, [n.Measurement(device, pipe, 8, 1)])
+                self.backend.calibrate(self.spec, [sample])
 
     def test_ambiguous_device_or_dangling_link_is_rejected(self):
         card = self.spec.devices[0]
+        sample = n.Measurement("gpu0", GEMM, 8, 1)
         for spec in (
             n.HardwareModel([card, card], []),
             n.HardwareModel([card], self.spec.links),
         ):
             with self.subTest(cards=len(spec.devices)), self.assertRaises(ValueError):
-                self.backend.calibrate(spec, [n.Measurement("gpu0", GEMM, 8, 1)])
+                self.backend.calibrate(spec, [sample])
 
     def test_rate_product_can_exceed_machine_integer_precision(self):
         sample = n.Measurement("gpu0", GEMM, 2**63 + 1, Fraction(1, 7))

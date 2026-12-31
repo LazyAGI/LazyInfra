@@ -46,6 +46,47 @@ def compute_graph(predecessors):
     )
 
 
+def two_transfers(*, opposite_order=False):
+    # Both communication steps have explicit endpoints. A local add in the
+    # simulation fixture has no attribute identifying it as protocol work.
+    phases = []
+    resources = []
+    for rank in (0, 1):
+        core = len(resources)
+        resources.extend(
+            [
+                n.Resource(f"core{rank}", Kind.COMPUTE, 4),
+                n.Resource(f"{rank}->{1 - rank}", Kind.LINK, 4),
+            ]
+        )
+        start = len(phases)
+        phases.extend(
+            [
+                n.RankPhase(rank, f"r{rank}/grad", 0, [core]),
+                n.RankPhase(rank, f"r{rank}/first", 1, [core + 1], [start]),
+                n.RankPhase(rank, f"r{rank}/second", 1, [core + 1], [start + 1]),
+                n.RankPhase(rank, f"r{rank}/update", 0, [core], [start + 2]),
+            ]
+        )
+    # Reverse just the endpoint pairing to close a cycle between ranks.
+    peer_x, peer_y = (6, 5) if opposite_order else (5, 6)
+    return n.DistributedIR(
+        "dp2",
+        "step",
+        [n.Rank("gpu0", 128), n.Rank("gpu1", 128)],
+        resources,
+        [
+            n.RankWorkProfile(0, 0, [n.Demand(Kind.COMPUTE, 8)]),
+            n.RankWorkProfile(0, 0, [n.Demand(Kind.LINK, 16)]),
+        ],
+        phases=phases,
+        exchanges=[
+            n.Exchange("dp", "SendRecv", [1, peer_x]),
+            n.Exchange("dp", "SendRecv", [2, peer_y]),
+        ],
+    )
+
+
 class ScheduleInputInterface(unittest.TestCase):
     def test_bound_waits_and_hard_edges_are_separate_read_only_tables(self):
         graph = handoff_graph()
@@ -127,6 +168,11 @@ class ScheduleInterface(ScheduleCase):
         first = self.backend.schedule(graph)
         second = self.backend.schedule(graph)
         self.assertEqual([list(p.predecessors) for p in graph.phases], before)
+        for plan in (first, second):
+            self.assertIs(plan.graph, graph)
+            self.assertCountEqual(
+                [s.phase for s in plan.submissions], range(graph.phase_count)
+            )
         self.assertEqual(
             [(s.phase, s.stream, list(s.waits)) for s in first.submissions],
             [(s.phase, s.stream, list(s.waits)) for s in second.submissions],
@@ -153,7 +199,7 @@ class ScheduleBehavior(ScheduleCase):
         self.assertFalse(any(s.waits for s in plan.submissions))
 
     def test_two_stream_handoffs_preserve_each_rank_order(self):
-        graph = two_rank_step().graph
+        graph = two_transfers()
         plan = self.backend.schedule(graph)
         self.assertIs(plan.graph, graph)
         self.assertCountEqual(
@@ -161,61 +207,46 @@ class ScheduleBehavior(ScheduleCase):
         )
         for rank in (0, 1):
             local = [s for s in plan.submissions if graph.phases[s.phase].rank == rank]
-            slots = {graph.phases[s.phase].logical_id.split("/")[-1]: s for s in local}
-            self.assertNotEqual(slots["F"].stream, slots["E"].stream)
-            for stream, names in (
-                (slots["F"].stream, ["F", "L", "G", "dX", "dW", "U"]),
-                (slots["E"].stream, ["E", "A"]),
-            ):
-                self.assertEqual(
-                    [s.phase for s in local if s.stream == stream],
-                    [slots[name].phase for name in names],
-                )
-            self.assertIn(slots["dW"].phase, slots["E"].waits)
-            self.assertIn(slots["A"].phase, slots["U"].waits)
+            self.assertEqual(
+                [s.phase for s in local], list(range(4 * rank, 4 * rank + 4))
+            )
+            grad, first, second, update = local
+            self.assertNotEqual(grad.stream, first.stream)
+            self.assertEqual(grad.stream, update.stream)
+            self.assertEqual(first.stream, second.stream)
+            self.assertEqual(
+                [list(s.waits) for s in local], [[], [grad.phase], [], [second.phase]]
+            )
 
 
 class ScheduleBoundary(ScheduleCase):
     def test_single_phase_does_not_inherit_waits_from_a_previous_plan(self):
-        self.backend.schedule(two_rank_step().graph)
+        self.backend.schedule(two_transfers())
         (single,) = self.backend.schedule(compute_graph([[]])).submissions
         self.assertEqual(single.phase, 0)
         self.assertFalse(single.waits)
 
     def test_missing_and_self_referential_producers_are_rejected(self):
         for index in (0, 9):
+            graph = compute_graph([[index]])
             with self.subTest(index=index), self.assertRaises(ValueError):
-                self.backend.schedule(compute_graph([[index]]))
+                self.backend.schedule(graph)
 
     def test_cycle_rejection_does_not_poison_the_next_plan(self):
+        cycle = compute_graph([[1], [0]])
         with self.assertRaises(ValueError):
-            self.backend.schedule(compute_graph([[1], [0]]))
+            self.backend.schedule(cycle)
         plan = self.backend.schedule(compute_graph([[], [0]]))
         self.assertEqual([s.phase for s in plan.submissions], [0, 1])
 
     def test_missing_or_repeated_sendrecv_peer_is_rejected(self):
         for endpoints in ((1,), (1, 1), (1, 5)):
+            graph = handoff_graph(endpoints)
             with self.subTest(endpoints=endpoints), self.assertRaises(ValueError):
-                self.backend.schedule(handoff_graph(endpoints))
+                self.backend.schedule(graph)
 
     def test_opposite_collective_orders_deadlock_across_ranks(self):
         # Rank 0 must complete X before Y. Rank 1 must complete Y before X.
-        graph = n.DistributedIR(
-            "cycle",
-            "step",
-            [n.Rank("gpu0", 128), n.Rank("gpu1", 128)],
-            [n.Resource("0->1", Kind.LINK, 4), n.Resource("1->0", Kind.LINK, 4)],
-            [n.RankWorkProfile(0, 0, [n.Demand(Kind.LINK, 16)])],
-            phases=[
-                n.RankPhase(0, "x0", 0, [0]),
-                n.RankPhase(0, "y0", 0, [0], [0]),
-                n.RankPhase(1, "y1", 0, [1]),
-                n.RankPhase(1, "x1", 0, [1], [2]),
-            ],
-            exchanges=[
-                n.Exchange("dp", "SendRecv", [0, 3]),
-                n.Exchange("dp", "SendRecv", [1, 2]),
-            ],
-        )
+        graph = two_transfers(opposite_order=True)
         with self.assertRaises(ValueError):
             self.backend.schedule(graph)

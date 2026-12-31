@@ -59,6 +59,7 @@ class EvaluationInterface(EvaluationCase):
         (entry,) = ranking.feasible
         self.assertIsInstance(entry, n.Evaluation)
         self.assertIs(entry.result, result)
+        self.assertEqual(entry.tokens_per_second, Fraction(2 * 10**9, 77))
         self.assertIs(ranking.best_by_candidate["dp2"].result, result)
         self.assertEqual(entry.result.timeline[0].at_ns, 77)
         self.assertEqual(list(entry.result.peak_bytes), [56, 80])
@@ -92,6 +93,9 @@ class EvaluationBehavior(EvaluationCase):
         ranking = self.backend.rank(self.workload, [slow, failed, fast])
         self.assertEqual([e.result for e in ranking.feasible], [fast, slow])
         self.assertEqual(ranking.feasible[0].tokens_per_second, Fraction(2 * 10**9, 77))
+        self.assertEqual(
+            ranking.feasible[1].tokens_per_second, 2 * 10**9 / slow.step_ns
+        )
         self.assertIs(ranking.best_by_candidate["dp2"].result, fast)
         self.assertEqual(list(ranking.rejected), [failed])
 
@@ -114,10 +118,12 @@ class EvaluationBehavior(EvaluationCase):
         plan = two_rank_step()
         alt = n.ExecutablePlan(plan.graph, "alternate", "other", plan.submissions)
         a, b = completed(plan, 77), completed(alt, 77)
-        for order in ([a, b], [b, a]):
-            ranking = self.backend.rank(self.workload, order)
-            self.assertEqual([e.result for e in ranking.feasible], order)
-            self.assertIs(ranking.best_by_candidate["dp2"].result, order[0])
+        for expected in ((a, b), (b, a)):
+            rows = list(expected)
+            ranking = self.backend.rank(self.workload, rows)
+            self.assertEqual(tuple(rows), expected)
+            self.assertEqual(tuple(e.result for e in ranking.feasible), expected)
+            self.assertIs(ranking.best_by_candidate["dp2"].result, expected[0])
 
     def test_fractional_duration_preserves_exact_tokens_per_second(self):
         duration = Fraction(2**70 + 1, 3)
@@ -141,7 +147,7 @@ class EvaluationBoundary(EvaluationCase):
                 two_rank_step(), n.Status.INCOMPLETE, diagnostic="budget"
             ),
         ]
-        ranking = self.backend.rank(self.workload, failures)
+        ranking = self.backend.rank(self.workload, tuple(failures))
         self.assertFalse(ranking.feasible)
         self.assertFalse(ranking.best_by_candidate)
         self.assertEqual(list(ranking.rejected), failures)
@@ -179,5 +185,6 @@ class EvaluationBoundary(EvaluationCase):
 
     def test_foreign_workload_results_cannot_enter_the_ranking(self):
         other = n.Workload("other", self.workload.microbatches)
+        result = completed(two_rank_step(), 77)
         with self.assertRaises(ValueError):
-            self.backend.rank(other, [completed(two_rank_step(), 77)])
+            self.backend.rank(other, [result])

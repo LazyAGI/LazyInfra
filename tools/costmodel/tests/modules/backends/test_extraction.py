@@ -81,6 +81,20 @@ class ExtractionCase(unittest.TestCase):
         self.path = Path(directory.name) / "net.py"
         self.path.write_text(PROJECTION, encoding="utf-8")
 
+    def check_chain(self, flow, width, depth):
+        graph = trace(flow, {"x": {"shape": [2, width]}})
+        self.assertEqual([node.op for node in graph.nodes], ["Linear"] * depth)
+        self.assertEqual(len({node.path for node in graph.nodes}), depth)
+        self.assertEqual(len(graph.parameters), 1)
+        self.assertEqual(tuple(graph.parameters[0].spec.shape), (width, width))
+        previous = "@x"
+        for node in graph.nodes:
+            self.assertEqual(node.inputs["X"], previous)
+            self.assertEqual(node.params["W"], graph.nodes[0].params["W"])
+            self.assertFalse(node.args["bias"])
+            previous = node.outputs["Y"]
+        self.assertEqual(list(graph.outputs.values()), [previous])
+
 
 class ExtractionInterface(ExtractionCase):
     def test_source_and_read_only_structure_produce_parseable_flow(self):
@@ -89,6 +103,7 @@ class ExtractionInterface(ExtractionCase):
         program = expand(flow, {})
         self.assertEqual(program["inputs"], ["@x"])
         self.assertEqual(len(program["outputs"]), 1)
+        self.check_chain(flow, width=4, depth=2)
         self.assertEqual(self.path.read_text(encoding="utf-8"), PROJECTION)
 
     def test_one_flow_accepts_multiple_symbolic_sequence_lengths(self):
@@ -104,14 +119,7 @@ class ExtractionBehavior(ExtractionCase):
     def test_projection_uses_structure_and_preserves_shared_ownership(self):
         for width in (4, 16, 4):
             flow = self.backend.extract(self.path, {"width": width})
-            graph = trace(flow, {"x": {"shape": [2, width]}})
-            self.assertEqual([node.op for node in graph.nodes], ["Linear", "Linear"])
-            first, second = graph.nodes
-            self.assertEqual(len(graph.parameters), 1)
-            self.assertEqual(tuple(graph.parameters[0].spec.shape), (width, width))
-            self.assertEqual(first.params["W"], second.params["W"])
-            self.assertEqual(second.inputs["X"], first.outputs["Y"])
-            self.assertEqual(list(graph.outputs.values()), [second.outputs["Y"]])
+            self.check_chain(flow, width, depth=2)
 
     def test_residual_fanout_distinguishes_tied_and_equal_shaped_weights(self):
         for tied in (True, False):
@@ -156,10 +164,7 @@ class Net(nn.Module):
         self.path.write_text(source, encoding="utf-8")
         for depth in (1, 3):
             flow = self.backend.extract(self.path, {"width": 4, "depth": depth})
-            graph = trace(flow, {"x": {"shape": [2, 4]}})
-            self.assertEqual([node.op for node in graph.nodes], ["Linear"] * depth)
-            self.assertEqual(len({node.path for node in graph.nodes}), depth)
-            self.assertEqual(len(graph.parameters), 1)
+            self.check_chain(flow, width=4, depth=depth)
 
 
 class ExtractionBoundary(ExtractionCase):
@@ -181,7 +186,7 @@ class ExtractionBoundary(ExtractionCase):
             self.backend.extract(self.path, {"width": 4})
         self.path.write_text(PROJECTION, encoding="utf-8")
         flow = self.backend.extract(self.path, {"width": 4})
-        self.assertEqual(len(expand(flow, {})["operators"]), 2)
+        self.check_chain(flow, width=4, depth=2)
 
     def test_data_dependent_control_flow_cannot_choose_a_sample_branch(self):
         source = PROJECTION.replace(
