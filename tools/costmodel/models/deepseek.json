@@ -1,0 +1,47 @@
+{
+  "symbols": {
+    "B": 4,
+    "S": 4096
+  },
+  "inputs": {
+    "ids": {
+      "shape": [
+        "B",
+        "S",
+        1
+      ],
+      "dtype": "i32"
+    },
+    "patches": {
+      "shape": [
+        "B",
+        576,
+        588
+      ],
+      "dtype": "bf16"
+    },
+    "imageMask": {
+      "shape": [
+        "B",
+        "S",
+        1
+      ],
+      "dtype": "bool"
+    },
+    "draftId": {
+      "shape": [
+        "B",
+        1,
+        1
+      ],
+      "dtype": "i32"
+    }
+  },
+  "training": {
+    "targets": [
+      "logits",
+      "draftLogits",
+      "confidence"
+    ]
+  }
+}

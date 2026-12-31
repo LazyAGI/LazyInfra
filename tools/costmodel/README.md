@@ -17,7 +17,7 @@ Flow IR 2 支持逻辑建图和静态分布式推导。并行初筛、逐卡编�
 | 公共能力 | [Python common](costmodel/common) · [C++ common](native/common) | 共享负载定义、原子写入、索引与精确有理数 |
 | 跨语言接口 | [pybind11](native/bindings/module.cpp) · [Python 类型](costmodel/native.pyi) | 共享只读图、计划和结果，按需查询事件 |
 
-命令行 `costmodel-ir build` 生成 `model.json.gz` 和 `distributed.json.gz`。`lower` 可复用已保存的模型切换并行配置，`show` 可按字段查看结果。
+[models](models) 提供 DeepSeek、Qwen 和 SenseNova 的模型定义与同名输入配置。`costmodel-ir build <模型.flow> <输入.json> -o <目录>` 生成 `model.json.gz` 和 `distributed.json.gz`。`lower` 可复用已保存的模型切换并行配置，`show` 可按字段查看结果。
 
 ## 构建和测试
 
