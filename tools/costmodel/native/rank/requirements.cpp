@@ -128,7 +128,9 @@ Part obtain(RequestContext& ctx, const flow::Model& model, size_t index, const P
     auto key = partition_key(model, c, policy);
     auto& state = *ctx.rank;
     auto& report = ctx.report;
-    const string position = c.candidate_id + " " + stage + " model " + std::to_string(index) + " ";
+    std::ostringstream location;
+    location << c.candidate_id << ' ' << stage << " model " << index << ' ';
+    const string position = location.str();
     auto observe = [&](Part result) {
         std::lock_guard lock(state.mutex);
         auto [it, fresh] = state.first.try_emplace(key, position, result);
