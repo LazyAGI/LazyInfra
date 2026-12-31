@@ -42,6 +42,16 @@ template<> struct type_caster<costmodel::Exact> {
         int overflow = 0;
         auto small = PyLong_AsLongLongAndOverflow(number.ptr(), &overflow);
         if (!overflow) return small;
+
+        costmodel::Lease temporary;
+        if (auto* scope = costmodel::BudgetScope::current()) {
+            // Invoke int's own descriptor even for subclasses. Base 16 needs
+            // one ASCII character per four bits, plus sign, prefix and header.
+            auto integer_type = handle(reinterpret_cast<PyObject*>(&PyLong_Type));
+            auto bits = integer_type.attr("bit_length")(number).cast<costmodel::Bytes>();
+            auto bytes = costmodel::host_bytes(1, bits / 4, 256);
+            temporary = costmodel::commit(costmodel::split(scope->ticket, bytes), bytes);
+        }
         auto hex = reinterpret_steal<str>(PyNumber_ToBase(number.ptr(), 16));
         if (!hex) throw error_already_set();
         return Integer(hex.cast<std::string>());
