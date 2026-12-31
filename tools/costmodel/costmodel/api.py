@@ -1,25 +1,14 @@
 """Public prediction boundary. Implementations own one supervised run per request."""
 
-from collections.abc import Mapping
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
 from .compiler.api import Compiler
-from .evaluation import Evaluator, Ranking
+from .evaluation import Evaluator
 from .hardware import Calibrator
-from .native import Simulator
+from .native import Prediction, Simulator
 from .scheduling import Scheduler
 from .search import Searcher
-
-
-@dataclass(frozen=True)
-class Prediction:
-    ranking: Ranking
-    elapsed_ns: int
-    stage_ns: Mapping[str, int]
-    cache_hits: Mapping[str, int]
-    cache_misses: Mapping[str, int]
 
 
 class CostModel(Protocol):

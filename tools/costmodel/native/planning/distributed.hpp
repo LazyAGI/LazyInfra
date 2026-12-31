@@ -11,6 +11,8 @@
 
 namespace costmodel {
 
+namespace flow { struct StaticIR; }
+
 enum class ResourceKind { sm_slots, compute, hbm, link };
 
 // Device-local resources and shared fabric links have distinct IDs in one table.
@@ -77,6 +79,7 @@ struct DistributedIR {
     std::vector<Allocation> allocations;
     std::vector<Phase> phases;
     std::vector<Exchange> exchanges;
+    std::shared_ptr<const flow::StaticIR> static_ir;
 };
 
 using Graph = std::shared_ptr<const DistributedIR>;

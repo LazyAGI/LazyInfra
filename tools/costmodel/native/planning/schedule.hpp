@@ -4,6 +4,8 @@
 
 namespace costmodel {
 
+struct HardwareModel;
+
 struct Submission {
     Index phase;
     Index stream;  // local to the phase's rank
@@ -23,6 +25,19 @@ class ScheduleStrategy {
 public:
     virtual ~ScheduleStrategy() = default;
     virtual Plan schedule(Graph graph) const = 0;
+};
+
+struct Scheduler {
+    virtual ~Scheduler() = default;
+    virtual std::vector<std::shared_ptr<const ScheduleStrategy>> strategies(
+        Graph graph, const HardwareModel& hardware) const = 0;
+
+    std::vector<Plan> plans(Graph graph, const HardwareModel& hardware) const {
+        std::vector<Plan> result;
+        for (const auto& strategy : strategies(graph, hardware))
+            result.push_back(strategy->schedule(graph));
+        return result;
+    }
 };
 
 }  // namespace costmodel

@@ -1,0 +1,55 @@
+#pragma once
+
+#include <pybind11/pybind11.h>
+#include <pybind11/stl.h>
+
+#include "common/spec.hpp"
+
+namespace py = pybind11;
+
+namespace costmodel::flow {
+
+inline Json parse(py::handle value) {
+    auto json = py::module_::import("json");
+    auto text = json.attr("dumps")(value, py::arg("allow_nan") = false).cast<std::string>();
+    py::gil_scoped_release release;
+    return Json::parse(text);
+}
+
+inline py::object python(const Json& value) {
+    return py::module_::import("json").attr("loads")(py::bytes(value.dump()));
+}
+
+class Registry;
+void bind_ops(py::module_&, const std::shared_ptr<Registry>&);
+void bind_types(py::module_&);
+
+} // namespace costmodel::flow
+
+namespace pybind11::detail {
+template <> struct type_caster<costmodel::flow::Json> {
+    PYBIND11_TYPE_CASTER(costmodel::flow::Json, const_name("object"));
+    bool load(handle src, bool) {
+        value = costmodel::flow::parse(src);
+        return true;
+    }
+    static handle cast(const costmodel::flow::Json& v, return_value_policy, handle) {
+        return costmodel::flow::python(v).release();
+    }
+};
+
+template <class T> struct type_caster<costmodel::flow::Ports<T>> {
+    PYBIND11_TYPE_CASTER(costmodel::flow::Ports<T>, const_name("dict"));
+    bool load(handle src, bool) {
+        if (!isinstance<dict>(src)) return false;
+        for (auto item : reinterpret_borrow<dict>(src))
+            value[py::cast<std::string>(item.first)] = py::cast<T>(item.second);
+        return true;
+    }
+    static handle cast(const costmodel::flow::Ports<T>& ports, return_value_policy, handle) {
+        dict out;
+        for (auto& [k, t] : ports) out[py::str(k)] = py::cast(t, return_value_policy::copy);
+        return out.release();
+    }
+};
+} // namespace pybind11::detail

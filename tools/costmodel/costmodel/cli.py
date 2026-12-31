@@ -8,6 +8,8 @@ from costmodel.common.io import read, write
 from costmodel.compiler import distribute
 from costmodel.ir import GradientTargets, Mesh, trace
 
+AXES = Mesh.option_names()
+
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
@@ -17,11 +19,11 @@ def main():
         cmd.add_argument("source", type=Path)
         cmd.add_argument("config", type=Path)
         cmd.add_argument("-o", type=Path, required=True)
-        for axis, field in Mesh.__dataclass_fields__.items():
+        for axis in sorted(AXES):
             if axis == "sp":
                 cmd.add_argument("--sp", action="store_true")
             else:
-                cmd.add_argument("--" + axis.replace("_", "-"), type=int, default=field.default)
+                cmd.add_argument("--" + axis.replace("_", "-"), type=int)
     cmd = sub.add_parser("show")
     cmd.add_argument("source", type=Path)
     cmd.add_argument("keys", nargs="*")
@@ -41,14 +43,14 @@ def main():
                 arguments=config.get("arguments"),
                 goals=GradientTargets.from_training(training),
             )
-            write(args.o / "model.json.gz", model.portable())
+            write(args.o / "model.json.gz", model)
         else:
             model = read(args.source)
             for key in ("inputs", "symbols", "arguments"):
                 field = "input_specs" if key == "inputs" else key
                 if key in config and config[key] != model[field]:
                     p.error(f"{key} differ from bound Model IR, rebuild from the Flow source")
-        mesh = Mesh(**{a: getattr(args, a) for a in Mesh.__dataclass_fields__})
+        mesh = Mesh(**{a: getattr(args, a) for a in AXES if getattr(args, a) is not None})
         ir = distribute(model, mesh, training)
         write(args.o / "distributed.json.gz", ir)
         result = ir["summary"]

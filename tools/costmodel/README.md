@@ -1,30 +1,38 @@
 # 训练 CostModel
 
-Flow IR 2 支持逻辑建图和静态分布式推导。并行初筛、逐卡编译、调度、仿真和排名目前提供接口。[UML 类图与时序图](docs/uml.md) · [预测接口](costmodel/api.py)
+C++20 核心库负责逻辑建图、Autograd 和静态分布式编译。Python 提供 Lark DSL、模型展开、算子和策略扩展、命令行。两种入口共享 C++ 对象。搜索、逐卡计划、硬件校准、调度、仿真和预测目前提供类型与接口。[架构、UML、时序和验收数据](docs/uml.md)
 
-## 目录和接口
+| 环节 | 入口 |
+| --- | --- |
+| 模型与解析 | [三个正式模型及配置](models) · [提取接口](costmodel/extraction.py) · [Lark](costmodel/dsl) |
+| A 逻辑建图 | [trace](costmodel/ir/__init__.py) · [ModelIRBuilder](native/ir/model.hpp) · [Autograd](native/ir/autograd.cpp) |
+| 算子扩展 | [Schema](native/ops/schema.hpp) · [Op](native/ops/op.hpp) · [注册表](native/ops/registry.hpp) · [Python 扩展](costmodel/ops) |
+| C 静态编译 | [distribute 和 distribute_batch](costmodel/compiler) · [Mesh](native/parallel/mesh.hpp) · [各 Pass](native/compiler/compiler.cpp) · [StaticIR](native/compiler/compiler.hpp) |
+| 预测接口 | [硬件](native/hardware) · [搜索、逐卡计划与调度](native/planning) · [仿真与评估](native/simulation) · [Python API](costmodel/api.py) |
+| 公共能力 | [Python](costmodel/common) · [C++](native/common) · [pybind11](native/bindings) |
 
-| 职责 | 代码入口 | 输入与输出 |
-| --- | --- | --- |
-| A 模型接入 | [ModelExtractor](costmodel/extraction.py) · [Flow 文法](costmodel/ir/flow.lark) | 源码与结构配置生成 Flow 文本，也可直接手写 |
-| A 逻辑建图 | [trace](costmodel/ir/autograd.py) · [Op](costmodel/ir/contracts.py) · [算子库](costmodel/ir/ops.py) | 模型、输入规格与求导目标生成 ModelIR |
-| 硬件校准 | [Calibrator](costmodel/hardware.py) | 设备拓扑与独立基准生成可用资源参数 |
-| B 并行初筛 | [Searcher](costmodel/search.py) | 先按拓扑放置单副本，再补数据并行副本，按逐卡显存筛选并按预估性能排序 |
-| C 静态推导 | [distribute](costmodel/compiler/__init__.py) · [Lowering](costmodel/compiler/lowering.py) | 绑定 Mesh，推导局部规格、通信、重算与梯度归位 |
-| C 逐卡编译 | [Compiler](costmodel/compiler/api.py) · [DistributedIR](native/planning/distributed.hpp) | 每个候选编译一次，绑定所有 rank 的实例、依赖、通信端点和资源 |
-| C 调度 | [Scheduler](costmodel/scheduling.py) · [ScheduleStrategy](native/planning/schedule.hpp) | 为同一逐卡图选择策略，每种策略生成一份 ExecutablePlan |
-| D 仿真与评估 | [Simulator](native/simulation/simulator.hpp) · [Evaluator](costmodel/evaluation.py) | 每份计划独立推进时间线，按完整步时排列可行结果 |
-| 公共能力 | [Python common](costmodel/common) · [C++ common](native/common) | 共享负载定义、原子写入、索引与精确有理数 |
-| 跨语言接口 | [pybind11](native/bindings/module.cpp) · [Python 类型](costmodel/native.pyi) | 共享只读图、计划和结果，按需查询事件 |
+## 纯 C++ 构建
 
-[models](models) 提供 DeepSeek、Qwen 和 SenseNova 的模型定义与同名输入配置。`costmodel-ir build <模型.flow> <输入.json> -o <目录>` 生成 `model.json.gz` 和 `distributed.json.gz`。`lower` 可复用已保存的模型切换并行配置，`show` 可按字段查看结果。
+在 `tools/costmodel` 下使用 CMake 3.20+、C++20 编译器、Boost 和 nlohmann/json 头文件。头文件位于自定义路径时可配置 `boost_headers_INCLUDE_DIR` 和 `nlohmann_json_INCLUDE_DIR`。默认目标 `costmodel` 为静态库。
 
-## 构建和测试
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel
+ctest --test-dir build --output-on-failure
+```
 
-在 `tools/costmodel` 下执行。需要 Python 3.9 及以上版本、Python 开发头文件、C++20 编译器和 GNU `timeout`。
+[原生测试](tests/core.cpp) 直接从有序调用建图。也可用 `ModelIRBuilder::load` 读取解压后的 Flow IR 2 JSON，再调用 `flow::distribute`。使用自定义规则的图需要预先注册同名、同版本实现。
+
+## Python 安装与运行
+
+需要 Python 3.9+、开发头文件与 C++20 编译器。构建环境自动安装 pybind11 和头文件依赖。以下命令使用 GNU timeout。
 
 ```bash
 python3 -m venv .venv
 .venv/bin/python -m pip install -e .
 timeout -s KILL 150s .venv/bin/python -m unittest
 ```
+
+`costmodel-ir build <模型.flow> <同名输入.json> -o <目录>` 写出 `model.json.gz` 和 `distributed.json.gz`。`lower <model.json.gz> <输入.json> -o <目录>` 复用已保存的图，可通过 `--tp 2 --sp` 等选项切换并行配置。`show <文件> [字段路径…]` 查询结果。运行 CLI 时同样在命令前加 `timeout -s KILL 150s`。
+
+`trace` 和 `distribute` 分别返回共享的 ModelIR 与 StaticIR。常规查询用 `node(i)`、`phase(i)`、`stats` 和 `summary`。需要独立字典时调用 `portable()`，写文件时直接将图交给 `costmodel.common.io.write`。两阶段都支持 `cache=False`。扩展注册、选择性覆盖和策略接口见[测试](tests/test_native.py)。

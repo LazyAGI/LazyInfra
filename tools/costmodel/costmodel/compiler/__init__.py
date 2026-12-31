@@ -1,23 +1,14 @@
-"""Bind Flow IR to the specified mesh and compute local work."""
+"""Materialize the local phases of a logical graph for one mesh."""
 
-from costmodel.compiler.lowering import Lowering
-from costmodel.ir import GradientTargets, ModelIR, differentiate
-from costmodel.ir.contracts import require
+from costmodel import native
+from costmodel.native import distribute_batch
+
+__all__ = ["distribute", "distribute_batch"]
 
 
-def distribute(model, mesh, training=None):
-    """Accept a joint graph or bind the gradient targets of a portable Flow IR 2 file."""
+def distribute(model, mesh, training=None, *, cache=True):
     training = dict(training or {})
-    if not isinstance(model, ModelIR):
-        goals = model.get("autograd", {}).get("goals", {})
-        model = differentiate(model, GradientTargets.from_training(goals | training))
-    else:
-        require(
-            GradientTargets.from_training(vars(model.goals) | training) == model.goals,
-            "gradient targets changed, rebuild the logical graph",
-        )
-    defaults = GradientTargets()
-    for name, values in vars(model.goals).items():
-        if values != getattr(defaults, name):
-            training.setdefault(name, list(values))
-    return Lowering(model, mesh, training).lower()
+    if not isinstance(model, native.ModelIR):
+        goals = None if "autograd" in model else native.GradientTargets.from_training(training)
+        model = native.load(model, goals, cache)
+    return native.distribute(model, mesh, training, cache)

@@ -10,7 +10,7 @@ from pathlib import Path
 from lark import Lark, Transformer, v_args
 from lark.exceptions import VisitError
 
-from costmodel.ir.ops import OPS, EnumValue, OwnerRef
+from costmodel import native
 
 GRAMMAR = Path(__file__).with_name("flow.lark")
 PARSER = Lark.open(GRAMMAR, parser="lalr", propagate_positions=True)
@@ -20,6 +20,51 @@ MISSING = object()
 @dataclass(frozen=True)
 class Ref:
     name: str
+
+
+class EnumValue(str):
+    """A bare Flow identifier, distinct from a quoted string."""
+
+
+@dataclass(frozen=True)
+class OwnerRef:
+    alias: str
+    slot: str
+
+
+class Signature:
+    """Keep lexical types until the C++ Schema has validated this call."""
+
+    def __init__(self, name):
+        self.schema = native.schema(name)
+        self.inputs = self.schema.inputs
+        self.n_in = len(self.inputs)
+        self.n_out = len(self.schema.outputs)
+        self.optional = self.schema.optional
+        self.options = self.schema.options
+        self.bound = {}
+
+    def bind(self, options, deferred=()):
+        args, pending = {}, []
+        for key, v in options.items():
+            if isinstance(v, deferred):
+                pending.append(key)
+                continue
+            rule = self.options.get(key)
+            if isinstance(v, OwnerRef):
+                v = {"owner": v.alias, "slot": v.slot}
+            elif isinstance(v, str) and isinstance(v, EnumValue) != (
+                isinstance(rule, list) or key == "share"
+            ):
+                raise ValueError(f"invalid literal for {key}")
+            args[key] = v
+        if pending:
+            self.schema.bind(args, pending)
+            return
+        key = tuple((k, type(v), v) for k, v in options.items())
+        if key not in self.bound:
+            self.bound[key] = self.schema.bind(args)
+        return self.bound[key]
 
 
 @dataclass(frozen=True)
@@ -200,9 +245,7 @@ class Syntax(Transformer):
         return "match", [], (ref, arms), exports
 
     def communication(self, role, kind, axis, *stages):
-        from costmodel.ir.contracts import communication_rules
-
-        return communication_rules(role, kind, axis, *stages)
+        return tuple(tuple(s) for s in native.communication_rules(role, kind, axis, stages))
 
     def layers(self, *names):
         return list(names)
@@ -285,6 +328,7 @@ class Graph:
                     raise ValueError(f"{flow.name}: unknown record {kind}")
         self.flows = {}
         self.ops = {}
+        self.signatures = {name: Signature(name) for name in native.operators()}
         self.policies = []
         self.layers = []
 
@@ -292,7 +336,7 @@ class Graph:
         args = {k: resolve(v, env, path) for k, v in step.options.items()}
         if step.name in self.definitions:
             return self.expand(self.definitions[step.name], path, sources, args, stack)
-        op = OPS.get(step.name)
+        op = self.signatures.get(step.name)
         for key, v in list(args.items()):
             if isinstance(v, OwnerRef):
                 if key != "share" or v.alias not in named:
@@ -312,10 +356,7 @@ class Graph:
         self.ops[path] = {
             "op": step.name,
             "line": step.line,
-            "args": {
-                k: {"owner": v.alias, "slot": v.slot} if isinstance(v, OwnerRef) else v
-                for k, v in attrs.items()
-            },
+            "args": attrs,
             "inputs": sources,
             "outputs": op.n_out,
         }
@@ -548,7 +589,7 @@ def validate(graph):
                             if step.options.keys() - sub.params.keys():
                                 raise ValueError(f"{name}: unknown flow option")
                         else:
-                            op = OPS.get(step.name)
+                            op = graph.signatures.get(step.name)
                             if not op:
                                 raise ValueError(f"{name}:{step.line}: unknown {step.name}")
                             op.bind(step.options, deferred=Ref)
@@ -591,11 +632,16 @@ def parse(text, **arguments):
         definitions, policies, layers = Syntax().transform(PARSER.parse(text))
     except VisitError as exc:
         raise exc.orig_exc from exc
-    clashes = definitions.keys() & OPS.keys()
+    clashes = definitions.keys() & set(native.operators())
     if clashes:
         raise ValueError(f"Op/Flow/record name collision: {sorted(clashes)}")
     graph = Graph(definitions)
     graph.policies = policies
     graph.layers = layers
     validate(graph)
+    root = next(iter(graph.definitions.values()))
+    for key, formal in root.params.items():
+        declared = formal.choices[0] if formal.choices else formal.default
+        if isinstance(declared, EnumValue) and type(arguments.get(key)) is str:
+            arguments[key] = EnumValue(arguments[key])
     return graph.build(arguments)

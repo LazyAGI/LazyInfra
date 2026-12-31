@@ -1,25 +1,12 @@
 """Compare complete steps for one workload, retaining diagnostics for failed plans."""
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
-from fractions import Fraction
+from collections.abc import Sequence
 from typing import Protocol
 
 from .common.workload import Workload
-from .native import SimulationResult
+from .native import Evaluation, Ranking, SimulationResult
 
-
-@dataclass(frozen=True)
-class Evaluation:
-    result: SimulationResult
-    tokens_per_second: Fraction
-
-
-@dataclass(frozen=True)
-class Ranking:
-    feasible: tuple[Evaluation, ...]
-    best_by_candidate: Mapping[str, Evaluation]
-    rejected: tuple[SimulationResult, ...]
+__all__ = ["Evaluation", "Evaluator", "Ranking"]
 
 
 class Evaluator(Protocol):

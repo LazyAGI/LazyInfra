@@ -1,0 +1,124 @@
+#include "bindings/domain.hpp"
+#include "compiler/compiler.hpp"
+#include "simulation/simulator.hpp"
+
+namespace costmodel::binding {
+namespace {
+
+struct PythonStrategy : ScheduleStrategy, py::trampoline_self_life_support {
+    Plan schedule(Graph graph) const override {
+        PYBIND11_OVERRIDE_PURE(Plan, ScheduleStrategy, schedule, graph);
+    }
+};
+
+struct PythonSimulator : Simulator, py::trampoline_self_life_support {
+    std::vector<SimulationResult> run_batch(std::span<const Plan> plans) const override {
+        PYBIND11_OVERRIDE_PURE(std::vector<SimulationResult>, Simulator, run_batch,
+                               std::vector<Plan>(plans.begin(), plans.end()));
+    }
+};
+
+void bind_graph(py::module_& m) {
+    py::enum_<ResourceKind>(m, "ResourceKind")
+        .value("SM_SLOTS", ResourceKind::sm_slots)
+        .value("COMPUTE", ResourceKind::compute)
+        .value("HBM", ResourceKind::hbm)
+        .value("LINK", ResourceKind::link);
+    record(m, "Resource", CM_FIELD(Resource, key), CM_FIELD(Resource, kind), CM_FIELD(Resource, capacity));
+    record(m, "Demand", CM_FIELD(Demand, kind), CM_FIELD(Demand, amount));
+    record(m, "RankWorkProfile", CM_FIELD(WorkProfile, launch_ns), CM_FIELD(WorkProfile, workspace_bytes),
+           CM_FIELD(WorkProfile, demands));
+    record(m, "Rank", CM_FIELD(Rank, device), CM_FIELD(Rank, capacity_bytes));
+    record(m, "Allocation", CM_FIELD(Allocation, rank), CM_FIELD(Allocation, bytes),
+           CM_FIELD(Allocation, persistent));
+    record(m, "RankAccess", CM_FIELD(Access, value), CM_FIELD(Access, allocation), CM_FIELD(Access, version),
+           CM_FIELD(Access, offset), CM_FIELD(Access, bytes));
+    record(m, "RankPhase", CM_FIELD(Phase, rank), CM_FIELD(Phase, logical_id), CM_FIELD(Phase, profile),
+           CM_FIELD(Phase, resources), CM_DEFAULT(Phase, predecessors, py::tuple()),
+           CM_DEFAULT(Phase, reads, py::tuple()), CM_DEFAULT(Phase, writes, py::tuple()));
+    record(m, "Exchange", CM_FIELD(Exchange, communicator), CM_FIELD(Exchange, kind), CM_FIELD(Exchange, endpoints));
+    record(m, "DistributedIR", CM_FIELD(DistributedIR, candidate_id), CM_FIELD(DistributedIR, workload_id),
+           CM_DEFAULT(DistributedIR, ranks, py::tuple()), CM_DEFAULT(DistributedIR, resources, py::tuple()),
+           CM_DEFAULT(DistributedIR, profiles, py::tuple()), CM_DEFAULT(DistributedIR, allocations, py::tuple()),
+           CM_DEFAULT(DistributedIR, phases, py::tuple()), CM_DEFAULT(DistributedIR, exchanges, py::tuple()),
+           CM_DEFAULT(DistributedIR, static_ir, py::none()))
+        .def_property_readonly("rank_count", [](const DistributedIR& ir) { return ir.ranks.size(); })
+        .def_property_readonly("phase_count", [](const DistributedIR& ir) { return ir.phases.size(); });
+    record(m, "Submission", CM_FIELD(Submission, phase), CM_FIELD(Submission, stream),
+           CM_DEFAULT(Submission, waits, py::tuple()));
+    record(m, "ExecutablePlan", Field{&ExecutablePlan::graph, py::arg("graph").none(false)},
+           CM_FIELD(ExecutablePlan, plan_id), CM_FIELD(ExecutablePlan, strategy),
+           CM_DEFAULT(ExecutablePlan, submissions, py::tuple()));
+    py::classh<ScheduleStrategy, PythonStrategy>(m, "ScheduleStrategy")
+        .def(py::init<>())
+        .def("schedule", &ScheduleStrategy::schedule, py::arg("graph").none(false),
+             py::call_guard<py::gil_scoped_release>());
+}
+
+void bind_state(py::module_& m) {
+    using Indices = std::vector<Index>;
+    py::classh<RankState>(m, "RankState")
+        .def(py::init<Indices, Indices, std::vector<Exact>, Indices, Bytes, Bytes>(),
+             py::arg("stream_cursors") = py::tuple(), py::arg("missing_predecessors") = py::tuple(),
+             py::arg("remaining_work") = py::tuple(), py::arg("remaining_uses") = py::tuple(),
+             py::arg("live_bytes") = 0, py::arg("peak_bytes") = 0)
+        .def_readwrite("stream_cursors", &RankState::stream_cursors)
+        .def_readwrite("missing_predecessors", &RankState::missing_predecessors)
+        .def_readwrite("remaining_work", &RankState::remaining_work)
+        .def_readwrite("remaining_uses", &RankState::remaining_uses)
+        .def_readwrite("live_bytes", &RankState::live_bytes)
+        .def_readwrite("peak_bytes", &RankState::peak_bytes);
+
+    auto run = py::classh<RunState>(m, "RunState");
+    run.def(py::init([](Plan plan, TimeNs now, std::optional<std::vector<RankState>> ranks) {
+            const auto& graph = *plan->graph;
+            RunState state{std::move(plan), std::move(now)};
+            if (ranks) state.ranks = std::move(*ranks);
+            else state.ranks.resize(graph.ranks.size());
+            CM_CHECK_EQ(state.ranks.size(), graph.ranks.size(), "expected one state per rank");
+            state.ready_endpoints.resize(graph.exchanges.size());
+            state.active_phases.resize(graph.resources.size());
+            return state;
+        }), py::arg("plan").none(false), py::arg("now_ns") = 0, py::arg("ranks") = py::none())
+        .def_readonly("plan", &RunState::plan)
+        .def_readwrite("now_ns", &RunState::now_ns)
+        .def_readwrite("ready_endpoints", &RunState::ready_endpoints)
+        .def_readwrite("active_phases", &RunState::active_phases);
+    expose(run, "ranks", &RunState::ranks);
+}
+
+}  // namespace
+
+void bind_runtime(py::module_& m) {
+    bind_graph(m);
+    bind_state(m);
+    py::enum_<Status>(m, "Status")
+        .value("FEASIBLE", Status::feasible)
+        .value("OUT_OF_MEMORY", Status::out_of_memory)
+        .value("BLOCKED", Status::blocked)
+        .value("INCOMPLETE", Status::incomplete);
+    record(m, "TimelineEvent", CM_FIELD(TimelineEvent, at_ns), CM_FIELD(TimelineEvent, rank),
+           CM_FIELD(TimelineEvent, phase), CM_FIELD(TimelineEvent, kind),
+           CM_DEFAULT(TimelineEvent, resource, py::none()), CM_DEFAULT(TimelineEvent, allocation, py::none()),
+           CM_DEFAULT(TimelineEvent, amount, 0));
+    py::classh<SimulationResult>(m, "SimulationResult")
+        .def(py::init<Plan, Status, std::optional<TimeNs>, std::vector<Bytes>, std::vector<TimelineEvent>, std::string>(),
+             py::arg("plan").none(false), py::arg("status"), py::arg("step_ns") = py::none(),
+             py::arg("peak_bytes") = py::tuple(), py::arg("timeline") = py::tuple(), py::arg("diagnostic") = "")
+        .def_readonly("plan", &SimulationResult::plan)
+        .def_readonly("status", &SimulationResult::status)
+        .def_readonly("step_ns", &SimulationResult::step_ns)
+        .def_readonly("peak_bytes", &SimulationResult::peak_bytes)
+        .def_readonly("diagnostic", &SimulationResult::diagnostic)
+        .def_property_readonly("event_count", [](const SimulationResult& r) { return r.timeline.size(); })
+        .def("event", [](const SimulationResult& r, Index i) -> const TimelineEvent& {
+            return r.timeline.at(i);
+        }, py::arg("index"), py::return_value_policy::reference_internal);
+    py::classh<Simulator, PythonSimulator>(m, "Simulator")
+        .def(py::init<>())
+        .def("run_batch", [](const Simulator& simulator, const std::vector<Plan>& plans) {
+            return simulator.run_batch(plans);
+        }, py::arg("plans"), py::call_guard<py::gil_scoped_release>());
+}
+
+}  // namespace costmodel::binding
