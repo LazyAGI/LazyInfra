@@ -11,7 +11,7 @@ struct PythonStrategy : ScheduleStrategy, py::trampoline_self_life_support {
     Plan schedule(Graph graph) const override {
         py::gil_scoped_acquire lock;
         try {
-            PYBIND11_OVERRIDE_PURE(Plan, ScheduleStrategy, schedule, graph);
+            PYBIND11_OVERRIDE_PURE(Plan, ScheduleStrategy, schedule, schedule_handle(graph));
         } catch (py::error_already_set& e) {
             if (e.matches(py::module_::import("costmodel.native").attr("StrategyRejected")))
                 throw StrategyRejected(py::str(e.value()).cast<std::string>());

@@ -49,7 +49,14 @@ struct PythonCompiler : DistributedCompiler, py::trampoline_self_life_support {
 
 struct PythonScheduler : Scheduler, py::trampoline_self_life_support {
     std::vector<Scheduled> generate_plans(Graph graph, const Strategies& selected) const override {
-        PYBIND11_OVERRIDE(std::vector<Scheduled>, Scheduler, generate_plans, graph, selected);
+        py::gil_scoped_acquire lock;
+        if (auto fn = py::get_override(this, "generate_plans")) {
+            py::list rules(selected.size());
+            for (size_t i = 0; i < selected.size(); ++i) rules[i] = schedule_handle(selected[i]);
+            return fn(schedule_handle(graph), rules).cast<std::vector<Scheduled>>();
+        }
+        py::gil_scoped_release release;
+        return Scheduler::generate_plans(std::move(graph), selected);
     }
 };
 

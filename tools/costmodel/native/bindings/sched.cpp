@@ -2,6 +2,7 @@
 
 #include <pybind11/stl.h>
 
+#include "bindings/publish.hpp"
 #include "common/identity.hpp"
 #include "planning/scheduling.hpp"
 
@@ -37,6 +38,14 @@ Graph graph_arg(const py::object& object) {
     return object.cast<Graph>();
 }
 
+py::object publish_result(const Plan& plan) {
+    return schedule_handle(plan);
+}
+
+py::object publish_result(Scheduled row) {
+    return binding::publish(std::move(row));
+}
+
 template <class Invoke>
 py::object subtable_py(const py::object& graph, const py::object& strategies, Invoke invoke) {
     BindingCall entry;
@@ -63,7 +72,8 @@ py::object subtable_py(const py::object& graph, const py::object& strategies, In
         py::gil_scoped_release unlock;
         return invoke(input, selected, entry);
     }();
-    auto result = py::cast(std::move(rows));
+    py::list result(rows.size());
+    for (size_t i = 0; i < rows.size(); ++i) result[i] = publish_result(std::move(rows[i]));
     entry.accept();
     return result;
 }
@@ -84,7 +94,7 @@ py::object schedule_py(const ScheduleStrategy& rule, py::object graph) {
         throw;
     }
     CM_CHECK(owned(plan) && original(plan->graph, input), "strategy returned an invalid plan");
-    auto result = py::cast(plan);
+    auto result = publish_result(plan);
     entry.accept();
     return result;
 }
@@ -116,7 +126,7 @@ void bind_sched(py::module_& m) {
     wrap(m.attr("ScheduleStrategy"), schedule, true);
     wrap(m.attr("Scheduler"), generate, true);
     wrap(m, apply, false);
-    m.def("_sched", &make_strategy, py::arg("split") = true);
+    m.def("_sched", [](bool split) { return schedule_handle(make_strategy(split)); }, py::arg("split") = true);
 }
 
 } // namespace costmodel
