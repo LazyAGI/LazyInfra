@@ -17,9 +17,9 @@ def trace(source, inputs, *, symbols=None, arguments=None, goals=None, cache=Tru
 def differentiate(model, goals, *, cache=True):
     """Restore existing declarations or explicitly request a new set of gradient targets."""
     if isinstance(model, ModelIR):
-        if model.goals == goals:
+        if goals is None or model.goals == goals:
             return model
-        model = model.portable()
+        return model.with_goals(goals, cache)
     return native.load(model, goals, cache)
 
 

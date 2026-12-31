@@ -144,7 +144,7 @@ Json policy_records(const StaticIR& ir) {
     return rows;
 }
 
-Json parameter_record(const StaticIR& ir, const LocalParameter& p, Json& values) {
+Json parameter_record(const StaticIR& ir, const LocalParameter& p) {
     const auto& v = ir.value(p.resident);
     const auto& meta = ir.model->parameters.at(v.name);
     Json row;
@@ -159,9 +159,6 @@ Json parameter_record(const StaticIR& ir, const LocalParameter& p, Json& values)
     for (const auto& restore : p.restorations) {
         const auto& name = ir.value(restore.ref).name;
         restorations.push_back(name);
-        auto& item = values[name];
-        item["scope"] = restore.epoch == "Retained" ? Json(nullptr) : Json(restore.scope);
-        item["epoch"] = restore.epoch;
     }
     auto& shard = row["shard"];
     shard["group"] = p.group.empty() ? Json(nullptr) : Json(p.group);
@@ -182,42 +179,58 @@ Json parameter_record(const StaticIR& ir, const LocalParameter& p, Json& values)
 
 } // namespace
 
-Json StaticIR::encode(std::string* stream) const {
-    Json out;
-    out["schema"] = "flow.distributed.2";
-    out["entry"] = model->entry;
-    out["mesh"] = mesh.portable();
-    out["groups"] = mesh.groups();
-    out["training"] = training;
-    out["outputs"] = model->outputs;
+Json StaticIR::section(const std::string& key) const {
+    if (key.empty()) throw std::out_of_range(key);
+    if (key == "summary") return summary();
+    auto out = encode(nullptr, key);
+    if (!out.contains(key)) throw std::out_of_range(key);
+    return std::move(out.at(key));
+}
+
+Json StaticIR::encode(std::string* stream, std::string_view only) const {
+    Json out = Json::object();
+    auto want = [&](std::string_view name) { return only.empty() || only == name; };
+    if (want("schema")) out["schema"] = "flow.distributed.2";
+    if (want("entry")) out["entry"] = model->entry;
+    if (want("mesh")) out["mesh"] = mesh.portable();
+    if (want("groups")) out["groups"] = mesh.groups();
+    if (want("training")) out["training"] = training;
+    if (want("outputs")) out["outputs"] = model->outputs;
     for (auto table : {"nodes", "gradients", "parameters", "recomputed", "backward_reads", "weight_usage"}) {
-        out[table] = Json::object();
+        if (want(table)) out[table] = Json::object();
     }
-    auto& local_nodes = out.at("nodes");
-    for (size_t i = 0; i < nodes.size(); ++i) {
-        const auto& op = model->nodes.at(i);
-        const auto& local = nodes.at(i);
-        auto& row = local_nodes[op.id];
-        row["op"] = op.op;
-        row["layer"] = op.layer;
-        row["stage"] = local.stage;
-        row["need"] = op.need;
-        row["dy"] = op.dy;
-        auto& ports = row["ports"];
-        for (const auto& [port, id] : local.ports) ports[port] = id ? Json(value(id).name) : Json(nullptr);
-        for (auto id : local.phases) row["phases"].push_back(phase(id).id());
-        if (op.schema->requires_rng) row["requires_rng"] = true;
+    if (want("nodes")) {
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            const auto& op = model->nodes.at(i);
+            const auto& local = nodes.at(i);
+            auto& row = out["nodes"][op.id];
+            row["op"] = op.op;
+            row["layer"] = op.layer;
+            row["stage"] = local.stage;
+            row["need"] = op.need;
+            row["dy"] = op.dy;
+            auto& ports = row["ports"];
+            for (const auto& [port, id] : local.ports)
+                ports[port] = id ? Json(value(id).name) : Json(nullptr);
+            for (auto id : local.phases) row["phases"].push_back(phase(id).id());
+            if (op.schema->requires_rng) row["requires_rng"] = true;
+        }
     }
-    Json restored = Json::object();
-    for (const auto& v : values) {
-        if (v.gradient) out.at("gradients")[v.name] = value(v.gradient).name;
-        if (v.replay) out.at("recomputed")[v.name] = value(v.replay).name;
+    if (want("gradients") || want("recomputed")) {
+        for (const auto& v : values) {
+            if (want("gradients") && v.gradient) out.at("gradients")[v.name] = value(v.gradient).name;
+            if (want("recomputed") && v.replay) out.at("recomputed")[v.name] = value(v.replay).name;
+        }
     }
-    for (const auto& p : parameters) {
-        out.at("parameters")[value(p.resident).name] = parameter_record(*this, p, restored);
+    if (want("parameters")) {
+        for (const auto& p : parameters)
+            out.at("parameters")[value(p.resident).name] = parameter_record(*this, p);
     }
-    out["policies"] = policy_records(*this);
-    out["summary"] = summarize(&out);
+    if (want("policies")) out["policies"] = policy_records(*this);
+    if (want("parameters") || want("backward_reads") || want("weight_usage")) {
+        auto report = summarize(&out);
+        if (want("summary")) out["summary"] = std::move(report);
+    }
     // File output writes the largest tables row by row. The native query API
     // can also collect the same records into a structured Flow 2 document.
     if (stream) {
@@ -226,6 +239,7 @@ Json StaticIR::encode(std::string* stream) const {
         out.clear();
     }
     auto table = [&](const char* name, auto& rows, auto emit) {
+        if (!want(name)) return;
         if (stream)
             *stream += "," + Json(name).dump() + ":{";
         else
@@ -244,6 +258,16 @@ Json StaticIR::encode(std::string* stream) const {
         }
         if (stream) stream->push_back('}');
     };
+    Json restored = Json::object();
+    if (want("values")) {
+        for (const auto& p : parameters) {
+            for (const auto& restore : p.restorations) {
+                auto& item = restored[value(restore.ref).name];
+                item["scope"] = restore.epoch == "Retained" ? Json(nullptr) : Json(restore.scope);
+                item["epoch"] = restore.epoch;
+            }
+        }
+    }
     table("values", values, [&](const auto& v, size_t) {
         auto row = value_record(*this, v);
         if (auto pos = restored.find(v.name); pos != restored.end()) row.update(*pos);

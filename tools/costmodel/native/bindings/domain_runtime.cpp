@@ -13,8 +13,10 @@ struct PythonStrategy : ScheduleStrategy, py::trampoline_self_life_support {
 
 struct PythonSimulator : Simulator, py::trampoline_self_life_support {
     std::vector<SimulationResult> run_batch(std::span<const Plan> plans) const override {
-        PYBIND11_OVERRIDE_PURE(std::vector<SimulationResult>, Simulator, run_batch,
-                               std::vector<Plan>(plans.begin(), plans.end()));
+        py::gil_scoped_acquire lock;
+        py::tuple batch(plans.size());
+        for (size_t i = 0; i < plans.size(); ++i) batch[i] = py::cast(plans[i]);
+        PYBIND11_OVERRIDE_PURE(std::vector<SimulationResult>, Simulator, run_batch, batch);
     }
 };
 
@@ -57,6 +59,12 @@ void bind_graph(py::module_& m) {
           py::call_guard<py::gil_scoped_release>());
 }
 
+#define CM_STATE(Type, field)                                                                                \
+    CM_REPLACE(Type, field)                                                                                  \
+        .def("set_" #field, [](Type& self, size_t index, decltype(Type::field)::value_type item) {           \
+            self.field.at(index) = std::move(item);                                                          \
+        })
+
 void bind_state(py::module_& m) {
     using Indices = std::vector<Index>;
     py::classh<RankState>(m, "RankState")
@@ -64,10 +72,10 @@ void bind_state(py::module_& m) {
              py::arg("stream_cursors") = py::tuple(), py::arg("missing_predecessors") = py::tuple(),
              py::arg("remaining_work") = py::tuple(), py::arg("remaining_uses") = py::tuple(),
              py::arg("live_bytes") = 0, py::arg("peak_bytes") = 0)
-        .def_readwrite("stream_cursors", &RankState::stream_cursors)
-        .def_readwrite("missing_predecessors", &RankState::missing_predecessors)
-        .def_readwrite("remaining_work", &RankState::remaining_work)
-        .def_readwrite("remaining_uses", &RankState::remaining_uses)
+        .CM_STATE(RankState, stream_cursors)
+        .CM_STATE(RankState, missing_predecessors)
+        .CM_STATE(RankState, remaining_work)
+        .CM_STATE(RankState, remaining_uses)
         .def_readwrite("live_bytes", &RankState::live_bytes)
         .def_readwrite("peak_bytes", &RankState::peak_bytes);
 
@@ -84,8 +92,8 @@ void bind_state(py::module_& m) {
         }), py::arg("plan").none(false), py::arg("now_ns") = 0, py::arg("ranks") = py::none())
         .def_readonly("plan", &RunState::plan)
         .def_readwrite("now_ns", &RunState::now_ns)
-        .def_readwrite("ready_endpoints", &RunState::ready_endpoints)
-        .def_readwrite("active_phases", &RunState::active_phases);
+        .CM_STATE(RunState, ready_endpoints)
+        .CM_STATE(RunState, active_phases);
     expose(run, "ranks", &RunState::ranks);
 }
 
@@ -110,7 +118,8 @@ void bind_runtime(py::module_& m) {
         .def_readonly("plan", &SimulationResult::plan)
         .def_readonly("status", &SimulationResult::status)
         .def_readonly("step_ns", &SimulationResult::step_ns)
-        .def_readonly("peak_bytes", &SimulationResult::peak_bytes)
+        .def_property_readonly("peak_bytes", table(&SimulationResult::peak_bytes))
+        .def_property_readonly("timeline", table(&SimulationResult::timeline))
         .def_readonly("diagnostic", &SimulationResult::diagnostic)
         .def_property_readonly("event_count", [](const SimulationResult& r) { return r.timeline.size(); })
         .def("event", [](const SimulationResult& r, Index i) -> const TimelineEvent& {

@@ -1,8 +1,11 @@
+import gc
 import json
 import unittest
+from unittest.mock import patch
 
-from costmodel.compiler import distribute
-from costmodel.ir import GradientTargets, Mesh, trace
+from costmodel import native
+from costmodel.compiler import distribute, distribute_batch
+from costmodel.ir import GradientTargets, Mesh, differentiate, trace
 
 
 class LinearTest(unittest.TestCase):
@@ -42,6 +45,67 @@ class LinearTest(unittest.TestCase):
             self.assertEqual((idle["kind"], idle["send_bytes"], idle["barrier"]), ("NoOp", 0, False))
             active = split["phases"][phase]["communication"]
             self.assertEqual((active["kind"], active["send_bytes"]), (kind, 32))
+
+    def test_views_and_snapshots(self):
+        fail = AssertionError("unexpected text round trip")
+        with patch("json.dumps", side_effect=fail), patch("json.loads", side_effect=fail):
+            g = self.graph
+            self.assertIs(g.nodes[1], g.node(1))
+            self.assertIs(g.values["v1"].spec, g.spec("v1"))
+            self.assertEqual(g.parameters["p0"].slot, "W")
+            changed = differentiate(g, GradientTargets(inputs=["x"], freeze=["p0"]))
+            self.assertEqual(changed.stats["infer"]["calls"], 0)
+            self.assertEqual(list(changed.backward["n1"]["phases"]), ["Dgrad"])
+            self.assertEqual(len(g.nodes[1].backward), 2)
+            ir = distribute(g, Mesh(tp=2, sp=True))
+            self.assertIs(ir.phases[1], ir.phase(1))
+            self.assertEqual(ir.values["p0"].local, (8, 8))
+            self.assertEqual(ir.storage["s1"].owner, 1)
+            with self.assertRaises(KeyError):
+                ir.phases["bad"]
+            with self.assertRaises(IndexError):
+                ir.nodes[-3]
+            saved = ir.portable()
+            for key in saved.keys() - {"values"}:
+                self.assertEqual(ir[key], saved[key])
+            ir.summary["compute"].clear()
+            ir["phases"]["n1/Forward"]["reads"].clear()
+            self.assertEqual(ir.portable(), saved)
+        phases, access = ir.phases, ir.phases["n1/Forward"].reads[0]
+        del ir
+        gc.collect()
+        self.assertEqual(phases[::-1][0].id, "n0/Backward")
+        self.assertEqual((access.port, access.ref), ("X", 1))
+
+    def test_cache_independence_and_gradient_layout(self):
+        source = """flow Layer [x] -> [y,z] {
+            [x] -> g -> Linear<out:16,tp:column> -> [y]
+            [x] -> g -> Linear<out:16,tp:replicate> -> [z]
+        }"""
+        g = trace(source, self.inputs, goals=GradientTargets(inputs=["x"]), cache=False)
+        mesh = Mesh(tp=2, sp=True)
+        direct = distribute(g, mesh, cache=False)
+        for graph in (g, native.load(g.portable(), cache=False)):
+            single, split = distribute_batch(graph, [Mesh(), mesh])
+            self.assertNotEqual(single, split)
+            self.assertEqual(split._dump(), direct._dump())
+            self.assertEqual(split.stats["partition"]["hits"], 1)
+            self.assertEqual(split.stats["workload"]["hits"], 2)
+            self.assertEqual(split.phases["n0/Backward"].communication.kind, "ReduceScatter")
+            self.assertEqual(split.phases["n2/Backward"].communication.kind, "Slice")
+
+    def test_loaded_declarations_affect_cache_identity(self):
+        source = """flow Layer [x] -> [a,b] {
+            [x] -> Linear<out:8> -> [a]
+            [x] -> Linear<out:8> -> [b]
+        }"""
+        saved = trace(source, self.inputs, goals=GradientTargets(inputs=["x"])).portable()
+        saved["autograd"]["nodes"]["n1"]["phases"]["Dgrad"]["reads"].reverse()
+        graph = native.load(saved, cache=False)
+        ir = distribute(graph, Mesh())
+        self.assertEqual(ir.stats["partition"]["calls"], 2)
+        self.assertEqual(ir.phases["n1/Dgrad"].reads[0].port, "W")
+        self.assertEqual(ir._dump(), distribute(graph, Mesh(), cache=False)._dump())
 
     def test_invalid_partition(self):
         with self.assertRaisesRegex(ValueError, "cannot evenly partition"):

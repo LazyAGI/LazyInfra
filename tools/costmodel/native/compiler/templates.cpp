@@ -30,14 +30,11 @@ static void check_partition(const PartitionContext& c, PartitionResult& r) {
 
 std::shared_ptr<const Plan> Templates::bind(const Node& n, const Ports<LocalTensorSpec>& inputs) {
     std::string key;
-    // Both logical declarations are interned within the owning model. Keep them alive
-    // for the full compiler invocation. The mesh and implementation set are fixed.
-    if (cache && !n.callbacks) {
+    // IDs encode the logical inputs, arguments, declarations and gradient ports.
+    // Each compiler owns this table for one model, mesh and implementation set.
+    if (cache && !n.callbacks && n.logical_id && n.backward_id) {
         Key k;
-        k.add(reinterpret_cast<Int>(n.logical.get()));
-        k.add(reinterpret_cast<Int>(n.backward.get()));
-        k.add(n.need);
-        k.add(n.dy);
+        k.add(n.backward_id.index);
         k.add(inputs);
         key = k.take();
         if (auto it = plans.find(key); it != plans.end()) {
@@ -48,8 +45,8 @@ std::shared_ptr<const Plan> Templates::bind(const Node& n, const Ports<LocalTens
     }
     Ports<TensorSpec> specs;
     for (auto& [name, t] : inputs) specs[name] = t.logical;
-    InferContext logical{*n.schema, n.args, specs};
-    BackwardContext gradients{logical, *n.logical, n.need, n.dy};
+    InferContext logical{*n.schema, n.args, specs, n.schema};
+    BackwardContext gradients{logical, *n.logical, n.need, n.dy, n.logical};
     PartitionContext c{gradients, mesh, inputs};
     for (auto& [name, t] : inputs) {
         CM_CHECK(t.stage == c.x().stage, "device mismatch, declare SendRecv");
@@ -63,9 +60,10 @@ std::shared_ptr<const Plan> Templates::bind(const Node& n, const Ports<LocalTens
     stats.partition.run(n.callbacks & Partition);
     result->local = n.rule->partition(c);
     check_partition(c, result->local);
+    auto bound = n.callbacks & Workload ? n.rule->bind_workload(c, result->local) : Op::Profiler{};
     auto profile = [&](const Phase& declaration) {
         stats.workload.run(n.callbacks & Workload);
-        auto p = n.rule->workload({c, result->local, declaration});
+        auto p = bound ? bound(declaration) : n.rule->workload({c, result->local, declaration});
         CM_CHECK(p.name == declaration.name && p.workspace >= 0, "invalid phase ", p.name);
         if (n.callbacks & Workload && n.schema->reverse.empty()) {
             auto same = [](const auto& a, const auto& b) {

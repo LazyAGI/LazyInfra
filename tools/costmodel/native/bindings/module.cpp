@@ -1,5 +1,8 @@
 #include "bindings/convert.hpp"
 #include "compiler/compiler.hpp"
+#include "bindings/views.hpp"
+
+#include <charconv>
 
 namespace costmodel {
 void bind_domain(py::module_&);
@@ -15,8 +18,44 @@ template <class IR> std::string dump(const IR& graph) {
         return graph.portable().dump();
 }
 
-template <class IR> py::object portable(const IR& graph) {
-    return py::module_::import("json").attr("loads")(py::bytes(dump(graph)));
+using binding::table;
+using binding::view;
+void bind_rows(py::module_&);
+
+py::object frozen(auto build) {
+    Json result;
+    {
+        py::gil_scoped_release release;
+        result = build();
+    }
+    return python(result, py::module_::import("frozendict").attr("frozendict"));
+}
+
+py::object section(const StaticIR& ir, const std::string& key) {
+    Json data;
+    try {
+        py::gil_scoped_release release;
+        data = ir.section(key);
+    } catch (const std::out_of_range&) {
+        throw py::key_error(key);
+    }
+    auto result = python(data);
+    if (key == "values") {
+        for (auto pair : result.cast<py::dict>())
+            for (auto field : {"shape", "local", "strides", "padded", "segments"})
+                if (pair.second.contains(field)) pair.second[field] = py::tuple(pair.second[field]);
+    }
+    return result;
+}
+
+template <char prefix> size_t numbered(const std::string& name) {
+    if (name.size() < 2 || name.front() != prefix || (name.size() > 2 && name[1] == '0'))
+        throw std::out_of_range(name);
+    size_t index;
+    auto end = name.data() + name.size();
+    auto [ptr, err] = std::from_chars(name.data() + 1, end, index);
+    if (err != std::errc{} || ptr != end) throw std::out_of_range(name);
+    return index;
 }
 
 PYBIND11_MODULE(native, m) {
@@ -28,28 +67,8 @@ PYBIND11_MODULE(native, m) {
     bind_types(m);
     bind_ops(m, registry);
 
-    py::class_<Node>(m, "Node")
-        .def_readonly("id", &Node::id)
-        .def_readonly("op", &Node::op)
-        .def_readonly("path", &Node::path)
-        .def_readonly("line", &Node::line)
-        .def_readonly("inputs", &Node::inputs)
-        .def_readonly("outputs", &Node::outputs)
-        .def_readonly("params", &Node::params)
-        .def_readonly("aux", &Node::aux)
-        .def_readonly("need", &Node::need)
-        .def_readonly("dy", &Node::dy)
-        .def_readonly("forward_reads", &Node::forward_reads)
-        .def_property_readonly("forward", [](const Node& n) { return n.forward; })
-        .def_property_readonly("backward", [](const Node& n) { return *n.backward; });
-    py::class_<LocalPhase>(m, "LocalPhase")
-        .def_property_readonly("id", &LocalPhase::id)
-        .def_readonly("compute", &LocalPhase::compute)
-        .def_readonly("stage", &LocalPhase::stage)
-        .def_readonly("read_bytes", &LocalPhase::read_bytes)
-        .def_readonly("write_bytes", &LocalPhase::write_bytes)
-        .def_readonly("send_bytes", &LocalPhase::send_bytes)
-        .def_readonly("communication", &LocalPhase::comm);
+    binding::bind_views(m);
+    bind_rows(m);
 
     py::class_<GradientTargets>(m, "GradientTargets")
         .def(py::init<std::optional<Names>, Names, Names, Names>(), "targets"_a = py::none(),
@@ -60,11 +79,35 @@ PYBIND11_MODULE(native, m) {
         .def_readonly("stop", &GradientTargets::stop)
         .def_static("from_training", &GradientTargets::from_training)
         .def("portable", &GradientTargets::portable)
-        .def("__eq__",
-             [](const GradientTargets& a, const GradientTargets& b) { return a.portable() == b.portable(); });
+        .def("__eq__", &GradientTargets::operator==, py::is_operator());
 
     py::class_<ModelIR, std::shared_ptr<ModelIR>>(m, "ModelIR")
-        .def("portable", &portable<ModelIR>)
+        .def(
+            "portable", [](const ModelIR& g) { return g.portable(); },
+            py::call_guard<py::gil_scoped_release>())
+        .def("with_goals", &ModelIR::with_goals, "goals"_a, "cache"_a = true,
+             py::call_guard<py::gil_scoped_release>())
+        .def_readonly("entry", &ModelIR::entry)
+        .def_readonly("inputs", &ModelIR::inputs)
+        .def_readonly("outputs", &ModelIR::outputs)
+        .def_property_readonly("nodes", table(&ModelIR::nodes))
+        .def_property_readonly("values",
+                               [](py::object self) {
+                                   auto& g = self.cast<const ModelIR&>();
+                                   return view(self, g.tensors,
+                                               [&g](const auto& name) { return g.ids.at(name).index; });
+                               })
+        .def_property_readonly("parameters",
+                               [](py::object self) {
+                                   auto& g = self.cast<const ModelIR&>();
+                                   return binding::Sequence{
+                                       g.owners.size(),
+                                       [self, &g](size_t i) {
+                                           return py::cast(g.parameters.at(g.owners.at(i)),
+                                                           py::return_value_policy::reference_internal, self);
+                                       },
+                                       numbered<'p'>};
+                               })
         .def("_dump", &dump<ModelIR>)
         .def_property_readonly("stats", [](const ModelIR& g) { return g.stats.report(); })
         .def_readonly("goals", &ModelIR::goals)
@@ -75,18 +118,29 @@ PYBIND11_MODULE(native, m) {
             py::return_value_policy::reference_internal)
         .def("spec", &ModelIR::spec, py::return_value_policy::reference_internal)
         .def_property_readonly("forward",
-                               [](const ModelIR& g) {
-                                   auto result = portable(g);
-                                   result.attr("pop")("autograd");
-                                   return py::module_::import("frozendict").attr("deepfreeze")(result);
-                               })
-        .def_property_readonly("backward", [](const ModelIR& g) {
-            auto result = portable(g);
-            return py::module_::import("frozendict").attr("deepfreeze")(result["autograd"]["nodes"]);
-        });
+                               [](const ModelIR& g) { return frozen([&] { return g.portable(false); }); })
+        .def_property_readonly("backward",
+                               [](const ModelIR& g) { return frozen([&] { return g.adjoints(); }); });
 
     py::class_<StaticIR, std::shared_ptr<StaticIR>>(m, "StaticIR")
-        .def("portable", &portable<StaticIR>)
+        .def("portable", &StaticIR::portable, py::call_guard<py::gil_scoped_release>())
+        .def_property_readonly("nodes", table(&StaticIR::nodes))
+        .def_property_readonly("parameters", table(&StaticIR::parameters))
+        .def_property_readonly(
+            "storage",
+            [](py::object self) { return view(self, self.cast<const StaticIR&>().storage, numbered<'s'>); })
+        .def_property_readonly("phases",
+                               [](py::object self) {
+                                   auto& g = self.cast<const StaticIR&>();
+                                   return view(self, g.phases,
+                                               [&g](const auto& name) { return g.phase_index(name); });
+                               })
+        .def_property_readonly("values",
+                               [](py::object self) {
+                                   auto& g = self.cast<const StaticIR&>();
+                                   return view(self, g.values,
+                                               [&g](const auto& name) { return g.value_index(name); });
+                               })
         .def("_dump", &dump<StaticIR>)
         .def_readonly("model", &StaticIR::model)
         .def_readonly("mesh", &StaticIR::mesh)
@@ -95,20 +149,13 @@ PYBIND11_MODULE(native, m) {
             "phase", [](const StaticIR& g, size_t i) -> const LocalPhase& { return g.phases.at(i); },
             py::return_value_policy::reference_internal)
         .def_property_readonly("stats", [](const StaticIR& ir) { return ir.stats.report(); })
-        .def_property_readonly("summary", &StaticIR::summary)
-        .def("__getitem__",
-             [](const StaticIR& ir, const std::string& key) -> py::object {
-                 if (key == "summary") return python(ir.summary());
-                 auto values = portable(ir).cast<py::dict>()[py::str(key)].cast<py::object>();
-                 if (key == "values")
-                     for (auto pair : values.cast<py::dict>()) {
-                         for (auto field : {"shape", "local", "strides", "padded", "segments"})
-                             if (pair.second.contains(field))
-                                 pair.second[field] = py::tuple(pair.second[field]);
-                     }
-                 return values;
-             })
-        .def("__eq__", [](const StaticIR& a, const StaticIR& b) { return a.portable() == b.portable(); });
+        .def_property_readonly("summary",
+                               [](const StaticIR& ir) -> const Json& {
+                                   py::gil_scoped_release release;
+                                   return ir.summary();
+                               })
+        .def("__getitem__", &section)
+        .def("__eq__", &StaticIR::operator==, py::is_operator(), py::call_guard<py::gil_scoped_release>());
     m.def(
         "build",
         [registry](Json program, Json inputs, const GradientTargets& goals, Json symbols, Json arguments,
@@ -125,16 +172,8 @@ PYBIND11_MODULE(native, m) {
         "data"_a, "goals"_a = py::none(), "cache"_a = true, py::call_guard<py::gil_scoped_release>());
     m.def("distribute", &distribute, "model"_a, "mesh"_a, "training"_a, "cache"_a = true,
           py::call_guard<py::gil_scoped_release>());
-    m.def(
-        "distribute_batch",
-        [](Model graph, const std::vector<Mesh>& meshes, const Json& training, bool cache) {
-            std::vector<std::shared_ptr<const StaticIR>> results;
-            results.reserve(meshes.size());
-            for (const auto& mesh : meshes) results.push_back(distribute(graph, mesh, training, cache));
-            return results;
-        },
-        "model"_a, "meshes"_a, "training"_a = py::dict(), "cache"_a = true,
-        py::call_guard<py::gil_scoped_release>());
+    m.def("distribute_batch", &distribute_batch, "model"_a, "meshes"_a, "training"_a = py::dict(),
+          "cache"_a = true, py::call_guard<py::gil_scoped_release>());
     costmodel::bind_domain(m);
 }
 

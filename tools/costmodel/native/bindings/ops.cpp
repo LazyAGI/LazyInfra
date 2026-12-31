@@ -7,36 +7,39 @@ namespace {
 // Native calls take references to stack frames. A Python override may retain its
 // context after returning. One owning snapshot backs the entire chain of views.
 struct Snapshot {
-    Schema schema;
+    std::shared_ptr<const Schema> schema;
     Json args;
     Ports<TensorSpec> inputs;
-    LogicalResult result;
+    InferContext infer{*schema, args, inputs, schema};
+
+    std::shared_ptr<const LogicalResult> result;
     Names need, dy;
+    std::optional<BackwardContext> backward;
     std::optional<Mesh> mesh;
     Ports<LocalTensorSpec> locals;
-    PartitionResult partition;
-    Phase phase;
-    InferContext infer{schema, args, inputs};
-    BackwardContext backward{infer, result, need, dy};
     std::optional<PartitionContext> placement;
-    std::optional<WorkloadContext> work;
+    PartitionResult partition;
 
-    explicit Snapshot(const InferContext &c) : schema(c.schema), args(c.args), inputs(c.inputs) {}
+    explicit Snapshot(const InferContext &c)
+        : schema(c.definition ? c.definition : std::make_shared<Schema>(c.schema)), args(c.args),
+          inputs(c.inputs) {}
     explicit Snapshot(const BackwardContext &c) : Snapshot(c.op) {
-        result = c.logical;
+        result = c.result ? c.result : std::make_shared<LogicalResult>(c.logical);
         need = c.need;
         dy = c.dy;
+        backward.emplace(infer, *result, need, dy, result);
     }
     explicit Snapshot(const PartitionContext &c) : Snapshot(c.op) {
         mesh = c.mesh;
         locals = c.inputs;
-        placement.emplace(backward, *mesh, locals);
+        placement.emplace(*backward, *mesh, locals);
     }
-    explicit Snapshot(const WorkloadContext &c) : Snapshot(c.op) {
-        partition = c.local;
-        phase = c.phase;
-        work.emplace(*placement, partition, phase);
-    }
+};
+
+struct PhaseSnapshot {
+    std::shared_ptr<Snapshot> common;
+    Phase phase;
+    WorkloadContext context{*common->placement, common->partition, phase};
 };
 
 struct PythonOp : Op, py::trampoline_self_life_support {
@@ -44,35 +47,39 @@ struct PythonOp : Op, py::trampoline_self_life_support {
     unsigned overrides = 0;
     explicit PythonOp(Definition base) : base(std::move(base)) {}
 
-    template <class Result, class Context, class Member>
-    Result invoke(const char *name, const Context &c, Member member) const {
+    template <class Result, class Context>
+    Result invoke(const char *name, std::shared_ptr<Context> context) const {
         py::gil_scoped_acquire lock;
-        auto owner = std::make_shared<Snapshot>(c);
-        auto &value = (*owner).*member;
-        Context *ptr;
-        if constexpr (std::is_same_v<std::decay_t<decltype(value)>, Context>)
-            ptr = &value;
-        else
-            ptr = &value.value();
         auto self = py::cast(static_cast<const Op *>(this), py::return_value_policy::reference);
-        return self.attr(name)(std::shared_ptr<Context>(owner, ptr)).template cast<Result>();
+        return self.attr(name)(std::move(context)).template cast<Result>();
     }
 
     LogicalResult infer(const InferContext &c) const override {
         if (!(overrides & Infer)) return base.rule->infer(c);
-        return invoke<LogicalResult>("infer", c, &Snapshot::infer);
+        auto s = std::make_shared<Snapshot>(c);
+        return invoke<LogicalResult>("infer", std::shared_ptr<InferContext>(s, &s->infer));
     }
     BackwardResult backward(const BackwardContext &c) const override {
         if (!(overrides & Backward)) return base.rule->backward(c);
-        return invoke<BackwardResult>("backward", c, &Snapshot::backward);
+        auto s = std::make_shared<Snapshot>(c);
+        return invoke<BackwardResult>("backward", std::shared_ptr<BackwardContext>(s, &*s->backward));
     }
     PartitionResult partition(const PartitionContext &c) const override {
         if (!(overrides & Partition)) return base.rule->partition(c);
-        return invoke<PartitionResult>("partition", c, &Snapshot::placement);
+        auto s = std::make_shared<Snapshot>(c);
+        return invoke<PartitionResult>("partition", std::shared_ptr<PartitionContext>(s, &*s->placement));
     }
     WorkProfile workload(const WorkloadContext &c) const override {
         if (!(overrides & Workload)) return base.rule->workload(c);
-        return invoke<WorkProfile>("workload", c, &Snapshot::work);
+        return bind_workload(c.op, c.local)(c.phase);
+    }
+    Profiler bind_workload(const PartitionContext &c, const PartitionResult &partition) const override {
+        auto common = std::make_shared<Snapshot>(c);
+        common->partition = partition;
+        return [this, common](const Phase &phase) {
+            auto s = std::make_shared<PhaseSnapshot>(common, phase);
+            return invoke<WorkProfile>("workload", std::shared_ptr<WorkloadContext>(s, &s->context));
+        };
     }
 };
 
@@ -84,7 +91,7 @@ const Op &base(const Op &rule) {
 void contexts(py::module_ &m) {
     constexpr auto child = py::return_value_policy::reference_internal;
     py::class_<InferContext, std::shared_ptr<InferContext>>(m, "InferContext")
-        .def_property_readonly("schema", [](const InferContext &c) { return c.schema; })
+        .def_property_readonly("schema", [](const InferContext &c) { return c.definition; })
         .def_property_readonly("args", [](const InferContext &c) { return c.args; })
         .def_property_readonly("inputs", [](const InferContext &c) { return c.inputs; })
         .def_property_readonly("x", &InferContext::x, child);
@@ -97,7 +104,8 @@ void contexts(py::module_ &m) {
     py::class_<PartitionContext, std::shared_ptr<PartitionContext>>(m, "PartitionContext")
         .def_property_readonly(
             "op", [](const PartitionContext &c) -> const auto & { return c.op; }, child)
-        .def_property_readonly("mesh", [](const PartitionContext &c) { return c.mesh; })
+        .def_property_readonly(
+            "mesh", [](const PartitionContext &c) -> const Mesh & { return c.mesh; }, child)
         .def_property_readonly("inputs", [](const PartitionContext &c) { return c.inputs; })
         .def_property_readonly("x", &PartitionContext::x, child);
     py::class_<WorkloadContext, std::shared_ptr<WorkloadContext>>(m, "WorkloadContext")
@@ -110,7 +118,7 @@ void contexts(py::module_ &m) {
 
 void bind_ops(py::module_ &m, const std::shared_ptr<Registry> &registry) {
     using namespace py::literals;
-    py::class_<Schema>(m, "Schema")
+    py::class_<Schema, std::shared_ptr<Schema>>(m, "Schema")
         .def(py::init<std::string, Json, Names, Names, Names, std::vector<int>, std::vector<int>>(), "name"_a,
              "options"_a = py::dict(), "inputs"_a = Names{"X"}, "outputs"_a = Names{"Y"},
              "nondiff"_a = Names{}, "metadata"_a = py::tuple(), "optional"_a = py::tuple())
@@ -166,7 +174,7 @@ void bind_ops(py::module_ &m, const std::shared_ptr<Registry> &registry) {
         },
         "name"_a, "rule"_a.none(false), "schema"_a = py::none(), "version"_a = "1",
         "components"_a = Composition{});
-    m.def("schema", [registry](const std::string &name) { return *registry->lookup(name).schema; });
+    m.def("schema", [registry](const std::string &name) { return registry->lookup(name).schema; });
     m.def("components", [registry](const std::string &name) {
         auto c = registry->lookup(name).components;
         return c ? *c : Composition{};

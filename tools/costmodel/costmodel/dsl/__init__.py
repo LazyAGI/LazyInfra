@@ -326,15 +326,23 @@ class Graph:
                     raise ValueError(f"{flow.name}: unknown record {kind}")
         self.flows = {}
         self.ops = []
-        self.signatures = {name: Signature(name) for name in operators}
+        self.operators = set(operators)
+        self.signatures = {}
         self.policies = policies
         self.layers = layers
+
+    def signature(self, name):
+        if name not in self.operators:
+            return None
+        if name not in self.signatures:
+            self.signatures[name] = Signature(name)
+        return self.signatures[name]
 
     def call(self, step, path, sources, env, stack, named):
         args = {k: resolve(v, env, path) for k, v in step.options.items()}
         if step.name in self.definitions:
             return self.expand(self.definitions[step.name], path, sources, args, stack)
-        op = self.signatures.get(step.name)
+        op = self.signature(step.name)
         for key, v in args.items():
             if isinstance(v, OwnerRef):
                 if key != "share" or v.alias not in named:
@@ -582,7 +590,7 @@ def validate(graph):
                             if step.options.keys() - sub.params.keys():
                                 raise ValueError(f"{name}: unknown flow option")
                         else:
-                            op = graph.signatures.get(step.name)
+                            op = graph.signature(step.name)
                             if not op:
                                 raise ValueError(f"{name}:{step.line}: unknown {step.name}")
                             op.bind(step.options, deferred=Ref)

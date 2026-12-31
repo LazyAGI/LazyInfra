@@ -5,6 +5,7 @@
 #include <pybind11/stl.h>
 
 #include "common/types.hpp"
+#include "bindings/views.hpp"
 
 namespace pybind11::detail {
 
@@ -12,18 +13,40 @@ namespace pybind11::detail {
 template<> struct type_caster<costmodel::Exact> {
     PYBIND11_TYPE_CASTER(costmodel::Exact, const_name("fractions.Fraction"));
 
+    using Integer = boost::multiprecision::cpp_int;
+
+    static Integer integer(handle number) {
+        int overflow = 0;
+        auto small = PyLong_AsLongLongAndOverflow(number.ptr(), &overflow);
+        if (!overflow) return small;
+        auto hex = reinterpret_steal<str>(PyNumber_ToBase(number.ptr(), 16));
+        if (!hex) throw error_already_set();
+        return Integer(hex.cast<std::string>());
+    }
+
+    static int_ integer(const Integer& number) {
+        if (number >= std::numeric_limits<int64_t>::min() && number <= std::numeric_limits<int64_t>::max())
+            return int_(number.convert_to<int64_t>());
+        // Hexadecimal is exact even beyond Python's decimal digit limit.
+        auto digits = Integer(abs(number)).str(0, std::ios_base::hex);
+        auto result = reinterpret_steal<int_>(PyLong_FromString(digits.data(), nullptr, 16));
+        if (!result) throw error_already_set();
+        return number < 0 ? int_(-result) : result;
+    }
+
     bool load(handle src, bool) {
-        if (!isinstance<int_>(src) && !isinstance(src, module_::import("fractions").attr("Fraction")))
+        if (isinstance<int_>(src))
+            value = integer(src);
+        else if (isinstance(src, module_::import("fractions").attr("Fraction")))
+            value = costmodel::Exact(integer(src.attr("numerator")), integer(src.attr("denominator")));
+        else
             return false;
-        using boost::multiprecision::cpp_int;
-        value = costmodel::Exact(cpp_int(str(src.attr("numerator")).cast<std::string>()),
-                                 cpp_int(str(src.attr("denominator")).cast<std::string>()));
         return true;
     }
 
     static handle cast(const costmodel::Exact& value, return_value_policy, handle) {
         const auto fraction = module_::import("fractions").attr("Fraction");
-        return fraction(int_(str(numerator(value).str())), int_(str(denominator(value).str()))).release();
+        return fraction(integer(numerator(value)), integer(denominator(value))).release();
     }
 };
 
@@ -50,13 +73,9 @@ void expose(py::classh<T>& cls, const char* name, M T::*member) {
     cls.def_readonly(name, member);
 }
 
-// Preserve the immutable sequence fields of the public Python records.
 template<class T, class M>
 void expose(py::classh<T>& cls, const char* name, std::vector<M> T::*member) {
-    cls.def_property_readonly(name, [member](py::object self) {
-        const auto& items = self.cast<const T&>().*member;
-        return py::tuple(py::cast(items, py::return_value_policy::reference_internal, self));
-    });
+    cls.def_property_readonly(name, table(member));
 }
 
 template<class T>

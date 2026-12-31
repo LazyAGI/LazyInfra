@@ -69,7 +69,7 @@ struct Build {
     ModelIR& m;
     std::unordered_map<std::string, std::string> wires, shared;
     std::map<std::pair<std::string, std::string>, std::string> owners;
-    std::unordered_map<std::string, std::shared_ptr<const LogicalResult>> inferred;
+    TemplatesByKey<LogicalResult> inferred;
 
     void value(const std::string& ref, Value value) {
         CM_CHECK(m.ids.emplace(ref, ValueId{m.tensors.size()}).second, "duplicate value ", ref);
@@ -144,26 +144,14 @@ struct Build {
             xs[name] = m.spec(ref);
         }
         n.args = s.bind(call.at("args"));
-        std::string key;
-        if (cache && !(n.callbacks & Infer)) {
-            Key k;
-            k.add(n.op);
-            k.add(n.args.dump());
-            k.add(xs);
-            key = k.take();
-            if (auto it = inferred.find(key); it != inferred.end()) {
-                n.logical = it->second;
-                ++m.stats.infer.hits;
-            }
-        }
-        if (!n.logical) {
-            InferContext c{s, n.args, xs};
-            m.stats.infer.run(n.callbacks & Infer);
-            auto result = n.rule->infer(c);
-            complete(result, c);
-            n.logical = std::make_shared<const LogicalResult>(std::move(result));
-            if (!key.empty()) inferred.emplace(std::move(key), n.logical);
-        }
+        n.logical_id = inferred.resolve(logical_key(n, xs), n.logical, cache && !(n.callbacks & Infer),
+                                        m.stats.infer, [&] {
+                                            InferContext c{s, n.args, xs, n.schema};
+                                            m.stats.infer.run(n.callbacks & Infer);
+                                            auto result = n.rule->infer(c);
+                                            complete(result, c);
+                                            return std::make_shared<const LogicalResult>(std::move(result));
+                                        });
         for (auto& [slot, t] : n.logical->params) parameter(n, slot, t);
         auto emit = [&](const Ports<TensorSpec>& specs, Ports<std::string>& ports) {
             for (auto& [name, t] : specs) {

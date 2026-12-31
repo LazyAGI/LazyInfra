@@ -56,7 +56,21 @@ Json declaration(const Node& n) {
 }
 } // namespace
 
-Json ModelIR::portable() const {
+Json ModelIR::adjoints() const {
+    auto rows = Json::object();
+    for (const auto& n : nodes) {
+        auto& g = rows[n.id];
+        g = {{"need", n.need}, {"dy", n.dy}, {"phases", Json::object()}};
+        size_t index = 0;
+        for (auto& p : *n.backward) {
+            auto& b = g["phases"][p.name] = phase_ports(p);
+            b["forward_reads"] = n.forward_reads.at(index++);
+        }
+    }
+    return rows;
+}
+
+Json ModelIR::portable(bool include_autograd) const {
     Json result = {{"schema", "flow.model.2"},
                    {"entry", entry},
                    {"flows", flows},
@@ -70,8 +84,12 @@ Json ModelIR::portable() const {
     auto& vs = result["values"] = Json::object();
     auto& ps = result["parameters"] = Json::object();
     auto& ns = result["nodes"] = Json::object();
-    auto& grad =
-        result["autograd"] = {{"goals", goals.portable()}, {"seeds", seeds}, {"nodes", Json::object()}};
+    if (include_autograd) {
+        auto& grad = result["autograd"];
+        grad["goals"] = goals.portable();
+        grad["seeds"] = seeds;
+        grad["nodes"] = adjoints();
+    }
     auto& logic = result["logic"] = {{"exports", exports},
                                      {"topology", Json::array()},
                                      {"declarations", Json::array()},
@@ -92,7 +110,7 @@ Json ModelIR::portable() const {
         if (!p.spec.segments.empty()) logic["segments"][id] = p.spec.segments;
     }
     std::unordered_map<std::string, size_t> declarations;
-    std::map<std::pair<const LogicalResult*, const BackwardResult*>, size_t> shared;
+    std::unordered_map<size_t, size_t> shared;
     for (auto& n : nodes) {
         auto& s = *n.schema;
         Names metadata;
@@ -127,16 +145,8 @@ Json ModelIR::portable() const {
                     {{"origin", n.id}, {"port", key}, {"kind", ports == &n.outputs ? "outputs" : "aux"}});
                 if (!t.segments.empty()) logic["segments"][ref] = t.segments;
             }
-        auto& g = grad["nodes"][n.id];
-        g = {{"need", n.need}, {"dy", n.dy}, {"phases", Json::object()}};
-        size_t index = 0;
-        for (auto& p : *n.backward) {
-            auto& b = g["phases"][p.name] = phase_ports(p);
-            b["forward_reads"] = n.forward_reads.at(index++);
-        }
-        // Structural deduplication gives uncached graphs the same portable encoding.
-        auto [entry, first] = shared.try_emplace(std::pair{n.logical.get(), n.backward.get()});
-        if (first) {
+        auto [entry, first] = shared.try_emplace(n.backward_id.index);
+        if (!n.backward_id || first) {
             auto d = declaration(n);
             auto [it, inserted] = declarations.try_emplace(d.dump(), declarations.size());
             if (inserted) logic["declarations"].push_back(std::move(d));

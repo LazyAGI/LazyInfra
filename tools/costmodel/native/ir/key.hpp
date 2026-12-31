@@ -1,6 +1,6 @@
 #pragma once
 
-#include "parallel/mesh.hpp"
+#include "ir/model.hpp"
 
 namespace costmodel::flow {
 
@@ -41,6 +41,58 @@ public:
         }
     }
     std::string take() { return std::move(data); }
+};
+
+inline std::string logical_key(const Node& n, const Ports<TensorSpec>& xs) {
+    Key k;
+    k.add(n.op);
+    k.add(n.args.dump());
+    k.add(xs);
+    return k.take();
+}
+
+inline std::string backward_key(const Node& n) {
+    Key k;
+    k.add(n.logical_id.index);
+    k.add(n.need);
+    k.add(n.dy);
+    return k.take();
+}
+
+// Identity belongs to the model, independent of whether this pass reuses results.
+// Loaded and independently computed declarations must also agree on the output.
+template <class T> class TemplatesByKey {
+    using Ptr = std::shared_ptr<const T>;
+    struct Entry {
+        Id<T> id;
+        Ptr result;
+    };
+    std::unordered_multimap<std::string, Entry> entries;
+
+  public:
+    Id<T> identify(std::string key, Ptr& result, bool share) {
+        auto [it, end] = entries.equal_range(key);
+        for (; it != end; ++it) {
+            if (*result != *it->second.result) continue;
+            if (share) result = it->second.result;
+            return it->second.id;
+        }
+        Id<T> id{entries.size()};
+        entries.emplace(std::move(key), Entry{id, result});
+        return id;
+    }
+
+    Id<T> resolve(std::string key, Ptr& result, bool reuse, Counter& stats, auto compute) {
+        if (reuse) {
+            if (auto it = entries.find(key); it != entries.end()) {
+                ++stats.hits;
+                result = it->second.result;
+                return it->second.id;
+            }
+        }
+        result = compute();
+        return identify(std::move(key), result, reuse);
+    }
 };
 
 } // namespace costmodel::flow

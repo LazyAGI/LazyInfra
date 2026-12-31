@@ -34,6 +34,7 @@ struct GradientTargets {
     Names inputs, freeze, stop;
     Json portable() const;
     static GradientTargets from_training(const Json&);
+    bool operator==(const GradientTargets&) const = default;
 };
 
 struct Node : Definition {
@@ -43,6 +44,8 @@ struct Node : Definition {
     Ports<std::string> inputs, outputs, params, aux;
     std::shared_ptr<const LogicalResult> logical;
     std::shared_ptr<const BackwardResult> backward;
+    Id<LogicalResult> logical_id;
+    Id<BackwardResult> backward_id;
     Names need, dy;
     std::vector<std::optional<ValueId>> sources;
     std::vector<ParameterId> weights;
@@ -78,7 +81,9 @@ struct ModelIR {
     std::unordered_map<std::string, ValueId> ids;
     const Value& value(const std::string& ref) const { return tensors.at(ids.at(ref).index); }
     const TensorSpec& spec(const std::string& ref) const { return value(ref).spec; }
-    Json portable() const;
+    Json portable(bool include_autograd = true) const;
+    Json adjoints() const;
+    std::shared_ptr<const ModelIR> with_goals(const GradientTargets&, bool cache) const;
 };
 
 Names flatten(const Json& outputs);

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <functional>
+
 #include "ops/schema.hpp"
 #include "parallel/mesh.hpp"
 
@@ -50,6 +52,7 @@ struct InferContext {
     const Schema& schema;
     const Json& args;
     const Ports<TensorSpec>& inputs;
+    std::shared_ptr<const Schema> definition; // Optional owner for retaining adapters.
     const TensorSpec& x() const { return inputs.at(schema.inputs.at(0)); }
     Names data_inputs() const;
 };
@@ -64,6 +67,7 @@ struct BackwardContext {
     const LogicalResult& logical;
     const Names& need;
     const Names& dy;
+    std::shared_ptr<const LogicalResult> result;
 };
 using BackwardResult = std::vector<Phase>;
 
@@ -100,6 +104,9 @@ struct Op {
     virtual BackwardResult backward(const BackwardContext&) const;
     virtual PartitionResult partition(const PartitionContext&) const;
     virtual WorkProfile workload(const WorkloadContext&) const;
+    // An adapter can retain one owning context for all phases of this invocation.
+    using Profiler = std::function<WorkProfile(const Phase&)>;
+    virtual Profiler bind_workload(const PartitionContext&, const PartitionResult&) const { return {}; }
 };
 
 struct Linear : Op {

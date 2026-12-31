@@ -33,4 +33,11 @@ int main() {
     CM_CHECK_EQ(ir->summary().at("compute").at("TensorCore.bf16xbf16.fp32"), 3072);
     CM_CHECK_EQ(ir->portable(), distribute(restored, Mesh{}, Json::object(), false)->portable());
     CM_CHECK_EQ(ir->stats.workload.callbacks, 0);
+    auto independent = builder.load(graph->portable(), {}, false);
+    CM_CHECK(independent->nodes[0].logical != independent->nodes[1].logical);
+    auto compiled = distribute(independent, Mesh{}, Json::object());
+    CM_CHECK_EQ(compiled->stats.partition.calls, 1);
+    CM_CHECK_EQ(compiled->stats.workload.calls, 3);
+    CM_CHECK(*compiled == *ir);
+    CM_CHECK_EQ(compiled->section("phases"), ir->portable().at("phases"));
 }

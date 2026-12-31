@@ -1,5 +1,7 @@
 #pragma once
 
+#include <mutex>
+
 #include "ir/model.hpp"
 
 namespace costmodel::flow {
@@ -19,6 +21,7 @@ struct LocalUse {
     std::string port;
     UseKind kind;
     NodeId node;  // Metadata uses refer to a node instead of a phase.
+    bool operator==(const LocalUse&) const = default;
 };
 
 struct LocalValue {
@@ -31,11 +34,13 @@ struct LocalValue {
     AllocationId storage;
     LocalId alias_of, parameter, gradient_of, gradient, replay_of, replay;
     std::vector<LocalUse> uses;
+    bool operator==(const LocalValue&) const = default;
 };
 
 struct LocalStorage {
     LocalId owner;
     Int capacity, stage, version = 0;
+    bool operator==(const LocalStorage&) const = default;
 };
 
 struct LocalAccess {
@@ -44,6 +49,7 @@ struct LocalAccess {
     Int count;
     std::string region;
     Int elements, bytes, padding_bytes = 0;
+    bool operator==(const LocalAccess&) const = default;
 };
 
 struct LocalPhase {
@@ -61,17 +67,20 @@ struct LocalPhase {
 
     std::string id() const { return owner + "/" + name; }
     bool barrier() const { return send_bytes && comm.kind != "SendRecv"; }
+    bool operator==(const LocalPhase&) const = default;
 };
 
 struct LocalNode {
     Int stage;
     Ports<LocalId> ports;
     std::vector<StepId> phases;
+    bool operator==(const LocalNode&) const = default;
 };
 
 struct Restoration {
     LocalId ref;
     std::string scope, epoch;
+    bool operator==(const Restoration&) const = default;
 };
 
 struct LocalParameter {
@@ -83,6 +92,7 @@ struct LocalParameter {
     bool needs_gradient, trainable, retain;
     std::vector<Restoration> restorations;
     std::vector<LocalId> copies;
+    bool operator==(const LocalParameter&) const = default;
 };
 
 struct Policy {
@@ -93,6 +103,9 @@ struct Policy {
 using PolicySites = std::map<Policy, std::vector<StepId>>;
 
 struct StaticIR {
+    StaticIR(Model model, Mesh mesh, Json training)
+        : model(std::move(model)), mesh(mesh), training(std::move(training)) {}
+
     std::shared_ptr<const ModelIR> model;
     Mesh mesh;
     Json training;
@@ -107,16 +120,31 @@ struct StaticIR {
 
     const LocalValue& value(LocalId id) const { return values.at(id.index); }
     const LocalPhase& phase(StepId id) const { return phases.at(id.index); }
-    Json summary() const;
+    size_t phase_index(const std::string&) const;
+    size_t value_index(const std::string&) const;
+    bool operator==(const StaticIR&) const;
+    const Json& summary() const;
+    Json section(const std::string& key) const;
     Json portable() const { return encode(nullptr); }
     std::string dump() const;
 
 private:
-    Json encode(std::string* stream) const;
-    Json summarize(Json* details) const;
+  Json encode(std::string* stream, std::string_view only = {}) const;
+  Json summarize(Json* details) const;
+  struct Queries {
+      Queries() = default;
+      Queries(const Queries&) {} // A graph copy starts with its own uninitialized caches.
+      std::once_flag report, phase_names, value_names;
+      Json summary;
+      std::unordered_map<std::string, size_t> phases, values;
+  };
+  mutable Queries queries;
 };
 
 std::shared_ptr<const StaticIR> distribute(std::shared_ptr<const ModelIR> model, const Mesh& mesh,
                                            const Json& training, bool cache = true);
+
+std::vector<std::shared_ptr<const StaticIR>> distribute_batch(Model, const std::vector<Mesh>&,
+                                                              const Json& training, bool cache = true);
 
 }  // namespace costmodel::flow

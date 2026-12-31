@@ -232,7 +232,8 @@ Model ModelIRBuilder::load(Json data, std::optional<GradientTargets> target, boo
     for (auto& ref : m.inputs) reader.add_value(ref, "input");
     if (!logic.is_null()) CM_CHECK_EQ(logic.at("topology").size(), rows.size(), "invalid topology");
     m.nodes.reserve(rows.size());
-    std::unordered_map<std::string, NodeId> interned;
+    TemplatesByKey<LogicalResult> logical;
+    TemplatesByKey<BackwardResult> backward;
     for (size_t i = 0; i < rows.size(); ++i) {
         Node n;
         const Json missing;
@@ -250,22 +251,9 @@ Model ModelIRBuilder::load(Json data, std::optional<GradientTargets> target, boo
             reader.bind(n, row, d);
             if (restore) restore_backward(n, g.at("nodes").at(n.id), d);
         });
-        // Share only identical declarations. A file can have distinct templates
-        // for equal shapes, including different adjoint or alias semantics.
-        if (cache && !n.callbacks) {
-            Key key;
-            key.add(n.op);
-            key.add(n.args.dump());
-            key.add(logical_inputs(m, n));
-            key.add(n.need);
-            key.add(n.dy);
-            auto [it, first] = interned.emplace(key.take(), NodeId{m.nodes.size()});
-            if (!first) {
-                const auto& prev = m.nodes.at(it->second.index);
-                if (*prev.logical == *n.logical) n.logical = prev.logical;
-                if (restore && *prev.backward == *n.backward) n.backward = prev.backward;
-            }
-        }
+        bool share = cache && !n.callbacks;
+        n.logical_id = logical.identify(logical_key(n, logical_inputs(m, n)), n.logical, share);
+        if (restore) n.backward_id = backward.identify(backward_key(n), n.backward, share);
         m.nodes.push_back(std::move(n));
     }
     CM_CHECK(m.ids.size() == reader.vs.size() && m.parameters.size() == reader.ps.size(), "unbound values");

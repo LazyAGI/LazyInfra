@@ -9,17 +9,10 @@ namespace py = pybind11;
 
 namespace costmodel::flow {
 
-inline Json parse(py::handle value) {
-    auto json = py::module_::import("json");
-    auto text = json.attr("dumps")(value, py::arg("allow_nan") = false).cast<std::string>();
-    py::gil_scoped_release release;
-    return Json::parse(text);
-}
+Json parse(py::handle value);
+py::object python(const Json& value, py::handle freeze = {});
 
-inline py::object python(const Json& value) {
-    return py::module_::import("json").attr("loads")(py::bytes(value.dump()));
-}
-
+template <class Tag> struct Id;
 class Registry;
 void bind_ops(py::module_&, const std::shared_ptr<Registry>&);
 void bind_types(py::module_&);
@@ -27,6 +20,14 @@ void bind_types(py::module_&);
 } // namespace costmodel::flow
 
 namespace pybind11::detail {
+template <class Tag> struct type_caster<costmodel::flow::Id<Tag>> {
+    using ID = costmodel::flow::Id<Tag>;
+    PYBIND11_TYPE_CASTER(ID, const_name("int | None"));
+    static handle cast(ID id, return_value_policy, handle) {
+        return id ? int_(id.index).release() : none().release();
+    }
+};
+
 template <> struct type_caster<costmodel::flow::Json> {
     PYBIND11_TYPE_CASTER(costmodel::flow::Json, const_name("object"));
     bool load(handle src, bool) {

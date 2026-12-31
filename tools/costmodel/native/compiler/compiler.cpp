@@ -1,5 +1,8 @@
 #include "compiler/passes.hpp"
 
+#include <future>
+#include <thread>
+
 namespace costmodel::flow {
 
 NameSet selection(const Json& training, const std::string& option) {
@@ -95,6 +98,26 @@ std::shared_ptr<const StaticIR> distribute(Model model, const Mesh& mesh, const 
     recompute(builder, weights, plans);
     bind_gradients(builder, weights, plans);
     return builder.publish(std::move(weights).finish(), stats);
+}
+
+std::vector<std::shared_ptr<const StaticIR>> distribute_batch(Model model, const std::vector<Mesh>& meshes,
+                                                              const Json& training, bool cache) {
+    CM_CHECK(model, "expected ModelIR");
+    std::vector<std::shared_ptr<const StaticIR>> results(meshes.size());
+    // Keep stateful callbacks ordered. Bound simultaneous compiler scratch space.
+    size_t workers = std::min<size_t>({meshes.size(), std::thread::hardware_concurrency(), 4});
+    if (workers < 2 ||
+        std::any_of(model->nodes.begin(), model->nodes.end(), [](auto& n) { return n.callbacks != 0; }))
+        workers = 1;
+    auto compile = [&](size_t first) {
+        for (size_t i = first; i < meshes.size(); i += workers)
+            results[i] = distribute(model, meshes[i], training, cache);
+    };
+    std::vector<std::future<void>> tasks;
+    for (size_t i = 1; i < workers; ++i) tasks.push_back(std::async(std::launch::async, compile, i));
+    compile(0);
+    for (auto& task : tasks) task.get();
+    return results;
 }
 
 } // namespace costmodel::flow

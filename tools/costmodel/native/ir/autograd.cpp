@@ -85,8 +85,16 @@ void finalize(Node& n) {
     CM_CHECK_EQ(written.size(), n.need.size(), n.path, " incomplete gradient declaration");
 }
 
+Model ModelIR::with_goals(const GradientTargets& target, bool cache) const {
+    auto model = std::make_shared<ModelIR>(*this);
+    model->stats = {};
+    differentiate(*model, target, cache);
+    return model;
+}
+
 void differentiate(ModelIR& m, const GradientTargets& goals, bool cache) {
     m.goals = goals;
+    m.seeds.clear();
     using Set = std::unordered_set<std::string>;
     Set active, required, stopped(goals.stop.begin(), goals.stop.end());
     for (auto& v : goals.stop) CM_CHECK(m.ids.contains(v), "unknown stop-gradient value ", v);
@@ -117,10 +125,13 @@ void differentiate(ModelIR& m, const GradientTargets& goals, bool cache) {
             if (live(ref) && required.insert(ref).second) m.seeds.push_back(ref);
         }
     }
-    std::unordered_map<std::string, std::shared_ptr<const BackwardResult>> results;
+    TemplatesByKey<BackwardResult> results;
     auto empty = std::make_shared<const BackwardResult>();
     for (auto it = m.nodes.rbegin(); it != m.nodes.rend(); ++it) {
         auto& n = *it;
+        n.need.clear();
+        n.dy.clear();
+        n.forward_reads.clear();
         Names candidates;
         for (auto& [port, v] : n.outputs)
             if (required.contains(v)) {
@@ -134,26 +145,19 @@ void differentiate(ModelIR& m, const GradientTargets& goals, bool cache) {
                     required.insert(v);
                 }
         }
-        if (n.need.empty()) n.backward = empty;
-        std::string key;
-        if (!n.backward && cache && !(n.callbacks & (Infer | Backward))) {
-            Key k;
-            k.add(reinterpret_cast<Int>(n.logical.get()));
-            k.add(n.need);
-            k.add(n.dy);
-            key = k.take();
-            if (auto pos = results.find(key); pos != results.end()) {
-                n.backward = pos->second;
-                ++m.stats.backward.hits;
-            }
-        }
-        if (!n.backward) {
-            auto xs = logical_inputs(m, n);
-            InferContext c{*n.schema, n.args, xs};
-            m.stats.backward.run(n.callbacks & Backward);
-            auto phases = at_node(n, [&] { return n.rule->backward({c, *n.logical, n.need, n.dy}); });
-            n.backward = std::make_shared<const BackwardResult>(std::move(phases));
-            if (!key.empty()) results.emplace(std::move(key), n.backward);
+        bool reuse = cache && n.logical_id && !(n.callbacks & (Infer | Backward));
+        if (n.need.empty()) {
+            n.backward = empty;
+            n.backward_id = results.identify(backward_key(n), n.backward, reuse);
+        } else {
+            n.backward_id = results.resolve(backward_key(n), n.backward, reuse, m.stats.backward, [&] {
+                auto xs = logical_inputs(m, n);
+                InferContext c{*n.schema, n.args, xs, n.schema};
+                m.stats.backward.run(n.callbacks & Backward);
+                auto phases =
+                    at_node(n, [&] { return n.rule->backward({c, *n.logical, n.need, n.dy, n.logical}); });
+                return std::make_shared<const BackwardResult>(std::move(phases));
+            });
         }
         finalize(n);
     }

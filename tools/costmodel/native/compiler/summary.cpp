@@ -66,7 +66,7 @@ struct WeightReport {
                 if (w.retain) pinned = checked_add(pinned, w.payload_bytes);
                 else temporary.emplace(v.name, w.payload_bytes);
             }
-            if (!details) continue;
+            if (!details || !details->contains("parameters")) continue;
             auto& row = details->at("parameters").at(v.name);
             for (const auto& [period, stats] : reads.at(v.name)) {
                 const auto* key = period_name(period);
@@ -89,7 +89,7 @@ struct WeightReport {
             reverse.insert(needs.backward.begin(), needs.backward.end());
             Int forward_bytes = capacity(needs.forward);
             Int reverse_bytes = capacity(reverse);
-            if (!details) continue;
+            if (!details || !details->contains("weight_usage")) continue;
             auto& row = details->at("weight_usage")[layer];
             row["forward_weights"] = needs.forward;
             row["backward_weights"] = needs.backward;
@@ -111,7 +111,51 @@ struct WeightReport {
 
 }  // namespace
 
-Json StaticIR::summary() const { return summarize(nullptr); }
+const Json& StaticIR::summary() const {
+    std::call_once(queries.report, [&] { queries.summary = summarize(nullptr); });
+    return queries.summary;
+}
+
+size_t StaticIR::phase_index(const std::string& id) const {
+    std::call_once(queries.phase_names, [&] {
+        queries.phases.reserve(phases.size());
+        for (size_t i = 0; i < phases.size(); ++i) queries.phases.emplace(phases[i].id(), i);
+    });
+    return queries.phases.at(id);
+}
+
+size_t StaticIR::value_index(const std::string& name) const {
+    std::call_once(queries.value_names, [&] {
+        queries.values.reserve(values.size());
+        for (size_t i = 0; i < values.size(); ++i) queries.values.emplace(values[i].name, i);
+    });
+    return queries.values.at(name);
+}
+
+// Compare graph data, excluding instrumentation, query caches and model source locations.
+bool StaticIR::operator==(const StaticIR& other) const {
+    if (this == &other) return true;
+    if (mesh != other.mesh || training != other.training || nodes != other.nodes || values != other.values ||
+        storage != other.storage || phases != other.phases || parameters != other.parameters ||
+        policies != other.policies)
+        return false;
+    if (model == other.model) return true;
+    if (model->entry != other.model->entry || model->outputs != other.model->outputs) return false;
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        const auto& a = model->nodes[i];
+        const auto& b = other.model->nodes[i];
+        if (a.id != b.id || a.op != b.op || a.layer != b.layer || a.need != b.need || a.dy != b.dy ||
+            a.schema->requires_rng != b.schema->requires_rng)
+            return false;
+    }
+    for (auto& p : parameters) {
+        const auto& name = value(p.resident).name;
+        const auto& a = model->parameters.at(name);
+        const auto& b = other.model->parameters.at(name);
+        if (a.owner != b.owner || a.version != b.version) return false;
+    }
+    return true;
+}
 
 Json StaticIR::summarize(Json* details) const {
     WeightReport weights;
@@ -142,7 +186,8 @@ Json StaticIR::summarize(Json* details) const {
         for (auto id : p.dependencies) {
             const auto& v = value(id);
             if (v.origin != Origin::Input && (!v.producer || phase(v.producer).name != "Forward")) continue;
-            if (details) details->at("backward_reads")[v.name].push_back(p.id());
+            if (details && details->contains("backward_reads"))
+                details->at("backward_reads")[v.name].push_back(p.id());
             if (saved.at(v.storage.index)) continue;
             saved.at(v.storage.index) = true;
             saved_bytes = checked_add(saved_bytes, storage.at(v.storage.index).capacity);

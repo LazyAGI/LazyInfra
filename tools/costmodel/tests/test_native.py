@@ -30,7 +30,8 @@ class ExtensionTest(unittest.TestCase):
             def workload(self, ctx):
                 contexts.append(ctx)
                 phase = super().workload(ctx)
-                phase.compute = {"Custom": 7}
+                phase.compute = {"Custom": 5}
+                phase.add_compute("Custom", 2)
                 return phase
 
         register_op("CustomLinear", CustomLinear(), version="2")
@@ -49,12 +50,41 @@ class ExtensionTest(unittest.TestCase):
         self.assertEqual(result.stats["partition"]["callbacks"], 0)
         self.assertEqual(result.stats["workload"]["callbacks"], 3)
         self.assertEqual(result.summary["compute"], {"Custom": 21})
-        del result, loaded
+        self.assertIs(contexts[0].op, contexts[2].op)
+        self.assertIs(contexts[1].op.op.op.schema, native.schema("CustomLinear"))
+        del result, loaded, graph
         self.assertEqual([c.phase.name for c in contexts], ["Forward", "Dgrad", "Wgrad"])
         self.assertEqual(contexts[0].op.x.logical.shape, [2, 8])
         data["logic"]["declarations"][0]["version"] = "1"
         with self.assertRaisesRegex(ValueError, "incompatible schema"):
             native.load(data)
+
+    def test_nested_mutations(self):
+        spec = native.TensorSpec([2, 8])
+        logical = LogicalResult({"Y": spec}, routes={"Y": ["X"]})
+        with self.assertRaises(AttributeError):
+            logical.routes["Y"].append("W")
+        with self.assertRaises(TypeError):
+            logical.params["W"] = spec
+        with self.assertRaises(TypeError):
+            logical.forward.compute["Custom"] = 7
+        with self.assertRaises(ValueError):
+            logical.forward.add_compute("Custom", -1)
+        self.assertEqual(logical.forward.compute, {})
+        with self.assertRaises(TypeError):
+            logical.outputs["Y"].shape[0] = 3
+        logical.forward.reads = ["X"]
+        read = logical.forward.reads[0]
+        with self.assertRaises(AttributeError):
+            logical.forward.reads.append("W")
+        logical.forward.reads += ("W",)
+        self.assertEqual((read.ref, logical.forward.reads[1].ref), ("X", "W"))
+        local = native.PartitionResult()
+        local.grad_layout = {"X": {"tp": "P"}}
+        with self.assertRaises(TypeError):
+            local.grad_layout["X"]["tp"] = "R"
+        local.grad_layout = {**local.grad_layout, "W": {"tp": "S0"}}
+        self.assertEqual(local.grad_layout["W"]["tp"], "S0")
 
     def test_custom_and_declarative_op(self):
         class Gate(Op):
@@ -104,9 +134,25 @@ class ExtensionTest(unittest.TestCase):
         self.assertIs(plan.graph, other.graph)
         self.assertIsNot(plan, other)
         a, b = native.RunState(plan), native.RunState(plan)
+        self.assertEqual(a.ranks, tuple(a.ranks))
         a.ranks[1].live_bytes = 12
         self.assertEqual((a.ranks[0].live_bytes, b.ranks[1].live_bytes), (0, 0))
-        exact = Fraction(2**100 + 1, 3)
+        exact = Fraction(2**15000 + 1, 3)
+        rank = a.ranks[-1]
+        rank.remaining_work = [0]
+        with self.assertRaises(TypeError):
+            rank.remaining_work[0] = exact
+        rank.set_remaining_work(0, exact)
+        self.assertEqual(a.ranks[1].remaining_work[0], exact)
+        self.assertEqual(b.ranks[1].remaining_work, ())
+        a.active_phases = [[1]]
+        with self.assertRaises(AttributeError):
+            a.active_phases[0].append(2)
+        a.set_active_phases(0, [1, 2])
+        self.assertEqual(a.active_phases, ((1, 2),))
+        del a
+        gc.collect()
+        self.assertEqual(rank.live_bytes, 12)
         self.assertEqual(native.Measurement("link", "copy", 8, exact).elapsed_ns, exact)
 
 

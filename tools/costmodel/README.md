@@ -35,4 +35,7 @@ timeout -s KILL 150s .venv/bin/python -m unittest
 
 `costmodel-ir build <模型.flow> <同名输入.json> -o <目录>` 写出 `model.json.gz` 和 `distributed.json.gz`。`lower <model.json.gz> <输入.json> -o <目录>` 复用已保存的图，可通过 `--tp 2 --sp` 等选项切换并行配置。`show <文件> [字段路径…]` 查询结果。运行 CLI 时同样在命令前加 `timeout -s KILL 150s`。
 
-`trace` 和 `distribute` 分别返回共享的 ModelIR 与 StaticIR。常规查询用 `node(i)`、`phase(i)`、`stats` 和 `summary`。需要独立字典时调用 `portable()`，写文件时直接将图交给 `costmodel.common.io.write`。两阶段都支持 `cache=False`。扩展注册、选择性覆盖和策略接口见[测试](tests/test_native.py)。
+- `trace` 和 `distribute` 分别返回 ModelIR 与 StaticIR。两阶段可独立设置 `cache=False`。多组 Mesh 用 `distribute_batch`，返回顺序与输入一致。
+- 用 `model.nodes[i]`、`model.parameters["p0"]`、`ir.phases["n1/Forward"]`、`ir.values["v1"]` 等视图读取 C++ 数据。视图保活父图，表支持迭代、负索引和切片。局部端口和依赖里的整数索引指向 `ir.values`，缺失引用为 `None`。
+- `ir["phases"]` 按表创建独立快照，`portable()` 导出整图。写文件时直接将图交给 `costmodel.common.io.write`。
+- Python 算子结果和运行状态的容器属性支持整体赋值，读取返回递归只读的容器。局部更新用 `phase.add_compute(name, amount)`、`rank.set_remaining_work(i, amount)`、`state.set_active_phases(i, ids)` 等方法。扩展与策略接口见[测试](tests/test_native.py)。

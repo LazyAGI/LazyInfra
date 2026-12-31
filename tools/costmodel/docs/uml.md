@@ -79,9 +79,9 @@ classDiagram
 - [Registry](../native/ops/registry.hpp) 每个名称只注册一次。Definition 持有规则、Schema、回调位和可选的只读组件。Node 引用同一套规则，按拓扑保存自己的路径、端口、参数、need、dy 和具体依赖。ModelIR 与 StaticIR 以 `shared_ptr<const …>` 发布，Python 子视图保活父图。查询快照、文件序列化和 Python 回调参数按需复制。多个候选共享 ModelIR，多份调度共享逐卡图，每次执行新建 RunState。
 - [TensorSpec](../native/common/spec.hpp) 记录 shape、dtype 和逻辑末维分段 segments。分段代表融合投影的独立输出区间，C 需要检查每段能否均分。[LocalTensorSpec](../native/parallel/mesh.hpp) 按值携带逻辑规格和 layout、stage、padded。局部大小由实际 Mesh 推导，LocalValue 保存具体形状、步长、分配和视图偏移。TP 只调整 Linear 的局部计算与通信。
 - [算子库](../native/ops) 的 108 个名称和迁移前一致。catalog 声明端口与属性，basic、backbone、communication 分别实现各族规则。UpProj、DownProj、OutProj 共享 Linear，QKV 共用分片与 GEMM，保留三输出和独立的反向读写。Attention 的稠密、索引和稀疏路径按规则选取。逻辑算子身份、实现和分片在不同字段表达。
-- [PythonOp](../native/bindings/ops.cpp) 是绑定层的 trampoline。Python 的 Linear 是指定原生基类规则的 Op 子类。注册时比较四个方法的实现，固定重写位。零重写直接注册原生规则。部分重写由 C++ 按位分派，仅进入重写方法才获取 GIL、创建可留存的上下文快照并调用 Python。纯 Python 扩展也通过 Schema 和 register_op 接入。Python 实现随注册表和图引用保活，文件记录名称与版本，加载端需在对应运行环境注册该实现。
+- [PythonOp](../native/bindings/ops.cpp) 是绑定层的 trampoline。Python 的 Linear 是指定原生基类规则的 Op 子类。注册时比较四个方法的实现，固定重写位。零重写直接注册原生规则。部分重写由 C++ 按位分派，调用 Python 时获取 GIL。可留存的上下文共享不可变的 Schema 和逻辑结果，同一节点的 workload 回调共用一份分片快照，各阶段分别持有自己的 Phase。纯 Python 扩展也通过 Schema 和 register_op 接入。Python 实现随注册表和图引用保活，文件记录名称与版本，加载端需在对应运行环境注册该实现。
 - 模型结构组合由 DSL 展开成多个节点。原子算子的成本组合本轮只保存 Component 名称和参数，继续执行已注册的规则。组件表达式求值留待后续，声明本身产生零个额外的张量、核启动和依赖。
-- [DSL](../costmodel/dsl) 先静态校验所有分支，再检查实际展开。Signature 共用 C++ Schema，保留 Flow 字面量类型，在 JSON 参数入口按枚举声明转换字符串。原生入口再次校验外部数据。检查宏只计算一次条件，失败时格式化表达式与源码位置，Release 下继续执行。绑定映射 CostModelError、ShapeError、FormatError，节点上下文补充路径、算子、行号和相关端口。
+- [DSL](../costmodel/dsl) 先静态校验所有分支，再检查实际展开。Signature 按需读取并共用 C++ Schema，保留 Flow 字面量类型，在 JSON 参数入口按枚举声明转换字符串。原生入口再次校验外部数据。检查宏只计算一次条件，失败时格式化表达式与源码位置，Release 下继续执行。绑定映射 CostModelError、ShapeError、FormatError，节点上下文补充路径、算子、行号和相关端口。
 
 ## 两阶段调用和编译数据流
 
@@ -151,8 +151,8 @@ Builder 只对外提供 const 图视图及写入方法。连续表通过 NodeId�
 | 结果 | 等价条件与处理 |
 | --- | --- |
 | 逻辑规格 | 同一注册表内的算子名、完整绑定属性、按名称及端口顺序编码的实际输入规格，包含 dtype、分段和可选端口缺席信息 |
-| 反向依赖 | 同一逻辑模板加 need 与 dy。命中后按当前实例重新绑定具体引用 |
-| 分片和阶段负载 | 一个候选内使用逻辑模板、反向模板、need、dy 和全部局部输入，含布局、stage 和 padding。规则与 Mesh 在作用域内固定。模板指针只在持有它的图存活期间作键 |
+| 反向依赖 | 同一逻辑模板加 need 与 dy。命中后按当前实例重新绑定具体引用。加载和独立计算时逐项核对声明再分配图内语义 ID |
+| 分片和阶段负载 | 一个候选内以包含逻辑规格、属性和求导声明的反向模板 ID，加全部局部输入为键，含布局、stage 和 padding。规则与 Mesh 在作用域内固定。关闭 A 的计算复用后 C 仍可命中 |
 | Python 规则 | 重写 infer 时逐次推导。重写 infer 或 backward 时逐次生成反向声明。含回调的节点逐次分片与计量，避免跨越可变 Python 状态复用 |
 | 梯度转置与小量运算 | 梯度归并后按真实布局算转置。简单形状、字节换算、计数和流量公式直接计算，每个阶段都保留真实负载 |
 | 物理计价接口 | 将来以完整负载、实现、硬件、通信拓扑和校准版本为键。资源竞争、端点状态和显存事件归运行实例 |

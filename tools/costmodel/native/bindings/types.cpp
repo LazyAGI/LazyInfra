@@ -1,5 +1,6 @@
 #include "bindings/convert.hpp"
 #include "ops/op.hpp"
+#include "bindings/views.hpp"
 
 namespace costmodel::flow {
 
@@ -19,12 +20,19 @@ void bind_types(py::module_& m) {
                                [](const Mesh& x) -> py::object {
                                    return x.weight_group().empty() ? py::none() : py::cast(x.weight_group());
                                })
-        .def("__getattr__",
-             [](const Mesh& x, const std::string& k) {
-                 auto fields = x.portable();
-                 if (!fields.contains(k)) throw py::attribute_error(k);
-                 return fields.at(k);
-             })
+        .def_readonly("tp", &Mesh::tp)
+        .def_readonly("dp", &Mesh::dp)
+        .def_readonly("zero", &Mesh::zero)
+        .def_readonly("fsdp", &Mesh::fsdp)
+        .def_readonly("ep", &Mesh::ep)
+        .def_readonly("etp", &Mesh::etp)
+        .def_readonly("cp", &Mesh::cp)
+        .def_readonly("pp", &Mesh::pp)
+        .def_readonly("gtp", &Mesh::gtp)
+        .def_readonly("gtp_alignment", &Mesh::gtp_alignment)
+        .def_readonly("sp", &Mesh::sp)
+        .def_property_readonly("gtp_remat", &Mesh::gtp_remat)
+        .def_property_readonly("replica", &Mesh::replica)
         .def("__eq__", [](const Mesh& a, const Mesh& b) { return a == b; });
 
     py::class_<TensorSpec>(m, "TensorSpec")
@@ -34,9 +42,9 @@ void bind_types(py::module_& m) {
                  return t;
              }),
              "shape"_a, "dtype"_a = "bf16", "segments"_a = Shape{})
-        .def_readonly("shape", &TensorSpec::shape)
+        .def_property_readonly("shape", binding::table(&TensorSpec::shape))
         .def_readonly("dtype", &TensorSpec::dtype)
-        .def_readonly("segments", &TensorSpec::segments)
+        .def_property_readonly("segments", binding::table(&TensorSpec::segments))
         .def("width", py::overload_cast<Int, std::string>(&TensorSpec::width, py::const_), "n"_a,
              "dtype"_a = "")
         .def("with_shape", &TensorSpec::with_shape, "shape"_a, "dtype"_a = "");
@@ -44,9 +52,9 @@ void bind_types(py::module_& m) {
         .def(py::init<TensorSpec, Layout, Int, Shape>(), "logical"_a, "layout"_a = Layout{}, "stage"_a = 0,
              "padded"_a = Shape{})
         .def_readonly("logical", &LocalTensorSpec::logical)
-        .def_readonly("layout", &LocalTensorSpec::layout)
+        .def_property_readonly("layout", binding::snapshot(&LocalTensorSpec::layout))
         .def_readonly("stage", &LocalTensorSpec::stage)
-        .def_readonly("padded", &LocalTensorSpec::padded)
+        .def_property_readonly("padded", binding::table(&LocalTensorSpec::padded))
         .def("at", &LocalTensorSpec::at)
         .def("place", &LocalTensorSpec::place)
         .def("local", &LocalTensorSpec::local)
@@ -64,7 +72,7 @@ void bind_types(py::module_& m) {
         .def(py::init<std::string, Int, Shape>(), "source"_a, "offset"_a = 0, "strides"_a = Shape{})
         .def_readonly("source", &View::source)
         .def_readonly("offset", &View::offset)
-        .def_readonly("strides", &View::strides);
+        .def_property_readonly("strides", binding::table(&View::strides));
     py::class_<Transfer>(m, "Transfer")
         .def(py::init<std::string, std::string, Int, Int>(), "kind"_a, "group"_a, "bytes"_a, "count"_a = 1)
         .def_readonly("kind", &Transfer::kind)
@@ -75,28 +83,34 @@ void bind_types(py::module_& m) {
         .def(py::init<std::string, std::vector<Access>, std::vector<Access>>(), "name"_a,
              "reads"_a = py::tuple(), "writes"_a = py::tuple())
         .def_readonly("name", &Phase::name)
-        .def_readwrite("reads", &Phase::reads)
-        .def_readwrite("writes", &Phase::writes)
-        .def_readwrite("compute", &Phase::compute)
-        .def_readwrite("aliases", &Phase::aliases)
+        .CM_REPLACE(Phase, reads)
+        .CM_REPLACE(Phase, writes)
+        .CM_REPLACE(Phase, compute)
+        .CM_REPLACE(Phase, aliases)
+        .def("add_compute",
+             [](Phase& p, const std::string& key, Int amount) {
+                 auto it = p.compute.find(key);
+                 auto previous = it == p.compute.end() ? 0 : it->second;
+                 p.compute[key] = checked_add(previous, amount);
+             })
         .def_readwrite("workspace", &Phase::workspace)
         .def_readwrite("estimate", &Phase::estimate)
         .def_readwrite("comm", &Phase::comm);
     py::class_<LogicalResult>(m, "LogicalResult")
         .def(py::init<Ports<TensorSpec>, Ports<TensorSpec>, Ports<TensorSpec>, Ports<Names>>(), "outputs"_a,
              "params"_a = py::dict(), "aux"_a = py::dict(), "routes"_a = py::dict())
-        .def_readwrite("outputs", &LogicalResult::outputs)
-        .def_readwrite("params", &LogicalResult::params)
-        .def_readwrite("aux", &LogicalResult::aux)
-        .def_readwrite("routes", &LogicalResult::routes)
+        .CM_REPLACE(LogicalResult, outputs)
+        .CM_REPLACE(LogicalResult, params)
+        .CM_REPLACE(LogicalResult, aux)
+        .CM_REPLACE(LogicalResult, routes)
         .def_readwrite("forward", &LogicalResult::forward);
     py::class_<PartitionResult>(m, "PartitionResult")
         .def(py::init<>())
-        .def_readwrite("outputs", &PartitionResult::outputs)
-        .def_readwrite("params", &PartitionResult::params)
-        .def_readwrite("aux", &PartitionResult::aux)
-        .def_readwrite("grad_layout", &PartitionResult::grad_layout)
-        .def_readwrite("grad_groups", &PartitionResult::grad_groups)
+        .CM_REPLACE(PartitionResult, outputs)
+        .CM_REPLACE(PartitionResult, params)
+        .CM_REPLACE(PartitionResult, aux)
+        .CM_REPLACE(PartitionResult, grad_layout)
+        .CM_REPLACE(PartitionResult, grad_groups)
         .def_readwrite("communication", &PartitionResult::communication);
 }
 
