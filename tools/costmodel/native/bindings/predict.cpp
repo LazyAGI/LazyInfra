@@ -1,3 +1,4 @@
+#include "bindings/sched.hpp"
 #include <pybind11/functional.h>
 
 #include "bindings/convert.hpp"
@@ -121,7 +122,7 @@ void bind_predict(py::module_& m, std::shared_ptr<flow::Registry> registry) {
     record(m, "Scheduled", CM_FIELD(Scheduled, plan), CM_FIELD(Scheduled, rejection));
     py::classh<Scheduler, PythonScheduler>(m, "Scheduler")
         .def(py::init<>())
-        .def("generate_plans", &Scheduler::generate_plans, "graph"_a.none(false), "strategies"_a, Release());
+        .def("generate_plans", &generate_py, "graph"_a.none(true), "strategies"_a);
     py::classh<MockStrategy, ScheduleStrategy>(m, "MockStrategy").def(py::init<std::string>());
     py::classh<MockSimulator, Simulator>(m, "MockSimulator").def(py::init<>());
     py::classh<PlanEvaluator, PythonEvaluator>(m, "PlanEvaluator")

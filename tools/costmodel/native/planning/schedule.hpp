@@ -44,17 +44,7 @@ struct Scheduler {
     virtual Strategies strategies(Graph, const HardwareModel&) const { return {}; }
     virtual std::vector<Scheduled> generate_plans(Graph graph, const Strategies& selected) const;
 
-    static std::vector<Plan> apply(Graph graph, const Strategies& selected) {
-        std::vector<Plan> result;
-        result.reserve(selected.size());
-        for (const auto& strategy : selected) {
-            CM_CHECK(strategy, "missing schedule strategy");
-            auto plan = strategy->schedule(graph);
-            CM_CHECK(plan && plan->graph == graph, "strategy returned an invalid plan");
-            result.push_back(std::move(plan));
-        }
-        return result;
-    }
+    static std::vector<Plan> apply(Graph graph, const Strategies& selected);
 
     std::vector<Plan> plans(Graph graph, const HardwareModel& hardware) const {
         return apply(graph, strategies(graph, hardware));
