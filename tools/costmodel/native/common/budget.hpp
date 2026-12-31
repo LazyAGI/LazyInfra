@@ -8,6 +8,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <utility>
 
 #include <fcntl.h>
@@ -177,7 +178,10 @@ inline Lease Ledger::commit(Ticket&& piece, Bytes actual) {
 }
 
 inline Ledger& process_ledger() {
-    static Ledger ledger([]() -> Bytes {
+    // A lease may be held by an object whose static destructor runs after this
+    // function's first use. Keep the ledger, like the block table, until exit.
+    alignas(Ledger) static unsigned char storage[sizeof(Ledger)];
+    static Ledger& ledger = *::new (storage) Ledger([]() -> Bytes {
         auto value = std::getenv("COSTMODEL_HOST_BYTES");
         if (!value) return Bytes(4) << 30;
         Bytes bytes = 0;

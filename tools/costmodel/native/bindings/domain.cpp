@@ -1,4 +1,5 @@
 #include "bindings/domain.hpp"
+#include "bindings/publish.hpp"
 #include "bindings/convert.hpp"
 #include "common/budget.hpp"
 #include "planning/search.hpp"
@@ -8,8 +9,12 @@ namespace costmodel {
 
 void bind_domain(pybind11::module_& m) {
     using namespace binding;
-    py::class_<Lease>(m, "_HostLease").def_property_readonly("bytes", &Lease::bytes);
-    m.def("_hold", [](Bytes bytes) { return commit(reserve(bytes), bytes); });
+    py::classh<Lease>(m, "_HostLease").def_property_readonly("bytes", &Lease::bytes);
+    m.def("_hold", [](Bytes bytes) {
+        auto held = commit(reserve(bytes), bytes);
+        if (BudgetScope::current()) return publish(std::move(held));
+        return py::cast(std::move(held));
+    });
     m.def("_host_usage", [] {
         auto usage = active_ledger().usage();
         return py::make_tuple(usage.limit, usage.live, usage.pending, usage.peak);
