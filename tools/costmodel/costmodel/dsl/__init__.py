@@ -310,14 +310,12 @@ def read(path, wires, name):
     return value[field]
 
 
-def require_tensors(path, values):
-    for i, value in enumerate(values):
-        if value is None or record_type(value):
-            raise ValueError(f"{path}: input {i} needs a present tensor")
-
-
 class Graph:
-    def __init__(self, definitions):
+    def __init__(self, definitions, policies=(), layers=()):
+        operators = native.operators()
+        clashes = definitions.keys() & operators
+        if clashes:
+            raise ValueError(f"Op/Flow/record name collision: {sorted(clashes)}")
         self.definitions = {k: d for k, d in definitions.items() if isinstance(d, Flow)}
         self.records = {k: d for k, d in definitions.items() if isinstance(d, Record)}
         if not self.definitions:
@@ -327,17 +325,17 @@ class Graph:
                 if kind and kind not in self.records:
                     raise ValueError(f"{flow.name}: unknown record {kind}")
         self.flows = {}
-        self.ops = {}
-        self.signatures = {name: Signature(name) for name in native.operators()}
-        self.policies = []
-        self.layers = []
+        self.ops = []
+        self.signatures = {name: Signature(name) for name in operators}
+        self.policies = policies
+        self.layers = layers
 
     def call(self, step, path, sources, env, stack, named):
         args = {k: resolve(v, env, path) for k, v in step.options.items()}
         if step.name in self.definitions:
             return self.expand(self.definitions[step.name], path, sources, args, stack)
         op = self.signatures.get(step.name)
-        for key, v in list(args.items()):
+        for key, v in args.items():
             if isinstance(v, OwnerRef):
                 if key != "share" or v.alias not in named:
                     raise ValueError(f"{path}: unknown local parameter owner {v}")
@@ -348,18 +346,13 @@ class Graph:
             attrs = op.bind(args)
             arity(path, sources, op.n_in)
             for i, src in enumerate(sources):
-                if src is None and i in op.optional:
-                    continue
-                require_tensors(f"{path}.{op.inputs[i]}", [src])
+                if (src is None and i not in op.optional) or record_type(src):
+                    raise ValueError(f"{path}.{op.inputs[i]} needs a present tensor")
         except ValueError as exc:
             raise ValueError(f"{path} line {step.line}: {exc}") from exc
-        self.ops[path] = {
-            "op": step.name,
-            "line": step.line,
-            "args": attrs,
-            "inputs": sources,
-            "outputs": op.n_out,
-        }
+        self.ops.append(
+            {"path": path, "op": step.name, "line": step.line, "args": attrs, "inputs": sources}
+        )
         return [f"{path}:{i}" for i in range(op.n_out)]
 
     def expand(self, flow, path, sources, args, stack):
@@ -627,21 +620,29 @@ def validate(graph):
         raise ValueError(f"unreachable flows {graph.definitions.keys() - reachable}")
 
 
-def parse(text, **arguments):
+def expand(text, arguments, *, by_path=False):
     try:
         definitions, policies, layers = Syntax().transform(PARSER.parse(text))
     except VisitError as exc:
         raise exc.orig_exc from exc
-    clashes = definitions.keys() & set(native.operators())
-    if clashes:
-        raise ValueError(f"Op/Flow/record name collision: {sorted(clashes)}")
-    graph = Graph(definitions)
-    graph.policies = policies
-    graph.layers = layers
+    graph = Graph(definitions, policies, layers)
     validate(graph)
     root = next(iter(graph.definitions.values()))
+    arguments = dict(arguments or {})
     for key, formal in root.params.items():
         declared = formal.choices[0] if formal.choices else formal.default
         if isinstance(declared, EnumValue) and type(arguments.get(key)) is str:
             arguments[key] = EnumValue(arguments[key])
-    return graph.build(arguments)
+    program = graph.build(arguments)
+    if by_path:
+        for call in graph.ops:
+            call["outputs"] = graph.signatures[call["op"]].n_out
+        program["operators"] = {call.pop("path"): call for call in graph.ops}
+    else:
+        program["exports"] = list(root.outputs)
+    return program
+
+
+def parse(text, **arguments):
+    """Return the path-indexed DSL view used by Python callers."""
+    return expand(text, arguments, by_path=True)

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "common/check.hpp"
 #include "planning/distributed.hpp"
 
 namespace costmodel {
@@ -28,15 +29,22 @@ public:
 };
 
 struct Scheduler {
+    using Strategies = std::vector<std::shared_ptr<const ScheduleStrategy>>;
     virtual ~Scheduler() = default;
-    virtual std::vector<std::shared_ptr<const ScheduleStrategy>> strategies(
-        Graph graph, const HardwareModel& hardware) const = 0;
+    virtual Strategies strategies(Graph graph, const HardwareModel& hardware) const = 0;
+
+    static std::vector<Plan> apply(Graph graph, const Strategies& selected) {
+        std::vector<Plan> result;
+        result.reserve(selected.size());
+        for (const auto& strategy : selected) {
+            CM_CHECK(strategy, "missing schedule strategy");
+            result.push_back(strategy->schedule(graph));
+        }
+        return result;
+    }
 
     std::vector<Plan> plans(Graph graph, const HardwareModel& hardware) const {
-        std::vector<Plan> result;
-        for (const auto& strategy : strategies(graph, hardware))
-            result.push_back(strategy->schedule(graph));
-        return result;
+        return apply(graph, strategies(graph, hardware));
     }
 };
 

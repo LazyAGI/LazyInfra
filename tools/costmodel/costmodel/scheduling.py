@@ -4,7 +4,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Sequence
 
 from .hardware import HardwareModel
-from .native import DistributedIR, ExecutablePlan, ScheduleStrategy
+from .native import DistributedIR, ExecutablePlan, ScheduleStrategy, _schedule
 
 
 class Scheduler(ABC):
@@ -15,4 +15,4 @@ class Scheduler(ABC):
         """Select the single-stream baseline, compute/communication streams or extensions."""
 
     def plans(self, graph: DistributedIR, hardware: HardwareModel) -> tuple[ExecutablePlan, ...]:
-        return tuple(strategy.schedule(graph) for strategy in self.strategies(graph, hardware))
+        return tuple(_schedule(graph, self.strategies(graph, hardware)))

@@ -53,6 +53,8 @@ void bind_graph(py::module_& m) {
         .def(py::init<>())
         .def("schedule", &ScheduleStrategy::schedule, py::arg("graph").none(false),
              py::call_guard<py::gil_scoped_release>());
+    m.def("_schedule", &Scheduler::apply, py::arg("graph").none(false), py::arg("strategies"),
+          py::call_guard<py::gil_scoped_release>());
 }
 
 void bind_state(py::module_& m) {

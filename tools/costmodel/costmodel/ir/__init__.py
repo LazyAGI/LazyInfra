@@ -1,7 +1,7 @@
 """Logical graph entry points. Placement belongs to the native compiler."""
 
 from costmodel import native
-from costmodel.dsl import parse
+from costmodel.dsl import expand
 from costmodel.native import GradientTargets, Mesh, ModelIR, Op, Phase, TensorSpec
 
 Spec = TensorSpec
@@ -10,9 +10,7 @@ Spec = TensorSpec
 def trace(source, inputs, *, symbols=None, arguments=None, goals=None, cache=True):
     if goals is None:
         goals = GradientTargets()
-    program = parse(source, **(arguments or {}))
-    program["exports"] = list(program["outputs"])
-    program["operators"] = [dict(path=k, **call) for k, call in program["operators"].items()]
+    program = expand(source, arguments)
     return native.build(program, inputs, goals, symbols or {}, arguments or {}, cache)
 
 

@@ -19,6 +19,7 @@ from costmodel.ops import (
     Schema,
     register_op,
 )
+from costmodel.scheduling import Scheduler
 
 
 class ExtensionTest(unittest.TestCase):
@@ -92,8 +93,16 @@ class ExtensionTest(unittest.TestCase):
             def schedule(self, graph):
                 return native.ExecutablePlan(graph, "run", "test")
 
+        class Policies(Scheduler):
+            def strategies(self, graph, hardware):
+                return [Strategy(), Strategy()]
+
         graph = native.DistributedIR("candidate", "job", [native.Rank("a", 16), native.Rank("b", 32)])
-        plan = native.ScheduleStrategy.schedule(Strategy(), graph)
+        plans = Policies().plans(graph, native.HardwareModel([], []))
+        self.assertIsInstance(plans, tuple)
+        plan, other = plans
+        self.assertIs(plan.graph, other.graph)
+        self.assertIsNot(plan, other)
         a, b = native.RunState(plan), native.RunState(plan)
         a.ranks[1].live_bytes = 12
         self.assertEqual((a.ranks[0].live_bytes, b.ranks[1].live_bytes), (0, 0))
