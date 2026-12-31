@@ -5,9 +5,32 @@
 #include <pybind11/stl.h>
 
 #include "common/types.hpp"
+#include "bindings/publish.hpp"
+#include "hardware/model.hpp"
 #include "bindings/views.hpp"
 
+namespace costmodel::binding {
+template<class T> struct HardwareInput {
+    T input;
+};
+} // namespace costmodel::binding
+
 namespace pybind11::detail {
+
+// A call guard would start after pybind11 copied the devices and links.
+// The first argument caster lives from conversion through holder registration.
+template<class T> struct type_caster<costmodel::binding::HardwareInput<T>> {
+    using Scope = costmodel::BudgetScope;
+    Scope scope{Scope::current() ? Scope::current()->account : nullptr, {}, costmodel::active_ledger()};
+    PYBIND11_TYPE_CASTER(costmodel::binding::HardwareInput<T>, make_caster<T>::name);
+
+    bool load(handle source, bool convert) {
+        make_caster<T> field;
+        if (!field.load(source, convert)) return false;
+        value.input = cast_op<T>(std::move(field));
+        return true;
+    }
+};
 
 // Both sides have unbounded numerators and denominators. Never pass through double.
 template<> struct type_caster<costmodel::Exact> {
@@ -105,11 +128,22 @@ template <class T> T field_value(Input<T> value) {
         return value;
 }
 
+template<class T, class First, class... Rest> auto hardware_init() {
+    return py::init([](HardwareInput<First> first, Input<Rest>... args) {
+        T value{std::move(first.input), field_value<Rest>(std::move(args))...};
+        return construct(std::move(value));
+    });
+}
+
 template<class T, class... M, class... Arg>
 py::classh<T> record(py::module_& m, const char* name, Field<T, M, Arg>... fields) {
     py::classh<T> cls(m, name);
-    cls.def(py::init([](Input<M>... args) { return T{field_value<M>(std::move(args))...}; }),
-            fields.argument...);
+    if constexpr (std::is_same_v<T, HardwareModel> || std::is_same_v<T, Measurement>)
+        cls.def(hardware_init<T, M...>(), fields.argument...);
+    else
+        cls.def(py::init([](Input<M>... args) {
+                    return construct(T{field_value<M>(std::move(args))...});
+                }), fields.argument...);
     (expose(cls, fields.argument.name, fields.member), ...);
     if constexpr (requires(const T& a) { a == a; })
         cls.def("__eq__", [](const T& a, const T& b) { return a == b; }, py::is_operator());

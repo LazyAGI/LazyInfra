@@ -2,6 +2,25 @@
 #include "compiler/compiler.hpp"
 #include "bindings/views.hpp"
 
+#if __has_include("bindings/rank.hpp")
+#include "bindings/rank.hpp"
+#endif
+#if __has_include("bindings/sim.hpp")
+#include "bindings/sim.hpp"
+#endif
+#if __has_include("bindings/sched.hpp")
+#include "bindings/sched.hpp"
+#endif
+#if __has_include("bindings/search.hpp")
+#include "bindings/search.hpp"
+#endif
+#if __has_include("bindings/eval.hpp")
+#include "bindings/eval.hpp"
+#endif
+#if __has_include("bindings/cal.hpp")
+#include "bindings/cal.hpp"
+#endif
+
 #include <charconv>
 
 namespace costmodel {
@@ -183,6 +202,24 @@ PYBIND11_MODULE(native, m) {
     m.attr("distribute_batch") = m.attr("partition_batch");
     costmodel::bind_domain(m);
     costmodel::bind_predict(m, registry);
+#if __has_include("bindings/rank.hpp")
+    costmodel::bind_rank(m);
+#endif
+#if __has_include("bindings/sim.hpp")
+    costmodel::bind_sim(m);
+#endif
+#if __has_include("bindings/sched.hpp")
+    costmodel::bind_sched(m);
+#endif
+#if __has_include("bindings/search.hpp")
+    costmodel::bind_search(m);
+#endif
+#if __has_include("bindings/eval.hpp")
+    costmodel::bind_eval(m);
+#endif
+#if __has_include("bindings/cal.hpp")
+    costmodel::bind_cal(m);
+#endif
 }
 
 } // namespace costmodel::flow
