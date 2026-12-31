@@ -41,7 +41,9 @@ struct Add final : Elementwise {
 struct Mul final : Elementwise {
     LogicalResult infer(const InferContext& c) const override {
         const auto& z = c.inputs.at("Z");
-        CM_CHECK(floating(c.x().dtype) && floating(z.dtype), "Mul requires floating point operands");
+        CM_CHECK((floating(c.x().dtype) && floating(z.dtype)) ||
+                     (c.x().dtype == z.dtype && c.x().dtype != "bool"),
+                 "Mul needs compatible numeric operands");
         CM_CHECK(same_prefix(c.x(), z) && (z.width() == 1 || z.width() == c.x().width()),
                  "broadcast mismatch");
         return Op::infer(c);
@@ -78,7 +80,12 @@ struct Mul final : Elementwise {
     }
 
     WorkProfile workload(const WorkloadContext& c) const override {
-        if (c.phase.name == "Forward") return Elementwise::workload(c);
+        if (c.phase.name == "Forward") {
+            if (floating(c.op.x().logical.dtype)) return Elementwise::workload(c);
+            auto p = c.phase;
+            p.compute = cuda(c.op.x().size(c.op.mesh), c.op.x().logical.dtype);
+            return p;
+        }
         auto p = c.phase;
         const auto elements = c.op.x().size(c.op.mesh);
         Int work = checked_mul(elements, c.op.op.need.size());
@@ -89,7 +96,7 @@ struct Mul final : Elementwise {
     }
 };
 
-struct Sigmoid final : Op {
+struct Sigmoid final : Elementwise {
     LogicalResult infer(const InferContext& c) const override {
         CM_CHECK(floating(c.x().dtype), "expected floating point activation");
         return Op::infer(c);
@@ -111,7 +118,7 @@ struct Sigmoid final : Op {
     }
 };
 
-struct Scale final : Op {
+struct Scale final : Elementwise {
     BackwardResult backward(const BackwardContext&) const override {
         return {{"Backward", {"dY"}, {"dX"}}};
     }

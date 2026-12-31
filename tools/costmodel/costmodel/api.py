@@ -12,7 +12,7 @@ from .native import Prediction, PredictRequest
 def _sequence_lengths(specs, bindings):
     size = n.token_capacity(specs, bindings)
     if size is None:
-        raise ValueError("ambiguous token dimensions, specify sequence_lengths")
+        raise ValueError("ambiguous token dimensions, specify batch_axis and sequence_axis or sequence_lengths")
     batch, seq = size
     if not batch or not seq:
         raise ValueError("expected positive batch and sequence sizes")
@@ -37,6 +37,7 @@ def _workload(config, model, workload):
                 "symbols": m.symbols,
                 "sequence_lengths": list(m.sequence_lengths),
                 "effective_tokens": m.effective_tokens,
+                "format": m.format,
             }
             for m in workload.microbatches
         ]
@@ -46,15 +47,16 @@ def _workload(config, model, workload):
         bindings = {**symbols, **item.get("symbols", {})}
         if not specs:
             raise ValueError("missing logical inputs")
-        lengths = item.get("sequence_lengths")
+        lengths = item.get("sequence_lengths", config.get("sequence_lengths"))
         if lengths is None:
             lengths = _sequence_lengths(specs, bindings)
         if any(type(x) is not int for x in lengths):
             raise ValueError("expected positive sequence lengths")
-        tokens = item.get("effective_tokens", sum(lengths))
+        tokens = item.get("effective_tokens", config.get("effective_tokens", sum(lengths)))
         if type(tokens) is not int:
             raise ValueError("invalid effective_tokens")
-        batches.append(n.Microbatch(lengths, tokens, specs, bindings))
+        fmt = item.get("format", config.get("format", "Padded"))
+        batches.append(n.Microbatch(lengths, tokens, specs, bindings, fmt))
     return n.Workload(name, batches)
 
 

@@ -28,6 +28,7 @@ public:
         add(t.stage);
         add(t.padded);
         add(t.row_segments);
+        add(t.sequence_dim);
         add(t.layout.size());
         for (const auto& [group, layout] : t.layout) {
             add(group);

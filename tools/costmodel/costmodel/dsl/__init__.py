@@ -372,7 +372,7 @@ class Graph:
         check_signature(path, flow.inputs, sources)
         env = bind(flow, args, path)
         wires = dict(zip(flow.inputs, sources))
-        children, aliases, named = [], set(), {}
+        children, aliases, named = [], {}, {}
         parent = path.rpartition("/")[0]
         scope = path if not parent or flow.name in self.layers else self.flows[parent]["layer"]
         self.flows[path] = {
@@ -391,8 +391,10 @@ class Graph:
         def invoke(step, inputs, times=None, mapped=False):
             if step.alias:
                 if step.alias in aliases:
-                    raise ValueError(f"{path}: duplicate alias {step.alias}")
-                aliases.add(step.alias)
+                    raise ValueError(
+                        f"{path}: duplicate alias {step.alias} on lines {aliases[step.alias]} and {step.line}"
+                    )
+                aliases[step.alias] = step.line
             stem = step.alias or f"{step.name}#{next(serial)}"
             n = 1 if times is None else resolve(times, env, path)
             if type(n) is not int or n < 1:
@@ -543,7 +545,7 @@ def validate(graph):
                     f = formal(ref)
                     domain = f.choices or ((True, False) if type(f.default) is bool else ())
                     seen = set()
-                    branches, local_names = [], set()
+                    branches, local_names = [], {}
                     for labels, block in arms:
                         for value in labels:
                             if not any(equal(value, v) for v in domain) or value in seen:
@@ -552,12 +554,13 @@ def validate(graph):
                         inside = scope.copy()
                         inner = aliases.copy()
                         check_body(block, inside, inner)
-                        local_names.update(inner.keys() - aliases.keys())
+                        for alias in inner.keys() - aliases.keys():
+                            local_names.setdefault(alias, (inner[alias][0], False))
                         if not set(end) <= inside.keys() - scope.keys():
                             raise ValueError(f"{name}: missing branch output {end}")
                         branches.append([inside[x] for x in end])
                     # Branch aliases occupy instance paths, but do not escape as owners.
-                    aliases.update(dict.fromkeys(local_names, False))
+                    aliases.update(local_names)
                     if seen != set(domain):
                         raise ValueError(f"{name}: incomplete match")
                     refs = []
@@ -585,16 +588,19 @@ def validate(graph):
                             elif count_value < 1:
                                 raise ValueError(f"{name}: invalid repeat")
                         if step.alias in aliases:
-                            raise ValueError(f"{name}: duplicate instance alias")
+                            first, _ = aliases[step.alias]
+                            raise ValueError(
+                                f"{name}: duplicate instance alias {step.alias} on lines {first} and {step.line}"
+                            )
                         for key, value in step.options.items():
                             if isinstance(value, Ref):
                                 formal(value)
                             elif isinstance(value, OwnerRef) and (
-                                key != "share" or not aliases.get(value.alias)
+                                key != "share" or value.alias not in aliases or not aliases[value.alias][1]
                             ):
                                 raise ValueError(f"{name}: invalid parameter owner")
                         if step.alias:
-                            aliases[step.alias] = not repeated and kind != "simd"
+                            aliases[step.alias] = (step.line, not repeated and kind != "simd")
                         optional = ()
                         where = f"{name} line {step.line} {step.name}"
                         if step.name in graph.definitions:

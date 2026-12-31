@@ -231,7 +231,13 @@ void PartitionedIRBuilder::sum(LocalId target, const std::vector<LocalId>& input
 
 void PartitionedIRBuilder::record(LocalPhase step) {
     StepId id{ir.phases.size()};
-    CM_CHECK(phase_ids.insert(step.id()).second, "duplicate phase ", step.id());
+    // A user backward phase may share a name with an inserted recompute step.
+    while (!phase_ids.insert(step.id()).second) {
+        CM_CHECK(step.node && step.period == Period::Backward &&
+                     (step.name.ends_with("Recompute") || step.name.ends_with("Recompute.Route")),
+                 "duplicate phase ", step.id());
+        step.name = "Backward." + step.name;
+    }
     if (!step.reads.empty())
         step.stage = value(step.reads.front().ref).spec.stage;
     else if (!step.writes.empty())

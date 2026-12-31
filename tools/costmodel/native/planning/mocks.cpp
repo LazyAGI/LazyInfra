@@ -30,11 +30,7 @@ std::vector<Scheduled> Scheduler::generate_plans(Graph graph, const Strategies& 
         try {
             auto plan = strategy->schedule(graph);
             CM_CHECK(plan && plan->graph == graph, "strategy returned a plan for another graph");
-            // A strategy can be selected more than once or even return the same sample.
-            auto instance = std::make_shared<ExecutablePlan>(*plan);
-            instance->plan_id = graph->candidate_id + "/" + std::to_string(scheduled.size());
-            instance->mock = true;
-            scheduled.push_back({std::move(instance), {}});
+            scheduled.push_back({std::move(plan), {}});
         } catch (const StrategyRejected& e) {
             scheduled.push_back({nullptr, *e.what() ? e.what() : "strategy rejected"});
         }

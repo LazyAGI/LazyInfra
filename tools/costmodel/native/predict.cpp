@@ -47,9 +47,11 @@ void check_request(const PredictRequest& request) {
     for (const auto& link : request.hardware->links)
         CM_CHECK(devices.contains(link.source) && devices.contains(link.destination),
                  "unknown link endpoint");
-    for (const auto& item : request.search_space)
+    for (const auto& item : request.search_space) {
         CM_CHECK(!item.candidate_id.empty() && candidates.insert(item.candidate_id).second,
                  "empty or duplicate candidate id ", item.candidate_id);
+        flow::check_policy(item.policy, "candidates[" + item.candidate_id + "].policy");
+    }
     for (const auto& strategy : request.strategies) CM_CHECK(strategy, "missing schedule strategy");
 }
 
@@ -77,6 +79,7 @@ struct StrategyCall final : ScheduleStrategy {
     mutable Index calls = 0;
     mutable Plan last;
     explicit StrategyCall(std::shared_ptr<const ScheduleStrategy> rule) : rule(std::move(rule)) {}
+    std::shared_ptr<const ScheduleStrategy> wrapped() const override { return rule; }
     Plan schedule(Graph graph) const override {
         {
             std::lock_guard lock(mutex);
@@ -195,7 +198,6 @@ Prediction CostModel::predict(const PredictRequest& request) const {
         plans.clear();
     };
 
-    std::unordered_set<std::string> plan_ids;
     std::unordered_set<const flow::PartitionedIR*> seen;
     std::map<std::pair<flow::Mesh, std::string>, Graph> compiled;
     if (candidates.empty()) reject({order++, {}, "search", "no candidates"});
@@ -240,26 +242,34 @@ Prediction CostModel::predict(const PredictRequest& request) const {
         auto scheduled = timed("generate_plans", [&] { return scheduler->generate_plans(graph, tracked); });
         CM_CHECK_EQ(scheduled.size(), request.strategies.size(), "expected one decision per strategy");
         if (scheduled.empty()) reject({order++, id, "schedule", "no strategies"});
+        std::vector<Plan> produced;
+        produced.reserve(tracked.size());
+        for (const auto& strategy : tracked) {
+            const auto& slot = static_cast<const StrategyCall&>(*strategy);
+            std::lock_guard lock(slot.mutex);
+            summary.calls["strategy"] += slot.calls;
+            produced.push_back(slot.last);
+        }
         for (size_t i = 0; i < scheduled.size(); ++i) {
             auto& [plan, rejection] = scheduled[i];
-            const auto& slot = static_cast<const StrategyCall&>(*tracked[i]);
-            {
-                std::lock_guard lock(slot.mutex);
-                summary.calls["strategy"] += slot.calls;
-                CM_CHECK(!plan || !slot.last || slot.last->strategy == plan->strategy,
+            // Schedulers may decorate a plan, but cannot move another slot's plan here.
+            if (plan && produced[i] != plan)
+                CM_CHECK((!produced[i] || produced[i]->strategy == plan->strategy) &&
+                             std::ranges::find(produced, plan) == produced.end(),
                          "strategy mismatch at slot ", i);
-            }
             CM_CHECK(!plan || rejection.empty(), "strategy returned both a plan and a rejection for ", id);
             if (!rejection.empty()) {
                 reject({order++, id, "schedule", rejection, i});
                 continue;
             }
-            CM_CHECK(plan && plan->mock && plan->graph == graph && !plan->plan_id.empty() &&
-                         plan_ids.insert(plan->plan_id).second,
-                     "invalid or duplicate plan for ", id);
+            CM_CHECK(plan && plan->graph == graph, "invalid plan for ", id);
+            // A strategy can return a shared sample. Identity belongs to the execution slot.
+            auto instance = std::make_shared<ExecutablePlan>(*plan);
+            instance->plan_id = id + "/" + std::to_string(i);
+            instance->mock = true;
             summary.outcomes.push_back({order++, id, "simulate", {}, i});
             pending.push_back(summary.outcomes.back());
-            plans.push_back(std::move(plan));
+            plans.push_back(std::move(instance));
             ++summary.calls["plans"];
             if (plans.size() == request.batch_size) submit();
         }

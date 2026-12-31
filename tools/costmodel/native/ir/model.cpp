@@ -56,24 +56,18 @@ void complete(LogicalResult& r, const InferContext& c, bool restoring) {
         r.forward.reads = accesses(reads);
         r.forward.writes = accesses(writes);
     }
-    std::erase_if(candidates,
-                  [&](auto& k) { return has(c.schema.nondiff, k) || !floating(c.inputs.at(k).dtype); });
-    for (auto& [key, t] : r.params)
-        if (floating(t.dtype)) candidates.push_back(key);
-    if (!restoring && r.routes.empty() && !c.schema.no_grad)
-        for (auto& [key, t] : r.outputs)
-            if (floating(t.dtype)) r.routes[key] = candidates;
+    std::erase_if(candidates, [&](const auto& k) { return has(c.schema.nondiff, k); });
+    append(candidates, r.params.keys());
+    if (!restoring && !candidates.empty() && r.routes.empty() && !c.schema.no_grad)
+        for (const auto& key : c.schema.outputs) r.routes[key] = candidates;
     for (auto& [key, ports] : r.routes) {
-        CM_CHECK(!c.schema.no_grad && r.outputs.contains(key) && floating(r.outputs.at(key).dtype),
-                 "invalid gradient output ", key);
+        CM_CHECK(!c.schema.no_grad && r.outputs.contains(key), "invalid gradient output ", key);
         for (auto& p : ports) CM_CHECK(has(candidates, p), "invalid gradient input ", p);
     }
     Names ports = c.schema.inputs;
     for (auto* table : {&r.outputs, &r.params, &r.aux}) {
         for (auto& [key, t] : *table) {
             CM_CHECK(!key.empty() && !has(ports, key), "duplicate port ", key);
-            CM_CHECK(!has(ports, "d" + key) && (!key.starts_with("d") || !has(ports, key.substr(1))),
-                     "ambiguous gradient port ", key);
             ports.push_back(key);
             t.check();
         }
@@ -119,12 +113,41 @@ Shape read_shape(const Json& dims, const Json& symbols) {
     return shape;
 }
 
+InputAxes input_axes(const Json& spec) {
+    const auto& dims = spec.at("shape");
+    const Int rank = dims.size();
+    auto resolve = [&](const char* key, const char* symbol, Int fallback) -> Int {
+        if (spec.contains(key)) {
+            const auto& value = spec.at(key);
+            if (value.is_null()) return -1;
+            const Int axis = read_count(value, key);
+            CM_CHECK(axis < rank, key, " out of range for ", dims);
+            return axis;
+        }
+        auto it = std::find(dims.begin(), dims.end(), symbol);
+        if (it == dims.end()) return fallback;
+        CM_CHECK(std::find(it + 1, dims.end(), symbol) == dims.end(), "ambiguous ", key, " in ", dims);
+        return it - dims.begin();
+    };
+    // The conventional activation is [B,S,...]. In [N,M], M could be a feature width.
+    Int seq = resolve("sequence_axis", "S", -1);
+    Int batch = resolve("batch_axis", "B", rank && seq != 0 ? 0 : -1);
+    if (!spec.value("batch", true) && !spec.contains("batch_axis")) batch = -1;
+    if (seq < 0 && !spec.contains("sequence_axis")) {
+        if (rank >= 3 && batch == 0) seq = 1;
+        if (rank && batch < 0) seq = 0;
+    }
+    CM_CHECK(seq < 0 || batch != seq, "batch_axis and sequence_axis overlap in ", dims);
+    return {batch, seq};
+}
+
 Value input_value(const ModelIR& m, const std::string& ref) {
     CM_CHECK(ref.starts_with("@") && ref.size() > 1, "invalid input ", ref);
     auto& desc = m.input_specs.at(ref.substr(1));
     TensorSpec t{read_shape(desc.at("shape"), m.symbols), desc.value("dtype", "bf16")};
     if (desc.contains("segments")) t.segments = read_shape(desc.at("segments"));
     t.check();
+    input_axes(desc);
     return {t, {}, desc.value("batch", true), desc.value("sequence_parallel", false)};
 }
 

@@ -86,6 +86,23 @@ class ExtensionTest(unittest.TestCase):
         local.grad_layout = {**local.grad_layout, "W": {"tp": "S0"}}
         self.assertEqual(local.grad_layout["W"]["tp"], "S0")
 
+    def test_extension_initialization(self):
+        class Declared(Linear):
+            components = (Component("gemm", {"factor": 2}),)
+
+        class CustomInit(Linear):
+            def __init__(self):
+                super().__init__()
+
+        register_op("Declared", Declared())
+        self.assertEqual(native.components("Declared")[0].capability, "gemm")
+        with self.assertRaisesRegex(ValueError, "initialization"):
+            register_op("Init", CustomInit())
+        op = Declared()
+        op.infer = lambda c: None
+        with self.assertRaisesRegex(ValueError, "define infer on the class"):
+            register_op("Dynamic", op)
+
     def test_custom_and_declarative_op(self):
         class Gate(Op):
             def infer(self, c):
@@ -162,6 +179,19 @@ class ExtensionTest(unittest.TestCase):
 
 
 class CompatibilityTest(unittest.TestCase):
+    def test_alias_scope(self):
+        source = """flow Net<p=true> [x] -> [y] {
+            match $p -> [h] {
+                true  { [x] -> a:SiLU -> [h] }
+                false { [x] -> a:SiLU -> [h] }
+            }
+            [h] -> b:SiLU -> [y]
+        }"""
+        inputs = {"x": {"shape": [1, 4, 8]}}
+        self.assertEqual(trace(source, inputs).node_count, 2)
+        with self.assertRaisesRegex(ValueError, "alias a on lines 3 and 6"):
+            trace(source.replace("b:SiLU", "a:SiLU"), inputs)
+
     def test_port_order_enum_and_seeds(self):
         source = """flow Net<mode:{column,replicate}=replicate> [x] -> [z,a] {
             [x] -> Linear<out:8,tp:$mode,bias:true> -> [z]

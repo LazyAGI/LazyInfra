@@ -99,6 +99,10 @@ inline Int read_count(const Json& value, const char* field) {
     return value.get<Int>();
 }
 Shape read_shape(const Json& dims, const Json& symbols = Json::object());
+struct InputAxes {
+    Int batch, sequence;  // -1 means absent or unspecified
+};
+InputAxes input_axes(const Json& spec);
 Value input_value(const ModelIR&, const std::string& ref);
 std::string input_key(Json inputs, const Json& symbols);
 void complete(LogicalResult&, const InferContext&, bool restoring = false);

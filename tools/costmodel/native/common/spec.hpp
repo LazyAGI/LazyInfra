@@ -78,6 +78,7 @@ Int bits(const std::string& dtype);
 Int nbytes(Int elements, const std::string& dtype);
 bool floating(const std::string& dtype);
 inline std::string grad_dtype(const std::string& dtype) {
+    if (!floating(dtype)) return "fp32";
     return dtype == "fp4" || dtype == "fp8" ? "bf16" : dtype;
 }
 Shape strides(const Shape&);
@@ -91,9 +92,6 @@ struct TensorSpec {
     Int width() const {
         CM_CHECK(!shape.empty(), "expected a feature dimension");
         return shape.back();
-    }
-    std::string sequence_axis() const {
-        return shape.size() >= 3 || (shape.size() == 2 && !floating(dtype)) ? "S1" : "S0";
     }
     TensorSpec with_shape(Shape dims, std::string type = "") const;
     TensorSpec width(Int n, std::string type = "") const;

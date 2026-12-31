@@ -23,13 +23,15 @@ static void bind_inputs(PartitionedIRBuilder& builder) {
     for (const auto& key : model.inputs) {
         const auto& input = model.value(key);
         LocalTensorSpec spec{input.spec};
-        if (input.batch && !input.spec.shape.empty()) {
+        const auto axes = input_axes(model.input_specs.at(key.substr(1)));
+        spec.sequence_dim = axes.sequence;
+        if (axes.batch >= 0) {
             for (const auto& g : mesh.data_axes()) {
-                if (mesh.degree(g) > 1) spec.layout[g] = "S0";
+                if (mesh.degree(g) > 1) spec.layout[g] = "S" + std::to_string(axes.batch);
             }
         }
         if (mesh.sequence() && input.sequence_parallel) {
-            spec.layout["tp"] = spec.logical.sequence_axis();
+            spec.layout["tp"] = spec.sequence_axis();
         }
         builder.declare(key, std::move(spec), Origin::Input);
     }
@@ -69,15 +71,26 @@ static std::shared_ptr<const Plan> forward(PartitionedIRBuilder& builder, Templa
     return plan;
 }
 
+static const Names selectors{"recompute", "unsharded", "retain_forward", "release_after_recompute"};
+
+void check_policy(const Json& policy, const std::string& path) {
+    static const auto defaults = GradientTargets{}.portable();
+    CM_CHECK(policy.is_object(), path, " must be an object");
+    for (const auto& [key, value] : policy.items()) {
+        CM_CHECK(defaults.contains(key) || key == "replay_rng" || has(selectors, key), path, ".", key,
+                 ": unknown training option. Expected recompute, unsharded, retain_forward, "
+                 "release_after_recompute or gradient targets");
+    }
+}
+
 Json effective_policy(const ModelIR& model, Json options) {
-    CM_CHECK(options.is_object(), "expected training options");
+    check_policy(options, "training");
+    // Legacy replay hints carry no separate cost. Replay the operator itself as usual.
+    options.erase("replay_rng");
     auto defaults = GradientTargets{}.portable();
     auto goals = model.goals.portable();
     for (auto& [key, value] : options.items()) {
         if (defaults.contains(key)) continue;
-        CM_CHECK(key == "recompute" || key == "replay_rng" || key == "unsharded" || key == "retain_forward" ||
-                     key == "release_after_recompute",
-                 "unknown training option ", key);
         auto selected = selection(options, key);
         Names names(selected.begin(), selected.end());
         std::sort(names.begin(), names.end());
@@ -90,7 +103,7 @@ Json effective_policy(const ModelIR& model, Json options) {
         else
             options.erase(key);
     }
-    for (auto key : {"recompute", "replay_rng", "unsharded", "retain_forward", "release_after_recompute"})
+    for (const auto& key : selectors)
         if (options.contains(key) && options.at(key).empty()) options.erase(key);
     return options;
 }

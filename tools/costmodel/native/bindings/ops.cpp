@@ -158,12 +158,21 @@ void bind_ops(py::module_ &m, const std::shared_ptr<Registry> &registry) {
             auto cls = py::type::of(self);
             auto attrs = py::getattr(self, "__dict__", py::dict()).cast<py::dict>();
             auto root = py::type::of<Op>();
+            CM_CHECK(cls.attr("__init__").ptr() == py::getattr(cls, "_op_init", root.attr("__init__")).ptr(),
+                     name, ": Op initialization belongs to the framework, declare components on the class");
+            if (components.empty() && py::hasattr(cls, "components"))
+                components = cls.attr("components").cast<Composition>();
             unsigned mask = 0;
             for (auto [method, bit] : {std::pair{"infer", Infer},
                                        {"backward", Backward},
                                        {"partition", Partition},
-                                       {"workload", Workload}})
-                if (attrs.contains(method) || !cls.attr(method).is(root.attr(method))) mask |= bit;
+                                       {"workload", Workload}}) {
+                CM_CHECK(!attrs.contains(method), name, ": define ", method, " on the class");
+                auto implementation = cls.attr(method);
+                if (implementation.is(root.attr(method))) continue;
+                CM_CHECK(PyCallable_Check(implementation.ptr()), name, ": expected callable ", method);
+                mask |= bit;
+            }
             if (!schema && adapter.base.schema) schema = *adapter.base.schema;
             if (!schema) schema = Schema{.name = name};
             if (adapter.base.schema) schema->implementation = adapter.base.schema->implementation;

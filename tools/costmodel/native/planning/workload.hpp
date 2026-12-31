@@ -9,38 +9,40 @@
 
 namespace costmodel {
 
-// Prefer the symbolic token modality over e.g. a simultaneous image input.
-// A rank-2 floating activation is [T,H] unless B or S identifies a batch.
+// Explicit sequence axes take precedence over symbolic tokens and companion image inputs.
 inline std::optional<std::pair<Index, Index>> token_capacity(const flow::Json& inputs,
                                                              const flow::Json& symbols) {
     std::optional<std::pair<Index, Index>> size;
     int best = -1;
-    for (auto& spec : inputs) {
+    for (const auto& spec : inputs) {
         const auto& dims = spec.at("shape");
-        if (dims.empty()) continue;
-        bool symbolic = flow::has(dims, "S");
-        bool batch = spec.value("batch", true);
-        int priority = 2 * int(batch) + int(symbolic);
+        const auto [batch, seq] = flow::input_axes(spec);
+        if (seq < 0 && !spec.contains("sequence_axis")) continue;
+        int priority = spec.contains("sequence_axis") ? 2 : int(flow::has(dims, "S"));
         if (priority < best) continue;
-        auto shape = flow::read_shape(dims, symbols);
-        bool batched = batch && (dims.size() >= 3 ||
-                                 (dims.size() == 2 && (dims[0] == "B" || dims[1] == "S" ||
-                                                       !flow::floating(spec.value("dtype", "bf16")))));
-        auto axis = symbolic ? std::find(dims.begin(), dims.end(), "S") - dims.begin() : int(batched);
-        std::pair<Index, Index> current{batched ? shape[0] : 1, shape.at(axis)};
-        if (priority > best)
-            size = current;
-        else if (size != current)
-            size.reset();
+        const auto shape = flow::read_shape(dims, symbols);
+        std::pair<Index, Index> current{batch < 0 ? 1 : shape.at(batch), seq < 0 ? 1 : shape.at(seq)};
+        if (priority > best) size = current;
+        else if (size != current) size.reset();
         best = priority;
     }
     return size;
 }
 
+inline Index token_count(const std::vector<Index>& lengths) {
+    Index total = 0;
+    for (auto length : lengths) {
+        CM_CHECK(length && length <= std::numeric_limits<Index>::max() - total, "invalid sequence length");
+        total += length;
+    }
+    return total;
+}
+
 struct Microbatch {
     std::vector<Index> sequence_lengths;
-    Index effective_tokens;
+    Index effective_tokens = token_count(sequence_lengths);
     flow::Json inputs = flow::Json::object(), symbols = flow::Json::object();
+    std::string format = "Padded";
     bool operator==(const Microbatch&) const = default;
 };
 
@@ -54,19 +56,14 @@ struct Workload {
         std::vector<flow::LogicalInput> result;
         for (const auto& m : microbatches) {
             CM_CHECK(!m.sequence_lengths.empty(), "missing sequence lengths");
-            if (auto capacity = token_capacity(m.inputs, m.symbols)) {
-                CM_CHECK(m.sequence_lengths.size() == capacity->first &&
-                             *std::max_element(m.sequence_lengths.begin(), m.sequence_lengths.end()) <=
-                                 capacity->second,
-                         "sequence lengths exceed input dimensions");
+            CM_CHECK(m.format == "Padded" || m.format == "Packed", "unknown microbatch format ", m.format);
+            token_count(m.sequence_lengths);
+            if (m.format == "Padded") {
+                if (auto capacity = token_capacity(m.inputs, m.symbols))
+                    CM_CHECK(m.sequence_lengths.size() == capacity->first &&
+                                 std::ranges::max(m.sequence_lengths) <= capacity->second,
+                             "sequence lengths exceed input dimensions");
             }
-            Index total = 0;
-            for (auto length : m.sequence_lengths) {
-                CM_CHECK(length && length <= std::numeric_limits<Index>::max() - total,
-                         "invalid sequence length");
-                total += length;
-            }
-            CM_CHECK(m.effective_tokens <= total, "invalid effective_tokens");
             result.push_back({m.inputs, m.symbols});
         }
         return result;

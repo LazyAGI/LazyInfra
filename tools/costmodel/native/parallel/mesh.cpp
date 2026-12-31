@@ -145,7 +145,7 @@ void LocalTensorSpec::normalize_axes() {
     for (auto& [group, placement] : layout) {
         if (placement == "P") continue;
         Int axis = shard_axis(placement, rank);
-        if (axis >= 2 || (axis == 1 && rank == 2 && floating(logical.dtype))) axis -= rank;
+        if (axis != sequence_dim && (axis >= 2 || (axis == 1 && rank == 2))) axis -= rank;
         placement = "S" + std::to_string(axis);
     }
 }

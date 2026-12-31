@@ -1,5 +1,6 @@
 #include "ir/model.hpp"
 #include "ir/key.hpp"
+#include "ops/basic/elementwise.hpp"
 #include "ops/common/gemm.hpp"
 
 #include <set>
@@ -216,7 +217,14 @@ struct Reader {
         complete(r, c, true);
         if (n.builtin) {
             auto expected = legacy_forward(n, m);
-            CM_CHECK(expected == r.forward, "invalid saved forward dependencies");
+            CM_CHECK(std::ranges::is_permutation(expected.reads, r.forward.reads),
+                     "invalid saved forward reads");
+            CM_CHECK(expected.name == r.forward.name && expected.writes == r.forward.writes &&
+                         expected.aliases == r.forward.aliases, "invalid saved forward dependencies");
+            r.forward.reads = std::move(expected.reads);
+            if (dynamic_cast<const Elementwise*>(n.rule.get()))
+                CM_CHECK(r.outputs.at("Y") == c.x() && r.aux.empty() && r.params.empty(),
+                         "invalid elementwise output at ", n.path);
             if (dynamic_cast<const Linear*>(n.rule.get())) check_projection(c, r);
         }
         n.logical = std::make_shared<const LogicalResult>(std::move(r));
@@ -262,6 +270,8 @@ Model ModelIRBuilder::load(Json data, std::optional<GradientTargets> target, boo
         Node n;
         const Json missing;
         const auto& entry = logic.is_null() ? missing : logic.at("topology").at(i);
+        CM_CHECK(logic.is_null() || (entry.is_array() && entry.size() == 2 && entry[0].is_string()),
+                 "invalid topology entry at ", i);
         n.id = logic.is_null() ? "n" + std::to_string(i) : entry.at(0).get<std::string>();
         const auto& d =
             logic.is_null() ? missing : logic.at("declarations").at(read_count(entry.at(1), "declaration"));

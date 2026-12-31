@@ -68,6 +68,11 @@ void bind_graph(py::module_& m) {
            CM_DEFAULT(ExecutablePlan, submissions, py::tuple()), CM_DEFAULT(ExecutablePlan, mock, false));
     py::classh<ScheduleStrategy, PythonStrategy>(m, "ScheduleStrategy")
         .def(py::init<>())
+        .def("__getattr__", [](const ScheduleStrategy& self, const std::string& name) {
+            auto strategy = self.wrapped();
+            if (!strategy) throw py::attribute_error(name);
+            return py::getattr(py::cast(std::move(strategy)), name.c_str());
+        })
         .def("schedule", &ScheduleStrategy::schedule, py::arg("graph").none(false),
              py::call_guard<py::gil_scoped_release>());
     m.def("_schedule", &Scheduler::apply, py::arg("graph").none(false), py::arg("strategies"),

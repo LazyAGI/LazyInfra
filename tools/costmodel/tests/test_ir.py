@@ -23,6 +23,27 @@ class LinearTest(unittest.TestCase):
         self.assertEqual(set(graph.backward["n1"]["phases"]), {"Dgrad"})
         self.assertEqual(distribute(graph, Mesh())["summary"]["saved_candidate_bytes"], 0)
 
+    def test_gradient_selection_is_independent_of_weight_dtype(self):
+        source = "flow Net [x] -> [y] { [x] -> Linear<out:8,weight_dtype:int8> -> [y] }"
+        spec = {"shape": [1, 4, 8]}
+        graph = trace(source, {"x": spec})
+        self.assertEqual(set(graph.backward["n0"]["phases"]), {"Wgrad"})
+        record = graph.portable()
+        record["logic"]["declarations"][0]["forward"]["reads"].reverse()
+        self.assertEqual(distribute(native.load(record), Mesh()), distribute(graph, Mesh()))
+        spec["requires_grad"] = True
+        graph = trace(source, {"x": spec}, goals=GradientTargets(freeze=["p0"]))
+        self.assertEqual(set(graph.backward["n0"]["phases"]), {"Dgrad"})
+
+    def test_empty_gather_and_single_stream(self):
+        for op in ("HCMean", "ExpandHC"):
+            source = self.source.replace("16,tp:column>", "8,tp:column> -> " + op + "<streams:1>")
+            graph = trace(source, self.inputs)
+            self.assertEqual(distribute(graph, Mesh(tp=2)).values["v3"].local, (1, 4, 4))
+        graph = trace(self.source, {"x": {"shape": [1, 0, 8], "sequence_parallel": True}})
+        comm = distribute(graph, Mesh(tp=2, sp=True))["phases"]["n0/Forward"]["communication"]
+        self.assertEqual((comm["active"], comm["count"], comm["barrier"]), (True, 1, False))
+
     def test_reuse_logical_graph(self):
         with self.assertRaises(TypeError):
             self.graph.forward["nodes"]["n1"]["op"] = "Add"
