@@ -6,5 +6,5 @@
 
 Select Interface for input and output contracts, Behavior for hand-computed
 examples, or Integration for multi-stage and full model regressions.
-See backend_cases.py for the independently bindable tests of future backends.
+The backends package adds Boundary cases and per-module factory bindings.
 """

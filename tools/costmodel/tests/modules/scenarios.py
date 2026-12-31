@@ -8,21 +8,34 @@ Kind = n.ResourceKind
 GEMM = "TensorCore.bf16xbf16.fp32"
 
 
-def devices(domains=("a", "a"), capacities=(4096, 4096)):
+def devices(domains=("a", "a"), capacities=None):
+    """Fully connected cards. A reversed pair has a distinct directed bandwidth."""
+    if capacities is None:
+        capacities = [4096] * len(domains)
     cards = [
-        n.Device(f"gpu{i}", domain, capacities[i], 1, {GEMM: 16}, 4)
+        n.Device(f"gpu{i}", domain, capacities[i], 1, {GEMM: 16, "CUDA.fp32": 4}, 4)
         for i, domain in enumerate(domains)
     ]
-    links = [n.Link("gpu0", "gpu1", "up", 4, 0), n.Link("gpu1", "gpu0", "down", 5, 0)]
+    links = [
+        n.Link(src.device_id, dst.device_id, f"link{i}->{j}", 4 if i < j else 5, 0)
+        for i, src in enumerate(cards)
+        for j, dst in enumerate(cards)
+        if i != j
+    ]
     return n.HardwareModel(cards, links)
 
 
-def tp_inputs(hardware):
-    flow = """flow Net [x] -> [y] {
-        [x] -> Linear<out:16,tp:column> -> AllGather<axis:feature> -> [y]
-    }"""
-    batch = n.Microbatch([4], 4, {"x": {"shape": [1, 4, 8]}})
-    workload = n.Workload("projection", [batch])
+def tp_inputs(hardware, lengths=(4,), *, batch=1, width=16, row_parallel=False):
+    if row_parallel:
+        layers = f"Linear<out:8,tp:column> -> Linear<out:{width},tp:row> -> f"
+    else:
+        layers = f"Linear<out:{width},tp:column> -> AllGather<axis:feature>"
+    flow = f"flow Net [x] -> [y] {{ [x] -> {layers} -> [y] }}"
+    batches = [
+        n.Microbatch([rows] * batch, batch * rows, {"x": {"shape": [batch, rows, 8]}})
+        for rows in lengths
+    ]
+    workload = n.Workload("projection", batches)
     request = n.PredictRequest(
         expand(flow, {}),
         {},
@@ -36,7 +49,7 @@ def tp_inputs(hardware):
     return n.build_many(request), workload
 
 
-def two_rank_step(capacity=80):
+def two_rank_step(capacity=80, *, candidate_id="dp2"):
     """FP32 X[t,2] @ W[2,2], t=1 and 2, sum loss, exchange dW, reduce and update.
 
     All kernels use one SM. Compute, HBM and each directed link serve four
@@ -117,7 +130,7 @@ def two_rank_step(capacity=80):
             submissions.append(n.Submission(phase_id, stream, waits))
 
     graph = n.DistributedIR(
-        "dp2",
+        candidate_id,
         "uneven",
         [n.Rank("gpu0", 80), n.Rank("gpu1", capacity)],
         resources,
@@ -126,7 +139,9 @@ def two_rank_step(capacity=80):
         phases,
         [n.Exchange("dp", "SendRecv", endpoints)],
     )
-    return n.ExecutablePlan(graph, f"dp2-{capacity}", "two-stream", submissions)
+    return n.ExecutablePlan(
+        graph, f"{candidate_id}-{capacity}", "two-stream", submissions
+    )
 
 
 def bandwidth_pair(shared):
