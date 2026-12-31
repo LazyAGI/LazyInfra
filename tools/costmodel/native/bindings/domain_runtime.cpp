@@ -1,6 +1,7 @@
 #include "bindings/domain.hpp"
 #include "compiler/compiler.hpp"
 #include "simulation/simulator.hpp"
+#include "bindings/results.hpp"
 #include "planning/search.hpp"
 
 namespace costmodel::binding {
@@ -24,7 +25,9 @@ struct PythonSimulator : Simulator, py::trampoline_self_life_support {
         py::gil_scoped_acquire lock;
         py::tuple batch(plans.size());
         for (size_t i = 0; i < plans.size(); ++i) batch[i] = py::cast(plans[i]);
-        PYBIND11_OVERRIDE_PURE(std::vector<SimulationResult>, Simulator, run_batch, batch);
+        auto fn = py::get_override(this, "run_batch");
+        if (!fn) throw py::type_error("Simulator.run_batch requires an implementation");
+        return convert_batch(fn(batch), plans.size());
     }
 };
 
@@ -125,13 +128,18 @@ void bind_runtime(py::module_& m) {
         .value("OUT_OF_MEMORY", Status::out_of_memory)
         .value("BLOCKED", Status::blocked)
         .value("INCOMPLETE", Status::incomplete);
-    record(m, "TimelineEvent", CM_FIELD(TimelineEvent, at_ns), CM_FIELD(TimelineEvent, rank),
-           CM_FIELD(TimelineEvent, phase), CM_FIELD(TimelineEvent, kind),
-           CM_DEFAULT(TimelineEvent, resource, py::none()), CM_DEFAULT(TimelineEvent, allocation, py::none()),
-           CM_DEFAULT(TimelineEvent, amount, 0));
+    py::classh<TimelineEvent>(m, "TimelineEvent")
+        .def(py::init(&make_event), py::arg("at_ns"), py::arg("rank"), py::arg("phase"), py::arg("kind"),
+             py::arg("resource") = py::none(), py::arg("allocation") = py::none(), py::arg("amount") = 0)
+        .def_readonly("at_ns", &TimelineEvent::at_ns)
+        .def_readonly("rank", &TimelineEvent::rank)
+        .def_readonly("phase", &TimelineEvent::phase)
+        .def_readonly("kind", &TimelineEvent::kind)
+        .def_readonly("resource", &TimelineEvent::resource)
+        .def_readonly("allocation", &TimelineEvent::allocation)
+        .def_readonly("amount", &TimelineEvent::amount);
     py::classh<SimulationResult>(m, "SimulationResult")
-        .def(py::init<Plan, Status, std::optional<TimeNs>, std::vector<Bytes>, std::vector<TimelineEvent>,
-                      std::string, bool>(),
+        .def(py::init(&make_result),
              py::arg("plan").none(false), py::arg("status"), py::arg("step_ns") = py::none(),
              py::arg("peak_bytes") = py::tuple(), py::arg("timeline") = py::tuple(),
              py::arg("diagnostic") = "", py::arg("mock") = false)

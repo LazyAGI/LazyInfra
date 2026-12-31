@@ -233,7 +233,10 @@ struct Build : Wiring, ParameterBinding {
             for (auto& [name, t] : specs) {
                 std::string ref = "v" + std::to_string(m.tensors.size());
                 if (&ports == &n.outputs) {
-                    auto wire = n.path + ":" + std::to_string(ports.size());
+                    auto suffix = std::to_string(ports.size());
+                    std::string wire(n.path.size() + suffix.size() + 1, ':');
+                    n.path.copy(wire.data(), n.path.size());
+                    suffix.copy(wire.data() + n.path.size() + 1, suffix.size());
                     CM_CHECK(wires.emplace(wire, ref).second, "duplicate wire ", wire);
                 }
                 ports[name] = ref;

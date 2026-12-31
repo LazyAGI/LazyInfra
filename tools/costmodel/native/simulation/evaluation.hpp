@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <map>
 #include <set>
 
@@ -55,6 +56,19 @@ struct Prediction {
 class PlanEvaluator {
     Prediction report;
     std::set<Index> orders;
+    alignas(std::atomic_ref<bool>::required_alignment) bool claimed = false;
+    std::shared_ptr<const Workload> bound;
+    std::optional<Index> tokens;
+    std::optional<size_t> first_result;
+    friend struct CollectorState;
+
+    friend void bind_request(PlanEvaluator& self, std::shared_ptr<const Workload> w, Index count) {
+        CM_CHECK(!std::atomic_ref<bool>(self.claimed).exchange(true), "evaluator already claimed");
+        CM_CHECK(self.orders.empty(), "evaluator already contains records");
+        CM_CHECK(w ? w.use_count() > 0 : count == 0, "invalid workload binding");
+        self.bound = std::move(w);
+        if (self.bound) self.tokens = count;
+    }
 
   public:
     virtual ~PlanEvaluator() = default;
