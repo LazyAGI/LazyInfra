@@ -1,6 +1,10 @@
 #include <pybind11/functional.h>
 
 #include "bindings/convert.hpp"
+#include "bindings/publish.hpp"
+#if __has_include("bindings/eval.hpp")
+#include "bindings/eval.hpp"
+#endif
 #include "bindings/domain.hpp"
 #include "predict.hpp"
 
@@ -125,11 +129,19 @@ void bind_predict(py::module_& m, std::shared_ptr<flow::Registry> registry) {
     py::classh<MockStrategy, ScheduleStrategy>(m, "MockStrategy").def(py::init<std::string>());
     py::classh<MockSimulator, Simulator>(m, "MockSimulator").def(py::init<>());
     py::classh<PlanEvaluator, PythonEvaluator>(m, "PlanEvaluator")
-        .def(py::init<>())
+        .def(py::init([] { return construct(PlanEvaluator{}); },
+                      [] { return construct(PythonEvaluator{}); }))
+#if __has_include("bindings/eval.hpp")
+        .def("add_rejection", &binding::add_rejection)
+        .def("add_rejections", &binding::add_rejections)
+        .def("add_results", &binding::add_results)
+        .def("finish", &binding::finish);
+#else
         .def("add_rejection", &PlanEvaluator::add_rejection)
         .def("add_rejections", &PlanEvaluator::add_rejections)
         .def("add_results", &PlanEvaluator::add_results)
         .def("finish", &PlanEvaluator::finish);
+#endif
     py::classh<CostModel>(m, "CostModel")
         .def_static(
             "mock",
