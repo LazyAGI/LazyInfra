@@ -58,20 +58,20 @@ struct Mul final : Elementwise {
         const auto& x = c.x();
         const auto& z = c.inputs.at("Z");
         if (z.logical.width() == x.logical.width()) {
-            CM_CHECK_EQ(x.layout, z.layout, "multiply layouts disagree");
+            CM_REQUIRE(PartitionError, x.layout == z.layout, "multiply layouts disagree");
             return r;
         }
         auto gradient = z.layout;
         for (const auto& [group, placement] : x.layout) {
             if (placement == "S-1") {
-                CM_CHECK_EQ(z.at(group), "R", "broadcast expected R");
+                CM_REQUIRE(PartitionError, z.at(group) == "R", "broadcast expected R");
                 gradient[group] = "P";
             } else {
-                CM_CHECK_EQ(z.at(group), placement, "incompatible broadcast");
+                CM_REQUIRE(PartitionError, z.at(group) == placement, "incompatible broadcast");
             }
         }
         for (const auto& [group, placement] : z.layout)
-            CM_CHECK(x.layout.contains(group), "incompatible broadcast");
+            CM_REQUIRE(PartitionError, x.layout.contains(group), "incompatible broadcast");
         if (gradient != z.layout) r.grad_layout["Z"] = std::move(gradient);
         return r;
     }

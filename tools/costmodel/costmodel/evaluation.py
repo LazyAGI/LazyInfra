@@ -4,9 +4,9 @@ from collections.abc import Sequence
 from typing import Protocol
 
 from .common.workload import Workload
-from .native import Evaluation, Ranking, SimulationResult
+from .native import Evaluation, PlanEvaluator, Ranking, SimulationResult
 
-__all__ = ["Evaluation", "Evaluator", "Ranking"]
+__all__ = ["Evaluation", "Evaluator", "PlanEvaluator", "Ranking"]
 
 
 class Evaluator(Protocol):

@@ -17,7 +17,7 @@ struct Contributions {
 };
 
 class GradientBinding {
-    DistributedIRBuilder& builder;
+    PartitionedIRBuilder& builder;
     Weights& weights;
     std::vector<Contributions> incoming;
 
@@ -27,8 +27,8 @@ class GradientBinding {
         if (refs.size() == 1) return refs.front();
         const auto& spec = builder.value(refs.front()).spec;
         for (auto ref : refs) {
-            CM_CHECK(builder.value(ref).spec == spec, "contributions for ", builder.value(target).name,
-                     " disagree, missing explicit reduction");
+            CM_REQUIRE(PartitionError, builder.value(ref).spec == spec, "contributions for ",
+                       builder.value(target).name, " disagree, missing explicit reduction");
         }
         auto result = builder.new_gradient(target, spec);
         builder.sum(target, refs, result);
@@ -78,8 +78,8 @@ class GradientBinding {
             builder.gradient(out, grad);
             refs[symbol] = grad;
             if (op.schema->reverse.empty()) {
-                CM_CHECK(ir.value(grad).spec == gradient(ir.value(out).spec), "gradient layout mismatch at ",
-                         symbol, ", declare g/CopyTP");
+                CM_REQUIRE(PartitionError, ir.value(grad).spec == gradient(ir.value(out).spec),
+                           "gradient layout mismatch at ", symbol, ", declare g/CopyTP");
             }
         }
         if (!op.schema->reverse.empty()) {
@@ -104,7 +104,7 @@ class GradientBinding {
     }
 
 public:
-    GradientBinding(DistributedIRBuilder& b, Weights& w)
+    GradientBinding(PartitionedIRBuilder& b, Weights& w)
         : builder(b), weights(w), incoming(b.graph().values.size()) {}
 
     void run(const Plans& plans) {
@@ -117,18 +117,14 @@ public:
         for (size_t i = plans.size(); i-- > 0;) {
             const auto& op = model.nodes.at(i);
             if (op.need.empty()) continue;
-            try {
-                backward(NodeId{i}, *plans.at(i));
-            } catch (const Error& err) {
-                CM_THROW(Error, op.path, ":", op.line, " (", op.op, "): ", err.what());
-            }
+            at_node(op, [&] { backward(NodeId{i}, *plans.at(i)); });
         }
         for (const auto& key : model.inputs) {
             auto input = builder.lookup(key);
             if (incoming.at(input.index).refs.empty()) continue;
             auto grad = merge(input);
-            CM_CHECK(builder.value(grad).spec == gradient(builder.value(input).spec), key,
-                     ": unresolved input gradient, declare g or CopyTP");
+            CM_REQUIRE(PartitionError, builder.value(grad).spec == gradient(builder.value(input).spec), key,
+                       ": unresolved input gradient, declare g or CopyTP");
             builder.gradient(input, grad);
         }
         for (const auto& key : model.owners) {
@@ -145,7 +141,7 @@ public:
 
 } // namespace
 
-void bind_gradients(DistributedIRBuilder& builder, Weights& weights, const Plans& plans) {
+void bind_gradients(PartitionedIRBuilder& builder, Weights& weights, const Plans& plans) {
     GradientBinding(builder, weights).run(plans);
 }
 

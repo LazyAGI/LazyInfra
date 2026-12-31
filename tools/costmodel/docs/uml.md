@@ -1,38 +1,68 @@
 # 训练 CostModel 的 C++20 核心
 
-C++20 静态库的 A 阶段生成已经求导的 ModelIR，C 为每个并行候选生成 StaticIR。两者都能在独立的 C++ 进程运行。Python 负责 Lark DSL、模型展开、扩展和用户交互。图中虚线表示逐卡编译、物理计价、调度和仿真的接口边界。
+C++20 静态库的 A 阶段生成已经求导的 ModelIR，C 为每个并行候选生成 PartitionedIR。两者都能在独立的 C++ 进程运行。Python 负责 Lark DSL、模型展开、扩展和用户交互。绿色是本次实际执行的路径，橙色虚线框是使用样本或占位表的部分。
 
 ```mermaid
 flowchart TB
-  subgraph Python
-    DSL[Lark 静态检查与展开]
-    Ext[算子与策略扩展]
-  end
-  DSL --> B[pybind11]
-  Ext --> B
-  B --> A
-  B --> C
-  U[C++ 调用方] --> A
-  U --> C
-  subgraph Core[C++20]
-    A[A · ModelIRBuilder 与 Autograd] --> M[共享只读 ModelIR]
-    A --> O[Registry 与算子族]
-    M --> C[C · distribute]
-    C --> O
-    C --> P[分片与负载模板]
-    C --> W[权重恢复 · 重算 · 梯度归并]
-    P --> W
-    W --> D[DistributedIRBuilder]
-    D <--> K[通信校验与流量核算]
-    D --> S[StaticIR]
-    M <--> IO[Flow IR 2 适配器]
-    S --> IO
-  end
-  H[Workload · 硬件 · 并行候选] -.-> R
-  S -.逐卡展开与计价.-> R[DistributedIR]
-  R -.调度.-> T[ExecutablePlan]
-  T -.每次执行独立.-> F[逐卡状态与预测结果]
+    X["ModelExtractor · 样本或手写 Flow"] --> D["Python · Lark 展开"]
+    D --> R["PredictRequest"]
+    H["HardwareCalibrator · 硬件样本"] --> R
+    R --> P["C++ · CostModel.predict"]
+    P --> A["A · ModelIRBuilder<br/>绑定规格与求导"]
+    A --> M[("ModelIR")]
+    M --> B["B · ParallelPlanner<br/>按序给出候选"]
+    B --> |Mesh 与工作策略| C["C · DistributedCompiler.compile"]
+    M --> C
+    C --> T["partition · 静态编译<br/>局部规格、依赖与工作量"]
+    T --> I[("PartitionedIR")]
+    I --> G["DistributedIR<br/>持有模板，逐卡表为空"]
+    G --> S["Scheduler · 每策略一份计划"]
+    S --> F["Simulator.run_batch"]
+    F --> E["PlanEvaluator · 收集结果与拒绝"]
+    E --> U["Prediction"]
+    classDef green fill:#e1f5ef,stroke:#197569,color:#123d38
+    classDef blue fill:#e9f0ff,stroke:#486fae,color:#173967
+    classDef future fill:#fff7eb,stroke:#b17637,stroke-dasharray:4 4,color:#764913
+    class D,P,A,C,T green
+    class M,I,R blue
+    class X,H,B,G,S,F,E,U future
 ```
+
+## 预测入口
+
+[CostModel::predict](../native/predict.cpp) 每次创建独立的收集器。模型、候选图与各项诊断保留在 Prediction 中，预先筛掉候选或调度全部拒绝时也可以检查已完成的阶段。下面以默认容量 4 为例。更小的批在计划凑满时立即提交，结果逐个校验计划身份，最后按候选与策略原序显示。
+
+```mermaid
+sequenceDiagram
+    participant U as Python
+    participant M as CostModel
+    participant A as Builder
+    participant B as Planner
+    participant C as Compiler
+    participant S as Scheduler
+    participant D as Simulator
+    participant E as Evaluator
+    U->>M: predict(request)
+    M->>A: build_many
+    A-->>M: 1 个 ModelIR
+    M->>B: search
+    B-->>M: tp2、tp2-sp
+    loop 每个候选
+        M->>C: compile
+        C->>C: partition
+        C-->>M: 图与切分模板
+        M->>S: generate_plans
+        S-->>M: 2 份计划
+    end
+    M->>D: run_batch(4)
+    D-->>M: 4 条 INCOMPLETE
+    M->>E: 校验身份后 add_results
+    M->>E: finish
+    E-->>M: 空排名、4 条记录
+    M-->>U: Prediction 附图与统计
+```
+
+[DistributedCompiler](../native/compiler/distributed.cpp) 按逻辑图、Mesh 和候选策略复用静态模板。主循环在请求内索引已通过校验的候选，Python 编译器调用 `super().compile()` 时也能复用。含 Python 算子回调的图保留各自的编译调用。不同候选有独立的 DistributedIR。同一候选的策略共享图，计划各有独立身份。微批按 `by_microbatch` 取 `partitions`，只有单模板图提供 `static_ir`。逐卡表、物理计价、提交和事件均为占位，默认返回带原因的 `INCOMPLETE`。
 
 ## 迁移依据
 
@@ -66,17 +96,19 @@ classDiagram
   Templates o-- Plan
   Plan *-- PartitionResult
   Plan *-- Phase
-  DistributedIRBuilder --> StaticIR
-  StaticIR *-- LocalValue
+  PartitionedIRBuilder --> PartitionedIR
+  PartitionedIR *-- LocalValue
   LocalValue *-- LocalTensorSpec
-  StaticIR --> ModelIR
-  DistributedIR --> StaticIR
+  PartitionedIR --> ModelIR
+  DistributedIR --> PartitionedIR : partitions
+  Prediction --> DistributedIR : graphs
+  SimulationResult --> ExecutablePlan : plan
   ExecutablePlan --> DistributedIR
   RunState *-- RankState
   RunState --> ExecutablePlan
 ```
 
-- [Registry](../native/ops/registry.hpp) 每个名称只注册一次。Definition 持有规则、Schema、回调位和可选的只读组件。Node 引用同一套规则，按拓扑保存自己的路径、端口、参数、need、dy 和具体依赖。ModelIR 与 StaticIR 以 `shared_ptr<const …>` 发布，Python 子视图保活父图。查询快照、文件序列化和 Python 回调参数按需复制。多个候选共享 ModelIR，多份调度共享逐卡图，每次执行新建 RunState。
+- [Registry](../native/ops/registry.hpp) 每个名称只注册一次。Definition 持有规则、Schema、回调位和可选的只读组件。Node 引用同一套规则，按拓扑保存自己的路径、端口、参数、need、dy 和具体依赖。ModelIR 与 PartitionedIR 以 `shared_ptr<const …>` 发布，Python 子视图保活父图。查询快照、文件序列化和 Python 回调参数按需复制。多个候选共享 ModelIR，多份调度共享逐卡图，每次执行新建 RunState。
 - [TensorSpec](../native/common/spec.hpp) 记录 shape、dtype 和逻辑末维分段 segments。分段代表融合投影的独立输出区间，C 需要检查每段能否均分。[LocalTensorSpec](../native/parallel/mesh.hpp) 按值携带逻辑规格和 layout、stage、padded。局部大小由实际 Mesh 推导，LocalValue 保存具体形状、步长、分配和视图偏移。TP 只调整 Linear 的局部计算与通信。
 - [算子库](../native/ops) 的 108 个名称和迁移前一致。catalog 声明端口与属性，basic、backbone、communication 分别实现各族规则。UpProj、DownProj、OutProj 共享 Linear，QKV 共用分片与 GEMM，保留三输出和独立的反向读写。Attention 的稠密、索引和稀疏路径按规则选取。逻辑算子身份、实现和分片在不同字段表达。
 - [PythonOp](../native/bindings/ops.cpp) 是绑定层的 trampoline。Python 的 Linear 是指定原生基类规则的 Op 子类。注册时比较四个方法的实现，固定重写位。零重写直接注册原生规则。部分重写由 C++ 按位分派，调用 Python 时获取 GIL。可留存的上下文共享不可变的 Schema 和逻辑结果，同一节点的 workload 回调共用一份分片快照，各阶段分别持有自己的 Phase。纯 Python 扩展也通过 Schema 和 register_op 接入。Python 实现随注册表和图引用保活，文件记录名称与版本，加载端需在对应运行环境注册该实现。
@@ -90,7 +122,7 @@ sequenceDiagram
   participant U as 调用方
   participant A as ModelIRBuilder
   participant O as 算子规则
-  participant C as distribute
+  participant C as partition
   participant W as 权重与重算
   participant G as 梯度归并
   participant D as 分布式 Builder
@@ -123,7 +155,7 @@ sequenceDiagram
     G->>W: 参数梯度归位与同步
     W->>D: 登记同步
     C->>D: publish 校验
-    D-->>U: StaticIR
+    D-->>U: PartitionedIR
   end
 ```
 
@@ -131,7 +163,7 @@ sequenceDiagram
 
 **Flow IR 2。** [写入](../native/ir/flow.cpp) 保留旧字段，增加顶层 `logic`，用数组保存拓扑、导出顺序和去重后的端口与阶段声明，同时保存别名、版本和分段。[加载](../native/ir/load.cpp) 按显式顺序恢复。旧文件依据 n 序号、Schema 端口、参数序号、已有种子和逻辑依赖还原。仅前向旧文件从入口输出数组或显式 targets 恢复目标，等值输出按名称稳定匹配，再执行一次缺失的求导。新旧完整文件加载直接复用求导结果。重复写、悬空引用和版本冲突报错。
 
-**C 阶段。** [distribute](../native/compiler/compiler.cpp) 编排下表各步骤。Python 整图建图、加载、编译和批量候选编译在原生计算期间释放 GIL。`distribute_batch` 在一次跨语言调用内逐个编译候选，可由多个线程并发读取同一 ModelIR。
+**C 阶段。** [partition](../native/compiler/compiler.cpp) 编排下表各步骤。Python 整图建图、加载、编译和批量候选编译在原生计算期间释放 GIL。`partition_batch` 在一次跨语言调用内逐个编译候选，可由多个线程并发读取同一 ModelIR。
 
 | 模块 | 只读输入 | 负责的状态和输出 |
 | --- | --- | --- |
@@ -140,7 +172,7 @@ sequenceDiagram
 | [Recompute](../native/compiler/recompute.cpp) | 选区、forward_reads、依赖和随机状态声明 | 局部重放集合，引用已有前向模板 |
 | [Gradient](../native/compiler/gradients.cpp) | 求导声明、已绑定端口和局部模板 | 私有贡献表，逆序归并，选择转置，跨 stage 先将梯度送回所有者 |
 | [Communication](../native/compiler/communication.cpp) | 站点、组、方向和载荷 | 写入当前阶段的流量、归约计算和填充区开销，返回策略索引 |
-| [DistributedIRBuilder](../native/compiler/builder.hpp) | 各 Pass 的请求 | 唯一写入者，声明值、分配、别名、依赖、阶段和最终一致性校验 |
+| [PartitionedIRBuilder](../native/compiler/builder.hpp) | 各 Pass 的请求 | 唯一写入者，声明值、分配、别名、依赖、阶段和最终一致性校验 |
 
 Builder 只对外提供 const 图视图及写入方法。连续表通过 NodeId、ValueId、ParameterId、LocalId、StepId 和 AllocationId 区分引用类型。别名保留物理步长并核验最后一个地址。度数 p 的集合通信按完整载荷乘 (p−1)/p 向上取整，AllReduce 翻倍，点到点按完整载荷计。每次失败丢弃未发布的图。
 
@@ -161,7 +193,7 @@ Builder 只对外提供 const 图视图及写入方法。连续表通过 NodeId�
 
 **ETP 拓扑。** 总设备数为 TP × DP × CP × EP × PP。采用 TP 内连续子组，要求 ETP 整除 TP。TP4、ETP2 对应分片组 [0,1]、[2,3] 和同分片副本组 [0,2]、[1,3]。旧路径把四份序列分片和两份特征分片相乘，四张卡只计入了一半专家工作。新路径先按原序列片执行 EP 路由，再在 ETP 组内收齐 token、概率与路由，特征由 ETP 分片，序列由副本坐标分片。算子规则提供收齐前的布局，Schema 声明通信组，Builder 据此写入中间值和阶段。Combine 反向同样收齐，逆向传输仅读取所拥有的序列片。专家参数梯度按同分片副本同步。输入已复制的路由段沿用原有路径。[专家算子](../native/ops/backbone/experts.hpp) · [拓扑](../native/parallel/mesh.cpp)
 
-## 验收
+## 初次 C++ 迁移的验收记录
 
 在 macOS arm64、Apple M5、Python 3.13.0、C++20 Release 下，用外部进程组设置 150 秒硬超时。静态回归从读取模型前开始至全部断言完成耗时 50.97 秒，包含逐字段比较。独立比较缓存开关下的嵌套字段、类型、列表顺序、访问、存储、依赖、计量和汇总。只忽略 JSON 对象成员顺序。
 
@@ -216,7 +248,7 @@ Builder 只对外提供 const 图视图及写入方法。连续表通过 NodeId�
 
 相对原版，开启缓存的冷启动加速 2.66–2.75 倍。单看缓存增益，C 冷运行缩短 34%–41%，完整静态输出缩短 6%–13%。A 的总耗时受 DSL 展开、跨语言输入转换和实例绑定影响，Qwen 冷运行的 A 相差 0.12 ms。缓存保留整组模板和重复声明的共享，简单算术直接执行。写出完整产物占冷运行 64%–66%，其绝对时间也高于原版。SenseNova 热运行峰值比原版多 1.5 MiB，比关闭缓存少 9.3 MiB。
 
-### 代码量
+### 初次迁移时的代码量
 
 统计 `tools/costmodel` 跟踪文件的物理行，含空行与注释。为便于比较，把原来的 parse.py 和 flow.lark 计入 DSL，ops.py 计入算子，旧 Python IR 包的其余文件计入逻辑图。新版 C++ 共 6,978 行，Python 包内 1,000 行 .py 加 54 行 Lark 文法。按 Git 重命名检测，包内 .py 从 4,383 行中删除 3,608 行，新增 225 行，净减 3,383 行（77.2%）。
 

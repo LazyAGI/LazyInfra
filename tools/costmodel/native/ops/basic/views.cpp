@@ -71,7 +71,8 @@ struct Split final : Slice {
         if (sharded_on(c.x(), "S-1")) {
             Shape widths;
             for (const auto& [key, spec] : c.op.logical.outputs) widths.push_back(spec.width());
-            CM_CHECK_EQ(widths, c.x().logical.segments, "feature split requires explicitly segmented projection");
+            CM_REQUIRE(PartitionError, widths == c.x().logical.segments,
+                       "feature split requires explicitly segmented projection");
         }
         return Op::partition(c);
     }
@@ -142,7 +143,7 @@ struct TokenSlice final : Slice {
 
     PartitionResult partition(const PartitionContext& c) const override {
         if (c.op.logical.outputs.contains("Y"))
-            CM_CHECK(!sharded_on(c.x(), "S1"), "LastToken needs full nonempty sequence");
+            CM_REQUIRE(PartitionError, !sharded_on(c.x(), "S1"), "LastToken needs full nonempty sequence");
         return Op::partition(c);
     }
 

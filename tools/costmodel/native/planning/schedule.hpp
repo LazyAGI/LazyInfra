@@ -18,6 +18,7 @@ struct ExecutablePlan {
     std::string plan_id;
     std::string strategy;
     std::vector<Submission> submissions;  // order within each stream follows this table
+    bool mock = false;
 };
 
 using Plan = std::shared_ptr<const ExecutablePlan>;
@@ -28,10 +29,20 @@ public:
     virtual Plan schedule(Graph graph) const = 0;
 };
 
+struct StrategyRejected : flow::Error {
+    using Error::Error;
+};
+
+struct Scheduled {
+    Plan plan;
+    std::string rejection;
+};
+
 struct Scheduler {
     using Strategies = std::vector<std::shared_ptr<const ScheduleStrategy>>;
     virtual ~Scheduler() = default;
-    virtual Strategies strategies(Graph graph, const HardwareModel& hardware) const = 0;
+    virtual Strategies strategies(Graph, const HardwareModel&) const { return {}; }
+    virtual std::vector<Scheduled> generate_plans(Graph graph, const Strategies& selected) const;
 
     static std::vector<Plan> apply(Graph graph, const Strategies& selected) {
         std::vector<Plan> result;

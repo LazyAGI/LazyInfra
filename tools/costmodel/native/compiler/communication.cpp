@@ -19,9 +19,10 @@ const char* period_name(Period period) {
 PolicySites declared_sites(const ModelIR& model, const Mesh& mesh) {
     for (const auto* axis : {"cp", "pp", "ep", "etp"}) {
         if (mesh.degree(axis) == 1) continue;
-        CM_CHECK(std::any_of(model.nodes.begin(), model.nodes.end(),
-                             [&](const auto& n) { return n.schema->parallel_axis == axis; }),
-                 "no explicit boundary for ", axis);
+        CM_REQUIRE(PartitionError,
+                   std::any_of(model.nodes.begin(), model.nodes.end(),
+                               [&](const auto& n) { return n.schema->parallel_axis == axis; }),
+                   "no explicit boundary for ", axis);
     }
     PolicySites policies;
     for (const auto& rule : model.communications) {
@@ -37,7 +38,7 @@ PolicySites declared_sites(const ModelIR& model, const Mesh& mesh) {
     return policies;
 }
 
-static std::optional<Policy> authorize(const StaticIR& ir, const LocalPhase& step) {
+static std::optional<Policy> authorize(const PartitionedIR& ir, const LocalPhase& step) {
     const auto& comm = step.comm;
     if (step.node) {
         const auto& schema = *ir.model->nodes.at(step.node.index).schema;
@@ -50,8 +51,8 @@ static std::optional<Policy> authorize(const StaticIR& ir, const LocalPhase& ste
     }
     const char* role = step.period == Period::Wgrad ? "grad" : "weight";
     Policy key{role, comm.kind, comm.group, period_name(step.period)};
-    CM_CHECK(ir.policies.contains(key), "missing explicit declaration: comm ", role, ":", comm.kind, " on ",
-             comm.group, " for ", key.period);
+    CM_REQUIRE(PartitionError, ir.policies.contains(key), "missing explicit declaration: comm ", role, ":",
+               comm.kind, " on ", comm.group, " for ", key.period);
     return key;
 }
 
@@ -70,7 +71,7 @@ static void account_padding(LocalPhase& step) {
     }
 }
 
-std::optional<Policy> bind_communication(const StaticIR& ir, LocalPhase& step) {
+std::optional<Policy> bind_communication(const PartitionedIR& ir, LocalPhase& step) {
     const auto& op = step.comm;
     const Int p = ir.mesh.degree(op.group);
     CM_CHECK(op.bytes >= 0 && op.count >= 0, step.id(), ": invalid communication volume");

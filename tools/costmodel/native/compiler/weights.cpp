@@ -2,7 +2,7 @@
 
 namespace costmodel::flow {
 
-static NameSet owners(const StaticIR& ir, const std::string& option) {
+static NameSet owners(const PartitionedIR& ir, const std::string& option) {
     auto names = selection(ir.training, option);
     const auto& known = ir.model->owners;
     if (ir.training.contains(option) && ir.training.at(option) == Json::array({"*"})) {
@@ -14,14 +14,15 @@ static NameSet owners(const StaticIR& ir, const std::string& option) {
     return names;
 }
 
-Weights::Weights(DistributedIRBuilder& b)
+Weights::Weights(PartitionedIRBuilder& b)
     : builder(b), mesh(b.graph().mesh),
       unsharded(owners(b.graph(), "unsharded")), retain(owners(b.graph(), "retain_forward")),
       release(owners(b.graph(), "release_after_recompute")), frozen(selection(b.graph().training, "freeze")) {
     for (const auto& id : release) {
         CM_CHECK(!retain.contains(id), "conflicting recovery lifetimes for ", id);
     }
-    CM_CHECK(unsharded.empty() || mesh.zero != 3, "ZeRO-3 requires all owners to be partitioned");
+    CM_REQUIRE(PartitionError, unsharded.empty() || mesh.zero != 3,
+               "ZeRO-3 requires all owners to be partitioned");
     parameters.reserve(b.graph().model->owners.size());
     for (const auto& node : b.graph().model->nodes) {
         for (const auto& port : node.need) {
@@ -39,8 +40,8 @@ static LocalTensorSpec partition(const LocalTensorSpec& spec, const Mesh& mesh,
     Shape dims = axis ? spec.local(mesh) : Shape{spec.size(mesh)};
     auto& width = dims.at(axis.value_or(0));
     Int alignment = axis ? mesh.gtp_alignment : 1;
-    CM_CHECK(alignment || width % degree == 0, "GTP axis ", axis.value_or(0), " of width ",
-             width, " is not divisible by ", degree, ", specify gtp_alignment for padding");
+    CM_REQUIRE(PartitionError, alignment || width % degree == 0, "GTP axis ", axis.value_or(0), " of width ",
+               width, " is not divisible by ", degree, ", specify gtp_alignment for padding");
     Int block = checked_mul(degree, std::max<Int>(alignment, 1));
     width = checked_mul(ceil_div(width, block), block);
     Layout layout;
@@ -61,7 +62,7 @@ LocalId Weights::register_owner(const Node& node, const std::string& port, const
         const auto& original = parameters.at(index->second);
         auto shared = original.operand;
         shared.stage = spec.stage;
-        CM_CHECK(shared == spec, "incompatible shared layout for ", id);
+        CM_REQUIRE(PartitionError, shared == spec, "incompatible shared layout for ", id);
         return original.resident;
     }
     CM_CHECK(meta.version >= 0, "invalid parameter version");
@@ -142,8 +143,8 @@ LocalId Weights::synchronize(LocalId owner, LocalId grad, Names groups) {
     const auto& name = builder.value(owner).name;
     const auto& param = parameters.at(indices.at(name));
     const auto scatter = mesh.zero == 2 ? "dp" : param.group;
-    CM_CHECK(scatter.empty() || has(groups, scatter),
-             name, ": missing distinct-data gradient contributions on ", scatter);
+    CM_REQUIRE(PartitionError, scatter.empty() || has(groups, scatter), name,
+               ": missing distinct-data gradient contributions on ", scatter);
     // Independent reductions precede sharding. Replica synchronization consumes the shard.
     auto order = [&](const auto& g) { return g == "replica" ? 2 : int(g == scatter); };
     std::stable_sort(groups.begin(), groups.end(), [&](const auto& a, const auto& b) {

@@ -6,13 +6,14 @@
 
 namespace costmodel {
 void bind_domain(py::module_&);
+void bind_predict(py::module_&, std::shared_ptr<flow::Registry>);
 }
 
 namespace costmodel::flow {
 
 template <class IR> std::string dump(const IR& graph) {
     py::gil_scoped_release release;
-    if constexpr (std::is_same_v<IR, StaticIR>)
+    if constexpr (std::is_same_v<IR, PartitionedIR>)
         return graph.dump();
     else
         return graph.portable().dump();
@@ -31,7 +32,7 @@ py::object frozen(auto build) {
     return python(result, py::module_::import("frozendict").attr("frozendict"));
 }
 
-py::object section(const StaticIR& ir, const std::string& key) {
+py::object section(const PartitionedIR& ir, const std::string& key) {
     Json data;
     try {
         py::gil_scoped_release release;
@@ -88,6 +89,9 @@ PYBIND11_MODULE(native, m) {
         .def("with_goals", &ModelIR::with_goals, "goals"_a, "cache"_a = true,
              py::call_guard<py::gil_scoped_release>())
         .def_readonly("entry", &ModelIR::entry)
+        .def_readonly("arguments", &ModelIR::arguments)
+        .def_readonly("symbols", &ModelIR::symbols)
+        .def_readonly("input_specs", &ModelIR::input_specs)
         .def_readonly("inputs", &ModelIR::inputs)
         .def_readonly("outputs", &ModelIR::outputs)
         .def_property_readonly("nodes", table(&ModelIR::nodes))
@@ -122,40 +126,40 @@ PYBIND11_MODULE(native, m) {
         .def_property_readonly("backward",
                                [](const ModelIR& g) { return frozen([&] { return g.adjoints(); }); });
 
-    py::class_<StaticIR, std::shared_ptr<StaticIR>>(m, "StaticIR")
-        .def("portable", &StaticIR::portable, py::call_guard<py::gil_scoped_release>())
-        .def_property_readonly("nodes", table(&StaticIR::nodes))
-        .def_property_readonly("parameters", table(&StaticIR::parameters))
+    py::class_<PartitionedIR, std::shared_ptr<PartitionedIR>>(m, "PartitionedIR")
+        .def("portable", &PartitionedIR::portable, py::call_guard<py::gil_scoped_release>())
+        .def_property_readonly("nodes", table(&PartitionedIR::nodes))
+        .def_property_readonly("parameters", table(&PartitionedIR::parameters))
         .def_property_readonly(
             "storage",
-            [](py::object self) { return view(self, self.cast<const StaticIR&>().storage, numbered<'s'>); })
+            [](py::object self) { return view(self, self.cast<const PartitionedIR&>().storage, numbered<'s'>); })
         .def_property_readonly("phases",
                                [](py::object self) {
-                                   auto& g = self.cast<const StaticIR&>();
+                                   auto& g = self.cast<const PartitionedIR&>();
                                    return view(self, g.phases,
                                                [&g](const auto& name) { return g.phase_index(name); });
                                })
         .def_property_readonly("values",
                                [](py::object self) {
-                                   auto& g = self.cast<const StaticIR&>();
+                                   auto& g = self.cast<const PartitionedIR&>();
                                    return view(self, g.values,
                                                [&g](const auto& name) { return g.value_index(name); });
                                })
-        .def("_dump", &dump<StaticIR>)
-        .def_readonly("model", &StaticIR::model)
-        .def_readonly("mesh", &StaticIR::mesh)
-        .def_property_readonly("phase_count", [](const StaticIR& g) { return g.phases.size(); })
+        .def("_dump", &dump<PartitionedIR>)
+        .def_readonly("model", &PartitionedIR::model)
+        .def_readonly("mesh", &PartitionedIR::mesh)
+        .def_property_readonly("phase_count", [](const PartitionedIR& g) { return g.phases.size(); })
         .def(
-            "phase", [](const StaticIR& g, size_t i) -> const LocalPhase& { return g.phases.at(i); },
+            "phase", [](const PartitionedIR& g, size_t i) -> const LocalPhase& { return g.phases.at(i); },
             py::return_value_policy::reference_internal)
-        .def_property_readonly("stats", [](const StaticIR& ir) { return ir.stats.report(); })
+        .def_property_readonly("stats", [](const PartitionedIR& ir) { return ir.stats.report(); })
         .def_property_readonly("summary",
-                               [](const StaticIR& ir) -> const Json& {
+                               [](const PartitionedIR& ir) -> const Json& {
                                    py::gil_scoped_release release;
                                    return ir.summary();
                                })
         .def("__getitem__", &section)
-        .def("__eq__", &StaticIR::operator==, py::is_operator(), py::call_guard<py::gil_scoped_release>());
+        .def("__eq__", &PartitionedIR::operator==, py::is_operator(), py::call_guard<py::gil_scoped_release>());
     m.def(
         "build",
         [registry](Json program, Json inputs, const GradientTargets& goals, Json symbols, Json arguments,
@@ -170,11 +174,15 @@ PYBIND11_MODULE(native, m) {
             return ModelIRBuilder(*registry).load(std::move(data), goals, cache);
         },
         "data"_a, "goals"_a = py::none(), "cache"_a = true, py::call_guard<py::gil_scoped_release>());
-    m.def("distribute", &distribute, "model"_a, "mesh"_a, "training"_a, "cache"_a = true,
+    m.def("partition", &partition, "model"_a, "mesh"_a, "training"_a, "cache"_a = true,
           py::call_guard<py::gil_scoped_release>());
-    m.def("distribute_batch", &distribute_batch, "model"_a, "meshes"_a, "training"_a = py::dict(),
+    m.def("partition_batch", &partition_batch, "model"_a, "meshes"_a, "training"_a = py::dict(),
           "cache"_a = true, py::call_guard<py::gil_scoped_release>());
+    m.attr("StaticIR") = m.attr("PartitionedIR");
+    m.attr("distribute") = m.attr("partition");
+    m.attr("distribute_batch") = m.attr("partition_batch");
     costmodel::bind_domain(m);
+    costmodel::bind_predict(m, registry);
 }
 
 } // namespace costmodel::flow

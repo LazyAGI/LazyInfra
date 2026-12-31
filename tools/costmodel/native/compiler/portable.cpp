@@ -7,7 +7,7 @@ std::string storage_name(size_t index) {
     return "s" + std::to_string(index);
 }
 
-std::string producer(const StaticIR& ir, const LocalValue& v) {
+std::string producer(const PartitionedIR& ir, const LocalValue& v) {
     switch (v.origin) {
     case Origin::Input:
         return "input";
@@ -23,7 +23,7 @@ std::string producer(const StaticIR& ir, const LocalValue& v) {
     CM_THROW(Error, "invalid producer");
 }
 
-Json value_record(const StaticIR& ir, const LocalValue& v) {
+Json value_record(const PartitionedIR& ir, const LocalValue& v) {
     Json row = v.spec.desc(ir.mesh);
     row["producer"] = producer(ir, v);
     row["storage"] = storage_name(v.storage.index);
@@ -48,7 +48,7 @@ Json value_record(const StaticIR& ir, const LocalValue& v) {
     return row;
 }
 
-Json accesses(const StaticIR& ir, const std::vector<LocalAccess>& items) {
+Json accesses(const PartitionedIR& ir, const std::vector<LocalAccess>& items) {
     Json::array_t result;
     result.reserve(items.size());
     for (const auto& a : items) {
@@ -64,7 +64,7 @@ Json accesses(const StaticIR& ir, const std::vector<LocalAccess>& items) {
     return result;
 }
 
-Json communication(const StaticIR& ir, const LocalPhase& p) {
+Json communication(const PartitionedIR& ir, const LocalPhase& p) {
     const auto& op = p.comm;
     bool active = p.send_bytes > 0;
     Json row;
@@ -89,7 +89,7 @@ Json communication(const StaticIR& ir, const LocalPhase& p) {
     return row;
 }
 
-Json phase_record(const StaticIR& ir, const LocalPhase& p) {
+Json phase_record(const PartitionedIR& ir, const LocalPhase& p) {
     Json row;
     row["owner"] = p.owner;
     row["name"] = p.name;
@@ -113,7 +113,7 @@ Json phase_record(const StaticIR& ir, const LocalPhase& p) {
     return row;
 }
 
-Json policy_records(const StaticIR& ir) {
+Json policy_records(const PartitionedIR& ir) {
     auto rows = Json::array();
     for (const auto& [key, sites] : ir.policies) {
         Int read = 0, write = 0, send = 0, ops = 0;
@@ -144,7 +144,7 @@ Json policy_records(const StaticIR& ir) {
     return rows;
 }
 
-Json parameter_record(const StaticIR& ir, const LocalParameter& p) {
+Json parameter_record(const PartitionedIR& ir, const LocalParameter& p) {
     const auto& v = ir.value(p.resident);
     const auto& meta = ir.model->parameters.at(v.name);
     Json row;
@@ -179,7 +179,7 @@ Json parameter_record(const StaticIR& ir, const LocalParameter& p) {
 
 } // namespace
 
-Json StaticIR::section(const std::string& key) const {
+Json PartitionedIR::section(const std::string& key) const {
     if (key.empty()) throw std::out_of_range(key);
     if (key == "summary") return summary();
     auto out = encode(nullptr, key);
@@ -187,7 +187,7 @@ Json StaticIR::section(const std::string& key) const {
     return std::move(out.at(key));
 }
 
-Json StaticIR::encode(std::string* stream, std::string_view only) const {
+Json PartitionedIR::encode(std::string* stream, std::string_view only) const {
     Json out = Json::object();
     auto want = [&](std::string_view name) { return only.empty() || only == name; };
     if (want("schema")) out["schema"] = "flow.distributed.2";
@@ -285,7 +285,7 @@ Json StaticIR::encode(std::string* stream, std::string_view only) const {
     return out;
 }
 
-std::string StaticIR::dump() const {
+std::string PartitionedIR::dump() const {
     std::string result;
     encode(&result);
     return result;

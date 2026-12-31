@@ -43,6 +43,7 @@ struct SimulationResult {
     std::vector<Bytes> peak_bytes;
     std::vector<TimelineEvent> timeline;
     std::string diagnostic;
+    bool mock = false;
 };
 
 class Simulator {

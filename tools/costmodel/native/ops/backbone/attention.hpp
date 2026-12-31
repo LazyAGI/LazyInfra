@@ -48,7 +48,7 @@ struct GatedDeltaRule : Op {
 
     PartitionResult partition(const PartitionContext& c) const override {
         for (const auto& [key, input] : c.inputs) {
-            CM_CHECK(input.layout == c.x().layout, "GatedDeltaRule input mismatch ", key);
+            CM_REQUIRE(PartitionError, input.layout == c.x().layout, "GatedDeltaRule input mismatch ", key);
         }
         CM_CHECK_DIVISIBLE(width(c.x().local(c.mesh)), c.op.op.args.at("head").get<Int>());
         return Op::partition(c);
@@ -84,10 +84,13 @@ struct Attention : Op {
             result.grad_layout["K"] = k.place("tp", "P").layout;
             result.grad_layout["V"] = v.place("tp", "P").layout;
         }
-        CM_CHECK(k.layout == v.layout && (q.layout == k.layout ||
-                 (shared && q.place("tp", "R").layout == k.layout)), "attention head layouts");
+        CM_REQUIRE(PartitionError,
+                   k.layout == v.layout &&
+                       (q.layout == k.layout || (shared && q.place("tp", "R").layout == k.layout)),
+                   "attention head layouts");
         for (const auto& [group, place] : q.layout) {
-            CM_CHECK(place != "S1" && place != "P", "attention needs complete sequence and reduced values");
+            CM_REQUIRE(PartitionError, place != "S1" && place != "P",
+                       "attention needs complete sequence and reduced values");
         }
         Int h = c.op.op.args.at("head");
         Int count = heads(q.local(c.mesh), h);
@@ -123,7 +126,7 @@ struct Attention : Op {
         auto result = Op::partition(c);
         if (c.inputs.contains("KV")) {
             const auto& kv = c.inputs.at("KV");
-            CM_CHECK_EQ(kv.at("tp"), "R", "sparse attention shapes");
+            CM_REQUIRE(PartitionError, kv.at("tp") == "R", "sparse attention shapes");
             CM_CHECK_DIVISIBLE(width(c.x().local(c.mesh)), c.op.op.args.at("head").get<Int>());
             if (c.x().at("tp") == "S-1") {
                 result.grad_layout["KV"] = kv.place("tp", "P").layout;

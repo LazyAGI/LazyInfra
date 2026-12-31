@@ -12,14 +12,14 @@ NameSet selection(const Json& training, const std::string& option);
 
 class Weights {
 public:
-    explicit Weights(DistributedIRBuilder&);
+    explicit Weights(PartitionedIRBuilder&);
     LocalId register_owner(const Node&, const std::string& port, const LocalTensorSpec&);
     void bind_reads(NodeId, Int stage, const Phase&, Bindings&, Period);
     LocalId synchronize(LocalId owner, LocalId grad, Names groups);
     std::vector<LocalParameter> finish() && { return std::move(parameters); }
 
 private:
-    DistributedIRBuilder& builder;
+    PartitionedIRBuilder& builder;
     const Mesh& mesh;
     NameSet unsharded, retain, release, frozen, required;
     std::vector<LocalParameter> parameters;
@@ -31,7 +31,7 @@ private:
     LocalId restore(LocalParameter&, const std::string& layer, Period, Int stage);
 };
 
-void recompute(DistributedIRBuilder&, Weights&, const Plans&);
-void bind_gradients(DistributedIRBuilder&, Weights&, const Plans&);
+void recompute(PartitionedIRBuilder&, Weights&, const Plans&);
+void bind_gradients(PartitionedIRBuilder&, Weights&, const Plans&);
 
 }  // namespace costmodel::flow

@@ -102,8 +102,8 @@ struct Policy {
 
 using PolicySites = std::map<Policy, std::vector<StepId>>;
 
-struct StaticIR {
-    StaticIR(Model model, Mesh mesh, Json training)
+struct PartitionedIR {
+    PartitionedIR(Model model, Mesh mesh, Json training)
         : model(std::move(model)), mesh(mesh), training(std::move(training)) {}
 
     std::shared_ptr<const ModelIR> model;
@@ -122,7 +122,7 @@ struct StaticIR {
     const LocalPhase& phase(StepId id) const { return phases.at(id.index); }
     size_t phase_index(const std::string&) const;
     size_t value_index(const std::string&) const;
-    bool operator==(const StaticIR&) const;
+    bool operator==(const PartitionedIR&) const;
     const Json& summary() const;
     Json section(const std::string& key) const;
     Json portable() const { return encode(nullptr); }
@@ -141,10 +141,20 @@ private:
   mutable Queries queries;
 };
 
-std::shared_ptr<const StaticIR> distribute(std::shared_ptr<const ModelIR> model, const Mesh& mesh,
+std::shared_ptr<const PartitionedIR> partition(std::shared_ptr<const ModelIR> model, const Mesh& mesh,
                                            const Json& training, bool cache = true);
 
-std::vector<std::shared_ptr<const StaticIR>> distribute_batch(Model, const std::vector<Mesh>&,
+std::vector<std::shared_ptr<const PartitionedIR>> partition_batch(Model, const std::vector<Mesh>&,
                                                               const Json& training, bool cache = true);
+
+using StaticIR = PartitionedIR;
+
+inline auto distribute(Model model, const Mesh& mesh, const Json& training, bool cache = true) {
+    return partition(std::move(model), mesh, training, cache);
+}
+
+inline auto distribute_batch(Model model, const std::vector<Mesh>& meshes, const Json& training, bool cache = true) {
+    return partition_batch(std::move(model), meshes, training, cache);
+}
 
 }  // namespace costmodel::flow

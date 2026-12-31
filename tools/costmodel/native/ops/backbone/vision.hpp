@@ -21,8 +21,9 @@ struct ReplaceImages : Op {
     }
 
     PartitionResult partition(const PartitionContext& c) const override {
-        CM_CHECK(c.x().layout == c.inputs.at("Image").layout &&
-                 c.x().layout == c.inputs.at("Mask").layout, "ReplaceImages shape/layout");
+        CM_REQUIRE(PartitionError,
+                   c.x().layout == c.inputs.at("Image").layout && c.x().layout == c.inputs.at("Mask").layout,
+                   "ReplaceImages shape/layout");
         return Op::partition(c);
     }
 
@@ -49,7 +50,7 @@ struct DepthConv : Convolution {
     PartitionResult partition(const PartitionContext& c) const override {
         auto result = Op::partition(c);
         for (const auto& [group, place] : c.x().layout) {
-            CM_CHECK(place != "S1", "depth conv requires full sequence");
+            CM_REQUIRE(PartitionError, place != "S1", "depth conv requires full sequence");
             if (place == "S-1") result.params.at("W").layout[group] = "S0";
         }
         return result;

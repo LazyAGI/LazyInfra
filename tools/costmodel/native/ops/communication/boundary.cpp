@@ -17,33 +17,34 @@ Movement redistribute(const PartitionContext& c) {
     const auto source = x.at(group);
     const std::string axis = x.logical.shape.size() >= 3 ? "S1" : "S0";
     if (action == "heads") {
-        CM_CHECK_EQ(source, "S-1", "head repair requires a column projection");
+        CM_REQUIRE(PartitionError, source == "S-1", "head repair requires a column projection");
         const Int head = args.at("head");
         CM_CHECK_DIVISIBLE(x.logical.width(), head);
         if (x.local(c.mesh).back() % head) return {"AllGather", "R"};
     } else if (action == "headcopy") {
-        CM_CHECK(source == "S-1" || source == "R", "invalid KV layout");
+        CM_REQUIRE(PartitionError, source == "S-1" || source == "R", "invalid KV layout");
     } else if (action == "g") {
-        CM_CHECK_EQ(source, c.mesh.sequence() ? axis : "R", "g input layout ", source);
+        CM_REQUIRE(PartitionError, source == (c.mesh.sequence() ? axis : "R"), "g input layout ", source,
+                   " conflicts with sp=", c.mesh.sequence());
         if (c.mesh.sequence()) return {"AllGather", "R"};
     } else if (action == "copy") {
-        CM_CHECK_EQ(source, "R", "copy boundary requires R");
+        CM_REQUIRE(PartitionError, source == "R", "copy boundary requires R");
     } else if (action == "shard" && (group != "tp" || c.mesh.sequence())) {
-        CM_CHECK_EQ(source, "R", "shard boundary requires R");
+        CM_REQUIRE(PartitionError, source == "R", "shard boundary requires R");
         return {"Slice", axis};
     } else if (action == "gather") {
         const auto required = args.at("axis") == "feature" ? "S-1" : axis;
-        CM_CHECK_EQ(source, required, "AllGather expects ", required, ", got ", source);
+        CM_REQUIRE(PartitionError, source == required, "AllGather expects ", required, ", got ", source);
         return {"AllGather", "R"};
     } else if (action == "reduce" || action == "scatter" || action == "f") {
-        CM_CHECK_EQ(source, "P", "expected Partial before ", action, ", got ", source);
+        CM_REQUIRE(PartitionError, source == "P", "expected Partial before ", action, ", got ", source);
         if (action == "scatter" || (action == "f" && c.mesh.sequence()))
             return {"ReduceScatter", args.value("axis", "") == "feature" ? "S-1" : axis};
         return {"AllReduce", "R"};
     } else if (action == "exchange") {
         const bool head = args.at("to") == "head";
-        CM_CHECK(x.logical.shape.size() == 4 && source == (head ? axis : "S-2"),
-                 "AllToAll expects [B,S,H,D] and matching source");
+        CM_REQUIRE(PartitionError, x.logical.shape.size() == 4 && source == (head ? axis : "S-2"),
+                   "AllToAll expects [B,S,H,D] and matching source");
         return {"AllToAll", head ? "S-2" : axis};
     }
     return {};
@@ -76,7 +77,8 @@ struct Boundary final : Op {
         r.communication = "NoOp";
         if (schema.reverse == "send") {
             const Int dest = c.mesh.pp > 1 ? c.op.op.args.at("stage").get<Int>() : 0;
-            CM_CHECK(dest >= 0 && dest < c.mesh.pp, "stage out of mesh");
+            CM_REQUIRE(PartitionError, dest >= 0 && dest < c.mesh.pp, "SendRecv destination ", dest,
+                       " is outside pp=", c.mesh.pp);
             if (dest != y.stage) r.communication = "SendRecv";
             y.stage = dest;
         } else if (c.mesh.degree(schema.group) > 1) {
@@ -102,16 +104,16 @@ std::string reverse_kind(const Schema& schema, const std::string& kind, const Lo
     const auto incoming = grad.at(group);
     // The same forward g can receive either a partial sum or a complete gradient.
     if ((action == "copy" || action == "g" || action == "headcopy") && incoming == "P") {
-        CM_CHECK(action != "headcopy" || x.at(group) == "R", "head gradient requires R");
+        CM_REQUIRE(PartitionError, action != "headcopy" || x.at(group) == "R", "head gradient requires R");
         return x.at(group).starts_with("S") ? "ReduceScatter" : "AllReduce";
     }
     if (kind == "ReduceScatter" || kind == "Slice") return "AllGather";
     if (kind == "AllGather") {
-        CM_CHECK_EQ(incoming, "R", "expected complete incoming gradient after gather");
+        CM_REQUIRE(PartitionError, incoming == "R", "expected complete incoming gradient after gather");
         return "Slice";
     }
     if (kind == "SendRecv" || kind == "AllToAll") return kind;
-    CM_CHECK(incoming != "P" || action == "identity", "unexpected Partial gradient");
+    CM_REQUIRE(PartitionError, incoming != "P" || action == "identity", "unexpected Partial gradient");
     return "NoOp";
 }
 

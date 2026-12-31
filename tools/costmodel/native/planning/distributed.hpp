@@ -11,7 +11,12 @@
 
 namespace costmodel {
 
-namespace flow { struct StaticIR; }
+namespace flow {
+struct PartitionedIR;
+}
+struct HardwareModel;
+struct Workload;
+struct ParallelCandidate;
 
 enum class ResourceKind { sm_slots, compute, hbm, link };
 
@@ -79,7 +84,13 @@ struct DistributedIR {
     std::vector<Allocation> allocations;
     std::vector<Phase> phases;
     std::vector<Exchange> exchanges;
-    std::shared_ptr<const flow::StaticIR> static_ir;
+    std::shared_ptr<const flow::PartitionedIR> static_ir;
+    std::vector<std::shared_ptr<const flow::PartitionedIR>> partitions;
+    std::vector<size_t> by_microbatch;
+    std::shared_ptr<const HardwareModel> hardware;
+    std::shared_ptr<const Workload> workload;
+    std::shared_ptr<const ParallelCandidate> candidate;
+    bool mock = false;
 };
 
 using Graph = std::shared_ptr<const DistributedIR>;

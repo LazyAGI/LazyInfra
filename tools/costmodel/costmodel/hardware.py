@@ -1,16 +1,27 @@
 """Device and fabric specifications calibrated from independent microbenchmarks."""
 
 from collections.abc import Sequence
-from typing import Protocol
 
 from .native import Device, HardwareModel, Link, Measurement
 
-__all__ = ["Calibrator", "Device", "HardwareModel", "Link", "Measurement"]
+__all__ = [
+    "Calibrator",
+    "Device",
+    "HardwareCalibrator",
+    "HardwareModel",
+    "Link",
+    "Measurement",
+]
 
 
-class Calibrator(Protocol):
+class HardwareCalibrator:
     def calibrate(
         self, specification: HardwareModel, measurements: Sequence[Measurement]
     ) -> HardwareModel:
-        """Fit usable resource limits for the given devices and links."""
-        ...
+        """Mock calibration keeps the supplied sample and marks its origin."""
+        if specification.mock:
+            return specification
+        return HardwareModel(specification.devices, specification.links, mock=True)
+
+
+Calibrator = HardwareCalibrator

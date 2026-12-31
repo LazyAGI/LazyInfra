@@ -27,7 +27,7 @@ struct Router : Op {
 
     PartitionResult partition(const PartitionContext& c) const override {
         if (c.inputs.contains("Mask")) {
-            CM_CHECK(c.x().layout == c.inputs.at("Mask").layout, "router mask layout");
+            CM_REQUIRE(PartitionError, c.x().layout == c.inputs.at("Mask").layout, "router mask layout");
         }
         return Op::partition(c);
     }
@@ -98,8 +98,9 @@ struct Dispatch : Exchange {
     }
 
     PartitionResult partition(const PartitionContext& c) const override {
-        CM_CHECK(c.x().layout == c.inputs.at("Weights").layout && c.x().layout == c.inputs.at("Ids").layout,
-                 "route dimensions or layout mismatch");
+        CM_REQUIRE(PartitionError,
+                   c.x().layout == c.inputs.at("Weights").layout && c.x().layout == c.inputs.at("Ids").layout,
+                   "route dimensions or layout mismatch");
         CM_CHECK_DIVISIBLE(c.op.op.args.at("experts").get<Int>(), c.mesh.ep);
         auto result = Op::partition(c);
         if (c.mesh.etp > 1 && c.x().at("tp") == "S1") {
@@ -146,7 +147,7 @@ struct Combine : Exchange {
     }
 
     PartitionResult partition(const PartitionContext& c) const override {
-        CM_CHECK(c.x().layout == c.inputs.at("Route").layout, "combine routing mismatch");
+        CM_REQUIRE(PartitionError, c.x().layout == c.inputs.at("Route").layout, "combine routing mismatch");
         auto result = Op::partition(c);
         auto& y = result.outputs.at("Y");
         if (y.at("expert_replica") == "S1") y = y.place("expert_replica", "R").place("tp", "S1");

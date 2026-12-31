@@ -49,12 +49,12 @@ std::shared_ptr<const Plan> Templates::bind(const Node& n, const Ports<LocalTens
     BackwardContext gradients{logical, *n.logical, n.need, n.dy, n.logical};
     PartitionContext c{gradients, mesh, inputs};
     for (auto& [name, t] : inputs) {
-        CM_CHECK(t.stage == c.x().stage, "device mismatch, declare SendRecv");
+        CM_REQUIRE(PartitionError, t.stage == c.x().stage, "device mismatch, declare SendRecv");
         t.local(mesh);
         for (auto& [group, p] : t.layout)
             if (p == "P" && has(logical.data_inputs(), name))
-                CM_CHECK(n.schema->accepts_partial && group == n.schema->group, name,
-                         " requires reduced input");
+                CM_REQUIRE(PartitionError, n.schema->accepts_partial && group == n.schema->group, name,
+                           " requires reduced input");
     }
     auto result = std::make_shared<Plan>();
     stats.partition.run(n.callbacks & Partition);

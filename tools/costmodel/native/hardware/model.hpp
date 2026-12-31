@@ -31,6 +31,7 @@ struct Link {
 struct HardwareModel {
     std::vector<Device> devices;
     std::vector<Link> links;
+    bool mock = false;
     bool operator==(const HardwareModel&) const = default;
 };
 
@@ -41,10 +42,12 @@ struct Measurement {
     bool operator==(const Measurement&) const = default;
 };
 
-struct Calibrator {
-    virtual ~Calibrator() = default;
+struct HardwareCalibrator {
+    virtual ~HardwareCalibrator() = default;
     virtual HardwareModel calibrate(const HardwareModel& specification,
                                     std::span<const Measurement> measurements) const = 0;
 };
+
+using Calibrator = HardwareCalibrator;
 
 }  // namespace costmodel

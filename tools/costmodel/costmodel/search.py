@@ -6,7 +6,9 @@ from typing import Protocol
 from .common.workload import Workload
 from .hardware import HardwareModel
 from .ir import ModelIR
-from .native import ParallelCandidate, SearchConstraints
+from .native import ParallelCandidate, ParallelPlanner, SearchConstraints
+
+__all__ = ["ParallelCandidate", "ParallelPlanner", "SearchConstraints", "Searcher"]
 
 
 class Searcher(Protocol):

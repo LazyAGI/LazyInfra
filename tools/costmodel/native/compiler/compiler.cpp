@@ -17,7 +17,7 @@ NameSet selection(const Json& training, const std::string& option) {
     return names;
 }
 
-static void bind_inputs(DistributedIRBuilder& builder) {
+static void bind_inputs(PartitionedIRBuilder& builder) {
     const auto& model = *builder.graph().model;
     const auto& mesh = builder.graph().mesh;
     for (const auto& key : model.inputs) {
@@ -41,7 +41,7 @@ static bool produced(const Phase& phase, const std::string& port) {
                        [&](const auto& a) { return a.ref == port && a.count; });
 }
 
-static std::shared_ptr<const Plan> forward(DistributedIRBuilder& builder, Templates& templates,
+static std::shared_ptr<const Plan> forward(PartitionedIRBuilder& builder, Templates& templates,
                                            Weights& weights, NodeId id) {
     const auto& op = builder.graph().model->nodes.at(id.index);
     Bindings refs;
@@ -69,7 +69,7 @@ static std::shared_ptr<const Plan> forward(DistributedIRBuilder& builder, Templa
     return plan;
 }
 
-std::shared_ptr<const StaticIR> distribute(Model model, const Mesh& mesh, const Json& training, bool cache) {
+std::shared_ptr<const PartitionedIR> partition(Model model, const Mesh& mesh, const Json& training, bool cache) {
     CM_CHECK(model && training.is_object(), "expected ModelIR and training options");
     mesh.check();
     Json options = training;
@@ -80,7 +80,7 @@ std::shared_ptr<const StaticIR> distribute(Model model, const Mesh& mesh, const 
                  "gradient targets changed, rebuild the logical graph");
         if (defaults.at(key) != value) options[key] = value;
     }
-    DistributedIRBuilder builder(model, mesh, options);
+    PartitionedIRBuilder builder(model, mesh, options);
     Weights weights(builder);
     bind_inputs(builder);
     Stats stats;
@@ -92,7 +92,8 @@ std::shared_ptr<const StaticIR> distribute(Model model, const Mesh& mesh, const 
     }
     for (const auto& key : flatten(model->outputs)) {
         for (const auto& [group, place] : builder.value(builder.lookup(key)).spec.layout) {
-            CM_CHECK(place != "P", key, ": exported Partial on ", group, ", declare a reduction");
+            CM_REQUIRE(PartitionError, place != "P", key, ": exported Partial on ", group,
+                       ", declare a reduction");
         }
     }
     recompute(builder, weights, plans);
@@ -100,10 +101,10 @@ std::shared_ptr<const StaticIR> distribute(Model model, const Mesh& mesh, const 
     return builder.publish(std::move(weights).finish(), stats);
 }
 
-std::vector<std::shared_ptr<const StaticIR>> distribute_batch(Model model, const std::vector<Mesh>& meshes,
+std::vector<std::shared_ptr<const PartitionedIR>> partition_batch(Model model, const std::vector<Mesh>& meshes,
                                                               const Json& training, bool cache) {
     CM_CHECK(model, "expected ModelIR");
-    std::vector<std::shared_ptr<const StaticIR>> results(meshes.size());
+    std::vector<std::shared_ptr<const PartitionedIR>> results(meshes.size());
     // Keep stateful callbacks ordered. Bound simultaneous compiler scratch space.
     size_t workers = std::min<size_t>({meshes.size(), std::thread::hardware_concurrency(), 4});
     if (workers < 2 ||
@@ -111,7 +112,7 @@ std::vector<std::shared_ptr<const StaticIR>> distribute_batch(Model model, const
         workers = 1;
     auto compile = [&](size_t first) {
         for (size_t i = first; i < meshes.size(); i += workers)
-            results[i] = distribute(model, meshes[i], training, cache);
+            results[i] = partition(model, meshes[i], training, cache);
     };
     std::vector<std::future<void>> tasks;
     for (size_t i = 1; i < workers; ++i) tasks.push_back(std::async(std::launch::async, compile, i));

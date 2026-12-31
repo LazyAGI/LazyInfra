@@ -14,6 +14,10 @@ struct ShapeError : Error {
     using Error::Error;
 };
 
+struct PartitionError : ShapeError {
+    using ShapeError::ShapeError;
+};
+
 template <class Exception, class... Parts>
 [[noreturn]] void fail(std::source_location where, const char* expression, Parts&&... parts) {
     std::ostringstream out;

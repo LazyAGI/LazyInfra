@@ -1,4 +1,4 @@
-#include "compiler/compiler.hpp"
+#include "predict.hpp"
 
 using namespace costmodel::flow;
 
@@ -40,4 +40,23 @@ int main() {
     CM_CHECK_EQ(compiled->stats.workload.calls, 3);
     CM_CHECK(*compiled == *ir);
     CM_CHECK_EQ(compiled->section("phases"), ir->portable().at("phases"));
+
+    costmodel::PredictRequest request;
+    request.program = program;
+    request.goals = graph->goals;
+    auto hardware = std::make_shared<costmodel::HardwareModel>();
+    hardware->devices.push_back({"mock"});
+    request.hardware = hardware;
+    auto workload = std::make_shared<costmodel::Workload>();
+    workload->microbatches.push_back({{4}, 4, graph->input_specs});
+    request.workload = workload;
+    request.search_space.push_back({"single", Mesh{}});
+    request.strategies.push_back(std::make_shared<costmodel::MockStrategy>("single"));
+    auto prediction = costmodel::CostModel::mock().predict(request);
+    CM_CHECK(prediction.mock && prediction.calls.at("op_callbacks") == 0);
+    CM_CHECK_EQ(prediction.outcomes.size(), 1);
+    auto result = prediction.outcomes.front().result;
+    CM_CHECK(result->mock && result->status == costmodel::Status::incomplete && !result->step_ns);
+    CM_CHECK(*result->plan->graph->static_ir == *ir);
+    CM_CHECK(result->plan->graph->static_ir->model == prediction.models.front());
 }

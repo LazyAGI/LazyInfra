@@ -24,7 +24,9 @@ struct ParallelCandidate {
     std::map<std::string, Index> stage_by_layer;
     std::vector<Index> replica_by_microbatch;
     std::vector<Bytes> estimated_bytes_by_rank;
-    TimeNs estimated_step_ns;
+    std::optional<TimeNs> estimated_step_ns;
+    flow::Json policy = flow::Json::object();
+    std::string rejection;
     bool operator==(const ParallelCandidate&) const = default;
 };
 
@@ -34,11 +36,11 @@ struct Searcher {
             const HardwareModel& hardware, const SearchConstraints& constraints) const = 0;
 };
 
-struct Compiler {
-    virtual ~Compiler() = default;
-    virtual Graph compile(std::shared_ptr<const flow::ModelIR> model, const Workload& workload,
-            const HardwareModel& hardware, const ParallelCandidate& candidate,
-            const flow::Json& options) const = 0;
+struct ParallelPlanner {
+    virtual ~ParallelPlanner() = default;
+    virtual std::vector<ParallelCandidate> search(const flow::ModelSet&, std::shared_ptr<const Workload>,
+                                                  std::shared_ptr<const HardwareModel>,
+                                                  const std::vector<ParallelCandidate>& space) const;
 };
 
 }  // namespace costmodel

@@ -27,19 +27,21 @@ void partition_contraction(const PartitionContext& c, PartitionResult& result,
     const auto& args = c.op.op.args;
     const auto how = c.mesh.degree(group) > 1 ? args.at("tp").get<std::string>() : "replicate";
     if (how == "column") {
-        CM_CHECK_EQ(x.at(group), "R", group, " column needs R, declare g or CopyTP");
+        CM_REQUIRE(PartitionError, x.at(group) == "R", group, " column needs R, declare g or CopyTP");
         result.params.at("W").layout[group] = "S-1";
         if (result.params.contains("B")) result.params.at("B").layout[group] = "S-1";
         for (auto& [port, y] : result.outputs) y.layout[group] = "S-1";
         result.grad_layout["X"] = x.place(group, "P").layout;
     } else if (how == "row") {
-        CM_CHECK_EQ(x.at(group), "S-1", group, " row needs S(K)");
-        CM_CHECK(!args.value("bias", false), "row bias must be added after explicit reduction");
-        CM_CHECK(x.logical.segments.empty(), "row needs a single partitioned K");
+        CM_REQUIRE(PartitionError, x.at(group) == "S-1", group, " row needs S(K)");
+        CM_REQUIRE(PartitionError, !args.value("bias", false),
+                   "row bias must be added after explicit reduction");
+        CM_REQUIRE(PartitionError, x.logical.segments.empty(), "row needs a single partitioned K");
         result.params.at("W").layout[group] = "S-2";
         result.outputs.at("Y").layout[group] = "P";
     } else {
-        CM_CHECK(x.at(group) != "P" && x.at(group) != "S-1", "replicated contraction needs complete K");
+        CM_REQUIRE(PartitionError, x.at(group) != "P" && x.at(group) != "S-1",
+                   "replicated contraction needs complete K");
     }
 }
 
@@ -163,8 +165,8 @@ struct MatMul final : Op {
 
     PartitionResult partition(const PartitionContext& c) const override {
         const auto tp = c.x().at("tp");
-        CM_CHECK(c.inputs.at("Z").layout.empty() && tp != "P" && tp != "S-1",
-                 "MatMul needs complete K and replicated RHS");
+        CM_REQUIRE(PartitionError, c.inputs.at("Z").layout.empty() && tp != "P" && tp != "S-1",
+                   "MatMul needs complete K and replicated RHS");
         auto r = Op::partition(c);
         for (const auto& [group, placement] : c.x().layout) r.grad_layout["Z"][group] = "P";
         return r;

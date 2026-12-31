@@ -35,7 +35,7 @@ struct WeightReport {
     std::map<std::string, Demand> layers;
     std::map<std::string, std::map<Period, Reads>> reads;
 
-    void add(const StaticIR& ir, const LocalPhase& p) {
+    void add(const PartitionedIR& ir, const LocalPhase& p) {
         for (const auto& a : p.reads) {
             const auto id = ir.value(a.ref).parameter;
             if (!id) continue;
@@ -51,7 +51,7 @@ struct WeightReport {
         }
     }
 
-    void finish(const StaticIR& ir, Json& summary, Json* details) const {
+    void finish(const PartitionedIR& ir, Json& summary, Json* details) const {
         Int parameters = 0, resident = 0, gradients = 0, optimizer = 0, gathers = 0, pinned = 0;
         std::map<std::string, Int> temporary;
         for (const auto& w : ir.parameters) {
@@ -111,12 +111,12 @@ struct WeightReport {
 
 }  // namespace
 
-const Json& StaticIR::summary() const {
+const Json& PartitionedIR::summary() const {
     std::call_once(queries.report, [&] { queries.summary = summarize(nullptr); });
     return queries.summary;
 }
 
-size_t StaticIR::phase_index(const std::string& id) const {
+size_t PartitionedIR::phase_index(const std::string& id) const {
     std::call_once(queries.phase_names, [&] {
         queries.phases.reserve(phases.size());
         for (size_t i = 0; i < phases.size(); ++i) queries.phases.emplace(phases[i].id(), i);
@@ -124,7 +124,7 @@ size_t StaticIR::phase_index(const std::string& id) const {
     return queries.phases.at(id);
 }
 
-size_t StaticIR::value_index(const std::string& name) const {
+size_t PartitionedIR::value_index(const std::string& name) const {
     std::call_once(queries.value_names, [&] {
         queries.values.reserve(values.size());
         for (size_t i = 0; i < values.size(); ++i) queries.values.emplace(values[i].name, i);
@@ -133,7 +133,7 @@ size_t StaticIR::value_index(const std::string& name) const {
 }
 
 // Compare graph data, excluding instrumentation, query caches and model source locations.
-bool StaticIR::operator==(const StaticIR& other) const {
+bool PartitionedIR::operator==(const PartitionedIR& other) const {
     if (this == &other) return true;
     if (mesh != other.mesh || training != other.training || nodes != other.nodes || values != other.values ||
         storage != other.storage || phases != other.phases || parameters != other.parameters ||
@@ -157,7 +157,7 @@ bool StaticIR::operator==(const StaticIR& other) const {
     return true;
 }
 
-Json StaticIR::summarize(Json* details) const {
+Json PartitionedIR::summarize(Json* details) const {
     WeightReport weights;
     Totals total, forward, recompute, backward;
     Compute kinds, traffic;

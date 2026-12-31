@@ -6,7 +6,7 @@ namespace costmodel::flow {
 
 Int divide(Int n, Int p, std::source_location where) {
     if (p <= 0 || n < 0 || n % p)
-        fail<ShapeError>(where, "n % p == 0", "cannot evenly partition ", n, " by ", p);
+        fail<PartitionError>(where, "n % p == 0", "cannot evenly partition ", n, " by ", p);
     return n / p;
 }
 

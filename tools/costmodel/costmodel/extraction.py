@@ -1,11 +1,16 @@
-"""Optional metadata-only frontends. Handwritten Flow text goes directly to trace()."""
+"""Optional metadata-only frontend. Handwritten Flow bypasses extraction."""
 
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Protocol
 
 
-class ModelExtractor(Protocol):
+class ModelExtractor:
+    """Mock extraction from a caller-supplied Flow sample."""
+
+    def __init__(self, flow=None):
+        self.flow = flow
+
     def extract(self, source: Path, structure: Mapping[str, object]) -> str:
-        """Return inspectable Flow DSL from source analysis or a virtual-tensor model."""
-        ...
+        if not self.flow:
+            raise ValueError("mock extraction requires a Flow sample")
+        return self.flow

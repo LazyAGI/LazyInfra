@@ -11,7 +11,7 @@ struct Mesh {
     explicit Mesh(const Json& options = Json::object());
     static Names option_names();
     void check() const;
-    bool operator==(const Mesh&) const = default;
+    auto operator<=>(const Mesh&) const = default;
     Int degree(const std::string& group) const;
     Int gtp_remat() const { return gtp / tp; }
     Int inner() const { return std::max(fsdp, gtp_remat()); }

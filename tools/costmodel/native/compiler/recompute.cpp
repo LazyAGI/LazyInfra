@@ -34,7 +34,7 @@ static std::vector<bool> select_nodes(const ModelIR& model, const NameSet& names
     return selected;
 }
 
-static void prune(const DistributedIRBuilder& builder, std::vector<bool>& live) {
+static void prune(const PartitionedIRBuilder& builder, std::vector<bool>& live) {
     const auto& ir = builder.graph();
     std::vector<bool> needed(ir.values.size());
     for (const auto& node : ir.model->nodes) {
@@ -58,7 +58,7 @@ static void prune(const DistributedIRBuilder& builder, std::vector<bool>& live) 
     }
 }
 
-void recompute(DistributedIRBuilder& builder, Weights& weights, const Plans& plans) {
+void recompute(PartitionedIRBuilder& builder, Weights& weights, const Plans& plans) {
     const auto& ir = builder.graph();
     auto names = selection(ir.training, "recompute");
     if (names.empty()) return;
@@ -68,8 +68,8 @@ void recompute(DistributedIRBuilder& builder, Weights& weights, const Plans& pla
     for (size_t i = 0; i < live.size(); ++i) {
         if (!live.at(i)) continue;
         const auto& op = ir.model->nodes.at(i);
-        CM_CHECK(!op.schema->requires_rng || rng.contains(op.id), op.id,
-                 ": RNG state required for recompute");
+        CM_REQUIRE(PartitionError, !op.schema->requires_rng || rng.contains(op.id), op.path, " (", op.id, ")",
+                   ": RNG state required for recompute");
         auto refs = builder.replayed_ports(NodeId{i});
         for (const auto* table : {&op.outputs, &op.aux}) {
             for (const auto& [port, key] : *table) {

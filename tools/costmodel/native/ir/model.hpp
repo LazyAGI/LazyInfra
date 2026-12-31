@@ -94,6 +94,8 @@ void finalize(Node&);
 template <class F> decltype(auto) at_node(const Node& node, F&& action) {
     try {
         return action();
+    } catch (const PartitionError& e) {
+        CM_THROW(PartitionError, node.path, " (line ", node.line, ", ", node.op, "): ", e.what());
     } catch (const ShapeError& e) {
         CM_THROW(ShapeError, node.path, " (line ", node.line, ", ", node.op, "): ", e.what());
     } catch (const Error& e) {
@@ -106,6 +108,16 @@ template <class F> decltype(auto) at_node(const Node& node, F&& action) {
 }
 using Model = std::shared_ptr<const ModelIR>;
 
+struct LogicalInput {
+    Json inputs, symbols;
+};
+
+struct ModelSet {
+    std::vector<Model> models;
+    std::vector<size_t> by_microbatch;
+    bool cache;
+};
+
 class ModelIRBuilder {
     const Registry& registry;
 
@@ -114,6 +126,9 @@ public:
     ModelIRBuilder(Registry&&) = delete;
     Model build(Json program, Json inputs, const GradientTargets& goals = {}, Json symbols = Json::object(),
                 Json arguments = Json::object(), bool cache = true) const;
+    ModelSet build_many(const Json& program, const std::vector<LogicalInput>& batches,
+                        const GradientTargets& goals, const Json& arguments,
+                        const std::vector<Model>& existing = {}, bool cache = true) const;
     Model load(Json stored, std::optional<GradientTargets> goals = {}, bool cache = true) const;
 };
 

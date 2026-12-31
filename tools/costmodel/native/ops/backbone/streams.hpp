@@ -107,7 +107,7 @@ struct HCPost : Op {
 
     PartitionResult partition(const PartitionContext& c) const override {
         for (const auto& [key, input] : c.inputs) {
-            CM_CHECK(input.layout == c.x().layout, "HC expansion ", key);
+            CM_REQUIRE(PartitionError, input.layout == c.x().layout, "HC expansion ", key);
         }
         return Op::partition(c);
     }
@@ -167,7 +167,7 @@ struct MaskImageGate : Op {
     }
 
     PartitionResult partition(const PartitionContext& c) const override {
-        CM_CHECK(c.x().layout == c.inputs.at("Mask").layout, "mask shape");
+        CM_REQUIRE(PartitionError, c.x().layout == c.inputs.at("Mask").layout, "mask shape");
         return Op::partition(c);
     }
 
@@ -203,7 +203,7 @@ struct BranchAdd : Op {
     }
 
     PartitionResult partition(const PartitionContext& c) const override {
-        CM_CHECK(c.x().layout == c.inputs.at("Delta").layout, "branch broadcast");
+        CM_REQUIRE(PartitionError, c.x().layout == c.inputs.at("Delta").layout, "branch broadcast");
         return Op::partition(c);
     }
 

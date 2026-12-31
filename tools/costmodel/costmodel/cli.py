@@ -2,13 +2,66 @@
 
 import argparse
 import json
+from collections import Counter
 from pathlib import Path
+from time import monotonic_ns
 
+from costmodel import CostModel, load_request
 from costmodel.common.io import read, write
-from costmodel.compiler import distribute
+from costmodel.compiler import partition
 from costmodel.ir import GradientTargets, Mesh, trace
 
 AXES = Mesh.option_names()
+
+
+def prediction_summary(prediction):
+    rows = []
+    plans = Counter()
+    for item in prediction.outcomes:
+        row = {
+            "candidate": item.candidate_id,
+            "stage": item.stage,
+            "reason": item.reason,
+        }
+        if item.strategy_index is not None:
+            row["strategy_index"] = item.strategy_index
+        if item.result is not None:
+            plan = item.result.plan
+            plans[item.candidate_id] += 1
+            row.update(
+                plan_id=plan.plan_id,
+                strategy=plan.strategy,
+                status=item.result.status.name,
+                mock=item.result.mock,
+            )
+        rows.append(row)
+    return {
+        "mock": prediction.mock,
+        "real_ir": ["ModelIR", "PartitionedIR"],
+        "models": [
+            {"entry": m.entry, "nodes": m.node_count} for m in prediction.models
+        ],
+        "by_microbatch": list(prediction.by_microbatch),
+        "graphs": [
+            {
+                "candidate": g.candidate_id,
+                "mock": g.mock,
+                "placement": "placeholder",
+                "devices": list(g.candidate.device_by_rank),
+                "phases": [part.phase_count for part in g.partitions],
+                "plans": plans[g.candidate_id],
+            }
+            for g in prediction.graphs
+        ],
+        "batch_sizes": list(prediction.batch_sizes),
+        "outcomes": rows,
+        "calls": prediction.calls,
+        "stage_ns": prediction.stage_ns,
+        "native_elapsed_ns": prediction.elapsed_ns,
+        "cache": prediction.cache,
+        "cache_hits": prediction.cache_hits,
+        "cache_misses": prediction.cache_misses,
+    }
 
 
 def main():
@@ -24,11 +77,31 @@ def main():
                 cmd.add_argument("--sp", action="store_true")
             else:
                 cmd.add_argument("--" + axis.replace("_", "-"), type=int)
+    cmd = sub.add_parser(
+        "predict", help="run the pipeline with mock rank work and simulation"
+    )
+    cmd.add_argument("source", type=Path)
+    cmd.add_argument("config", type=Path)
+    cmd.add_argument("--mock", action="store_true", required=True)
+    cmd.add_argument("--batch-size", type=int)
+    cmd.add_argument("--no-cache", action="store_true")
     cmd = sub.add_parser("show")
     cmd.add_argument("source", type=Path)
     cmd.add_argument("keys", nargs="*")
     args = p.parse_args()
-    if args.command == "show":
+    if args.command == "predict":
+        start = monotonic_ns()
+        request = load_request(
+            args.source,
+            args.config,
+            mock=args.mock,
+            batch_size=args.batch_size,
+            cache=not args.no_cache,
+        )
+        prepare = monotonic_ns() - start
+        result = prediction_summary(CostModel.mock().predict(request))
+        result["stage_ns"]["prepare"] = prepare
+    elif args.command == "show":
         result = read(args.source)
         for k in args.keys:
             result = result[int(k)] if isinstance(result, list) else result[k]
@@ -49,9 +122,13 @@ def main():
             for key in ("inputs", "symbols", "arguments"):
                 field = "input_specs" if key == "inputs" else key
                 if key in config and config[key] != model[field]:
-                    p.error(f"{key} differ from bound Model IR, rebuild from the Flow source")
-        mesh = Mesh(**{a: getattr(args, a) for a in AXES if getattr(args, a) is not None})
-        ir = distribute(model, mesh, training)
+                    p.error(
+                        f"{key} differ from bound Model IR, rebuild from the Flow source"
+                    )
+        mesh = Mesh(
+            **{a: getattr(args, a) for a in AXES if getattr(args, a) is not None}
+        )
+        ir = partition(model, mesh, training)
         write(args.o / "distributed.json.gz", ir)
         result = ir["summary"]
     print(json.dumps(result, indent=2, ensure_ascii=False))

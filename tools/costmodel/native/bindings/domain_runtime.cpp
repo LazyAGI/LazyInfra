@@ -1,13 +1,21 @@
 #include "bindings/domain.hpp"
 #include "compiler/compiler.hpp"
 #include "simulation/simulator.hpp"
+#include "planning/search.hpp"
 
 namespace costmodel::binding {
 namespace {
 
 struct PythonStrategy : ScheduleStrategy, py::trampoline_self_life_support {
     Plan schedule(Graph graph) const override {
-        PYBIND11_OVERRIDE_PURE(Plan, ScheduleStrategy, schedule, graph);
+        py::gil_scoped_acquire lock;
+        try {
+            PYBIND11_OVERRIDE_PURE(Plan, ScheduleStrategy, schedule, graph);
+        } catch (py::error_already_set& e) {
+            if (e.matches(py::module_::import("costmodel.native").attr("StrategyRejected")))
+                throw StrategyRejected(py::str(e.value()).cast<std::string>());
+            throw;
+        }
     }
 };
 
@@ -41,16 +49,23 @@ void bind_graph(py::module_& m) {
     record(m, "Exchange", CM_FIELD(Exchange, communicator), CM_FIELD(Exchange, kind), CM_FIELD(Exchange, endpoints));
     record(m, "DistributedIR", CM_FIELD(DistributedIR, candidate_id), CM_FIELD(DistributedIR, workload_id),
            CM_DEFAULT(DistributedIR, ranks, py::tuple()), CM_DEFAULT(DistributedIR, resources, py::tuple()),
-           CM_DEFAULT(DistributedIR, profiles, py::tuple()), CM_DEFAULT(DistributedIR, allocations, py::tuple()),
+           CM_DEFAULT(DistributedIR, profiles, py::tuple()),
+           CM_DEFAULT(DistributedIR, allocations, py::tuple()),
            CM_DEFAULT(DistributedIR, phases, py::tuple()), CM_DEFAULT(DistributedIR, exchanges, py::tuple()),
            CM_DEFAULT(DistributedIR, static_ir, py::none()))
+        .def_readonly("mock", &DistributedIR::mock)
+        .def_readonly("hardware", &DistributedIR::hardware)
+        .def_readonly("workload", &DistributedIR::workload)
+        .def_readonly("candidate", &DistributedIR::candidate)
+        .def_property_readonly("partitions", table(&DistributedIR::partitions))
+        .def_property_readonly("by_microbatch", table(&DistributedIR::by_microbatch))
         .def_property_readonly("rank_count", [](const DistributedIR& ir) { return ir.ranks.size(); })
         .def_property_readonly("phase_count", [](const DistributedIR& ir) { return ir.phases.size(); });
     record(m, "Submission", CM_FIELD(Submission, phase), CM_FIELD(Submission, stream),
            CM_DEFAULT(Submission, waits, py::tuple()));
     record(m, "ExecutablePlan", Field{&ExecutablePlan::graph, py::arg("graph").none(false)},
            CM_FIELD(ExecutablePlan, plan_id), CM_FIELD(ExecutablePlan, strategy),
-           CM_DEFAULT(ExecutablePlan, submissions, py::tuple()));
+           CM_DEFAULT(ExecutablePlan, submissions, py::tuple()), CM_DEFAULT(ExecutablePlan, mock, false));
     py::classh<ScheduleStrategy, PythonStrategy>(m, "ScheduleStrategy")
         .def(py::init<>())
         .def("schedule", &ScheduleStrategy::schedule, py::arg("graph").none(false),
@@ -112,9 +127,12 @@ void bind_runtime(py::module_& m) {
            CM_DEFAULT(TimelineEvent, resource, py::none()), CM_DEFAULT(TimelineEvent, allocation, py::none()),
            CM_DEFAULT(TimelineEvent, amount, 0));
     py::classh<SimulationResult>(m, "SimulationResult")
-        .def(py::init<Plan, Status, std::optional<TimeNs>, std::vector<Bytes>, std::vector<TimelineEvent>, std::string>(),
+        .def(py::init<Plan, Status, std::optional<TimeNs>, std::vector<Bytes>, std::vector<TimelineEvent>,
+                      std::string>(),
              py::arg("plan").none(false), py::arg("status"), py::arg("step_ns") = py::none(),
-             py::arg("peak_bytes") = py::tuple(), py::arg("timeline") = py::tuple(), py::arg("diagnostic") = "")
+             py::arg("peak_bytes") = py::tuple(), py::arg("timeline") = py::tuple(),
+             py::arg("diagnostic") = "")
+        .def_readonly("mock", &SimulationResult::mock)
         .def_readonly("plan", &SimulationResult::plan)
         .def_readonly("status", &SimulationResult::status)
         .def_readonly("step_ns", &SimulationResult::step_ns)
@@ -122,9 +140,10 @@ void bind_runtime(py::module_& m) {
         .def_property_readonly("timeline", table(&SimulationResult::timeline))
         .def_readonly("diagnostic", &SimulationResult::diagnostic)
         .def_property_readonly("event_count", [](const SimulationResult& r) { return r.timeline.size(); })
-        .def("event", [](const SimulationResult& r, Index i) -> const TimelineEvent& {
-            return r.timeline.at(i);
-        }, py::arg("index"), py::return_value_policy::reference_internal);
+        .def(
+            "event",
+            [](const SimulationResult& r, Index i) -> const TimelineEvent& { return r.timeline.at(i); },
+            py::arg("index"), py::return_value_policy::reference_internal);
     py::classh<Simulator, PythonSimulator>(m, "Simulator")
         .def(py::init<>())
         .def("run_batch", [](const Simulator& simulator, const std::vector<Plan>& plans) {

@@ -2,7 +2,7 @@
 
 namespace costmodel::flow {
 
-DistributedIRBuilder::DistributedIRBuilder(Model model, const Mesh& mesh, const Json& training)
+PartitionedIRBuilder::PartitionedIRBuilder(Model model, const Mesh& mesh, const Json& training)
     : ir{std::move(model), mesh, training} {
     ir.policies = declared_sites(*ir.model, mesh);
     const auto nodes = ir.model->nodes.size();
@@ -15,16 +15,17 @@ DistributedIRBuilder::DistributedIRBuilder(Model model, const Mesh& mesh, const 
     phase_ids.reserve(3 * nodes);
 }
 
-LocalId DistributedIRBuilder::lookup(const std::string& name) const {
+LocalId PartitionedIRBuilder::lookup(const std::string& name) const {
     auto it = names.find(name);
     CM_CHECK(it != names.end(), "unknown value ", name);
     return it->second;
 }
 
-LocalId DistributedIRBuilder::declare(std::string name, LocalTensorSpec spec, Origin origin) {
+LocalId PartitionedIRBuilder::declare(std::string name, LocalTensorSpec spec, Origin origin) {
     LocalId id{ir.values.size()};
     CM_CHECK(!name.empty() && names.emplace(name, id).second, "duplicate value ", name);
-    CM_CHECK(spec.stage >= 0 && spec.stage < ir.mesh.pp, "invalid stage for ", name);
+    CM_REQUIRE(PartitionError, spec.stage >= 0 && spec.stage < ir.mesh.pp, "invalid stage for ", name,
+               " at explicit boundary, pp=", ir.mesh.pp);
     auto& out = ir.values.emplace_back();
     out.name = std::move(name);
     out.spec = std::move(spec);
@@ -35,32 +36,32 @@ LocalId DistributedIRBuilder::declare(std::string name, LocalTensorSpec spec, Or
     return id;
 }
 
-LocalId DistributedIRBuilder::new_gradient(LocalId target, LocalTensorSpec spec, bool seed) {
+LocalId PartitionedIRBuilder::new_gradient(LocalId target, LocalTensorSpec spec, bool seed) {
     auto ref =
         declare("d" + std::to_string(gradients++), std::move(spec), seed ? Origin::Seed : Origin::Pending);
     ir.values.at(ref.index).gradient_of = target;
     return ref;
 }
 
-void DistributedIRBuilder::gradient(LocalId target, LocalId result) {
+void PartitionedIRBuilder::gradient(LocalId target, LocalId result) {
     CM_CHECK(value(result).gradient_of == target, "gradient target mismatch");
     ir.values.at(target.index).gradient = result;
 }
 
-void DistributedIRBuilder::parameter(LocalId ref, LocalId owner, Int version) {
+void PartitionedIRBuilder::parameter(LocalId ref, LocalId owner, Int version) {
     auto& w = ir.values.at(ref.index);
     w.parameter = owner;
     ir.storage.at(w.storage.index).version = version;
 }
 
-LocalId DistributedIRBuilder::replay(LocalId original) {
+LocalId PartitionedIRBuilder::replay(LocalId original) {
     auto id = declare("re." + value(original).name, value(original).spec);
     ir.values.at(original.index).replay = id;
     ir.values.at(id.index).replay_of = original;
     return id;
 }
 
-Bindings DistributedIRBuilder::replayed_ports(NodeId node) const {
+Bindings PartitionedIRBuilder::replayed_ports(NodeId node) const {
     auto ports = ir.nodes.at(node.index).ports;
     for (auto& [port, ref] : ports) {
         if (ref && value(ref).replay) ref = value(ref).replay;
@@ -68,7 +69,7 @@ Bindings DistributedIRBuilder::replayed_ports(NodeId node) const {
     return ports;
 }
 
-void DistributedIRBuilder::node(NodeId id, Int stage, Bindings refs) {
+void PartitionedIRBuilder::node(NodeId id, Int stage, Bindings refs) {
     CM_CHECK_EQ(id.index, ir.nodes.size(), "out of order node");
     const auto& op = ir.model->nodes.at(id.index);
     for (int i : op.schema->metadata) {
@@ -80,7 +81,7 @@ void DistributedIRBuilder::node(NodeId id, Int stage, Bindings refs) {
     ir.nodes.push_back({stage, std::move(refs), {}});
 }
 
-void DistributedIRBuilder::allocate(LocalId ref, Origin origin, StepId producer) {
+void PartitionedIRBuilder::allocate(LocalId ref, Origin origin, StepId producer) {
     auto& out = ir.values.at(ref.index);
     CM_CHECK(!out.storage, "multiple writes to ", out.name);
     out.storage = AllocationId{ir.storage.size()};
@@ -90,7 +91,7 @@ void DistributedIRBuilder::allocate(LocalId ref, Origin origin, StepId producer)
     ir.storage.push_back({ref, out.bytes, out.spec.stage});
 }
 
-void DistributedIRBuilder::alias(LocalId ref, LocalId source, const View& view, StepId producer) {
+void PartitionedIRBuilder::alias(LocalId ref, LocalId source, const View& view, StepId producer) {
     auto& src = ir.values.at(source.index);
     auto& out = ir.values.at(ref.index);
     CM_CHECK(src.storage && src.producer != producer, "missing or cyclic alias ", src.name);
@@ -131,7 +132,7 @@ void DistributedIRBuilder::alias(LocalId ref, LocalId source, const View& view, 
     src.uses.push_back({producer, view.source, UseKind::Alias, {}});
 }
 
-void DistributedIRBuilder::access(LocalPhase& phase, const Access& a, LocalId ref, bool write) {
+void PartitionedIRBuilder::access(LocalPhase& phase, const Access& a, LocalId ref, bool write) {
     CM_CHECK(ref && a.count > 0, phase.id(), ": invalid access to ", a.ref);
     StepId id{ir.phases.size()};
     if (write) allocate(ref, Origin::Phase, id);
@@ -150,7 +151,7 @@ void DistributedIRBuilder::access(LocalPhase& phase, const Access& a, LocalId re
     }
 }
 
-void DistributedIRBuilder::emit(PhaseOwner owner, const Phase& phase, const Bindings& refs, Period period) {
+void PartitionedIRBuilder::emit(PhaseOwner owner, const Phase& phase, const Bindings& refs, Period period) {
     LocalPhase step;
     if (auto node = std::get_if<NodeId>(&owner)) {
         step.node = *node;
@@ -202,7 +203,7 @@ void DistributedIRBuilder::emit(PhaseOwner owner, const Phase& phase, const Bind
 }
 
 // A highly shared parameter may have thousands of inputs. Bind the IDs directly.
-void DistributedIRBuilder::sum(LocalId target, const std::vector<LocalId>& inputs, LocalId result) {
+void PartitionedIRBuilder::sum(LocalId target, const std::vector<LocalId>& inputs, LocalId result) {
     LocalPhase step;
     step.owner = value(target).name;
     step.name = "GradSum";
@@ -216,7 +217,7 @@ void DistributedIRBuilder::sum(LocalId target, const std::vector<LocalId>& input
     record(std::move(step));
 }
 
-void DistributedIRBuilder::record(LocalPhase step) {
+void PartitionedIRBuilder::record(LocalPhase step) {
     StepId id{ir.phases.size()};
     CM_CHECK(phase_ids.insert(step.id()).second, "duplicate phase ", step.id());
     if (!step.reads.empty())
@@ -239,7 +240,7 @@ void DistributedIRBuilder::record(LocalPhase step) {
     ir.phases.push_back(std::move(step));
 }
 
-std::shared_ptr<const StaticIR> DistributedIRBuilder::publish(std::vector<LocalParameter> parameters,
+std::shared_ptr<const PartitionedIR> PartitionedIRBuilder::publish(std::vector<LocalParameter> parameters,
                                                               Stats stats) {
     CM_CHECK_EQ(ir.nodes.size(), ir.model->nodes.size(), "incomplete lowering");
     for (const auto& v : ir.values) {
@@ -254,7 +255,7 @@ std::shared_ptr<const StaticIR> DistributedIRBuilder::publish(std::vector<LocalP
     }
     ir.parameters = std::move(parameters);
     ir.stats = std::move(stats);
-    return std::make_shared<const StaticIR>(std::move(ir));
+    return std::make_shared<const PartitionedIR>(std::move(ir));
 }
 
 } // namespace costmodel::flow
