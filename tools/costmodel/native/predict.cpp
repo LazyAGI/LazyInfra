@@ -1,4 +1,5 @@
 #include "predict.hpp"
+#include "common/check_evaluation.hpp"
 
 #include <chrono>
 #include <map>
@@ -89,23 +90,6 @@ struct StrategyCall final : ScheduleStrategy {
     }
 };
 
-void check_evaluation(const Prediction& result, const std::vector<Outcome>& expected) {
-    CM_CHECK(result.outcomes == expected, "evaluator changed ordered outcomes");
-    std::unordered_set<Result> pending;
-    for (const auto& row : expected)
-        if (row.result) pending.insert(row.result);
-    for (const auto& [id, entry] : result.ranking.best_by_candidate)
-        CM_CHECK(pending.contains(entry.result) && entry.result->status == Status::feasible &&
-                     entry.result->plan->graph->candidate_id == id,
-                 "invalid best result for ", id);
-    for (const auto& entry : result.ranking.feasible)
-        CM_CHECK(pending.erase(entry.result) && entry.result->status == Status::feasible,
-                 "invalid feasible result");
-    for (const auto& r : result.ranking.rejected)
-        CM_CHECK(pending.erase(r) && r->status != Status::feasible, "invalid rejected result");
-    CM_CHECK(pending.empty(), "evaluator omitted results");
-}
-
 } // namespace
 
 Prediction CostModel::predict(const PredictRequest& request) const {
@@ -134,10 +118,12 @@ Prediction CostModel::predict(const PredictRequest& request) const {
             return value;
         }
     };
+    Index tokens_per_step = 0;
     auto graphs = timed("build_many", [&] {
-        return flow::ModelIRBuilder(*registry).build_many(request.program, workload->logical_inputs(),
-                                                          request.goals, request.arguments, request.models,
-                                                          request.cache);
+        auto inputs = workload->logical_inputs();
+        tokens_per_step = workload->tokens_per_step();
+        return flow::ModelIRBuilder(*registry).build_many(request.program, inputs, request.goals,
+                                                          request.arguments, request.models, request.cache);
     });
     summary.cache_hits["model"] = graphs.by_microbatch.size() - graphs.models.size();
     if (request.prepared) {
@@ -157,7 +143,8 @@ Prediction CostModel::predict(const PredictRequest& request) const {
 
     summary.cache_misses["model"] = summary.calls["build"];
     auto evaluation = make_evaluator(workload, hardware);
-    CM_CHECK(evaluation, "missing evaluator");
+    CM_CHECK(owned(evaluation), "missing evaluator");
+    evaluation->bind_request({}, 0);
     auto candidates =
         timed("search", [&] { return planner->search(graphs, workload, hardware, request.search_space); });
 
@@ -181,8 +168,8 @@ Prediction CostModel::predict(const PredictRequest& request) const {
         CM_CHECK_EQ(results.size(), plans.size(), "expected one simulation result per plan");
         for (size_t i = 0; i < plans.size(); ++i) {
             auto& result = results[i];
-            CM_CHECK_EQ(result.plan, plans[i], "unexpected simulation plan at index ", i);
-            result.check();
+            CM_CHECK(original(result.plan, plans[i]), "unexpected simulation plan at index ", i);
+            check_observation(result);
             result.mock = true;
             pending[i].reason = result.diagnostic;
             pending[i].result = std::make_shared<SimulationResult>(std::move(result));
@@ -254,7 +241,7 @@ Prediction CostModel::predict(const PredictRequest& request) const {
                 reject({order++, id, "schedule", rejection, i});
                 continue;
             }
-            CM_CHECK(plan && plan->mock && plan->graph == graph && !plan->plan_id.empty() &&
+            CM_CHECK(owned(plan) && plan->mock && original(plan->graph, graph) && !plan->plan_id.empty() &&
                          plan_ids.insert(plan->plan_id).second,
                      "invalid or duplicate plan for ", id);
             summary.outcomes.push_back({order++, id, "simulate", {}, i});
@@ -266,8 +253,11 @@ Prediction CostModel::predict(const PredictRequest& request) const {
     }
     submit();
     summary.cache_misses["partitioned_ir"] = summary.calls["partition"];
-    auto result = timed("finish", [&] { return evaluation->finish(); });
-    check_evaluation(result, summary.outcomes);
+    auto result = timed("finish", [&] {
+        auto report = evaluation->finish();
+        check_evaluation(summary.outcomes, tokens_per_step, report);
+        return report;
+    });
     summary.ranking = std::move(result.ranking);
     summary.mock = true;
     summary.models = std::move(graphs.models);

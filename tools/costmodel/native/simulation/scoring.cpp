@@ -2,9 +2,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <string_view>
 #include <unordered_set>
 
+#include "common/host_blocks.hpp"
 #include "common/identity.hpp"
 
 namespace costmodel {
@@ -120,6 +122,15 @@ Ranking score(std::span<const Result> rows, Index tokens) {
 
 enum class Kind { rejection, result };
 
+// A by-value argument can bring heap storage allocated before LocalBudget.
+// Inline characters already belong to the Outcome. Keep paid heap blocks and
+// replace only external ones, including a long buffer holding a short value.
+void account_string(std::string& text) {
+    auto offset = reinterpret_cast<std::uintptr_t>(text.data()) - reinterpret_cast<std::uintptr_t>(&text);
+    if (offset >= sizeof(text) && !host_blocks::tracked(text.data()))
+        std::string(text).swap(text);
+}
+
 void check_fields(Kind kind, const Outcome& row) {
     if (kind == Kind::result) {
         CM_CHECK(row.stage == "simulate" && !row.candidate_id.empty() && row.strategy_index && row.result,
@@ -159,14 +170,14 @@ struct CollectorState {
         if (collector.bound)
             return {collector.bound->workload_id, collector.bound.get(), collector.tokens};
         if (!collector.first_result) return {};
-        const auto& row = collector.report.outcomes.at(*collector.first_result);
+        const auto& row = collector.outcomes.at(*collector.first_result);
         return {row.result->plan->graph->workload_id};
     }
 
     void accept(Kind kind, std::span<Outcome> batch) const {
         if (batch.empty()) return;
         scoring::LocalBudget budget;
-        auto& rows = collector.report.outcomes;
+        auto& rows = collector.outcomes;
         auto& orders = collector.orders;
         const auto old = rows.size();
         CM_CHECK(batch.size() <= rows.max_size() - old && batch.size() <= orders.max_size() - orders.size(),
@@ -190,6 +201,11 @@ struct CollectorState {
                 CM_THROW(flow::Error, "outcome ", i, " order ", row.order,
                          " candidate ", row.candidate_id, ": ", e.what());
             }
+        }
+        for (auto& row : batch) {
+            account_string(row.candidate_id);
+            account_string(row.stage);
+            account_string(row.reason);
         }
         const auto capacity = rows.capacity();
         const auto size = old + batch.size();
@@ -222,7 +238,7 @@ void PlanEvaluator::add_results(std::vector<Outcome> records) {
 Prediction PlanEvaluator::finish() {
     scoring::LocalBudget budget;
     Prediction snapshot;
-    snapshot.outcomes = report.outcomes;
+    snapshot.outcomes = outcomes;
     std::ranges::sort(snapshot.outcomes, {}, &Outcome::order);
     std::vector<Result> ordered;
     for (const auto& row : snapshot.outcomes)

@@ -1,5 +1,9 @@
 #include "simulation/scoring.hpp"
 
+#include <algorithm>
+
+#include "common/check_evaluation.hpp"
+
 using namespace costmodel;
 using flow::Json;
 
@@ -112,19 +116,126 @@ void late_workload() {
     CM_CHECK_EQ(collector.finish().outcomes[0].order, 0);
 }
 
-void bound_workload() {
+template<class T> concept AcceptsCount = requires(T& receiver) {
+    bind_request(receiver, workload(), 2);
+} || requires(T& receiver) {
+    receiver.bind_request(workload(), 2);
+};
+static_assert(!AcceptsCount<PlanEvaluator>);
+
+void direct_workload() {
     auto input = workload();
-    // The request already established the port is an auxiliary mask.
+    // Only the real driver can establish that this port is an auxiliary mask.
     input->microbatches[0].inputs = {{"mask", {{"shape", {3, "S"}}}}};
     input->microbatches[0].symbols = {{"S", 5}};
     rejects([&] { ExactEvaluator{}.rank(*input, {}); });
     PlanEvaluator collector;
-    bind_request(collector, input, 1);
-    rejects([&] { bind_request(collector, input, 1); });
-    rejects([&] { collector.add_results({row(0, result(workload()))}); });
-    collector.add_results({row(0, result(input))});
+    rejects([&] { collector.add_results({row(0, result(input))}); });
+    collector.add_results({row(0, result(workload(), 100))});
+    rejects([&] { collector.add_results({row(1, result(workload(0)))}); });
+    collector.add_results({row(1, result(workload()))});
     auto snapshot = collector.finish();
     CM_CHECK_EQ(snapshot.ranking.feasible[0].tokens_per_second, Exact(1'000'000'000) / 77);
+    CM_CHECK_EQ(snapshot.ranking.feasible[1].tokens_per_second, 10'000'000);
+}
+
+void failure_order() {
+    auto input = workload();
+    auto failure = [&](Status status, std::string reason) {
+        auto r = result(input);
+        r->step_ns.reset();
+        r->status = status;
+        r->diagnostic = std::move(reason);
+        return r;
+    };
+    auto incomplete = failure(Status::incomplete, "partial");
+    auto blocked = failure(Status::blocked, "cycle");
+    auto oom = failure(Status::out_of_memory, "rank 0");
+    auto slow = result(input, 100), fast = result(input, 77);
+    PlanEvaluator collector;
+    collector.add_results({row(5, incomplete), row(3, blocked)});
+    collector.add_rejection({1, "", "search", "none"});
+    collector.add_results({row(2, slow), row(0, oom)});
+    const auto first = collector.finish();
+    CM_CHECK(first == collector.finish());
+    CM_CHECK_EQ(first.ranking.best_by_candidate.at("same").result, slow);
+    collector.add_results({row(4, fast)});
+    const auto next = collector.finish();
+    CM_CHECK_EQ(next.ranking.best_by_candidate.at("same").result, fast);
+    CM_CHECK_EQ(first.outcomes.size(), 5);
+    CM_CHECK_EQ(next.outcomes.size(), 6);
+    for (auto* snapshot : {&first, &next}) {
+        const auto& rejected = snapshot->ranking.rejected;
+        CM_CHECK_EQ(rejected.size(), 3);
+        CM_CHECK(original(rejected[0], oom) && original(rejected[1], blocked) &&
+                 original(rejected[2], incomplete));
+        CM_CHECK(std::ranges::is_sorted(snapshot->outcomes, {}, &Outcome::order));
+        CM_CHECK(!snapshot->outcomes[1].result);
+    }
+}
+
+void ranking_identity() {
+    auto input = workload();
+    auto good = result(input), bad = result(input);
+    bad->status = Status::blocked;
+    bad->step_ns.reset();
+    bad->diagnostic = "cycle";
+    const std::vector<Outcome> expected{row(0, good), row(1, bad)};
+    PlanEvaluator collector;
+    collector.add_results(expected);
+    auto snapshot = collector.finish();
+    auto verify = [&] { check_evaluation(expected, 1, snapshot); };
+    auto& ranking = snapshot.ranking;
+    for (Result* slot : {&snapshot.outcomes[0].result, &ranking.feasible[0].result,
+                         &ranking.best_by_candidate.at("same").result, &ranking.rejected[0]}) {
+        auto saved = *slot;
+        *slot = Result(std::make_shared<int>(1), saved.get());
+        rejects(verify);
+        *slot = Result(Result{}, saved.get());
+        rejects(verify);
+        *slot = Result(saved, saved.get());
+        verify();
+    }
+}
+
+void transferred_storage() {
+    // Build the arguments outside the budget and move them through each entry.
+    Outcome single{0, "a", "compile", std::string(65536, 'x')};
+    std::vector<Outcome> rejected{{0, "a", "compile", "short"},
+                                  {1, std::string(65536, 'b'), "compile", "short"}};
+    auto failed = result(workload());
+    failed->status = Status::blocked;
+    failed->step_ns.reset();
+    failed->diagnostic.assign(65536, 'd');
+    std::vector<Outcome> simulated{row(0, result(workload())), row(1, failed)};
+    Ledger ledger(8192);
+    {
+        BudgetScope scope({}, {}, ledger);
+        PlanEvaluator collector;
+        rejects<HostLimit>([&] { collector.add_rejection(std::move(single)); });
+        rejects<HostLimit>([&] { collector.add_rejections(std::move(rejected)); });
+        rejects<HostLimit>([&] { collector.add_results(std::move(simulated)); });
+        CM_CHECK(!ledger.usage().live && !ledger.usage().pending);
+        collector.add_rejections({{0, "a", "compile", "short"}, {1, "b", "compile", "short"}});
+        CM_CHECK_EQ(collector.finish().outcomes.size(), 2);
+    }
+    CM_CHECK(!ledger.usage().live && !ledger.usage().pending);
+
+    // Neither an ordinary charged allocation nor a page mapping needs a second
+    // reservation. Leave space for the collector but not for another copy.
+    Ledger paid(1 << 20);
+    for (size_t size : {16384, 65536}) {
+        BudgetScope scope({}, {}, paid);
+        PlanEvaluator collector;
+        Outcome record{0, "a", "compile", std::string(size, 'x')};
+        {
+            auto pressure = reserve(paid.available() - 4096);
+            collector.add_rejection(std::move(record));
+        }
+        CM_CHECK(paid.usage().live >= size);
+        CM_CHECK_EQ(collector.finish().outcomes.at(0).reason.size(), size);
+    }
+    CM_CHECK(!paid.usage().live && !paid.usage().pending);
 }
 
 void allocation_retry() {
@@ -162,6 +273,9 @@ int main() {
     handles_and_status();
     typed_workloads();
     late_workload();
-    bound_workload();
+    direct_workload();
+    failure_order();
+    ranking_identity();
+    transferred_storage();
     allocation_retry();
 }

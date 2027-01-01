@@ -5,8 +5,6 @@
 
 namespace costmodel {
 
-void bind_request(PlanEvaluator&, std::shared_ptr<const Workload>, Index tokens_per_step);
-
 struct ExactEvaluator final : Evaluator {
     Ranking rank(const Workload& workload, std::span<const Result> results) const override;
 };
