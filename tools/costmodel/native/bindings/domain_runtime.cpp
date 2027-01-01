@@ -9,6 +9,20 @@
 #include <pybind11/typing.h>
 
 namespace costmodel::binding {
+
+// Keep the vector signature while deferring iteration until the batch budget is active.
+struct PlanBatchInput : py::object {
+    using py::object::object;
+    static bool check_(py::handle value) { return py::isinstance<py::object>(value); }
+};
+
+} // namespace costmodel::binding
+
+template <> struct pybind11::detail::handle_type_name<costmodel::binding::PlanBatchInput> {
+    static constexpr auto name = make_caster<std::vector<costmodel::Plan>>::name;
+};
+
+namespace costmodel::binding {
 namespace {
 
 struct PythonStrategy : ScheduleStrategy, py::trampoline_self_life_support {
@@ -188,7 +202,7 @@ void bind_runtime(py::module_& m) {
             py::arg("index"), py::return_value_policy::reference_internal);
     py::classh<Simulator, PythonSimulator>(m, "Simulator")
         .def(py::init<>())
-        .def("run_batch", [](const Simulator& simulator, py::object input) {
+        .def("run_batch", [](const Simulator& simulator, PlanBatchInput input) {
             BudgetScope scope(active_account(), {}, active_ledger());
             if (!py::detail::object_is_convertible_to_std_vector(input))
                 throw py::type_error("expected a sequence of plans");
