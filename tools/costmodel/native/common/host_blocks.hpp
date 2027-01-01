@@ -87,8 +87,11 @@ inline Bucket& bucket(void* address) {
     using Table = std::array<Bucket, 16384>;
     alignas(Table) static unsigned char storage[sizeof(Table)];
     static Table& table = *::new (storage) Table{};
-    auto mixed = reinterpret_cast<uintptr_t>(address) / alignof(std::max_align_t);
-    return table[(mixed ^ (mixed >> 14)) % table.size()];
+    // Keep neighboring small allocations in the same tree so a run of inserts
+    // or erases reuses the search path. Region size is independent of VM pages.
+    constexpr size_t region_bytes = 16 * 1024;
+    const auto region = reinterpret_cast<uintptr_t>(address) / region_bytes;
+    return table[(region ^ (region / table.size())) % table.size()];
 }
 
 // The caller owns the allocation for the duration of this lookup.
