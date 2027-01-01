@@ -6,10 +6,12 @@
 namespace costmodel::flow {
 
 Json GradientTargets::portable() const {
-    return {{"targets", targets ? Json(*targets) : Json(nullptr)},
-            {"inputs", inputs},
-            {"freeze", freeze},
-            {"stop", stop}};
+    Json result = Json::object();
+    result["targets"] = targets ? Json(*targets) : Json(nullptr);
+    result["inputs"] = inputs;
+    result["freeze"] = freeze;
+    result["stop"] = stop;
+    return result;
 }
 
 GradientTargets GradientTargets::from_training(const Json& v) {

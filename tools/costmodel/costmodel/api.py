@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+from . import extraction
 from . import native as n
 from .common.io import read
 from .dsl import expand
@@ -119,7 +120,16 @@ def load_request(
     if type(capacity) is not int or capacity <= 0:
         raise ValueError("batch_size must be a positive integer")
     if extractor is not None:
-        source = extractor.extract(source, structure or {})
+        if (
+            not cache
+            and type(extractor) is extraction.ModelExtractor
+            and extractor.flow is None
+            and hasattr(extractor, "_extract")
+        ):
+            budget = extraction._preflight.Budget()
+            source = extractor._extract(source, structure or {}, budget, cache).text
+        else:
+            source = extractor.extract(source, structure or {})
     if isinstance(source, Path):
         source = (
             source.read_text(encoding="utf8")

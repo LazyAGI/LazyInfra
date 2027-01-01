@@ -132,6 +132,7 @@ struct Reader {
     }
 
     void bind(Node& n, const Json& row, const Json& d) {
+        using json_text::operator==;
         const auto& s = *n.schema;
         CM_CHECK(!d.is_null() || n.builtin, "missing extension schema for ", n.op);
         if (!d.is_null()) {
@@ -225,6 +226,7 @@ struct Reader {
 } // namespace
 
 Model ModelIRBuilder::load(Json data, std::optional<GradientTargets> target, bool cache) const {
+    using json_text::operator==;
     CM_CHECK(data.at("schema") == "flow.model.2", "invalid model IR");
     auto model = std::make_shared<ModelIR>();
     auto& m = *model;

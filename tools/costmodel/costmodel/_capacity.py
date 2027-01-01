@@ -36,6 +36,8 @@ class Budget(ValueBudget):
     """Only the ledger is shared by requests. Each request keeps its own counters."""
 
     cache = None
+    _hold = staticmethod(native._hold_extraction)
+    _limit_error = native._HostLimit
 
     def __init__(
         self,
@@ -60,25 +62,6 @@ class Budget(ValueBudget):
         self.stack = stack
         self.spent = self.scanned = 0
         self.value_depth = self._frames() // 3
-
-    def reserve(self, size):
-        try:
-            return super().reserve(size)
-        except MemoryError:
-            if self.cache is None:
-                raise
-        # No ledger lock across cache operations. Retry only the reservation.
-        for _ in range(len(self.cache)):
-            if not self.cache.evict():
-                break
-            try:
-                return super().reserve(size)
-            except MemoryError:
-                pass
-        limit, live, pending, _ = native._host_usage()
-        raise MemoryError(
-            f"host memory limit {limit}, live {live}, pending {pending}, requested {size}"
-        )
 
     @contextmanager
     def temporary(self, size):
@@ -108,7 +91,9 @@ class Budget(ValueBudget):
     def check_stack(self, stage, depth, site):
         # Include comprehension, generator and wrapper frames per tree level.
         factor = {"parse": 2, "source": 2, "transform": 6, "values": 3}.get(stage, 1)
-        self.check(depth * factor, self._frames(), f"{stage} stack frames", site)
+        frames = depth * factor
+        self.check(frames, self._frames(), f"{stage} stack frames", site)
+        return frames
 
     def check_depth(self, depth, where):
         super().check_depth(depth, where)

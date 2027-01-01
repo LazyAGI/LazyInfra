@@ -24,7 +24,7 @@ _storage = ContextVar("flow_workspace", default=None)
 
 @contextmanager
 def _workspace(storage):
-    """Retain reservations while a graph or any part of a failure survives."""
+    """Retain reservations while a graph, its program or a failure survives."""
     token = _storage.set(storage)
     try:
         yield
@@ -345,6 +345,10 @@ def _options(step, env, path, named):
     return args
 
 
+class _Program(dict):
+    __slots__ = ("_storage",)
+
+
 class Graph:
     def __init__(self, definitions, policies=(), layers=()):
         self._storage = _storage.get()
@@ -511,7 +515,7 @@ class Graph:
                 sources.append(f"@{name}")
                 inputs.append(f"@{name}")
         outputs = self.expand(root, root.name, sources, arguments, ())
-        return {
+        program = {
             "entry": root.name,
             "inputs": inputs,
             "outputs": dict(zip(root.outputs, outputs)),
@@ -520,6 +524,11 @@ class Graph:
             "communications": self.policies,
             "operators": self.ops,
         }
+        if self._storage is None:
+            return program
+        owned = _Program(program)
+        owned._storage = self._storage
+        return owned
 
 
 def equal(x, y):

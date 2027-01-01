@@ -1,31 +1,25 @@
 #pragma once
 
-#include "common/types.hpp"
+#include "common/host_context.hpp"
 
 #include <atomic>
-#include <charconv>
-#include <cstdlib>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <utility>
 
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
-
 namespace costmodel {
-
-struct HostLimit : std::bad_alloc {
-    const char* what() const noexcept override { return "costmodel host memory limit exceeded"; }
-};
 
 inline Bytes host_bytes(Bytes count, Bytes width, Bytes extra = 0) {
     if (width && count > (std::numeric_limits<Bytes>::max() - extra) / width) throw HostLimit();
     return count * width + extra;
 }
+
+// Preflight a single normally aligned buffer, including allocator metadata.
+// An empty vector does not request an allocation.
+Bytes host_allocation_bound(Bytes bytes);
 
 class Ledger;
 
@@ -36,33 +30,47 @@ struct Account {
     std::atomic<Bytes> allocated{0};
 };
 
-// Supervised descendants share one physical budget. A local ledger still owns
-// each ticket, lease and per-request counter. The mapping lasts until process exit.
+// Preserve the two-word quota format used by supervisors and direct readers.
 struct HostQuota {
     Bytes limit, used;
     static_assert(std::atomic_ref<Bytes>::is_always_lock_free);
 
-    static HostQuota* connect() {
-        const char* path = std::getenv("COSTMODEL_HOST_QUOTA");
-        if (!path) return nullptr;
-        int fd = open(path, O_RDWR | O_CLOEXEC);
-        if (fd < 0) throw HostLimit();
-        struct stat info {};
-        void* addr = MAP_FAILED;
-        if (!fstat(fd, &info) && info.st_size >= off_t(sizeof(HostQuota)))
-            addr = mmap(nullptr, sizeof(HostQuota), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-        close(fd);
-        if (addr == MAP_FAILED) throw HostLimit();
-        return static_cast<HostQuota*>(addr);
-    }
-
-    void charge(Bytes extra) {
+    bool charge(Bytes extra, Bytes& before) {
         std::atomic_ref<Bytes> current(used);
-        Bytes before = current.load();
+        before = current.load();
         do {
-            if (before > limit || extra > limit - before) throw HostLimit();
+            if (before > limit || extra > limit - before) return false;
         } while (!current.compare_exchange_weak(before, before + extra));
+        return true;
     }
+};
+
+class FileQuota {
+    struct Owner;
+    struct State;
+    State* state = nullptr;
+    HostQuota* quota = nullptr;
+    Owner* slot = nullptr;
+    int fd = -1, pid = 0;
+    Index token = 0;
+    std::uint64_t device = 0, inode = 0;
+
+    void identify();
+    bool alive(Index id) const noexcept;
+    Owner* sweep() noexcept;
+    void close_files() noexcept;
+
+  public:
+    explicit FileQuota(const char* path);
+    FileQuota(const FileQuota&) = delete;
+    ~FileQuota();
+    void lock() noexcept;
+    void unlock() noexcept;
+    bool matches(const char* path) const;
+    Bytes available() noexcept;
+    void reap();
+    bool charge(Bytes existing, Bytes extra, HostQuota& snapshot, std::optional<Bytes> reset = {});
+    void refund(Bytes bytes) noexcept;
 };
 
 class Ticket;
@@ -74,23 +82,33 @@ class Ledger {
     friend class Lease;
     std::mutex mutex;
     HostQuota* quota;
+    std::optional<FileQuota> file;
     Bytes limit, live = 0, pending = 0, peak = 0;
     std::atomic<Index> next_id{1};
 
     void grow(Bytes extra) {
-        if (extra > limit - live - pending) throw HostLimit();
-        if (quota) quota->charge(extra);
+        if (extra > limit - live - pending) throw HostLimit(limit, live, pending, peak, extra);
+        Bytes before;
+        if (quota && !quota->charge(extra, before))
+            throw HostLimit(limit, live, pending, peak, extra, quota->limit, before);
+        HostQuota snapshot;
+        if (file && !file->charge(live + pending, extra, snapshot))
+            throw HostLimit(limit, live, pending, peak, extra, snapshot.limit, snapshot.used);
         pending += extra;
         peak = std::max(peak, live + pending);
     }
 
     void refund(Bytes bytes) {
         if (quota && bytes) std::atomic_ref<Bytes>(quota->used).fetch_sub(bytes);
+        if (file && bytes) file->refund(bytes);
     }
 
   public:
     struct Usage { Bytes limit, live, pending, peak; };
     explicit Ledger(Bytes bytes, HostQuota* quota = nullptr) : quota(quota), limit(bytes) {}
+    void share(const char* path, bool dynamic);
+    void reap(const char* path);
+    void disconnect();
     std::shared_ptr<Account> open() {
         auto account = std::make_shared<Account>();
         account->ledger = this;
@@ -100,6 +118,15 @@ class Ledger {
     Usage usage() {
         std::lock_guard guard(mutex);
         return {limit, live, pending, peak};
+    }
+    // Advisory only. Every dispatch must still reserve its own storage.
+    Bytes available() {
+        std::lock_guard guard(mutex);
+        Bytes remaining = limit - live - pending;
+        if (file) return std::min(remaining, file->available());
+        if (!quota) return remaining;
+        const auto used = std::atomic_ref<Bytes>(quota->used).load();
+        return used < quota->limit ? std::min(remaining, quota->limit - used) : 0;
     }
     Ticket reserve(Bytes upper);
     Ticket split(Ticket& ticket, Bytes bytes);
@@ -177,27 +204,41 @@ inline Lease Ledger::commit(Ticket&& piece, Bytes actual) {
     return Lease(*this, actual);
 }
 
-inline Ledger& process_ledger() {
-    // A lease may be held by an object whose static destructor runs after this
-    // function's first use. Keep the ledger, like the block table, until exit.
-    alignas(Ledger) static unsigned char storage[sizeof(Ledger)];
-    static Ledger& ledger = *::new (storage) Ledger([]() -> Bytes {
-        auto value = std::getenv("COSTMODEL_HOST_BYTES");
-        if (!value) return Bytes(4) << 30;
-        Bytes bytes = 0;
-        auto end = value + std::char_traits<char>::length(value);
-        auto result = std::from_chars(value, end, bytes);
-        if (result.ec != std::errc{} || result.ptr != end) throw HostLimit();
-        return bytes;
-    }(), HostQuota::connect());
-    return ledger;
-}
+Ledger& process_ledger();
+
+struct HostAllocatorError : std::exception {
+    const char* what() const noexcept override {
+        return "costmodel host allocation hooks unavailable";
+    }
+};
 
 class BudgetScope {
     static inline thread_local BudgetScope* top = nullptr;
     BudgetScope* previous = top;
+    HostProgress saved = host_progress;
     Index pending_allocations = 0;
     Bytes pending_allocated = 0;
+
+    struct Probe {};
+    BudgetScope(Probe, Ledger& ledger) : ledger(ledger) { top = this; }
+
+    static void require_allocator() {
+        // A static-library consumer can supply its own operators, in which case
+        // the linker omits host_alloc.o. Check the actual allocation and refund
+        // once, before charging a request or constructing its graph.
+        static const bool available = [] {
+            Ledger trial(4096);
+            BudgetScope scope(Probe{}, trial);
+            // Force a real matched pair even with allocation elision enabled.
+            void* (*volatile allocate)(std::size_t) = ::operator new;
+            void (*volatile release)(void*) noexcept = ::operator delete;
+            auto* data = allocate(1);
+            auto charged = trial.usage().live;
+            release(data);
+            return charged && !trial.usage().live;
+        }();
+        if (!available) throw HostAllocatorError();
+    }
 
   public:
     Ledger& ledger;
@@ -207,7 +248,9 @@ class BudgetScope {
     explicit BudgetScope(std::shared_ptr<Account> account = {}, Ticket ticket = {},
                          Ledger& ledger = process_ledger())
         : ledger(ledger), account(std::move(account)), ticket(std::move(ticket)) {
+        require_allocator();
         if (this->account && this->account->ledger != &ledger) throw HostLimit();
+        if (this->account) host_progress.request = this->account->id;
         top = this;
     }
 
@@ -217,6 +260,7 @@ class BudgetScope {
         if (!owner || owner->ledger != &ledger || (account && account != owner)) throw HostLimit();
         if (account) return;
         account = std::move(owner);
+        host_progress.request = account->id;
         account->allocations += std::exchange(pending_allocations, 0);
         account->allocated += std::exchange(pending_allocated, 0);
     }
@@ -232,7 +276,10 @@ class BudgetScope {
     }
 
     BudgetScope(const BudgetScope&) = delete;
-    ~BudgetScope() { top = previous; }
+    ~BudgetScope() {
+        top = previous;
+        host_progress = saved;
+    }
     static BudgetScope* current() { return top; }
 };
 

@@ -9,7 +9,7 @@ from typing import NamedTuple
 
 from lark.exceptions import LarkError
 
-from . import _preflight
+from . import _preflight, native
 from ._source import Draft, snapshot, translate
 
 
@@ -56,12 +56,22 @@ class _Cache:
             self.size -= item.size
         return True
 
-    def publish(self, key, draft, counts, hold):
-        size = hold.bytes + draft.size + counts.hold.bytes
+    def publish(self, key, draft, counts, budget):
+        raw, fields, _ = key
+        key_bytes = 1024 + len(raw) + sum(384 + 4 * len(k) for k, _, _ in fields)
+        size = key_bytes + draft.size + counts.hold.bytes
         if size > self.limit:
+            return
+        # This reservation can evict entries. Do it outside the lock and
+        # return the already validated result even if only the key won't fit.
+        try:
+            hold = budget.reserve(key_bytes)
+        except native._HostLimit:
             return
         discarded = []
         with self.lock:
+            if size > self.limit:
+                return
             old = self.entries.get(key)
             if old is not None:
                 if old.counts.key == counts.key:
@@ -75,9 +85,16 @@ class _Cache:
             self.size += size
 
 
-def _checked(draft, budget, prior):
+def _checked(draft, budget, prior, rules):
     try:
-        counts = _preflight.preflight(draft.text, {}, budget, prior)
+        counts = _preflight.preflight(draft.text, {}, budget, prior, rules=rules)
+    except native._HostLimit as exc:
+        n, f, _ = draft.expected
+        origin = next((o for o in draft.origins.values() if o.loop), None)
+        where = next(iter(draft.ports.values())).declaration
+        if origin:
+            where = f"{origin.loop} repeat {origin.count}"
+        raise ValueError(f"{where} for {n} operators and {f} subflows: {exc}") from exc
     except (LarkError, ValueError, TypeError) as exc:
         line = getattr(exc, "line", None)
         if line is None:
@@ -86,7 +103,15 @@ def _checked(draft, budget, prior):
                 line = int(match[1])
         origin = draft.origins.get(line)
         if origin:
-            raise ValueError(f"generated Flow line {line}, {origin}: {exc}") from exc
+            where = f"generated Flow line {line}, {origin}"
+            # An error inside the first generated block can precede the
+            # multiplier check. Its call and definition share a source point.
+            if origin.loop is None:
+                for call in draft.origins.values():
+                    if call.loop and call.point == origin.point:
+                        where += f" at {call.loop} repeat {call.count}"
+                        break
+            raise ValueError(f"{where}: {exc}") from exc
         raise ValueError(f"generated Flow: {exc}") from exc
     if (counts.N, counts.F, counts.C) != draft.expected:
         raise ValueError("inconsistent extraction counts")
@@ -114,10 +139,11 @@ class ModelExtractor:
         try:
             with budget.temporary(0):
                 raw, params = snapshot(source, structure, budget)
+                rules = _preflight.current_rules()
                 key = (
                     raw,
                     tuple(sorted((k, type(v), v) for k, v in params.items())),
-                    _preflight.RULES,
+                    rules,
                 )
                 saved = self._cache.lookup(key) if cache else None
                 if saved is None:
@@ -127,15 +153,16 @@ class ModelExtractor:
                 else:
                     draft, prior = saved
                     state = "hit"
-                counts = _checked(draft, budget, prior)
+                counts = _checked(draft, budget, prior, rules)
                 if cache and counts is not prior:
-                    size = 1024 + len(raw) + sum(384 + 4 * len(k) for k in params)
-                    self._cache.publish(key, draft, counts, budget.reserve(size))
+                    self._cache.publish(key, draft, counts, budget)
                 return Evidence(draft.text, draft.ports, draft.origins, counts, state)
         except UnicodeDecodeError as exc:
             raise UnicodeDecodeError(
                 exc.encoding, exc.object, exc.start, exc.end, f"{source}: {exc.reason}"
             ) from exc
+        except native._HostLimit as exc:
+            raise ValueError(f"{source}: {exc}") from exc
         except (ValueError, TypeError, NotImplementedError, MemoryError) as exc:
             raise type(exc)(f"{source}: {exc}") from exc
         except RecursionError as exc:

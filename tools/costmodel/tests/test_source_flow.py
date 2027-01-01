@@ -4,11 +4,13 @@ import gc
 import sys
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from enum import Enum
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier
 
-from costmodel import dsl, native
+from costmodel import api, dsl, native
+from costmodel._capacity import SLOT
 from costmodel._preflight import Budget, preflight, workspace
 from costmodel.common.snapshot import inspect_values, snapshot_arguments, typed
 from costmodel.compiler import partition
@@ -48,6 +50,18 @@ class Source(unittest.TestCase):
         self.path.write_text(text, encoding="utf-8")
         return self.extractor._extract(self.path, {"width": width}, budget or Budget(), cache)
 
+    def test_registering_an_operator_invalidates_both_keys(self):
+        name = f"ExtractRule{len(native.operators())}"
+        source = LOOP.replace("Net", name)
+        old = self.source(source)
+        self.assertEqual(self.source(source).cache_state, "hit")
+        native.register_op(name, native.Op("SiLU"))
+        with self.assertRaisesRegex(ValueError, "name collision"):
+            preflight(old.text, {}, Budget(), old.counts)
+        for cache in (True, False):
+            with self.assertRaisesRegex(ValueError, f"line=3.*invalid Flow name {name}"):
+                self.source(source, cache=cache)
+
     def test_reject_before_execution_and_binding(self):
         marker = self.path.with_suffix(".written")
         for source in (
@@ -78,6 +92,91 @@ class Source(unittest.TestCase):
         with self.assertRaises(UnicodeDecodeError):
             self.extractor.extract(self.path, {})
 
+    def test_mock_cache_switch_preserves_samples_and_external_callbacks(self):
+        self.path.write_text(LOOP, encoding="utf-8")
+        structure = {"width": 4}
+        config = {"inputs": {"x": {"shape": [1, 2, 4]}}}
+
+        def load(extractor, cache=False):
+            request = api.load_request(
+                self.path, config, mock=True, extractor=extractor, structure=structure, cache=cache
+            )
+            self.assertEqual(request.cache, cache)
+
+        load(self.extractor)
+        load(self.extractor)
+        self.assertEqual(len(self.extractor._cache), 0)
+        load(self.extractor, cache=True)
+        self.assertEqual(len(self.extractor._cache), 1)
+        sample = "flow Net [x] -> [y] { [x] -> SiLU -> [y] }"
+        load(ModelExtractor(sample))
+        calls = []
+
+        class External(ModelExtractor):
+            def extract(self, source, arguments):
+                calls.append((source, arguments))
+                return sample
+
+        load(External())
+        self.assertEqual(calls, [(self.path, structure)])
+
+    def test_illegal_debug_bindings_keep_the_python_source_location(self):
+        for old, new, line in (
+            ("class Net", "class __debug__", 3),
+            ("self, width", "self, __debug__", 4),
+            ("self, x", "self, __debug__", 8),
+            ("return x", "__debug__ = self.proj(x)\n        return __debug__", 11),
+            ("self.proj =", "self.__debug__ =", 6),
+        ):
+            with self.subTest(target=new), self.assertRaises(SyntaxError) as failure:
+                self.source(LOOP.replace(old, new))
+            self.assertIn("__debug__", str(failure.exception))
+            self.assertEqual((failure.exception.filename, failure.exception.lineno), (str(self.path), line))
+        self.assertEqual(len(self.extractor._cache), 0)
+        self.assertEqual(self.source(LOOP).cache_state, "miss")
+
+    def test_hot_counts_recheck_intermediate_values_and_report_the_failing_loop(self):
+        stack = preflight(STACK, {}, Budget())
+        self.source(LOOP)
+        for limits in ({"depth": 1}, {"key_bytes": 9}, {"copy_bytes": 1024}):
+            for prior in (None, stack):
+                with self.assertRaisesRegex(ValueError, "value (depth|expansion)"):
+                    preflight(STACK, {}, Budget(**limits), prior)
+            for cache in (False, True):
+                with self.assertRaisesRegex(ValueError, "value (depth|expansion)"):
+                    self.source(LOOP, cache=cache, budget=Budget(**limits))
+        for name in ("operators", "flows", "comparisons"):
+            with self.assertRaisesRegex(ValueError, r"model.py.*line=9, column=8.*repeat 3.*available 2"):
+                self.source(LOOP, budget=Budget(**{name: 2}))
+        self.assertEqual(self.source(LOOP).cache_state, "hit")
+
+    def test_first_body_and_later_loop_limit_failures_keep_the_right_site(self):
+        text = LOOP.replace(
+            "return x", "for _ in range(7):\n            x = self.proj(x)\n        return x"
+        )
+        self.source(text)
+        for cache in (False, True):
+            for limit, line, times in ((0, 9, 3), (4, 11, 7)):
+                message = f"model.py.*line={line}, column=8.*repeat {times}.*available"
+                with self.assertRaisesRegex(ValueError, message):
+                    self.source(text, cache=cache, budget=Budget(operators=limit))
+
+    def test_long_entry_and_path_are_both_charged_until_last_use(self):
+        gc.collect()
+        baseline = native._host_usage()[1]
+        evidence = self.source(LOOP.replace("Net", "N" * 16384))
+        counts = evidence.counts
+        held = (counts.site, counts.stack[-1][-1], evidence.text)
+        self.assertEqual(len({id(item) for item in held}), 3)
+        minimum = sum(map(sys.getsizeof, held))
+        self.assertGreaterEqual(native._host_usage()[1] - baseline, minimum + self.path.stat().st_size)
+        self.assertTrue(self.extractor._cache.evict())
+        del held, evidence
+        self.assertGreaterEqual(native._host_usage()[1] - baseline, minimum)
+        del counts
+        gc.collect()
+        self.assertEqual(native._host_usage()[1], baseline)
+
     def test_aliases_constraint_provenance_and_unreferenced_weights(self):
         with self.assertRaisesRegex(ValueError, "uncalled.*right"):
             self.source(INDEPENDENT.replace(" + self.right(x)", ""))
@@ -98,6 +197,62 @@ class Source(unittest.TestCase):
         self.assertEqual((port.declaration.line, port.use.line, port.constructor.line), (8, 9, 6))
         with self.assertRaises(TypeError):
             new.ports["x"] = None
+
+    @unittest.skipUnless(
+        hasattr(api, "_assemble") and hasattr(native, "_build_many_real"),
+        "requires real request assembly and graph construction",
+    )
+    def test_replaced_source_checks_every_width_before_reusing_old_graph(self):
+        from tests.modules.scenarios import devices
+
+        defaults = dict(api._DEFAULTS, hardware=devices(), candidates=[], strategies=[])
+
+        def assemble(source, config, **options):
+            return api._assemble(source, config, {**defaults, **options}, None)
+
+        def config(width):
+            return {"inputs": {"x": {"shape": [1, 2, width]}}}
+
+        def build(context):
+            return native._build_many_real(context.request).models[0]
+
+        once = PROJECTION.replace("self.proj(self.proj(x))", "self.proj(x)")
+        # Give this run distinct source bytes, including when the suite repeats.
+        once += f"\n# {self.path.parent.name}\n"
+        structure = {"width": 4}
+        self.path.write_text(once.replace("width, width", "8, width"), encoding="utf-8")
+        first = assemble(self.path, config(8), structure=structure)
+        self.assertEqual(first.evidence.cache_state, "miss")
+        old = build(first)
+        self.assertEqual(tuple(old.parameters[0].spec.shape), (8, 4))
+        self.path.write_text(once.replace("width, width", "4, width"), encoding="utf-8")
+        self.assertIs(build(assemble(first.evidence.text, config(8), models=[old])), old)
+
+        for cache in (True, True, False):
+            for widths in ((4, 8), (8,)):
+                rows = [native.Microbatch([2], 2, **config(w)) for w in widths]
+                explicit = native.Workload("step", rows)
+                cfg = config(widths[0])
+                cfg["microbatches"] = [{}] + [config(w) for w in widths[1:]]
+                index = len(widths) - 1
+                message = f"microbatch {index} @x expected width 4.*line=8.*line=9.*line=6"
+                for inputs, workload in ((cfg, None), (config(4), explicit)):
+                    with (
+                        self.subTest(cache=cache, widths=widths, explicit=workload is not None),
+                        self.assertRaisesRegex(ValueError, message),
+                    ):
+                        assemble(
+                            self.path,
+                            inputs,
+                            structure=structure,
+                            models=[old],
+                            workload=workload,
+                            cache=cache,
+                        )
+            fixed = assemble(self.path, config(4), structure=structure, cache=cache)
+            self.assertEqual(fixed.evidence.cache_state, "hit" if cache else "disabled")
+            self.assertEqual(fixed.evidence.text, first.evidence.text)
+            self.assertEqual(tuple(build(fixed).parameters[0].spec.shape), (4, 4))
 
     def test_rebinding_does_not_redirect_previous_uses(self):
         body = "a = self.left(x)\n        a = self.right(x)\n        return a + a"
@@ -299,6 +454,46 @@ class Source(unittest.TestCase):
         self.assertEqual(len(self.extractor._cache), 0)
         self.assertEqual(native._host_usage()[1], before)
 
+    def test_extraction_distinguishes_host_limit_from_allocation_failure(self):
+        self.path.write_text(LOOP, encoding="utf-8")
+        gc.collect()
+        limit, live, pending, _ = native._host_usage()
+        held = native._hold(limit - live - pending - 500000)
+        with self.assertRaisesRegex(ValueError, r"model.py.*line=9.*repeat 3.*requested=.*available="):
+            self.extractor.extract(self.path, {"width": 4})
+        self.assertEqual(len(self.extractor._cache), 0)
+        with self.assertRaises(MemoryError) as failure:
+            native._hold(500001, self.extractor._cache)
+        self.assertIs(type(failure.exception), MemoryError)
+        del held
+        gc.collect()
+        self.assertEqual(native._host_usage()[1:3], (live, pending))
+
+        class FailedRead(dict):
+            def items(self):
+                raise MemoryError("allocation failed")
+
+        with self.assertRaisesRegex(MemoryError, "allocation failed"):
+            self.extractor.extract(self.path, FailedRead(width=4))
+        self.assertEqual(self.source(LOOP).cache_state, "miss")
+
+    def test_optional_cache_publication_can_lose_its_headroom(self):
+        class Crowded(Budget):
+            def check_expand(self, counts):
+                super().check_expand(counts)
+                limit, live, pending, _ = native._host_usage()
+                self.held = native._hold(limit - live - pending - 128)
+
+        for limit in (0, self.extractor._cache.limit):
+            self.extractor._cache.limit = limit
+            budget = Crowded()
+            evidence = self.source(LOOP, budget=budget)
+            self.assertEqual((evidence.cache_state, evidence.counts.N), ("miss", 3))
+            self.assertEqual(len(self.extractor._cache), 0)
+            del budget.held
+        self.assertEqual(self.source(LOOP).cache_state, "miss")
+        self.assertEqual(self.source(LOOP).cache_state, "hit")
+
 
 class Preflight(unittest.TestCase):
     def compare(self, text, args=None):
@@ -339,6 +534,61 @@ class Preflight(unittest.TestCase):
             }
             [z] -> GELU -> [y]
         }""")
+
+    def test_nested_branch_owner_is_local_to_each_repeated_call(self):
+        text = """flow Net [x] -> [y] { [x] -> repeat 3 Local -> [y] }
+            flow Local<mode=true, flag=true> [x] -> [y] {
+                match $mode -> [y] {
+                    true {
+                        [x] -> a:Linear<out:4> -> [u]
+                        match $flag -> [y] {
+                            true { [u] -> Linear<out:4,share:@a.W> -> [y] }
+                            false { y = u }
+                        }
+                    }
+                    false { y = x }
+                }
+            }"""
+        shared = text.replace("a:Linear<out:4>", "a:Linear<out:4,share:common>")
+        for flow, owners in ((text, [0, 0, 1, 1, 2, 2]), (shared, [0] * 6)):
+            counts = self.compare(flow)
+            self.assertEqual((counts.N, counts.F), (6, 3))
+            graph = logical(flow)
+            self.assertEqual([n.params["W"] for n in graph.nodes], [f"p{i}" for i in owners])
+            self.assertEqual(len(graph.parameters), len(set(owners)))
+            ir = partition(graph, Mesh())
+            for owner in set(owners):
+                writers = [i for i, p in enumerate(owners) if p == owner]
+                total = ir.phases[f"p{owner}/GradSum"]
+                self.assertCountEqual(
+                    total.dependencies, [ir.phases[f"n{i}/Wgrad"].writes[0].ref for i in writers]
+                )
+                gradient = ir.values[total.writes[0].ref]
+                self.assertEqual(ir.values[gradient.gradient_of].name, f"p{owner}")
+
+        escaped = """flow Net<mode=true> [x] -> [y] {
+            match $mode -> [z] {
+                true { [x] -> a:Linear<out:4> -> [z] }
+                false { z = x }
+            }
+            [z] -> Linear<out:4,share:@a.W> -> [y]
+        }"""
+        with self.assertRaisesRegex(ValueError, "invalid parameter owner"):
+            preflight(escaped, {}, Budget())
+        with self.assertRaisesRegex(ValueError, "invalid parameter owner"):
+            dsl.expand(escaped, {})
+
+    def test_branch_scope_charges_only_the_aliases_declared_before_it(self):
+        def difference(alias):
+            line = f"[x] -> {alias}SiLU -> [w]"
+            branch = "match $f -> [z] { true { z=x } false { z=x } }"
+            flow = "flow Net<f=true> [x] -> [w] { "
+            before = preflight(flow + line + branch + " }", {}, Budget())
+            after = preflight(flow + branch + line + " }", {}, Budget())
+            return before.bytes - after.bytes
+
+        # Two validation arms and one selected expansion copy the earlier alias.
+        self.assertEqual(difference("a:") - difference(""), 3 * SLOT)
 
     def test_all_arms_checked_only_selected_counts_instantiated(self):
         self.compare(STACK.replace("GELU", "repeat 1000000000 GELU"))
@@ -423,6 +673,19 @@ class Preflight(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "limit"):
             snapshot_arguments({"m": value}, Budget())
 
+    def test_unrecognized_string_subclasses_cannot_reuse_a_typed_binding(self):
+        class Mode(str, Enum):
+            OK = "ok"
+
+        text = """flow Net<m> [x] -> [y] { [x] -> B<p:"ok"> -> B<p:$m> -> [y] }
+            flow B<p> [x] -> [y] { [x] -> C<q:$p> -> [y] }
+            flow C<q="ok"> [x] -> [y] { y=x }"""
+        counts = self.compare(text, {"m": "ok"})
+        for prior in (None, counts):
+            with self.assertRaisesRegex(TypeError, "template value type Mode"):
+                preflight(text, {"m": Mode.OK}, Budget(), prior)
+        self.assertNotEqual(typed("ok", Budget()), typed(dsl.EnumValue("ok"), Budget()))
+
     def test_stack_guard_includes_parent_calls(self):
         definitions = [f"flow F{i} [x] -> [y] {{ [x] -> F{i + 1} -> [y] }}" for i in range(16)]
         text = "\n".join([*definitions, "flow F16 [x] -> [y] { y=x }"])
@@ -431,6 +694,27 @@ class Preflight(unittest.TestCase):
         self.assertEqual(counts.stack[-1][1], 68)
         with self.assertRaisesRegex(ValueError, "expand stack"):
             preflight(text, {}, Budget(stack=67), counts)
+
+    def test_operator_binding_and_branches_include_their_parent_frames(self):
+        chain = "\n".join(
+            f"flow F{i}<m> [x] -> [y] {{ [x] -> F{i + 1}<m:$m> -> [y] }}" for i in range(16)
+        )
+        value = 1
+        for _ in range(12):
+            value = (value,)
+        for body, frames in (
+            ("[x] -> SiLU -> [y]", 71),
+            ("require $flag == true y=x", 69),
+            ("match $flag -> [y] { true { y=x } false { y=x } }", 70),
+        ):
+            text = chain + f"\nflow F16<m,flag=true> [x] -> [y] {{ {body} }}"
+            args = {"m": value}
+            counts = preflight(text, args, Budget(stack=frames))
+            self.assertEqual(counts.stack[-1][1], frames)
+            self.assertEqual(len(dsl.expand(text, args)["flows"]), 17)
+            for prior in (None, counts):
+                with self.assertRaisesRegex(ValueError, "F16#0.*expand stack"):
+                    preflight(text, args, Budget(stack=frames - 1), prior)
 
     def test_exact_host_capacity_recheck_without_replaying(self):
         gc.collect()
@@ -448,6 +732,18 @@ class Preflight(unittest.TestCase):
             self.assertEqual(len(dsl.expand(STACK, {})["operators"]), 3)
         del extra
         self.assertEqual(native._host_usage()[1:3], (used, pending))
+
+    def test_program_keeps_the_workspace_until_last_use(self):
+        gc.collect()
+        budget = Budget()
+        counts = preflight(STACK, {}, budget)
+        baseline = native._host_usage()[1]
+        with workspace(budget.reserve(counts.bytes)):
+            program = dsl.expand(STACK, {})
+        self.assertEqual(native._host_usage()[1], baseline + counts.bytes)
+        self.assertEqual(len(program["operators"]), 3)
+        del program
+        self.assertEqual(native._host_usage()[1], baseline)
 
     def test_workspace_follows_nested_exceptions_and_causes(self):
         text = """record R { v? }

@@ -13,9 +13,15 @@ from .common.snapshot import _utf8, inspect_values, typed
 
 workspace = dsl._workspace
 
-# The grammar and registry are fixed for the life of this process. Revisions
-# distinguish translation and counting semantics within an extractor instance.
-RULES = ("flow-2", "source-1", "counter-1", tuple(sorted(native.operators())))
+# Beyond the ordinary wire read, record construction calls arity, require
+# runs a generator and match nests two generators before entering an arm.
+_EXTRA_FRAMES = {"construct": 1, "require": 1, "match": 2}
+
+
+def current_rules():
+    # This process owns one append-only Registry. add() rejects replacements,
+    # so its size uniquely identifies the registered definitions at any point.
+    return "flow-2", "source-1", "counter-1", len(native.operators())
 
 
 class Counts(NamedTuple):
@@ -110,28 +116,36 @@ class _Guard:
         return scans, work
 
     def _inspect_body(self, graph, flow, outgoing):
-        # Use an explicit iterator stack to keep call edges in source order.
-        # The widest scope bounds all branch copies, including local aliases.
-        stack = [(iter(flow.statements), len(flow.inputs), 0)]
-        nesting = aliases = arms_seen = 0
+        # Each arm copies the same entry scope. Merge its new path names into
+        # the enclosing scope for later statements, leaving sibling arms alone.
+        stack = [(iter(flow.statements), len(flow.inputs), 0, 0)]
+        aliases = []
+        nesting = 0
         while stack:
-            statements, wires, depth = stack[-1]
+            statements, wires, depth, inherited = stack[-1]
+            if len(aliases) == depth:
+                aliases.append(set())
             stmt = next(statements, None)
             if stmt is None:
                 stack.pop()
+                local = aliases.pop()
+                if aliases:
+                    aliases[-1].update(local)
                 continue
             kind, _, steps, end = stmt
             nesting = max(nesting, depth)
-            stack[-1] = statements, wires + len(end), depth
+            stack[-1] = statements, wires + len(end), depth, inherited
             if kind == "match":
                 ref, arms = steps
-                arms_seen += len(arms)
+                visible = inherited + len(aliases[-1])
                 formal = flow.params.get(ref.name)
-                for labels, block in arms:
+                for labels, _ in arms:
                     for value in labels:
                         self._probe(formal, value, label=True)
-                    self.storage += SLOT * (wires + 2 * len(end))
-                stack.extend((iter(block), wires, depth + 1) for _, block in reversed(arms))
+                    self.storage += SLOT * (wires + visible + 2 * len(end))
+                stack.extend(
+                    (iter(block), wires, depth + 1, visible) for _, block in reversed(arms)
+                )
             elif kind == "require":
                 for ref, value in steps:
                     self._probe(flow.params.get(ref.name), value)
@@ -140,7 +154,8 @@ class _Guard:
             elif kind in ("pipeline", "simd"):
                 for step in steps:
                     op = step[1] if isinstance(step, tuple) else step
-                    aliases += int(op.alias is not None)
+                    if op.alias:
+                        aliases[-1].add(op.alias)
                     sub = graph.definitions.get(op.name)
                     if sub is None:
                         self.storage += OP + SLOT * len(op.options)
@@ -152,7 +167,6 @@ class _Guard:
                     )
                     for key, formal in sub.params.items():
                         self._probe(formal, op.options.get(key, formal.default))
-        self.storage += SLOT * arms_seen * aliases
         return nesting
 
     def inspect_calls(self, graph):
@@ -265,25 +279,27 @@ class _Counter:
         self.budget.visit(visits, path)
         self.budget.retain(2048 + len(path) + SLOT * len(flow.params))
         env = dsl.bind(flow, args, path)
-        key = flow.name, typed(env, self.budget)
+        encoded, size = typed(env, self.budget, with_size=True)
+        key = flow.name, encoded
         if key in self.memo:
             return self.memo[key]
-        size = inspect_values(env, self.budget).total
         slots = 3 * (len(flow.inputs) + len(flow.outputs)) + len(env)
+        # Forwarded OwnerRef fields share their path strings. Only operator
+        # binding below creates additional independent path copies.
         result = _Summary(
             scans=scans,
             visits=visits + slots + size.visits,
             storage=FLOW + SLOT * slots + size.copy_bytes,
-            path_copies=sum(isinstance(v, dsl.OwnerRef) for v in env),
         )
         self.body(result, flow.statements, env, len(flow.inputs), {}, path, 0, 0)
         self.memo[key] = result
         return result
 
     def body(self, total, statements, env, wires, named, path, depth, serial):
-        if 4 + depth > total.frames:
-            total.frames, total.site = 4 + depth, path
         for kind, start, steps, end in statements:
+            frames = 4 + depth + _EXTRA_FRAMES.get(kind, 0)
+            if frames > total.frames:
+                total.frames, total.site = frames, path
             slots = len(start) + len(end)
             if kind == "construct":
                 slots += len(self.graph.records[steps].fields)
@@ -355,7 +371,7 @@ class _Counter:
     def operator(self, op, args, layout, path):
         sig = self.graph.signature(op.name)
         self.budget.visit(layout.visits + layout.key_bytes, path)
-        self.budget.check_stack("values", layout.depth, path)
+        bind_frames = self.budget.check_stack("values", layout.depth, path)
         self.budget.retain(OP + layout.copy_bytes)
         try:
             attrs = sig.bind(args)
@@ -367,6 +383,8 @@ class _Counter:
         return _Summary(
             N=1,
             G=0,
+            frames=bind_frames,
+            site=path,
             visits=slots + size.visits,
             storage=OP + SLOT * slots + 2 * size.copy_bytes + layout.copy_bytes,
             path_copies=sig.n_out + 2 * owners,
@@ -408,6 +426,9 @@ class _Counter:
             ("validate", self.guard.frames, self.guard.flow_site),
             ("expand", result.frames, result.site),
         )
+        retained_names = len(result.site)
+        if root.name is not result.site:
+            retained_names += len(root.name)
         return Counts(
             key,
             result.N,
@@ -423,7 +444,7 @@ class _Counter:
             self.guard.defaults,
             self.guard.static,
             result.scans,
-            self.budget.reserve(2048 + len(key[1]) + len(result.site)),
+            self.budget.reserve(2048 + len(key[1]) + retained_names),
         )
 
 
@@ -442,16 +463,35 @@ def _measure(text, arguments, key, budget):
         return counter.finish(summary, root, key, parsing)
 
 
-def preflight(text: str, arguments, budget: Budget, prior: Counts | None = None) -> Counts:
+def preflight(
+    text: str, arguments, budget: Budget, prior: Counts | None = None, *, rules=None
+) -> Counts:
     try:
         with budget.temporary(0):
-            key = text, typed(arguments, budget), RULES, budget.rates
-            if prior is not None and prior.key == key:
+            if rules is None:
+                rules = current_rules()
+            limits = budget.value_limits
+            # A smaller value bound can invalidate an intermediate binding
+            # even when the root arguments still fit.
+            bounds = limits.depth, limits.key_bytes, limits.copy_bytes
+            key = text, typed(arguments, budget), rules, budget.rates, bounds
+            # On a shape refusal locate the first offending group in source
+            # order, without expanding any repetitions.
+            if (
+                prior is not None
+                and prior.key == key
+                and prior.N <= budget.operators
+                and prior.F <= budget.flows
+                and prior.C <= budget.comparisons
+                and prior.P <= budget.paths
+            ):
                 counts = prior
             else:
                 counts = _measure(text, arguments, key, budget)
             del key
         budget.check_expand(counts)
+        if rules != current_rules():
+            raise ValueError("operator registry changed during preflight")
         return counts
     except RecursionError as exc:
         raise ValueError("Flow preflight stack exceeded") from exc

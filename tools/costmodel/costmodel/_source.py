@@ -183,6 +183,19 @@ def parse_source(raw, source, budget):
     while stack:
         node, level, parent = stack.pop()
         here = pos(node) if hasattr(node, "lineno") else parent
+        # ast.parse accepts bindings that Python rejects during compilation.
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef)):
+            binding = node.name
+        elif isinstance(node, ast.arg):
+            binding = node.arg
+        elif isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Store):
+            binding = node.id if isinstance(node, ast.Name) else node.attr
+        else:
+            binding = None
+        if binding == "__debug__":
+            line = io.StringIO(text, newline=None).readlines()[here.line - 1]
+            column = len(line.encode()[: here.column].decode()) + 1
+            raise SyntaxError("cannot assign to __debug__", (str(source), here.line, column, line))
         if level > height:
             height, site = level, here
         stack.extend((child, level + 1, here) for child in ast.iter_child_nodes(node))
@@ -532,7 +545,7 @@ class Plan:
         self.model.points[node] = len(self.model.points)
         return visits + 1, calls + 1
 
-    def statements(self, body):
+    def statements(self, body, enclosing=None):
         total = Cost()
         for stmt in body:
             site = pos(stmt)
@@ -541,7 +554,7 @@ class Plan:
                 n = self.times[stmt] = _positive(stmt.iter.args[0], {}, self.model.constants)
                 site = f"{site} repeat {n}"
                 self._block(stmt)
-                inner = self.statements(stmt.body)
+                inner = self.statements(stmt.body, site)
                 if stmt in self.blocks:
                     cost = Cost(inner.E + 2, 1, n, n, n * self.blocks[stmt].position)
                 else:
@@ -560,6 +573,8 @@ class Plan:
             )
             for key, unit, used, limit in zip(Cost._fields, cost, total, limits):
                 if unit and times > (limit - used) // unit:
+                    if enclosing is not None:
+                        site = f"{enclosing} at {site}"
                     raise ValueError(
                         f"{site}: {key} needs {times * unit}, available {limit - used}"
                     )
@@ -586,7 +601,10 @@ def forecast(model, budget):
     )
     path = len(model.name) + max(6, block) + 32 + len(str(cost.H))
     paths = path * (cost.N + cost.F + 1)
-    site = f"{model.name} {pos(model.body[0])}"
+    first = next(iter(plan.times), model.body[0])
+    site = f"{model.name} {pos(first)}"
+    if first in plan.times:
+        site += f" repeat {plan.times[first]}"
     budget.check(paths, budget.paths, "path bytes", site)
     # The largest emitted operator is Linear. Include both dictionaries,
     # option and schema binding keys, resolved arguments and port copies.
@@ -598,8 +616,8 @@ def forecast(model, budget):
     )
     try:
         budget.reserve(space)
-    except MemoryError as exc:
-        raise MemoryError(f"{site} for {cost.N} operators and {cost.F} subflows: {exc}") from exc
+    except native._HostLimit as exc:
+        raise ValueError(f"{site} for {cost.N} operators and {cost.F} subflows: {exc}") from exc
     return plan, 8192 + 8 * text + 2048 * cost.H
 
 

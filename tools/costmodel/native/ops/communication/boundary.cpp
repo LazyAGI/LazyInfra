@@ -9,6 +9,7 @@ struct Movement {
 };
 
 Movement redistribute(const PartitionContext& c) {
+    using json_text::operator==;
     const auto& op = c.op.op;
     const auto& args = op.args;
     const auto& group = op.schema.group;
