@@ -1,4 +1,5 @@
 #include "simulation/execution.hpp"
+#include "common/text.hpp"
 
 namespace costmodel::simulation {
 namespace {
@@ -12,7 +13,7 @@ template<class T> void cap_growth(std::vector<T>& rows, Index bound) {
 }
 
 std::string fraction(const TimeNs& time) {
-    return numerator(time).str() + "/" + denominator(time).str();
+    return join_text({numerator(time).str(), "/", denominator(time).str()});
 }
 
 constexpr const char* names[] = {
@@ -35,12 +36,12 @@ std::string_view mismatch(const TimelineEvent& event, const TimelineEvent& obser
 }  // namespace
 
 std::string oom(const TimeNs& time, Index rank, Index group, Bytes live, const Big& add, Bytes capacity) {
-    return "oom " + fraction(time) + " " + std::to_string(rank) + " " + std::to_string(group) +
-           " " + std::to_string(live) + " " + add.str() + " " + std::to_string(capacity);
+    return join_text({"oom ", fraction(time), " ", std::to_string(rank), " ", std::to_string(group),
+                      " ", std::to_string(live), " ", add.str(), " ", std::to_string(capacity)});
 }
 
 std::string blocked(const TimeNs& time, Index phase) {
-    return "blocked " + fraction(time) + " " + std::to_string(phase);
+    return join_text({"blocked ", fraction(time), " ", std::to_string(phase)});
 }
 
 void Sink::observe_head(Index group) {

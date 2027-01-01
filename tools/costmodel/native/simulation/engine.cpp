@@ -1,4 +1,5 @@
 #include "simulation/slots.hpp"
+#include "common/text.hpp"
 
 #include <algorithm>
 
@@ -497,8 +498,8 @@ End Engine::stopped() {
     // Append directly so a failed expansion propagates the original HostLimit.
     auto details = blocked(state.now_ns, first);
     auto append = [&](const char* label, Index value) {
-        details += label;
-        details += std::to_string(value);
+        append_text(details, label);
+        append_text(details, std::to_string(value));
     };
     std::vector<std::vector<Index>> by_rank(graph.ranks.size());
     for (Index i = 0; i < spec.streams.size(); ++i) by_rank[spec.streams[i].rank].push_back(i);
@@ -516,9 +517,9 @@ End Engine::stopped() {
             append(" stream ", stream.label);
             append(" head ", p);
             append(" group ", g);
-            details += " predecessors";
+            append_text(details, " predecessors");
             for (auto parent : missing_hard[p]) append(" ", parent);
-            details += " waits";
+            append_text(details, " waits");
             for (auto parent : missing_wait[p]) append(" ", parent);
             if (auto e = index.shape.exchange[p]) {
                 CM_CHECK(reached == arrived[*e][index.endpoint[p]]);
@@ -529,7 +530,7 @@ End Engine::stopped() {
     for (Index e = 0; e < absent.size(); ++e) {
         if (!absent[e]) continue;
         append("\nexchange ", e);
-        details += " missing";
+        append_text(details, " missing");
         const auto& row = graph.exchanges[e];
         for (Index j = 0; j < row.endpoints.size(); ++j)
             if (!arrived[e][j]) append(" ", row.endpoints[j]);
@@ -544,7 +545,10 @@ End Engine::stopped() {
         const auto& [u, amount] = *shortage;
         append("\ngroup ", g);
         append(" resource ", u);
-        details += " needs " + amount.str() + " free " + slots.free(u).str();
+        append_text(details, " needs ");
+        append_text(details, amount.str());
+        append_text(details, " free ");
+        append_text(details, slots.free(u).str());
     }
     return {Status::blocked, {}, peaks(), std::move(details)};
 }

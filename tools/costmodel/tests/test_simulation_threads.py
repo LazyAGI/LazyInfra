@@ -24,6 +24,36 @@ def observation(row):
 
 
 class SimulationThreads(unittest.TestCase):
+    def test_blocked_diagnostic_releases_storage(self):
+        # A dependency crosses ranks twice. Queueing C before A blocks the stream.
+        graph = native.DistributedIR(
+            "chain",
+            "pp2",
+            [native.Rank("gpu0", 128), native.Rank("gpu1", 128)],
+            profiles=[native.RankWorkProfile(0, 0, [])],
+            phases=[
+                native.RankPhase(0, "A", 0, []),
+                native.RankPhase(1, "B", 0, [], [0]),
+                native.RankPhase(0, "C", 0, [], [1]),
+            ],
+        )
+        rows = [native.Submission(i, 0) for i in (2, 1, 0)]
+        blocked = native.ExecutablePlan(graph, "reversed", "fifo", rows)
+        backend = native._sim()
+
+        def run():
+            (row,) = backend.run_batch([blocked])
+            self.assertEqual(row.status, native.Status.BLOCKED)
+            self.assertIn(" predecessors", row.diagnostic)
+            return row.diagnostic
+
+        expected = run()
+        gc.collect()
+        before = native._host_usage()[1:3]
+        self.assertEqual(run(), expected)
+        gc.collect()
+        self.assertEqual(native._host_usage()[1:3], before)
+
     def check_release(self):
         quota = Path(os.environ["COSTMODEL_HOST_QUOTA"])
 

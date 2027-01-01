@@ -1,5 +1,6 @@
 #include "simulation/execution.hpp"
 #include "simulation/evaluation.hpp"
+#include "common/text.hpp"
 
 #include <algorithm>
 #include <array>
@@ -11,7 +12,7 @@
 namespace costmodel::simulation {
 
 std::string invalid(const planning::Invalid& error) {
-    return "incomplete invalid " + error.table + " " + std::to_string(error.index) + "\n" + error.what();
+    return join_text({"incomplete invalid ", error.table, " ", std::to_string(error.index), "\n", error.what()});
 }
 
 // Stable radix passes on the original fixed-width IDs preserve FIFO order

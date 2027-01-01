@@ -1,4 +1,5 @@
 #include "planning/structure.hpp"
+#include "common/text.hpp"
 
 #include <algorithm>
 #include <numeric>
@@ -26,7 +27,7 @@ void inspect_phases(Structure& s) {
     for (Index p = 0; p < n; ++p) {
         const auto& phase = graph.phases[p];
         auto invalid = [&](std::string reason) {
-            throw Invalid(graph, "phases", p, "rank " + to_string(phase.rank) + " " + reason);
+            throw Invalid(graph, "phases", p, join_text({"rank ", to_string(phase.rank), " ", reason}));
         };
         if (phase.rank >= graph.ranks.size()) invalid("out of range");
         if (phase.profile >= graph.profiles.size()) invalid("invalid profile");
@@ -64,28 +65,28 @@ void inspect_exchanges(Structure& s) {
     for (Index e = 0; e < graph.exchanges.size(); ++e) {
         const auto& row = graph.exchanges[e];
         auto endpoint = [&](Index pos, Index p) {
-            std::string detail = " position " + to_string(pos) + " phase " + to_string(p);
-            if (p < graph.phases.size()) detail += " rank " + to_string(graph.phases[p].rank);
-            return detail;
+            if (p >= graph.phases.size()) return join_text({" position ", to_string(pos), " phase ", to_string(p)});
+            return join_text({" position ", to_string(pos), " phase ", to_string(p),
+                              " rank ", to_string(graph.phases[p].rank)});
         };
         if (row.endpoints.empty() || (row.kind == "SendRecv" && row.endpoints.size() != 2)) {
             std::string reason = row.endpoints.empty() ? "empty exchange" : "SendRecv requires two endpoints";
-            for (Index i = 0; i < row.endpoints.size(); ++i) reason += endpoint(i, row.endpoints[i]);
+            for (Index i = 0; i < row.endpoints.size(); ++i) append_text(reason, endpoint(i, row.endpoints[i]));
             throw Invalid(graph, "exchanges", e, reason);
         }
         auto root = *std::min_element(row.endpoints.begin(), row.endpoints.end());
         for (Index i = 0; i < row.endpoints.size(); ++i) {
             const auto p = row.endpoints[i];
             if (p >= s.exchange.size())
-                throw Invalid(graph, "exchanges", e, "invalid endpoint" + endpoint(i, p));
+                throw Invalid(graph, "exchanges", e, join_text({"invalid endpoint", endpoint(i, p)}));
             const auto rank = graph.phases[p].rank;
             if (s.exchange[p])
-                throw Invalid(graph, "exchanges", e, "reused endpoint" + endpoint(i, p) +
-                    " conflicts with exchange " + to_string(*s.exchange[p]) + endpoint(position[p], p));
+                throw Invalid(graph, "exchanges", e, join_text({"reused endpoint", endpoint(i, p),
+                    " conflicts with exchange ", to_string(*s.exchange[p]), endpoint(position[p], p)}));
             if (last[rank] && s.exchange[*last[rank]] == e) {
                 const auto other = *last[rank];
-                throw Invalid(graph, "exchanges", e, "duplicate rank" + endpoint(i, p) +
-                    " conflicts with" + endpoint(position[other], other));
+                throw Invalid(graph, "exchanges", e, join_text({"duplicate rank", endpoint(i, p),
+                    " conflicts with", endpoint(position[other], other)}));
             }
             s.exchange[p] = e;
             s.root[p] = root;
@@ -123,15 +124,15 @@ void inspect_registrations(Structure& s, const std::vector<bool>& zero_cost) {
                     prior = p;
                     position = find(prior);
                 }
-                throw Invalid(graph, "registrations", p, "duplicate allocation " + to_string(block) +
-                    " on rank " + to_string(phase.rank) + " read " + to_string(i) +
-                    " conflicts with phase " + to_string(prior) + " read " + to_string(position));
+                throw Invalid(graph, "registrations", p, join_text({"duplicate allocation ", to_string(block),
+                    " on rank ", to_string(phase.rank), " read ", to_string(i),
+                    " conflicts with phase ", to_string(prior), " read ", to_string(position)}));
             }
             seen[block] = true;
         }
         if (first)
-            throw Invalid(graph, "registrations", p, "second registration on rank " + to_string(phase.rank) +
-                " conflicts with phase " + to_string(*first));
+            throw Invalid(graph, "registrations", p, join_text({"second registration on rank ", to_string(phase.rank),
+                " conflicts with phase ", to_string(*first)}));
         first = p;
         reached[p] = true;
         queue.push_back(p);
@@ -155,7 +156,7 @@ void inspect_registrations(Structure& s, const std::vector<bool>& zero_cost) {
 }  // namespace
 
 Invalid::Invalid(const DistributedIR& graph, std::string name, Index row, std::string reason)
-    : flow::Error("candidate " + graph.candidate_id + " " + name + " " + to_string(row) + " " + reason),
+    : flow::Error(join_text({"candidate ", graph.candidate_id, " ", name, " ", to_string(row), " ", reason})),
       table(std::move(name)), index(row) {}
 
 Structure inspect(const DistributedIR& graph) {
@@ -207,15 +208,15 @@ void check_rows(const Structure& s, std::span<const Submission> rows) {
         if (p >= n) throw Invalid(graph, "submissions", i, "invalid phase " + to_string(p));
         const auto rank = graph.phases[p].rank;
         if (seen[p].submitted != absent)
-            throw Invalid(graph, "submissions", i, "duplicate phase " + to_string(p) + " on rank " +
-                to_string(rank) + " conflicts with submission " + to_string(seen[p].submitted));
+            throw Invalid(graph, "submissions", i, join_text({"duplicate phase ", to_string(p), " on rank ",
+                to_string(rank), " conflicts with submission ", to_string(seen[p].submitted)}));
         if (!started[rank] && s.reg[rank] && (s.reg[rank] != p || !row.waits.empty()))
             throw Invalid(graph, "submissions", i, "registration must be first without waits on rank " +
                 to_string(rank));
         for (const auto parent : row.waits) {
             if (parent >= n || parent == p || seen[parent].waited == i)
-                throw Invalid(graph, "submissions", i, "invalid wait " + to_string(parent) +
-                    " for phase " + to_string(p));
+                throw Invalid(graph, "submissions", i, join_text({"invalid wait ", to_string(parent),
+                    " for phase ", to_string(p)}));
             seen[parent].waited = i;
         }
         seen[p].submitted = i;
