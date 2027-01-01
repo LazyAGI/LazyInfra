@@ -1,5 +1,6 @@
 #include "rank/observe.hpp"
 #include "rank/workspace.hpp"
+#include "common/text.hpp"
 #include "ir/difference.hpp"
 
 namespace costmodel::rank {
@@ -138,7 +139,7 @@ flow::Phase Observe::workload(const flow::Node& n, const flow::WorkloadContext& 
     auto key = arguments(n, c.op, flow::Workload);
     describe(key, c.local);
     describe(key, c.phase);
-    return invoke(*this, key.take(), n.path + "/" + c.phase.name,
+    return invoke(*this, key.take(), join_text({n.path, "/", c.phase.name}),
                   [&] { return bound ? bound(c.phase) : n.rule->workload(c); });
 }
 
