@@ -1,33 +1,57 @@
 #pragma once
 
 #include <pybind11/pybind11.h>
+#include <vector>
 
 #include "common/budget.hpp"
 
 namespace costmodel::binding {
 
+// The shared-pointer caster in handles.hpp does this itself for exported
+// handles. Standalone modules without that caster prepay at publication.
+template<class T> inline constexpr bool caster_registers_handle = false;
+
+inline void keep_reference(pybind11::handle owner, pybind11::handle patient) {
+    namespace detail = pybind11::detail;
+    // add_patient flags the instance before allocating its map entry. A
+    // quota failure must leave both the flag and the reference count intact.
+    std::vector<PyObject*> refs{patient.ptr()};
+    detail::with_internals([&](detail::internals& state) {
+        auto [it, inserted] = state.patients.try_emplace(owner.ptr(), std::move(refs));
+        if (!inserted) it->second.push_back(patient.ptr());
+        reinterpret_cast<detail::instance*>(owner.ptr())->has_patients = true;
+        patient.inc_ref();
+    });
+}
+
+inline Ticket reserve_registration(BudgetScope& outer, const void* address) {
+    // Pay for one registry node including rounding and accounting metadata.
+    auto ticket = split(outer.ticket, 512);
+    pybind11::detail::with_instance_map(address, [](auto& instances) {
+        if (instances.size() >= instances.bucket_count()) instances.reserve(2 * instances.size() + 1);
+    });
+    return ticket;
+}
+
+template<class T>
+pybind11::object publish_handle(const std::shared_ptr<T>& value, BudgetScope& outer) {
+    if constexpr (caster_registers_handle<T>) return pybind11::cast(value);
+    BudgetScope scope(outer.account, reserve_registration(outer, value.get()), outer.ledger);
+    return pybind11::cast(value);
+}
+
 // A value cast lets pybind11 take ownership before it allocates the holder.
 // Exhausting the quota in that window can destroy the same value twice.
-// Prepay registration and hand off an already owned value instead.
-template<class T> std::pair<std::shared_ptr<T>, Ticket> prepare_publish(T&& value) {
+template<class T> std::shared_ptr<T> prepare_publish(T&& value, BudgetScope& outer) {
     namespace py = pybind11;
     struct Box {
         T value;
         Lease wrapper;
     };
-    auto* outer = BudgetScope::current();
-    auto take = [&](Bytes bytes) { return outer ? split(outer->ticket, bytes) : reserve(bytes); };
     constexpr Bytes footprint = sizeof(py::detail::instance) + 2 * sizeof(void*);
-    auto box = std::make_shared<Box>(std::move(value), commit(take(footprint), footprint));
-    std::shared_ptr<T> result(box, &box->value);
-
-    // One registration node including allocator rounding and accounting metadata.
-    auto ticket = take(512);
-    // Grow the instance table while ownership is still entirely on this stack.
-    py::detail::with_instance_map(result.get(), [](auto& instances) {
-        if (instances.size() >= instances.bucket_count()) instances.reserve(2 * instances.size() + 1);
-    });
-    return {std::move(result), std::move(ticket)};
+    auto wrapper = commit(split(outer.ticket, footprint), footprint);
+    auto box = std::make_shared<Box>(std::move(value), std::move(wrapper));
+    return {box, &box->value};
 }
 
 // A constructor's instance is registered after the factory returns. Hand it
@@ -35,16 +59,23 @@ template<class T> std::pair<std::shared_ptr<T>, Ticket> prepare_publish(T&& valu
 template<class T> std::shared_ptr<T> construct(T value) {
     auto* scope = BudgetScope::current();
     if (!scope) return std::make_shared<T>(std::move(value));
-    auto [holder, ticket] = prepare_publish(std::move(value));
+    auto holder = prepare_publish(std::move(value), *scope);
+    auto ticket = reserve_registration(*scope, holder.get());
     if (scope->ticket.bytes() < ticket.bytes()) scope->ticket = std::move(ticket);
     return holder;
 }
 
 template<class T> pybind11::object publish(T value) {
-    auto [result, ticket] = prepare_publish(std::move(value));
+    std::optional<BudgetScope> entry;
     auto* outer = BudgetScope::current();
-    BudgetScope scope(outer ? outer->account : nullptr, std::move(ticket), active_ledger());
-    return pybind11::cast(result);
+    if (!outer) outer = &entry.emplace();
+    return publish_handle(prepare_publish(std::move(value), *outer), *outer);
+}
+
+template<class T> pybind11::list publish_rows(std::vector<T> rows) {
+    pybind11::list result(rows.size());
+    for (size_t i = 0; i < rows.size(); ++i) result[i] = publish(std::move(rows[i]));
+    return result;
 }
 
 } // namespace costmodel::binding

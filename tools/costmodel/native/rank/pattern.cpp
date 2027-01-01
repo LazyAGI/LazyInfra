@@ -102,6 +102,7 @@ Big prefix(Big x, Big q, Big k, Big span) {
 
 struct Position {
     Index query = 0, lane = 0, vocab = 0;
+    string query_axis;
     bool attention = false, embedding = false;
 };
 
@@ -114,11 +115,13 @@ Position locate(const Layout& layout, const PartitionedIR& ir, const LocalPhase&
     const auto& ports = ir.nodes.at(p.node.index).ports;
     // A schema registered with a native implementation can expose additional
     // options (e.g. a causal sparse window) without changing the rule object.
-    if (dynamic_cast<const flow::backbone::Embedding*>(op.rule.get())) {
+    const auto* base = &op.rule->native_rule();
+    if (dynamic_cast<const flow::backbone::Embedding*>(base)) {
         pos.embedding = true;
+        using flow::json_text::operator==;
         if (op.args.at("tp") == "vocab") pos.vocab = layout.position("tp", rank);
     }
-    if (dynamic_cast<const flow::backbone::Attention*>(op.rule.get()) && op.args.value("causal", false)) {
+    if (dynamic_cast<const flow::backbone::Attention*>(base) && op.args.value("causal", false)) {
         const auto& q = ir.value(ports.at("Q"));
         for (const auto& [name, placement] : q.spec.layout) {
             if (placement != "S1" || ir.mesh.degree(name) == 1) continue;
@@ -126,6 +129,7 @@ Position locate(const Layout& layout, const PartitionedIR& ir, const LocalPhase&
                        q.spec.logical.shape.at(1) == flow::checked_mul(q.local.at(1), ir.mesh.degree(name)),
                        op.path, " ambiguous query positions");
             pos.query = layout.position(name, rank) * q.local.at(1);
+            pos.query_axis = name;
             pos.attention = true;
         }
     }
@@ -163,9 +167,11 @@ void attention(Pattern& out, const PartitionedIR& ir, const LocalPhase& p, const
         return flow::combine(std::move(result), flow::cuda(flow::checked_mul(reverse ? 10 : 5, e),
                                                             "fp32", {{"Exp", e}}));
     };
-    CM_CHECK(original <= std::numeric_limits<Int>::max() && compute(Int(original)) == p.compute,
-             op.path, " causal pair estimate differs");
+    CM_REQUIRE(CandidateRejected, original <= std::numeric_limits<Int>::max() &&
+               compute(Int(original)) == p.compute, op.path, " causal pair estimate differs");
     out.work = recipe(compute(Int(pairs)), p.workspace);
+    out.position = std::make_unique<PositionCost>(Quantity::causal_pairs, pos.query_axis, original,
+                                                  pairs, factor * prefix(Q, Q, K, span));
 }
 
 Port embedding(Pattern& out, const PartitionedIR& ir, const LocalPhase& p, const Position& pos) {
@@ -180,6 +186,7 @@ Port embedding(Pattern& out, const PartitionedIR& ir, const LocalPhase& p, const
     CM_CHECK(rows > 0 && width > 0 && y.elements == flow::checked_mul(n, width) &&
                  w.spec.logical.shape == flow::Shape({rows, width}) && w.spec.logical.dtype == "bf16" &&
                  (x.spec.logical.dtype == "i32" || x.spec.logical.dtype == "i64"), op.path, " embedding layout");
+    using flow::json_text::operator==;
     CM_CHECK(degree == 1 || (x.spec.at("tp") == "R" && y.spec.at("tp") == "P" &&
                  op.args.at("tp") == "vocab"), op.path, " inconsistent vocabulary partition");
     Int uniform = y.elements / degree + (y.elements % degree != 0);
@@ -190,15 +197,19 @@ Port embedding(Pattern& out, const PartitionedIR& ir, const LocalPhase& p, const
     Int valid = std::min(shard, rows - low);
     Int extra = std::clamp<Int>(n % rows - low, 0, valid);
     Int elements = flow::checked_mul(n / rows * valid + extra, width);
+    if (degree > 1)
+        out.position = std::make_unique<PositionCost>(Quantity::vocabulary_elements, "tp", uniform,
+                                                      elements, y.elements);
     Port weights;
     if (p.name == "Wgrad") {
-        CM_CHECK(p.compute == flow::cuda(uniform) && p.estimate == "dense scatter gradient, one dense write" &&
+        CM_REQUIRE(CandidateRejected, p.compute == flow::cuda(uniform) &&
+                 p.estimate == "dense scatter gradient, one dense write" &&
                  p.writes.size() == 1 && p.writes.front().port == "dW", op.path, " bad scatter declaration");
         out.work = recipe(flow::cuda(elements), p.workspace);
         return weights;
     }
     auto read = std::ranges::find(p.reads, "W", &flow::LocalAccess::port);
-    CM_CHECK(read != p.reads.end() && read->count == 1 && read->elements == uniform &&
+    CM_REQUIRE(CandidateRejected, read != p.reads.end() && read->count == 1 && read->elements == uniform &&
              read->region == "selected rows, including repeats" && ir.value(read->ref).spec == w.spec &&
              read->bytes == flow::nbytes(uniform, "bf16") &&
              p.estimate == "uniform vocabulary hits, no row cache", op.path, " bad embedding declaration");
@@ -213,7 +224,7 @@ Port embedding(Pattern& out, const PartitionedIR& ir, const LocalPhase& p, const
     return weights;
 }
 
-string layout_key(const PartitionedIR& ir, const LocalPhase& p, const Position& pos) {
+string layout_key(const PartitionedIR& ir, const LocalPhase& p, bool forward_operands, Index policy) {
     Key k;
     k.add(p.name);
     k.add(Int(p.period));
@@ -224,13 +235,14 @@ string layout_key(const PartitionedIR& ir, const LocalPhase& p, const Position& 
     k.add(p.comm.group);
     k.add(p.comm.count);
     k.add(p.comm.bytes);
+    k.add(p.comm_scratch_bytes);
+    k.add(p.send_bytes);
     k.add(p.compute.size());
     for (const auto& [name, count] : p.compute) {
         k.add(name);
         k.add(count);
     }
-    k.add(ir.mesh.portable().dump());
-    k.add(ir.training.dump());
+    k.add(policy);
     k.add(bool(p.node));
     if (p.node) {
         const auto& node = ir.model->nodes.at(p.node.index);
@@ -241,7 +253,7 @@ string layout_key(const PartitionedIR& ir, const LocalPhase& p, const Position& 
         k.add(node.need);
         k.add(node.dy);
         // Position-dependent kernels also use forward operands not read in this phase.
-        if (pos.embedding || pos.attention)
+        if (forward_operands)
             for (const auto& [name, ref] : ir.nodes.at(p.node.index).ports) {
                 k.add(name);
                 k.add(bool(ref));
@@ -310,27 +322,33 @@ vector<Span> full_spans(const LocalValue& v, Index shift, bool write) {
     return result;
 }
 
+Index Builder::layout_id(const PartitionedIR& ir, const LocalPhase& p, bool forward_operands) {
+    auto [it, first] = layouts.try_emplace(&p);
+    if (first) {
+        auto description = layout_key(ir, p, forward_operands, policy_id);
+        auto& ws = *ctx.rank;
+        std::lock_guard guard(ws.mutex);
+        it->second = ws.layouts.try_emplace(std::move(description), ws.layouts.size()).first->second;
+    }
+    return it->second;
+}
+
 std::shared_ptr<const Pattern> Builder::pattern(const PartitionedIR& ir, const LocalPhase& p,
                                               Index rank, const vector<Index>& offsets) {
     auto pos = locate(layout, ir, p, rank);
     Key key;
     if (ctx.models.cache) {
         // Only the position and actual boundary offsets vary across replicas.
-        auto [it, first] = layouts.try_emplace(&p);
-        if (first) {
-            auto description = layout_key(ir, p, pos);
-            auto& ws = *ctx.rank;
-            std::lock_guard guard(ws.mutex);
-            it->second = ws.layouts.try_emplace(std::move(description), ws.layouts.size()).first->second;
-        }
-        key.add(it->second);
+        key.add("local");
+        key.add(layout_id(ir, p, pos.embedding || pos.attention));
         key.add(pos.query);
         key.add(pos.vocab);
         key.add(pos.lane);
         key.add(offsets);
     }
     string rule = p.node ? ir.model->nodes.at(p.node.index).op : p.name;
-    return ctx.rank->patterns.get(key.take(), ctx.models.cache, ctx.report, "pattern", [&] {
+    auto signature = key.take();
+    return ctx.rank->patterns.get(signature, cache_patterns, ctx.report, "pattern", [&] {
         auto item = std::make_shared<Pattern>();
         item->work = recipe(p.compute, p.workspace);
         if (pos.attention) attention(*item, ir, p, pos);
@@ -346,6 +364,7 @@ std::shared_ptr<const Pattern> Builder::pattern(const PartitionedIR& ir, const L
         }
         for (const auto& a : p.writes)
             item->writes.push_back(access(ir.value(a.ref), a, offsets.at(index++), true, pos.lane));
+        if (ctx.models.cache) item->price_template = ctx.rank->price_template(signature);
         return item;
     }, rule);
 }

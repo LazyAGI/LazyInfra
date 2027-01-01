@@ -11,13 +11,21 @@
 // The hook is also called during failed construction, before ~basic_json runs.
 template <> inline void nlohmann::json::json_value::destroy(value_t);
 
-// The C++20 scalar comparison is noexcept and normally constructs a JSON
-// string even for a literal. This is also reached by algorithms like find().
-template <> template <>
-inline bool nlohmann::json::operator==<const char*>(const char* rhs) const noexcept {
-    auto* text = get_ptr<const string_t*>();
+// Scalar equality in nlohmann/json is noexcept but allocates a temporary
+// string. Opt into this overload locally on budgeted paths. Extending the
+// library's overload set would also affect unrelated consumer comparisons.
+namespace costmodel::flow::json_text {
+
+inline bool operator==(const nlohmann::json& value, const char* rhs) noexcept {
+    auto* text = value.get_ptr<const nlohmann::json::string_t*>();
     return text && *text == rhs;
 }
+
+inline auto equal_to(const char* text) {
+    return [text](const nlohmann::json& value) { return value == text; };
+}
+
+} // namespace costmodel::flow::json_text
 
 namespace costmodel::flow::detail {
 

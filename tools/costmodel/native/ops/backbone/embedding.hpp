@@ -22,6 +22,7 @@ struct Embedding : Op {
     PartitionResult partition(const PartitionContext& c) const override {
         auto result = Op::partition(c);
         const auto& args = c.op.op.args;
+        using json_text::operator==;
         bool sharded = args.at("tp") == "vocab" && c.mesh.tp > 1;
         auto& y = result.outputs.at("Y");
         CM_REQUIRE(PartitionError, !sharded || c.x().at("tp") == "R",

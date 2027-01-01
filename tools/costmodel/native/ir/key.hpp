@@ -4,6 +4,16 @@
 
 namespace costmodel::flow {
 
+// Allocate the final size once. Growing a temporary across a library boundary can
+// bypass the host allocator's release hook on libc++.
+inline std::string output_wire(const std::string& path, size_t index) {
+    auto suffix = std::to_string(index);
+    std::string wire(path.size() + suffix.size() + 1, ':');
+    path.copy(wire.data(), path.size());
+    suffix.copy(wire.data() + path.size() + 1, suffix.size());
+    return wire;
+}
+
 // Lengths keep keys unambiguous. Local to one build, never persisted.
 class Key {
     std::string data;

@@ -79,6 +79,85 @@ const vector<Index>& Layout::group(const string& name, Index r) {
     return members;
 }
 
+Int shard_axis(const LocalValue& v, const string& group) {
+    auto place = v.spec.at(group);
+    CM_REQUIRE(CandidateRejected, place.starts_with("S"), "missing shard axis ", v.name, " on ", group);
+    Int axis = std::stoll(place.substr(1));
+    return axis < 0 ? axis + Int(v.local.size()) : axis;
+}
+
+flow::Shape shard_widths(const LocalValue& v, Int axis) {
+    flow::Shape widths;
+    if (axis == 0) widths = v.spec.row_segments;
+    if (axis + 1 == Int(v.local.size())) widths = v.spec.logical.segments;
+    auto local = v.local.at(axis);
+    if (widths.empty() || !local) return {local};
+    Int full = 0;
+    for (auto n : widths) full = flow::checked_add(full, n);
+    auto degree = flow::divide(full, local);
+    for (auto& n : widths) n = flow::divide(n, degree);
+    return widths;
+}
+
+void Builder::bind_slice(Value& parent, const LocalValue& v, Index rank, const string& group) {
+    auto axis = shard_axis(v, group);
+    auto widths = shard_widths(v, axis);
+    auto member = layout.position(group, rank);
+    auto stride = v.strides.at(axis);
+    if (widths.size() == 1) {
+        parent.shift = narrow(Big(parent.shift) + Big(member) * v.local.at(axis) * stride);
+        return;
+    }
+    auto degree = candidate.mesh.degree(group);
+    auto bits = flow::bits(v.spec.logical.dtype);
+    Key key;
+    key.add(v.local);
+    key.add(v.strides);
+    key.add(v.offset);
+    key.add(parent.shift);
+    key.add(reinterpret_cast<uintptr_t>(parent.slice));
+    key.add(widths);
+    key.add(axis);
+    key.add(member);
+    key.add(degree);
+    key.add(bits);
+    if (!ctx.models.cache) key.add(values.size());
+    auto [it, fresh] = slices.try_emplace(key.take());
+    auto& slice = it->second;
+    if (fresh) {
+        slice.parent = parent.slice;
+        auto part = v;
+        Int first = 0;
+        for (auto width : widths) {
+            part.local[axis] = width;
+            part.elements = flow::prod(part.local);
+            auto start = narrow(Big(parent.shift) + Big(first) * stride);
+            Bit delta = (Bit(first) * (degree - 1) + Bit(member) * width) * stride * bits;
+            for (auto span : full_spans(part, start, false)) slice.pieces.push_back({span, delta});
+            first += width;
+        }
+        std::ranges::sort(slice.pieces, {}, [](const Slice::Piece& p) { return p.range.lo; });
+    }
+    parent.slice = &slice;
+}
+
+vector<Span> Slice::physical(const vector<Span>& spans) const {
+    vector<Span> result;
+    for (auto span : spans) {
+        auto it = std::lower_bound(pieces.begin(), pieces.end(), span.lo,
+                                   [](const Piece& p, Bit start) { return p.range.hi <= start; });
+        while (span.lo < span.hi) {
+            CM_CHECK(it != pieces.end() && it->range.lo <= span.lo, "unmapped segmented slice");
+            auto end = std::min(it->range.hi, span.hi);
+            result.push_back({span.lo + it->shift, end + it->shift});
+            span.lo = end;
+            ++it;
+        }
+    }
+    if (parent) return parent->physical(result);
+    return result;
+}
+
 Recipe recipe(const flow::Compute& compute, Bytes workspace) {
     Recipe result;
     result.workspace = workspace;

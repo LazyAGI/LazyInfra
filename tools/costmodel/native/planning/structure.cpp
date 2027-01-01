@@ -95,27 +95,44 @@ void inspect_exchanges(Structure& s) {
     }
 }
 
-void inspect_registrations(Structure& s) {
+void inspect_registrations(Structure& s, const std::vector<bool>& zero_cost) {
     const auto& graph = *s.g;
+    if (graph.allocations.empty()) return; // Accesses were validated by inspect_phases.
     std::vector<bool> reached(graph.phases.size()), seen(graph.allocations.size());
     std::vector<Index> queue;
     for (Index p = 0; p < graph.phases.size(); ++p) {
         const auto& phase = graph.phases[p];
-        const auto& cost = graph.profiles[phase.profile];
         if (s.exchange[p] || !phase.predecessors.empty() || !phase.writes.empty() ||
-            !cost.demands.empty() || cost.launch_ns != 0 || cost.workspace_bytes || phase.reads.empty())
+            phase.reads.empty() || !zero_cost[phase.profile])
             continue;
         if (!std::all_of(phase.reads.begin(), phase.reads.end(), [&](const Access& a) {
                 return a.bytes == 0 && graph.allocations[a.allocation].persistent;
             })) continue;
-        for (const auto& a : phase.reads) {
-            if (seen[a.allocation])
-                throw Invalid(graph, "registrations", p, "duplicate allocation " + to_string(a.allocation));
-            seen[a.allocation] = true;
+        auto& first = s.reg[phase.rank];
+        for (Index i = 0; i < phase.reads.size(); ++i) {
+            const auto block = phase.reads[i].allocation;
+            if (seen[block]) {
+                // Only a registration on this rank can have read the same block.
+                auto prior = first.value_or(p);
+                auto find = [&](Index at) -> Index {
+                    const auto& reads = graph.phases[at].reads;
+                    return std::ranges::find(reads, block, &Access::allocation) - reads.begin();
+                };
+                auto position = find(prior);
+                if (position == graph.phases[prior].reads.size()) {
+                    prior = p;
+                    position = find(prior);
+                }
+                throw Invalid(graph, "registrations", p, "duplicate allocation " + to_string(block) +
+                    " on rank " + to_string(phase.rank) + " read " + to_string(i) +
+                    " conflicts with phase " + to_string(prior) + " read " + to_string(position));
+            }
+            seen[block] = true;
         }
-        if (s.reg[phase.rank])
-            throw Invalid(graph, "registrations", p, "second registration on rank " + to_string(phase.rank));
-        s.reg[phase.rank] = p;
+        if (first)
+            throw Invalid(graph, "registrations", p, "second registration on rank " + to_string(phase.rank) +
+                " conflicts with phase " + to_string(*first));
+        first = p;
         reached[p] = true;
         queue.push_back(p);
     }
@@ -147,12 +164,15 @@ Structure inspect(const DistributedIR& graph) {
         if (!valid(resource.kind) || resource.capacity <= 0)
             throw Invalid(graph, "resources", u, "invalid kind or nonpositive capacity");
     }
+    std::vector<bool> zero_cost(graph.allocations.empty() ? 0 : graph.profiles.size());
     for (Index i = 0; i < graph.profiles.size(); ++i) {
         const auto& profile = graph.profiles[i];
         if (profile.launch_ns < 0) throw Invalid(graph, "profiles", i, "negative launch time");
         for (const auto& demand : profile.demands)
             if (!valid(demand.kind) || demand.amount < 0)
                 throw Invalid(graph, "profiles", i, "invalid demand");
+        if (!zero_cost.empty())
+            zero_cost[i] = profile.demands.empty() && profile.launch_ns == 0 && !profile.workspace_bytes;
     }
     for (Index a = 0; a < graph.allocations.size(); ++a)
         if (graph.allocations[a].rank >= graph.ranks.size())
@@ -168,34 +188,41 @@ Structure inspect(const DistributedIR& graph) {
     std::iota(s.root.begin(), s.root.end(), Index{0});
     inspect_phases(s);
     inspect_exchanges(s);
-    inspect_registrations(s);
+    inspect_registrations(s, zero_cost);
     return s;
 }
 
 void check_rows(const Structure& s, std::span<const Submission> rows) {
     const auto& graph = *s.g;
     const auto n = graph.phases.size();
-    std::vector<bool> submitted(n), started(graph.ranks.size());
-    std::vector<std::optional<Index>> waited(n);
+    struct Seen {
+        Index submitted, waited;
+    };
+    const Index absent = rows.size();
+    std::vector<Seen> seen(n, {absent, absent});
+    std::vector<bool> started(graph.ranks.size());
     for (Index i = 0; i < rows.size(); ++i) {
         const auto& row = rows[i];
         const auto p = row.phase;
-        if (p >= n || submitted[p])
-            throw Invalid(graph, "submissions", i, "invalid or duplicate phase " + to_string(p));
+        if (p >= n) throw Invalid(graph, "submissions", i, "invalid phase " + to_string(p));
         const auto rank = graph.phases[p].rank;
+        if (seen[p].submitted != absent)
+            throw Invalid(graph, "submissions", i, "duplicate phase " + to_string(p) + " on rank " +
+                to_string(rank) + " conflicts with submission " + to_string(seen[p].submitted));
         if (!started[rank] && s.reg[rank] && (s.reg[rank] != p || !row.waits.empty()))
             throw Invalid(graph, "submissions", i, "registration must be first without waits on rank " +
                 to_string(rank));
         for (const auto parent : row.waits) {
-            if (parent >= n || parent == p || waited[parent] == i)
+            if (parent >= n || parent == p || seen[parent].waited == i)
                 throw Invalid(graph, "submissions", i, "invalid wait " + to_string(parent) +
                     " for phase " + to_string(p));
-            waited[parent] = i;
+            seen[parent].waited = i;
         }
-        submitted[p] = started[rank] = true;
+        seen[p].submitted = i;
+        started[rank] = true;
     }
     for (Index p = 0; p < n; ++p)
-        if (!submitted[p]) throw Invalid(graph, "missing", p, "phase not submitted");
+        if (seen[p].submitted == absent) throw Invalid(graph, "missing", p, "phase not submitted");
 }
 
 }  // namespace costmodel::planning

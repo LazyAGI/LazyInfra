@@ -33,6 +33,8 @@ struct Quote {
     const Recipe& work;
     boost::container::small_vector<Item, 4> items;
     TimeNs launch = 0;
+    const string* source = nullptr;
+    const string* destination = nullptr;
 
     string profile_key() const {
         Key k;
@@ -47,12 +49,18 @@ struct Quote {
     }
 
     std::shared_ptr<const WorkProfile> price(const RequestContext& ctx, Prediction& report,
-                                             const string& profile, const string& rule) const {
+                                             const string& profile, const string& rule, Index price_template) const {
         Key k;
         if (ctx.models.cache) {
             k.add(rule);
+            k.add(price_template);
             k.add(profile);
             k.add(reinterpret_cast<uintptr_t>(ctx.hardware.model.get()));
+            k.add(bool(source));
+            if (source) {
+                k.add(*source);
+                k.add(*destination);
+            }
             for (const auto& item : items) {
                 k.add(item.capability);
                 k.add(item.capacity->str());
@@ -138,6 +146,8 @@ class Binding {
             CM_REQUIRE(CandidateRejected, link, c.candidate_id, " rank ", stage.rank, " phase ", id,
                        " missing route ", d.device_id, " -> ", dest);
             quote.launch = link->latency_ns;
+            quote.source = &d.device_id;
+            quote.destination = &dest;
             quote.items.push_back({ResourceKind::link, field("link") + field(link->resource_id),
                                    &link->bytes_per_ns, message.bytes});
         }
@@ -174,7 +184,7 @@ void fill(RequestContext& ctx, const Binding& binding, const RankRequirements& q
         for (size_t i = start; i < stop; ++i) {
             auto quote = binding.quote(i, ctx.models.cache ? &routes : nullptr);
             auto key = quote.profile_key();
-            auto profile = quote.price(ctx, batch.report, key, q.rules.at(i));
+            auto profile = quote.price(ctx, batch.report, key, q.rules.at(i), q.phases[i].price_template);
             batch.rows.push_back({std::move(quote), std::move(key), std::move(profile)});
             auto& s = q.phases[i];
             auto& p = graph.phases[i];
@@ -236,10 +246,12 @@ void fill(RequestContext& ctx, const Binding& binding, const RankRequirements& q
                 }
             }
         }
+        progress.block();
     }
 }
 
-void check_graph(const Binding& binding, const RankRequirements& q, const DistributedIR& graph) {
+void check_graph(RequestContext& ctx, const Binding& binding, const RankRequirements& q,
+                 const DistributedIR& graph) {
     auto& id = graph.candidate_id;
     CM_CHECK(!graph.mock && graph.by_microbatch == q.by_microbatch &&
              std::ranges::equal(graph.partitions, q.partitions, same_part), id, " mismatched partitions");
@@ -256,6 +268,9 @@ void check_graph(const Binding& binding, const RankRequirements& q, const Distri
     vector<bool> used(graph.profiles.size());
     for (auto& r : graph.resources)
         CM_CHECK(resources.insert(r.key).second, id, " duplicated physical resource ", r.key);
+    // This binding fixes hardware, endpoints and routing rules. Never trust
+    // compiler selections or carry a route across independent verifications.
+    Routes routes;
     for (Index i = 0; i < q.phases.size(); ++i) {
         const auto& p = graph.phases[i];
         const auto& s = q.phases[i];
@@ -263,7 +278,7 @@ void check_graph(const Binding& binding, const RankRequirements& q, const Distri
                  p.predecessors == s.predecessors && std::ranges::equal(p.reads, s.reads, same_access) &&
                  std::ranges::equal(p.writes, s.writes, same_access), id, " rank ", s.rank,
                  " phase ", i, " identity, predecessors or accesses differ");
-        auto expected = binding.quote(i);
+        auto expected = binding.quote(i, ctx.models.cache ? &routes : nullptr);
         const auto& profile = graph.profiles.at(p.profile);
         used.at(p.profile) = true;
         CM_CHECK(profile.launch_ns == expected.launch && profile.workspace_bytes == expected.work.workspace &&
@@ -280,21 +295,17 @@ void check_graph(const Binding& binding, const RankRequirements& q, const Distri
         }
     }
     CM_CHECK(resources.empty() && std::ranges::find(used, false) == used.end(), id, " unused price rows");
+    increment(ctx.report.calls, "verify_route", ctx.models.cache ? routes.size() : q.messages.size());
 }
 
-} // namespace
-} // namespace rank
-
-Graph materialize(RequestContext& ctx, const RankRequirements& q, std::shared_ptr<const Workload> w,
-                  Hardware h, const ParallelCandidate& c) {
-    CM_CHECK(original(ctx.hardware.model, h) && owned(w) && ctx.validated_workload == w.get(),
-             "unexpected workload or hardware");
-    rank::Binding binding(ctx, q, c);
+Graph build_graph(RequestContext& ctx, const RankRequirements& q, const std::shared_ptr<const Workload>& w,
+                  const Hardware& h, const ParallelCandidate& c) {
+    Binding binding(ctx, q, c);
     auto graph = std::make_shared<DistributedIR>();
     graph->candidate_id = c.candidate_id;
     graph->workload_id = w->workload_id;
-    graph->workload = std::move(w);
-    graph->hardware = std::move(h);
+    graph->workload = w;
+    graph->hardware = h;
     graph->candidate = std::make_shared<ParallelCandidate>(c);
     graph->partitions = q.partitions;
     graph->by_microbatch = q.by_microbatch;
@@ -304,21 +315,38 @@ Graph materialize(RequestContext& ctx, const RankRequirements& q, std::shared_pt
     graph->ranks.reserve(q.ranks.size());
     for (Index r = 0; r < q.ranks.size(); ++r) graph->ranks.push_back(binding.placed(r));
 
-    rank::fill(ctx, binding, q, *graph);
-    planning::inspect(*graph);
+    fill(ctx, binding, q, *graph);
+    ctx.rank->retry_pure([&] { planning::inspect(*graph); });
     return graph;
+}
+
+} // namespace
+} // namespace rank
+
+Graph materialize(RequestContext& ctx, const RankRequirements& q, std::shared_ptr<const Workload> w,
+                  Hardware h, const ParallelCandidate& c) {
+    rank::EntryBudget budget(ctx);
+    CM_CHECK(original(ctx.hardware.model, h) && original(ctx.validated_workload, w),
+             "unexpected workload or hardware");
+    prepare_rank(ctx);
+    return ctx.rank->retry_pure([&] { return rank::build_graph(ctx, q, w, h, c); });
 }
 
 Graph compile_rank(RequestContext& ctx, const flow::ModelSet& models, std::shared_ptr<const Workload> w,
                    Hardware h, const ParallelCandidate& c, Graph previous) {
+    rank::EntryBudget budget(ctx);
     CM_CHECK(owned(w) && owned(h), "missing workload or hardware ownership");
-    if (!original(ctx.hardware.model, h)) ctx.hardware = index_hardware(h);
-    rank::check_placement(ctx, c);
+    prepare_rank(ctx);
+    ctx.rank->retry_pure([&] {
+        if (!original(ctx.hardware.model, h)) ctx.hardware = index_hardware(h);
+        rank::check_placement(ctx, c);
+        bind_rank_inputs(ctx, models, *w, w);
+    });
     std::vector<flow::Stats> attempts;
     try {
         auto need = rank::derive_impl(ctx, models, *w, c, std::move(previous), attempts, "compile_partition");
         auto graph = materialize(ctx, *need, w, h, c);
-        offer(ctx, c, std::move(need));
+        ctx.rank->retry_pure([&] { offer(ctx, c, need); });
         return graph;
     } catch (const CandidateRejected& e) {
         // A shared computation may propagate the same exception to several
@@ -329,21 +357,32 @@ Graph compile_rank(RequestContext& ctx, const flow::ModelSet& models, std::share
     }
 }
 
-void verify_rank(RequestContext& ctx, const flow::ModelSet& models, const Workload& w,
-                 const ParallelCandidate& c, const Graph& graph, Needs need) {
+planning::Structure verify_rank_structure(RequestContext& ctx, const flow::ModelSet& models, const Workload& w,
+                                          const ParallelCandidate& c, const Graph& graph, Needs need) {
+    rank::EntryBudget budget(ctx);
     CM_CHECK(owned(graph) && original(ctx.hardware.model, graph->hardware) && graph->workload.get() == &w,
              "unexpected graph ownership");
+    prepare_rank(ctx);
+    ctx.rank->retry_pure([&] { bind_rank_inputs(ctx, models, w, graph->workload); });
     try {
         if (!need) {
             std::vector<flow::Stats> attempts;
             need = rank::derive_impl(ctx, models, w, c, {}, attempts, "verify_partition");
         }
-        CM_CHECK(need->key == demand_key(ctx, models, w, c), "wrong candidate evidence");
-        planning::inspect(*graph);
-        rank::check_graph(rank::Binding(ctx, *need, c), *need, *graph);
+        return ctx.rank->retry_pure([&] {
+            CM_CHECK(need->key == demand_key(ctx, models, w, c), "wrong candidate evidence");
+            auto structure = planning::inspect(*graph);
+            rank::check_graph(ctx, rank::Binding(ctx, *need, c), *need, *graph);
+            return structure;
+        });
     } catch (const CandidateRejected& e) {
         CM_THROW(flow::Error, c.candidate_id, " infeasible graph from compiler: ", e.what());
     }
+}
+
+void verify_rank(RequestContext& ctx, const flow::ModelSet& models, const Workload& w,
+                 const ParallelCandidate& c, const Graph& graph, Needs need) {
+    verify_rank_structure(ctx, models, w, c, graph, std::move(need));
 }
 
 Graph RankCompiler::compile(const flow::ModelSet& models, std::shared_ptr<const Workload> w,

@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "ir/model.hpp"
+#include "common/length_reads.hpp"
 #include "common/types.hpp"
 
 namespace costmodel {
@@ -13,12 +14,14 @@ namespace costmodel {
 // A rank-2 floating activation is [T,H] unless B or S identifies a batch.
 inline std::optional<std::pair<Index, Index>> token_capacity(const flow::Json& inputs,
                                                              const flow::Json& symbols) {
+    using flow::json_text::operator==;
     std::optional<std::pair<Index, Index>> size;
     int best = -1;
     for (auto& spec : inputs) {
         const auto& dims = spec.at("shape");
         if (dims.empty()) continue;
-        bool symbolic = flow::has(dims, "S");
+        auto symbol = std::find_if(dims.begin(), dims.end(), flow::json_text::equal_to("S"));
+        bool symbolic = symbol != dims.end();
         bool batch = spec.value("batch", true);
         int priority = 2 * int(batch) + int(symbolic);
         if (priority < best) continue;
@@ -26,7 +29,7 @@ inline std::optional<std::pair<Index, Index>> token_capacity(const flow::Json& i
         bool batched = batch && (dims.size() >= 3 ||
                                  (dims.size() == 2 && (dims[0] == "B" || dims[1] == "S" ||
                                                        !flow::floating(spec.value("dtype", "bf16")))));
-        auto axis = symbolic ? std::find(dims.begin(), dims.end(), "S") - dims.begin() : int(batched);
+        auto axis = symbolic ? symbol - dims.begin() : int(batched);
         std::pair<Index, Index> current{batched ? shape[0] : 1, shape.at(axis)};
         if (priority > best)
             size = current;
@@ -59,6 +62,7 @@ struct Workload {
                              *std::max_element(m.sequence_lengths.begin(), m.sequence_lengths.end()) <=
                                  capacity->second,
                          "sequence lengths exceed input dimensions");
+                LengthReads::add("walk", m.sequence_lengths.size());
             }
             Index total = 0;
             for (auto length : m.sequence_lengths) {
@@ -66,6 +70,7 @@ struct Workload {
                          "invalid sequence length");
                 total += length;
             }
+            LengthReads::add("walk", m.sequence_lengths.size());
             CM_CHECK(m.effective_tokens <= total, "invalid effective_tokens");
             result.push_back({m.inputs, m.symbols});
         }

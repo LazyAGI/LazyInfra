@@ -13,7 +13,9 @@ struct PythonPlanner : ParallelPlanner, py::trampoline_self_life_support {
                                           std::shared_ptr<const HardwareModel> hardware,
                                           const std::vector<ParallelCandidate>& space) const override {
         // An extension may retain the handles after predict() releases its stack.
-        PYBIND11_OVERRIDE(std::vector<ParallelCandidate>, ParallelPlanner, search, BoundModels(graphs),
+        BoundModels snapshot(graphs);
+        snapshot.callback = true;
+        PYBIND11_OVERRIDE(std::vector<ParallelCandidate>, ParallelPlanner, search, std::move(snapshot),
                           workload, hardware, std::vector<ParallelCandidate>(space));
     }
 };
@@ -24,7 +26,15 @@ struct PythonCompiler : DistributedCompiler, py::trampoline_self_life_support {
                   Graph previous) const override {
         py::gil_scoped_acquire lock;
         if (auto fn = py::get_override(this, "compile")) {
-            auto call = std::make_shared<BoundModels>(graphs, previous);
+            auto call = std::make_shared<BoundModels>(graphs, std::move(previous));
+            call->callback = true;
+            struct ReleaseHint {
+                BoundModels& models;
+                ~ReleaseHint() {
+                    models.previous.reset();
+                    models.attempts.clear();
+                }
+            } release_hint{*call};
             try {
                 return fn(call, workload, hardware, ParallelCandidate(candidate)).cast<Graph>();
             } catch (py::error_already_set& e) {

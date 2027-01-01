@@ -40,6 +40,16 @@ vector<LocalId> results(const PartitionedIR& ir) {
         CM_CHECK(grad && ir.value(grad).gradient_of == x, "missing requested input gradient ", ref);
         result.push_back(grad);
     }
+    for (const auto& p : ir.parameters) {
+        auto grad = ir.value(p.resident).gradient;
+        if (grad && ir.value(grad).alias_of) result.push_back(grad);
+    }
+    // A block without real accesses receives one publication, at the first
+    // exported definition. External results precede every phase in the batch.
+    std::ranges::sort(result, {}, [&](LocalId ref) {
+        auto producer = ir.value(ref).producer;
+        return std::pair(producer ? producer.index + 1 : 0, ref.index);
+    });
     return result;
 }
 
@@ -66,7 +76,7 @@ void check_states(const PartitionedIR& ir, const PartitionedIR& first) {
         const auto& grad = ir.value(w.gradient);
         CM_CHECK(grad.gradient_of == p.resident && grad.spec == first.value(ref.gradient).spec,
                  "missing or inconsistent final gradient ", w.name);
-        gradients += ir.storage.at(grad.storage.index).capacity;
+        gradients += grad.bytes; // The summary counts logical slices, not shared root capacities.
         if (p.trainable) optimizer += Big(8) * p.optimizer_elements;
     }
     const auto& summary = ir.summary();
@@ -116,6 +126,15 @@ Index Builder::create(const PartitionedIR& ir, Index rank, LocalId ref, bool per
     return value;
 }
 
+Index Builder::gradient(const PartitionedIR& ir, Index rank, LocalId ref) {
+    auto& v = ir.value(ref);
+    auto& state = resident[rank].at(ir.value(v.gradient_of).name);
+    CM_CHECK(state.gradient != absent, "missing resident gradient ", v.name);
+    if (state.assigned) return create(ir, rank, ref, true);
+    state.assigned = true;
+    return state.gradient;
+}
+
 Index Builder::bind(Index m, Index rank, LocalId ref) {
     const auto& ir = partition(m);
     auto& table = bindings.at(m)[rank];
@@ -130,24 +149,12 @@ Index Builder::bind(Index m, Index rank, LocalId ref) {
         CM_CHECK(src.storage == v.storage && v.producer, "invalid alias ", v.name);
         auto parent = values.at(bind(m, rank, v.alias_of));
         auto& transfer = ir.phase(v.producer).comm;
-        if (transfer.kind == "Slice") {
-            auto shard = v.spec.at(transfer.group);
-            CM_CHECK(shard.starts_with("S"), "missing slice axis ", v.name);
-            Int axis = std::stoll(shard.substr(1));
-            if (axis < 0) axis += Int(v.local.size());
-            CM_REQUIRE(CandidateRejected, axis != Int(v.local.size()) - 1 ||
-                       v.spec.logical.segments.empty(), "ambiguous segmented slice ", v.name);
-            parent.shift = narrow(Big(parent.shift) + Big(layout.position(transfer.group, rank)) *
-                                  v.local.at(axis) * v.strides.at(axis));
-        }
+        if (transfer.kind == "Slice") bind_slice(parent, v, rank, transfer.group);
         value = values.size();
-        values.push_back({parent.block, parent.version, parent.shift});
+        values.push_back({parent.block, parent.version, parent.shift, absent, false, &v, parent.slice});
     } else if (v.gradient_of && ir.value(v.gradient_of).origin == flow::Origin::Parameter &&
                ir.value(v.gradient_of).gradient == ref) {
-        auto& state = resident[rank].at(ir.value(v.gradient_of).name);
-        CM_CHECK(state.gradient != absent, "missing resident gradient ", v.name);
-        value = state.assigned ? create(ir, rank, ref, true) : state.gradient;
-        state.assigned = true;
+        value = gradient(ir, rank, ref);
     } else {
         value = create(ir, rank, ref);
     }
@@ -156,15 +163,15 @@ Index Builder::bind(Index m, Index rank, LocalId ref) {
 }
 
 Index Builder::phase(Order position, Index rank, Index batch, const LocalPhase* op,
-                     const string& role, Recipe work) {
+                     const string& role, Recipe work, Index price_template) {
     auto [it, fresh] = recipes.try_emplace({work.compute, work.workspace}, q.recipes.size());
     if (fresh) q.recipes.push_back(std::move(work));
     auto number = [](Index i) { return field(i == absent ? "-" : std::to_string(i)); };
     string path;
     string rule = role;
     if (op) {
+        auto& ir = batch == absent ? *q.partitions.front() : partition(batch);
         if (op->node) {
-            auto& ir = batch == absent ? *q.partitions.front() : partition(batch);
             auto& node = ir.model->nodes.at(op->node.index);
             path += field(node.path);
             rule = node.op;
@@ -172,6 +179,16 @@ Index Builder::phase(Order position, Index rank, Index batch, const LocalPhase* 
         path += field(op->owner) + field(op->name) + field(flow::period_name(op->period));
         if (!op->comm.kind.empty() && op->comm.count)
             path += field(op->comm.group) + number(layout.position(op->comm.group, rank));
+        if (ctx.models.cache && !price_template) {
+            Key key;
+            key.add("collective");
+            key.add(layout_id(ir, *op, false));
+            key.add(role);
+            if (op->comm.count > 1) key.add(position.call);
+            key.add(position.part);
+            if (!op->comm.group.empty()) key.add(layout.position(op->comm.group, rank));
+            price_template = ctx.rank->price_template(key.take());
+        }
     }
     path += number(batch) + number(batch == absent ? absent : ordinal.at(batch)) +
             number(position.batch) + number(position.step) +
@@ -184,6 +201,7 @@ Index Builder::phase(Order position, Index rank, Index batch, const LocalPhase* 
     stage.rank = rank;
     stage.instance = index;
     stage.recipe = it->second;
+    stage.price_template = price_template;
     if (registration.at(rank) != absent) stage.predecessors.push_back(registration[rank]);
     return index;
 }
@@ -191,25 +209,44 @@ Index Builder::phase(Order position, Index rank, Index batch, const LocalPhase* 
 void Builder::register_states() {
     const auto& first = *q.partitions.front();
     for (auto& part : q.partitions) check_states(*part, first);
-    vector<vector<const flow::LocalParameter*>> states(first.mesh.pp);
-    for (auto& param : first.parameters)
-        states.at(first.value(param.resident).spec.stage).push_back(&param);
+    vector<vector<size_t>> states(first.mesh.pp);
+    for (size_t i = 0; i < first.parameters.size(); ++i)
+        states.at(first.value(first.parameters[i].resident).spec.stage).push_back(i);
     for (Index r = 0; r < layout.size; ++r) {
         auto& params = states.at(layout.position("pp", r));
         if (params.empty()) continue;
         auto id = registration[r] = phase({}, r, absent, nullptr, "register");
-        for (auto p : params) {
-            const auto& w = first.value(p->resident);
+        auto& batches = queue.at(layout.replica(r));
+        auto& ir = batches.empty() ? first : partition(batches.front());
+        vector<LocalId> aliases;
+        for (auto index : params) {
+            const auto& p = ir.parameters[index];
+            const auto& w = ir.value(p.resident);
             auto& storage = resident[r][w.name];
-            storage.weight = create(first, r, p->resident, true);
+            storage.weight = create(ir, r, p.resident, true);
             occupy(id, storage.weight);
             q.ranks[r].N += w.elements;
-            if (p->needs_gradient) {
-                storage.gradient = create(first, r, w.gradient, true);
-                occupy(id, storage.gradient);
+            if (p.needs_gradient) {
+                if (ir.value(w.gradient).alias_of) aliases.push_back(w.gradient);
+                else {
+                    storage.gradient = create(ir, r, w.gradient, true);
+                    occupy(id, storage.gradient);
+                }
             }
-            if (p->trainable && p->optimizer_elements)
-                occupy(id, allocate(r, narrow(Big(p->optimizer_elements) * 8), true));
+            if (p.trainable && p.optimizer_elements)
+                occupy(id, allocate(r, narrow(Big(p.optimizer_elements) * 8), true));
+        }
+        // Resolve aliases after all weights and directly produced slots exist.
+        // Reuse the first result's actual root even if several gradients share it.
+        for (auto ref : aliases) {
+            auto& v = ir.value(ref);
+            auto& state = resident[r].at(ir.value(v.gradient_of).name);
+            state.gradient = batches.empty() ? allocate(r, v.bytes, true)
+                                             : bind(batches.front(), r, ir.storage.at(v.storage.index).owner);
+            state.assigned = true;
+            auto block = values[state.gradient].block;
+            q.allocations[block].persistent = true;
+            if (!referenced[block]) occupy(id, state.gradient);
         }
     }
     resident_count = q.allocations.size();
@@ -227,7 +264,17 @@ void Builder::local(const PartitionedIR& ir, const LocalPhase& op, Order pos, In
         }
     }
     auto task = pattern(ir, op, rank, offsets);
-    auto id = phase(pos, rank, m, &op, "local", task->work);
+    auto id = phase(pos, rank, m, &op, "local", task->work, task->price_template);
+    if (task->position) {
+        const auto& cost = *task->position;
+        const auto& members = layout.group(cost.axis, rank);
+        auto [it, first] = adjustment_by_leader.try_emplace(members.front(), q.adjustments.size());
+        if (first) q.adjustments.emplace_back(cost.quantity, cost.axis, members.size(), cost.expected);
+        auto& group = q.adjustments.at(it->second);
+        auto slot = layout.position(cost.axis, rank);
+        CM_CHECK(group.expected == cost.expected && members.at(slot) == rank, op.id(), " adjustment mismatch");
+        group.record(slot, id, cost.estimate, cost.actual);
+    }
     size_t index = 0;
     for (auto slot : task->dependencies) dependencies.emplace_back(slots.at(slot), id);
     for (const auto& port : task->reads) transfer(id, slots.at(index++), port, false);
@@ -236,11 +283,18 @@ void Builder::local(const PartitionedIR& ir, const LocalPhase& op, Order pos, In
         define(value, id);
         transfer(id, value, port, true);
     }
+    publish_aliases(op, rank, m, id);
+    CM_CHECK(index == slots.size(), "mismatched pattern ", op.id());
+}
+
+void Builder::publish_aliases(const LocalPhase& op, Index rank, Index m, Index id, Index invocation) {
+    if (m == absent) return;
     for (auto [dst, src] : op.aliases) {
         dependencies.emplace_back(bind(m, rank, src), id);
-        define(bind(m, rank, dst), id);
+        auto alias = bind(m, rank, dst);
+        if (invocation) segments[alias].push_back(id);
+        else define(alias, id);
     }
-    CM_CHECK(index == slots.size(), "mismatched pattern ", op.id());
 }
 
 void Builder::retain(Index m, Index rank, LocalId ref, Index& publication) {
@@ -251,7 +305,9 @@ void Builder::retain(Index m, Index rank, LocalId ref, Index& publication) {
     CM_CHECK(item.initial || item.producer != absent, "missing result ", v.name, " batch ", m,
              " rank ", rank);
     q.allocations[block].persistent = true;
-    for (auto range : full_spans(v, item.shift, false))
+    auto spans = full_spans(v, item.shift, false);
+    if (item.slice) spans = item.slice->physical(spans);
+    for (auto range : spans)
         touches[block].push_back({range, absent, item.version, Use::pin});
     if (referenced.at(block)) return;
     if (item.producer == absent && publication == absent)
@@ -303,8 +359,18 @@ void Builder::summarize() {
     }
 }
 
-void expand(RequestContext& ctx, RankRequirements& q, const ParallelCandidate& candidate) {
+void expand(RequestContext& ctx, RankRequirements& q, const ParallelCandidate& candidate,
+            const string& policy_key, bool cache_patterns) {
     Builder b(ctx, q, candidate);
+    b.cache_patterns = cache_patterns;
+    if (ctx.models.cache) {
+        auto& ws = *ctx.rank;
+        std::lock_guard guard(ws.mutex);
+        auto [it, fresh] = ws.policies.try_emplace(policy_key, ws.policies.size());
+        b.policy_id = it->second;
+        increment(fresh ? ctx.report.cache_misses : ctx.report.cache_hits, "pattern_policy");
+        if (fresh) increment(ctx.report.calls, "pattern_policy");
+    }
     b.register_states();
     b.expand_sites();
     b.retain_results();

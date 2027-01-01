@@ -51,6 +51,11 @@ def payload(graph, rank):
 
 
 def snapshot(graph):
+    def kind(value):
+        # Keep the enum's exact type and value without retaining native wrappers
+        # in the reference snapshot across worker allocation measurements.
+        return type(value), int(value)
+
     def accesses(rows):
         return [(a.value, a.allocation, a.version, a.offset, a.bytes) for a in rows]
 
@@ -58,8 +63,8 @@ def snapshot(graph):
         [graph.partitions[i].summary for i in graph.by_microbatch],
         [(r.device, r.capacity_bytes) for r in graph.ranks],
         [(a.rank, a.bytes, a.persistent) for a in graph.allocations],
-        [(r.key, r.kind, r.capacity) for r in graph.resources],
-        [(p.launch_ns, p.workspace_bytes, [(d.kind, d.amount) for d in p.demands]) for p in graph.profiles],
+        [(r.key, kind(r.kind), r.capacity) for r in graph.resources],
+        [(p.launch_ns, p.workspace_bytes, [(kind(d.kind), d.amount) for d in p.demands]) for p in graph.profiles],
         [(p.rank, p.logical_id, p.profile, list(p.resources), list(p.predecessors),
           accesses(p.reads), accesses(p.writes)) for p in graph.phases],
         [(e.kind, e.communicator, list(e.endpoints)) for e in graph.exchanges],
@@ -80,12 +85,16 @@ class RankTraining(unittest.TestCase):
             os.environ["COSTMODEL_WORKERS"] = str(workers)
             graph = compiler.compile(models, work, machine, candidate)
             self.assertEqual(graph.phase_count, 2 + 6 * len(rows))
+            self.assertEqual(demand(graph, graph.phases[74], Kind.COMPUTE), 256)
+            self.assertEqual(demand(graph, graph.phases[74], Kind.HBM), 192)
+            contents = snapshot(graph)
             del graph
             gc.collect()
-            return n._host_usage()[1:3]
+            return n._host_usage()[1:3], contents
 
         previous = os.environ.get("COSTMODEL_WORKERS")
         try:
+            gc.collect()
             baseline = run(1)
             for workers in (1, 2, 2, 1):
                 self.assertEqual(run(workers), baseline)
@@ -166,6 +175,18 @@ class RankTraining(unittest.TestCase):
                     sums = [sum(demand(g, p, Kind.COMPUTE) for p in g.phases
                                 if p.rank == r and "Sync.dp" in p.logical_id) for r in range(4)]
                     self.assertEqual(sums, [12, 11, 11, 11])
+                    for r in range(4):
+                        origin, = [p.writes[0] for p in g.phases if p.rank == r
+                                   and "#Wgrad" in p.logical_id and p.logical_id.endswith("#local")]
+                        first = g.phases[g.exchanges[0].endpoints[r]]
+                        reductions = [p for p in g.phases if p.rank == r and p.logical_id.endswith("#reduce")]
+                        self.assertEqual(len(reductions), 3)
+                        for j, step in enumerate([first, *reductions]):
+                            block = (r - 1 - j) % 4
+                            read, = [a for a in step.reads if a.bytes]
+                            self.assertEqual((read.allocation, read.version, read.value, read.offset, read.bytes),
+                                             (origin.allocation, origin.version, origin.value, 16 * block,
+                                              12 if block == 3 else 16))
                     for t, row in enumerate(g.exchanges):
                         self.assertEqual([g.phases[i].rank for i in row.endpoints], list(range(4)))
                         for r, i in enumerate(row.endpoints):
@@ -281,9 +302,10 @@ class RankPositions(unittest.TestCase):
                     self.assertEqual(sum(a.bytes for a in grad.writes), (vocab + 1) // 2 * dim * 4)
 
     def test_native_causal_query_positions(self):
-        n.register_op("RankCausal", n.Op("SparseAttention"), n.Schema(
-            "RankCausal", {"head": None, "causal": True}, ["Q", "KV", "Index"], ["Y"], ["Index"]
-        ))
+        if "RankCausal" not in n.operators():
+            n.register_op("RankCausal", n.Op("SparseAttention"), n.Schema(
+                "RankCausal", {"head": None, "causal": True}, ["Q", "KV", "Index"], ["Y"], ["Index"]
+            ))
         inputs = {"q": {"shape": [1, 4, 4], "sequence_parallel": True},
                   "kv": {"shape": [1, 4, 4]},
                   "i": {"shape": [1, 4, 4], "sequence_parallel": True, "dtype": "i32"}}
@@ -302,11 +324,16 @@ class RankPositions(unittest.TestCase):
                 result.writes = [n.Access("Y", count=2)]
                 return result
 
-        n.register_op("RankRepeat", Repeat())
+        if "RankRepeat" not in n.operators():
+            n.register_op("RankRepeat", Repeat())
         g = compile_graph("flow Net [x] -> [y] { [x] -> RankRepeat -> SiLU -> [y] }",
                           {"x": {"shape": [1, 1, 8]}}, Mesh(), goals=GradientTargets(targets=[]))
         producer, consumer = g.phases
         self.assertEqual([a.bytes for a in producer.writes], [16, 16])
+        first, second = producer.writes
+        self.assertEqual((first.value, first.allocation, first.version, first.offset),
+                         (second.value, second.allocation, second.version, second.offset))
+        self.assertEqual(demand(g, producer, Kind.HBM), 48)
         self.assertEqual(list(consumer.predecessors), [0])
 
     def test_repeated_allgather_republishes_new_versions(self):
@@ -321,7 +348,8 @@ class RankPositions(unittest.TestCase):
                 result.comm = n.Transfer("AllGather", "tp", result.comm.bytes, 2)
                 return result
 
-        n.register_op("RankGather", RepeatedGather())
+        if "RankGather" not in n.operators():
+            n.register_op("RankGather", RepeatedGather())
         source = """flow Net [x] -> [y] {
             [x] -> Linear<out:4,tp:column> -> RankGather<axis:feature> -> SiLU -> [y]
         }"""
@@ -347,7 +375,8 @@ class RankPositions(unittest.TestCase):
                 result.comm = n.Transfer("AllGather", "tp", result.comm.bytes // 2, 2)
                 return result
 
-        n.register_op("RankSegment", SegmentedGather())
+        if "RankSegment" not in n.operators():
+            n.register_op("RankSegment", SegmentedGather())
         source = """flow Net [x] -> [y] {
             [x] -> Linear<out:4,tp:column> -> RankSegment<axis:feature> -> SiLU -> [y]
         }"""

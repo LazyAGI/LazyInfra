@@ -18,8 +18,13 @@ struct Totals {
     }
 
     Json portable() const {
-        return {{"phases", phases}, {"compute", compute}, {"read_bytes", read},
-                {"write_bytes", write}, {"send_bytes", send}};
+        Json result = Json::object();
+        result["phases"] = phases;
+        result["compute"] = compute;
+        result["read_bytes"] = read;
+        result["write_bytes"] = write;
+        result["send_bytes"] = send;
+        return result;
     }
 };
 

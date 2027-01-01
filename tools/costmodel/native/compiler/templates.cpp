@@ -1,10 +1,12 @@
-#include "compiler/templates.hpp"
+#include "compiler/passes.hpp"
 #include "ir/key.hpp"
 #include "rank/observe.hpp"
 
 namespace costmodel::flow {
 
-static void check_partition(const PartitionContext& c, PartitionResult& r, Int stage, bool extension) {
+static void check_partition(const PartitionContext& c, PartitionResult& r, Int stage, const Node& node,
+                            const Weights& weights) {
+    const bool extension = !node.builtin;
     const auto& logical = c.op.logical;
     auto check = [&](auto& locals, const auto& specs, bool activation) {
         CM_CHECK_EQ(locals.keys(), specs.keys(), "partition changed port order");
@@ -45,12 +47,13 @@ static void check_partition(const PartitionContext& c, PartitionResult& r, Int s
         if (r.grad_groups.contains(port)) continue;
         auto& axes = r.grad_groups[port];
         auto data = c.mesh.data_axes();
+        auto scatter = weights.scatter_group(node.params.at(port));
         for (auto& group : data) {
             // An assigned microbatch is already local to one DP replica. An
             // explicit gradient collective still applies to its parameters.
             auto* scope = rank::Observe::active;
             if (w.at(group) == "R" && (c.x().at(group).starts_with("S") ||
-                (scope && scope->synchronize(c.mesh, group)))) axes.push_back(group);
+                (scope && scope->synchronize(c.mesh, group, scatter)))) axes.push_back(group);
         }
         for (auto& [group, p] : c.x().layout)
             if (!has(data, group) && p.starts_with("S") && w.at(group) == "R" && c.mesh.degree(group) > 1)
@@ -58,7 +61,8 @@ static void check_partition(const PartitionContext& c, PartitionResult& r, Int s
     }
 }
 
-std::shared_ptr<const Plan> Templates::bind(const Node& n, const Ports<LocalTensorSpec>& inputs) {
+std::shared_ptr<const Plan> Templates::bind(const Node& n, const Ports<LocalTensorSpec>& inputs,
+                                            const Weights& weights) {
     std::string key;
     // IDs encode the logical inputs, arguments, declarations and gradient ports.
     // Each compiler owns this table for one model, mesh and implementation set.
@@ -66,6 +70,9 @@ std::shared_ptr<const Plan> Templates::bind(const Node& n, const Ports<LocalTens
         Key k;
         k.add(n.backward_id.index);
         k.add(inputs);
+        // Identical layers may store the same parameter port differently.
+        if (rank::Observe::active)
+            for (const auto& [port, id] : n.params) k.add(weights.scatter_group(id));
         key = k.take();
         if (auto it = plans.find(key); it != plans.end()) {
             ++stats.partition.hits;
@@ -95,7 +102,7 @@ std::shared_ptr<const Plan> Templates::bind(const Node& n, const Ports<LocalTens
     auto* scope = rank::Observe::active;
     result->local = scope && (n.callbacks & Partition) ? scope->partition(n, c) : n.rule->partition(c);
     result->stage = stage;
-    check_partition(c, result->local, stage, !n.builtin);
+    check_partition(c, result->local, stage, n, weights);
     auto bound = n.callbacks & Workload ? n.rule->bind_workload(c, result->local) : Op::Profiler{};
     auto profile = [&](const Phase& declaration) {
         stats.workload.run(n.callbacks & Workload);

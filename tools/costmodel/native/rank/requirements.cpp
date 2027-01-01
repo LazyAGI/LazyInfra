@@ -37,21 +37,12 @@ void validate(RequestContext& ctx, const flow::ModelSet& models, const Workload&
               const ParallelCandidate& c) {
     CM_CHECK(!c.candidate_id.empty() && c.rejection.empty(), "invalid candidate ", c.candidate_id);
     CM_CHECK(ctx.hardware.model && !ctx.hardware.model->mock, "unvalidated hardware");
-    if (ctx.validated_workload != &w || ctx.models.by_microbatch != models.by_microbatch ||
-        !std::ranges::equal(ctx.models.models, models.models,
-                            [](const auto& a, const auto& b) { return original(a, b); })) {
-        auto inputs = validate_inputs(w);
-        match_inputs(inputs, models);
-        ctx.models = models;
-        ctx.inputs = std::move(inputs);
-        ctx.validated_workload = &w;
-    }
+    bind_rank_inputs(ctx, models, w);
     c.mesh.check();
-    ctx.models.cache = models.cache;
     c.check_replicas(w);
     auto& m = c.mesh;
     auto world = flow::prod({m.tp, m.cp, m.ep, m.dp, m.pp});
-    CM_REQUIRE(CandidateRejected, Index(world) <= ctx.hardware.by_id.size(),
+    CM_REQUIRE(CandidateRejected, Index(world) <= ctx.hardware.model->devices.size(),
                c.candidate_id, " requires ", world, " devices");
     if (ctx.constraints)
         CM_CHECK(ctx.constraints->state_bytes_per_parameter >= 0, "negative parameter state");
@@ -113,19 +104,56 @@ bool callbacks(const flow::Model& model) {
     });
 }
 
-string partition_key(const flow::Model& model, const ParallelCandidate& c, const flow::Json& policy) {
-    // A model owns its immutable node schema, rule and version handles.
-    Key k;
-    k.add(reinterpret_cast<uintptr_t>(model.get()));
-    k.add(c.mesh.portable().dump());
-    k.add(policy.dump());
-    return k.take();
+struct DemandDescription {
+    flow::Json policy;
+    string policy_key;
+    string key;
+};
+
+DemandDescription describe(RequestContext& ctx, const flow::ModelSet& models, const Workload& w,
+                           const ParallelCandidate& c) {
+    validate(ctx, models, w, c);
+    CM_CHECK(!models.models.empty() && owned(models.models.front()), "missing validated model");
+    // match_inputs establishes identical goals for every model. These are
+    // the only model fields used to normalize the candidate's policy.
+    auto policy = flow::effective_policy(*models.models.front(), c.policy);
+    Key common;
+    common.add(c.mesh.portable().dump());
+    common.add(policy.dump());
+    auto policy_key = common.take();
+
+    Key key;
+    key.add("ring-v1/terminal-v1");
+    key.add(reinterpret_cast<uintptr_t>(&w));
+    key.add(ctx.workload_generation);
+    key.add(policy_key);
+    key.add(models.models.size());
+    for (const auto& model : models.models)
+        key.add(reinterpret_cast<uintptr_t>(model.get()));
+    key.add(models.by_microbatch);
+    key.add(c.stage_by_layer.size());
+    for (const auto& [name, stage] : c.stage_by_layer) {
+        key.add(name);
+        key.add(stage);
+    }
+    key.add(c.replica_by_microbatch);
+    key.add(ctx.constraints.has_value());
+    if (ctx.constraints) {
+        key.add(ctx.constraints->reserve_bytes_per_rank);
+        key.add(ctx.constraints->state_bytes_per_parameter.str());
+    }
+    return {std::move(policy), std::move(policy_key), key.take()};
 }
 
 Part obtain(RequestContext& ctx, const flow::Model& model, size_t index, const ParallelCandidate& c,
-            const Graph& previous, bool reuse, vector<flow::Stats>& attempts, const string& stage) {
-    auto policy = flow::effective_policy(*model, c.policy);
-    auto key = partition_key(model, c, policy);
+            const DemandDescription& demand, const Graph& previous, bool reuse,
+            vector<flow::Stats>& attempts, const string& stage) {
+    // A model owns its immutable node schema, rule and version handles.
+    Key partition;
+    partition.add(reinterpret_cast<uintptr_t>(model.get()));
+    partition.add(demand.policy_key);
+    auto key = partition.take();
+    const auto& policy = demand.policy;
     auto& state = *ctx.rank;
     auto& report = ctx.report;
     std::ostringstream location;
@@ -188,10 +216,14 @@ Needs derive_impl(RequestContext& ctx, const flow::ModelSet& models, const Workl
     prepare_rank(ctx);
     size_t batch = 0;
     try {
-        auto key = demand_key(ctx, models, w, c);
+        auto demand = ctx.rank->retry_pure([&] { return describe(ctx, models, w, c); });
         bool cache = models.cache;
         vector<Part> parts;
-        vector<size_t> first(models.models.size(), w.microbatches.size());
+        auto first = ctx.rank->retry_pure([&] {
+            parts.reserve(models.models.size());
+            attempts.reserve(models.models.size());
+            return vector<size_t>(models.models.size(), w.microbatches.size());
+        });
         for (size_t m = 0; m < models.by_microbatch.size(); ++m) {
             auto& pos = first.at(models.by_microbatch[m]);
             pos = std::min(pos, m);
@@ -199,33 +231,31 @@ Needs derive_impl(RequestContext& ctx, const flow::ModelSet& models, const Workl
         for (size_t i = 0; i < models.models.size(); ++i) {
             batch = first[i];
             auto& model = models.models[i];
-            auto reuse = models.cache && !callbacks(model);
+            bool custom = callbacks(model);
+            auto reuse = models.cache && !custom;
             cache &= reuse;
-            auto p = obtain(ctx, model, i, c, previous, reuse, attempts, stage);
-            check_layout(*p, c, batch);
+            auto partition = [&] { return obtain(ctx, model, i, c, demand, previous, reuse, attempts, stage); };
+            auto p = custom ? partition() : ctx.rank->retry_pure(partition);
+            ctx.rank->retry_pure([&] { check_layout(*p, c, batch); });
             parts.push_back(std::move(p));
         }
         Progress progress(ctx, "rank_requirements");
+        // A bounded retry keeps the full semantic price keys, but must not
+        // immediately refill the optional memo tables it just reclaimed.
+        bool keep_patterns = models.cache;
         auto build = [&] {
+            bool retain = std::exchange(keep_patterns, false);
             auto q = std::make_shared<RankRequirements>();
-            q->key = key;
+            q->key = demand.key;
             q->by_microbatch = models.by_microbatch;
             q->partitions = parts;
-            expand(ctx, *q, c);
+            expand(ctx, *q, c, demand.policy_key, retain);
             return q;
         };
-        auto lookup = [&] {
-            return ctx.rank->requirements.get(key, cache, ctx.report, "rank_requirements", build);
-        };
-        Needs result;
-        try {
-            result = lookup();
-        } catch (const HostLimit&) {
-            // The partition and its callback observations are already fixed.
-            // Only the uncommitted native expansion may be repeated.
-            ctx.rank->evict();
-            result = lookup();
-        }
+        auto result = ctx.rank->retry_pure([&] {
+            return ctx.rank->requirements.get(demand.key, cache && keep_patterns, ctx.report,
+                                              "rank_requirements", build);
+        });
         progress.count = result->phases.size();
         return result;
     } catch (const flow::PartitionError& e) {
@@ -237,35 +267,43 @@ Needs derive_impl(RequestContext& ctx, const flow::ModelSet& models, const Workl
 } // namespace rank
 
 void prepare_rank(RequestContext& ctx) {
+    rank::EntryBudget budget(ctx);
     if (!ctx.rank) ctx.rank = std::make_shared<RankWorkspace>();
+}
+
+void bind_rank_inputs(RequestContext& ctx, const flow::ModelSet& models, const Workload& w,
+                      std::shared_ptr<const Workload> owner) {
+    rank::EntryBudget budget(ctx);
+    bool same = ctx.validated_workload.get() == &w;
+    if (owner) {
+        CM_CHECK(owner.get() == &w && owned(owner), "invalid workload ownership");
+        CM_CHECK(!same || original(ctx.validated_workload, owner), "workload owner changed");
+    }
+    if (!same || ctx.models.by_microbatch != models.by_microbatch ||
+        !std::ranges::equal(ctx.models.models, models.models,
+                            [](const auto& a, const auto& b) { return original(a, b); })) {
+        auto inputs = validate_inputs(w);
+        match_inputs(inputs, models);
+        auto generation = count_sum(ctx.workload_generation, !same);
+        if (&ctx.models != &models) ctx.models = flow::ModelSet(models);
+        ctx.inputs = std::move(inputs);
+        // Cached demands can outlive the previously validated object. A new
+        // validation at a recycled address must use a different component.
+        if (!same) ctx.validated_workload = std::move(owner);
+        ctx.workload_generation = generation;
+    }
+    ctx.models.cache = models.cache;
 }
 
 SemanticKey demand_key(RequestContext& ctx, const flow::ModelSet& models, const Workload& w,
                        const ParallelCandidate& c) {
-    rank::validate(ctx, models, w, c);
-    flow::Key key;
-    key.add("ring-v1/terminal-v1");
-    key.add(reinterpret_cast<uintptr_t>(&w));
-    key.add(models.models.size());
-    for (const auto& model : models.models)
-        key.add(rank::partition_key(model, c, flow::effective_policy(*model, c.policy)));
-    key.add(models.by_microbatch);
-    key.add(c.stage_by_layer.size());
-    for (const auto& [name, stage] : c.stage_by_layer) {
-        key.add(name);
-        key.add(stage);
-    }
-    key.add(c.replica_by_microbatch);
-    key.add(ctx.constraints.has_value());
-    if (ctx.constraints) {
-        key.add(ctx.constraints->reserve_bytes_per_rank);
-        key.add(ctx.constraints->state_bytes_per_parameter.str());
-    }
-    return key.take();
+    rank::EntryBudget budget(ctx);
+    return rank::describe(ctx, models, w, c).key;
 }
 
 Needs derive(RequestContext& ctx, const flow::ModelSet& models, const Workload& w,
              const ParallelCandidate& c, Graph previous) {
+    rank::EntryBudget budget(ctx);
     std::vector<flow::Stats> attempts;
     return rank::derive_impl(ctx, models, w, c, std::move(previous), attempts, "search_partition");
 }
@@ -277,10 +315,12 @@ bool same_requirements(const RankRequirements& a, const RankRequirements& b) {
            std::ranges::equal(a.phases, b.phases, rank::same_stage) &&
            std::ranges::equal(a.allocations, b.allocations, rank::same_block) &&
            std::ranges::equal(a.exchanges, b.exchanges, rank::same_exchange) &&
-           a.messages == b.messages && a.identities == b.identities && a.rules == b.rules);
+           a.messages == b.messages && a.adjustments == b.adjustments &&
+           a.identities == b.identities && a.rules == b.rules);
 }
 
 void offer(RequestContext& ctx, const ParallelCandidate& c, Needs need) {
+    rank::EntryBudget budget(ctx);
     auto frame = ctx.offers;
     if (!frame) return;
     auto& body = frame->bodies[need->key];
