@@ -81,6 +81,7 @@ void complete(LogicalResult& r, const InferContext& c, bool restoring) {
 }
 
 void ParameterBinding::parameter(Node& n, const std::string& slot, const TensorSpec& t) {
+    using json_text::operator==;
     Json share = nullptr;
     std::optional<Int> axis;
     std::string id;

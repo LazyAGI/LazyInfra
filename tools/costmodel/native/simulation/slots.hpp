@@ -19,12 +19,12 @@ class Waiting {
         int height = 1;
         Tree left, right;
     };
-    Tree root;
+    Tree root, spare;
     static void refresh(Node& node);
     static void rotate(Tree& tree, bool left);
     static void balance(Tree& tree);
-    static void insert(Tree& tree, const Key& key, const Exact& threshold);
-    static void erase(Tree& tree, const Key& key);
+    void insert(Tree& tree, const Key& key, const Exact& threshold);
+    void erase(Tree& tree, const Key& key);
 
   public:
     void insert(const Key& key, const Exact& amount) { insert(root, key, amount); }
@@ -46,20 +46,24 @@ class Slots {
         Waiting waiting;
         std::optional<Heap::handle_type> retry;
         std::optional<Key> expected;
+        bool touched = false;
     };
 
     const GraphIndex& index;
     Counters& stats;
     Heap ready;
     std::set<Item> expected;
+    std::set<Item>::node_type reusable;
     std::vector<ResourceState> resources;
     std::vector<Queue> queues;
     std::vector<Index> bucket;
     std::vector<bool> seen, waited;
     std::vector<Key> fresh;
     std::vector<std::optional<Heap::handle_type>> initial;
-    std::set<Index> touched;
+    std::vector<Index> touched;
 
+    void touch(Index resource);
+    void expect(const Key& key, Source source);
     void update(Index resource);
     void attach(Index queue, Index dimension);
     void detach(Index queue);
@@ -67,9 +71,14 @@ class Slots {
 
   public:
     Slots(const GraphIndex& index, Counters& stats);
+    static Bytes workspace(const GraphIndex& index) {
+        auto bytes = host_bytes(index.source->resources.size(), sizeof(ResourceState));
+        bytes = host_bytes(index.lower.size(), sizeof(Queue), bytes);
+        return host_bytes(index.groups.size(), sizeof(Index) + sizeof(std::optional<Heap::handle_type>), bytes);
+    }
     void submit(const Key& key);
     void observe(const TimeNs& time, Action action, const Exact& amount);
-    std::optional<Key> pop();
+    std::optional<Key> pop(Sink& sink);
     std::optional<Index> shortage(Index group);
     bool stall(const Key& key, Index dimension);
     void grant(Index group);

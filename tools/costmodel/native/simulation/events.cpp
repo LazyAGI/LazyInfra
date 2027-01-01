@@ -43,6 +43,16 @@ std::string blocked(const TimeNs& time, Index phase) {
     return "blocked " + fraction(time) + " " + std::to_string(phase);
 }
 
+void Sink::observe_head(Index group) {
+    if (!receipt) return;
+    const auto offset = receipt->actions.size();
+    auto& heads = receipt->admissions;
+    // Silent retries have no corresponding public action. Retain just the
+    // final decision at this offset so the proof stays linear in events.
+    if (!heads.empty() && heads.back().first == offset) heads.back().second = group;
+    else heads.emplace_back(offset, group);
+}
+
 void Sink::emit(const TimeNs& time, Index rank, Action action, const Exact& amount) {
     if (receipt) {
         if (receipt->clocks.empty() || receipt->clocks.back().second != time)
@@ -57,6 +67,8 @@ void Sink::emit(const TimeNs& time, Index rank, Action action, const Exact& amou
     if (kind == Event::slot_take || kind == Event::slot_free || kind == Event::join ||
         kind == Event::leave || kind == Event::rate) event.resource = item;
     if (output) {
+        if (output->size() == output->capacity() && batch && batch->before_growth)
+            batch->before_growth(*receipt);
         cap_growth(*output, bound);
         output->push_back(std::move(event));
         return;

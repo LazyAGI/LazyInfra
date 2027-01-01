@@ -1,9 +1,28 @@
 #include "simulation/slots.hpp"
 
 #include <algorithm>
-#include <sstream>
 
 namespace costmodel::simulation {
+
+bool Widths::advances(const TimeNs& next, const TimeNs& now) {
+    const auto& a = next.backend();
+    const auto& b = now.backend();
+    if (a.denom().compare(b.denom()) == 0) return a.num().compare(b.num()) > 0;
+    if (next <= 0 || now <= 0) return next > now;
+
+    // A product of two positive integers occupies either the sum of their
+    // widths or one bit less. Only materialize products when ranges overlap.
+    const auto left = bits(a.num()) + bits(b.denom());
+    const auto right = bits(b.num()) + bits(a.denom());
+    if (left > right + 1) return true;
+    if (right > left + 1) return false;
+    Big after, before;
+    eval_multiply(after.backend(), a.num(), b.denom());
+    eval_multiply(before.backend(), b.num(), a.denom());
+    clock_product = std::max({clock_product, bits(after.backend()), bits(before.backend())});
+    return after > before;
+}
+
 namespace {
 
 enum class PhaseState { pending, ready, launching, serving, done };
@@ -25,6 +44,7 @@ struct Service {
     Exact share = 0;
     TimeNs settled = 0;
     Index departed = 0;
+    bool dirty = false;
     std::vector<Binding*> active;
     std::priority_queue<Binding*, std::vector<Binding*>, Later> limits;
     std::optional<std::set<Key>::iterator> deadline;
@@ -46,7 +66,10 @@ struct Engine {
     std::vector<Service> services;
     std::priority_queue<Key, std::vector<Key>, std::greater<Key>> launch;
     std::set<Key> due;
-    std::set<Index> changed, dirty;
+    // Reuse the scratch arrays within this run. All entries are consumed
+    // before the next clock step or round of admissions.
+    std::vector<Index> changed, dirty, finished, affected;
+    std::vector<Binding*> departures;
     Index completed = 0;
 
     Engine(const Plan& plan, const Spec& spec, Sink& sink, Counters& stats)
@@ -88,6 +111,8 @@ struct Engine {
     }
 
     void emit(Event event, Index p, Index item = 0, const Exact& amount = 0) {
+        stats.widths.observe(state.now_ns);
+        stats.widths.observe(amount);
         Action action{event, p, item};
         slots.observe(state.now_ns, action, amount);
         sink.emit(state.now_ns, graph.phases[p].rank, action, amount);
@@ -110,11 +135,13 @@ struct Engine {
         const auto& work = state.ranks[graph.phases[p].rank].remaining_work[index.local[p].work + j];
         if (!binding.limit) return work;
         const auto& service = services[u];
-        Exact left = *binding.limit - service.share;
+        auto& widths = stats.widths;
+        Exact left = widths.term(*binding.limit - service.share);
         if (state.now_ns != service.settled)
-            left -= graph.resources[u].capacity * (state.now_ns - service.settled) / service.active.size();
+            left -= widths.term(graph.resources[u].capacity * widths.term(state.now_ns - service.settled))
+                    / service.active.size();
         if (left == 0 || binding.charge->positions.size() == 1) return left;
-        return left * work / binding.charge->amount;
+        return widths.term(left * work) / binding.charge->amount;
     }
 
     void release(Binding& binding) {
@@ -138,6 +165,7 @@ struct Engine {
     }
 
     void publish() {
+        std::sort(changed.begin(), changed.end());
         for (Index p : changed) {
             if (phases[p] != PhaseState::pending || !head(p) || missing(p)) continue;
             phases[p] = PhaseState::ready;
@@ -199,7 +227,9 @@ struct Engine {
         rank.peak_bytes = std::max(rank.peak_bytes, rank.live_bytes);
         phases[p] = PhaseState::launching;
         emit(Event::start, p);
-        launch.emplace(state.now_ns + profile(p).launch_ns, p);
+        Exact end = state.now_ns + profile(p).launch_ns;
+        stats.widths.observe(end);
+        launch.emplace(std::move(end), p);
     }
 
     void check_active_work() const {
@@ -226,7 +256,7 @@ struct Engine {
             return {};
         }
         // An exchange admits atomically. Rank order picks the first failure, phase order commits.
-        for (auto p : group.by_rank) {
+        for (auto p : group.rank_order()) {
             const auto r = graph.phases[p].rank;
             const auto live = state.ranks[r].live_bytes, capacity = graph.ranks[r].capacity_bytes;
             CM_CHECK(head(p) && !missing(p) && live <= capacity);
@@ -277,11 +307,11 @@ struct Engine {
         emit(Event::done, p);
         const auto& stream = spec.streams[spec.stream[p]];
         auto cursor = ++rank.stream_cursors[stream.local];
-        if (cursor < stream.fifo.size()) changed.insert(stream.fifo[cursor]);
+        if (cursor < stream.fifo.size()) changed.push_back(stream.fifo[cursor]);
         for (const auto& edge : spec.succ[p]) {
             auto& count = missing(edge.phase);
             CM_CHECK(count > 0);
-            if (--count == 0) changed.insert(edge.phase);
+            if (--count == 0) changed.push_back(edge.phase);
         }
     }
 
@@ -289,19 +319,25 @@ struct Engine {
     void settle(Index u) {
         auto& service = services[u];
         const auto n = service.active.size();
-        if (n && service.settled != state.now_ns)
-            service.share += graph.resources[u].capacity * (state.now_ns - service.settled) / n;
+        if (n && service.settled != state.now_ns) {
+            auto& widths = stats.widths;
+            auto elapsed = widths.term(state.now_ns - service.settled);
+            auto served = widths.term(graph.resources[u].capacity * elapsed);
+            service.share += widths.term(served / n);
+            widths.observe(service.share);
+        }
         service.settled = state.now_ns;
     }
 
     void rate(Index u, Index p) {
         const auto n = services[u].active.size();
         emit(Event::rate, p, u, n ? graph.resources[u].capacity / n : Exact(0));
-        dirty.insert(u);
+        if (!services[u].dirty) dirty.push_back(u);
+        services[u].dirty = true;
     }
 
     void launch_due() {
-        std::vector<Index> immediate;
+        finished.clear();
         while (!launch.empty() && launch.top().first == state.now_ns) {
             const Index p = launch.top().second;
             launch.pop();
@@ -316,19 +352,21 @@ struct Engine {
                 const Index u = demand.resource;
                 settle(u);
                 binding.limit = services[u].share + demand.amount;
+                stats.widths.observe(*binding.limit);
                 services[u].limits.push(&binding);
                 activate(binding);
                 emit(Event::join, p, u, demand.amount);
                 rate(u, p);
             }
-            if (!left[p]) immediate.push_back(p);
+            if (!left[p]) finished.push_back(p);
         }
-        for (Index p : immediate) finish(p);
+        for (Index p : finished) finish(p);
     }
 
     void expire_services() {
-        std::vector<Binding*> departures;
-        std::vector<Index> affected, finished;
+        departures.clear();
+        affected.clear();
+        finished.clear();
         while (!due.empty() && due.begin()->first == state.now_ns) {
             const auto u = due.begin()->second;
             affected.push_back(u);
@@ -364,6 +402,7 @@ struct Engine {
             for (auto* binding : service.active) {
                 CM_CHECK(*binding->limit > service.share);
                 binding->limit = Exact(*binding->limit - service.share);
+                stats.widths.observe(*binding->limit);
                 ++stats.rebased;
             }
             service.departed = 0;
@@ -375,13 +414,17 @@ struct Engine {
     void deadlines() {
         for (auto u : dirty) {
             auto& service = services[u];
+            service.dirty = false;
             if (service.deadline) due.erase(*service.deadline);
             service.deadline.reset();
             if (service.active.empty()) continue;
-            Exact remaining = *service.limits.top()->limit - service.share;
+            auto& widths = stats.widths;
+            Exact remaining = widths.term(*service.limits.top()->limit - service.share);
             CM_CHECK(remaining > 0 && service.settled == state.now_ns);
-            service.deadline = due.emplace(state.now_ns + remaining * service.active.size() /
-                                           graph.resources[u].capacity, u).first;
+            auto work = widths.term(remaining * service.active.size());
+            auto delay = widths.term(work / graph.resources[u].capacity);
+            service.deadline = due.emplace(state.now_ns + delay, u).first;
+            widths.observe((*service.deadline)->first);
         }
         dirty.clear();
     }
@@ -415,14 +458,14 @@ struct Engine {
         }
         for (const auto& stream : spec.streams) {
             auto cursor = state.ranks[stream.rank].stream_cursors[stream.local];
-            if (cursor < stream.fifo.size()) changed.insert(stream.fifo[cursor]);
+            if (cursor < stream.fifo.size()) changed.push_back(stream.fifo[cursor]);
         }
         while (true) {
             expire_services();
             while (true) {
                 launch_due();
                 publish();
-                auto key = slots.pop();
+                auto key = slots.pop(sink);
                 if (!key) break;
                 if (auto failure = admit(*key)) return std::move(*failure);
             }
@@ -431,14 +474,13 @@ struct Engine {
             if (launch.empty() && due.empty()) return stopped();
             const auto& next = due.empty() || (!launch.empty() && launch.top().first < due.begin()->first)
                 ? launch.top().first : due.begin()->first;
-            CM_CHECK(next > state.now_ns, "non-advancing simulation");
+            CM_CHECK(stats.widths.advances(next, state.now_ns), "non-advancing simulation");
             state.now_ns = next;
         }
     }
 };
 
 End Engine::stopped() {
-    std::ostringstream details;
     Index first = phases.size();
     std::vector<Index> ready(index.groups.size()), outstanding(phases.size());
     std::vector<std::vector<Index>> missing_hard(phases.size()), missing_wait(phases.size());
@@ -452,6 +494,12 @@ End Engine::stopped() {
             if (edge.wait) missing_wait[edge.phase].push_back(p);
         }
     }
+    // Append directly so a failed expansion propagates the original HostLimit.
+    auto details = blocked(state.now_ns, first);
+    auto append = [&](const char* label, Index value) {
+        details += label;
+        details += std::to_string(value);
+    };
     std::vector<std::vector<Index>> by_rank(graph.ranks.size());
     for (Index i = 0; i < spec.streams.size(); ++i) by_rank[spec.streams[i].rank].push_back(i);
     for (const auto& entries : by_rank) {
@@ -464,23 +512,27 @@ End Engine::stopped() {
             const bool reached = missing_hard[p].empty() && missing_wait[p].empty();
             CM_CHECK(outstanding[p] == missing(p) && reached == (phases[p] == PhaseState::ready));
             if (reached) ++ready[g];
-            details << "\nrank " << stream.rank << " stream " << stream.label << " head " << p
-                    << " group " << g << " predecessors";
-            for (auto parent : missing_hard[p]) details << ' ' << parent;
-            details << " waits";
-            for (auto parent : missing_wait[p]) details << ' ' << parent;
+            append("\nrank ", stream.rank);
+            append(" stream ", stream.label);
+            append(" head ", p);
+            append(" group ", g);
+            details += " predecessors";
+            for (auto parent : missing_hard[p]) append(" ", parent);
+            details += " waits";
+            for (auto parent : missing_wait[p]) append(" ", parent);
             if (auto e = index.shape.exchange[p]) {
                 CM_CHECK(reached == arrived[*e][index.endpoint[p]]);
-                details << " exchange " << *e;
+                append(" exchange ", *e);
             }
         }
     }
     for (Index e = 0; e < absent.size(); ++e) {
         if (!absent[e]) continue;
-        details << "\nexchange " << e << " missing";
+        append("\nexchange ", e);
+        details += " missing";
         const auto& row = graph.exchanges[e];
         for (Index j = 0; j < row.endpoints.size(); ++j)
-            if (!arrived[e][j]) details << ' ' << row.endpoints[j];
+            if (!arrived[e][j]) append(" ", row.endpoints[j]);
     }
     for (Index g = 0; g < ready.size(); ++g) {
         const auto& group = index.groups[g];
@@ -490,12 +542,31 @@ End Engine::stopped() {
         });
         CM_CHECK(shortage != group.need.end(), "eligible group stalled ", g);
         const auto& [u, amount] = *shortage;
-        details << "\ngroup " << g << " resource " << u << " needs " << amount << " free " << slots.free(u);
+        append("\ngroup ", g);
+        append(" resource ", u);
+        details += " needs " + amount.str() + " free " + slots.free(u).str();
     }
-    return {Status::blocked, {}, peaks(), blocked(state.now_ns, first) + details.str()};
+    return {Status::blocked, {}, peaks(), std::move(details)};
 }
 
 }  // namespace
+
+// Fixed-size state known before dispatch. Variable heaps, arithmetic limbs and
+// container growth remain subject to the allocator's per-allocation checks.
+Bytes workspace_bytes(const Spec& spec) {
+    const auto& index = *spec.index;
+    const auto& graph = *index.source;
+    auto bytes = Slots::workspace(index);
+    bytes = host_bytes(graph.phases.size(), sizeof(PhaseState) + 2 * sizeof(Index), bytes);
+    bytes = host_bytes(graph.ranks.size(), sizeof(RankState), bytes);
+    bytes = host_bytes(graph.allocations.size(), sizeof(Index), bytes);
+    bytes = host_bytes(graph.resources.size(), sizeof(Service) + sizeof(std::vector<Index>), bytes);
+    bytes = host_bytes(graph.exchanges.size(),
+                       sizeof(std::vector<Index>) + sizeof(std::vector<bool>) + sizeof(Index), bytes);
+    bytes = host_bytes(spec.streams.size(), sizeof(Index), bytes);
+    bytes = host_bytes(index.bindings, sizeof(Binding), bytes);
+    return host_bytes(index.demands, sizeof(Exact), bytes);
+}
 
 End execute(const Plan& plan, const Prepared& prepared, Sink& sink, Counters& stats) {
     if (!prepared.spec) return incomplete(prepared.issue);

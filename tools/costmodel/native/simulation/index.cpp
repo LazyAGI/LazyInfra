@@ -2,14 +2,45 @@
 #include "simulation/evaluation.hpp"
 
 #include <algorithm>
+#include <array>
+#include <iterator>
 #include <limits>
+#include <numeric>
 #include <tuple>
-#include <unordered_map>
 
 namespace costmodel::simulation {
 
 std::string invalid(const planning::Invalid& error) {
     return "incomplete invalid " + error.table + " " + std::to_string(error.index) + "\n" + error.what();
+}
+
+// Stable radix passes on the original fixed-width IDs preserve FIFO order
+// without expanding a sparse label space or relying on hash bucket placement.
+std::vector<Index> stream_order(const ExecutablePlan& plan) {
+    const auto& rows = plan.submissions;
+    std::vector<Index> order(rows.size()), scratch(rows.size());
+    std::iota(order.begin(), order.end(), Index{0});
+    auto pass = [&](auto key) {
+        Index mask = 0;
+        for (auto i : order) mask |= key(i) ^ key(order.front());
+        for (unsigned shift = 0; mask; shift += 8, mask >>= 8) {
+            if (!(mask & 255)) continue;
+            std::array<size_t, 256> offsets{};
+            auto digit = [&](Index i) { return (key(i) >> shift) & 255; };
+            for (auto i : order) ++offsets[digit(i)];
+            size_t end = 0;
+            for (auto& n : offsets) {
+                const auto start = end;
+                end += n;
+                n = start;
+            }
+            for (auto i : order) scratch[offsets[digit(i)]++] = i;
+            order.swap(scratch);
+        }
+    };
+    pass([&](Index i) { return rows[i].stream; });
+    pass([&](Index i) { return plan.graph->phases[rows[i].phase].rank; });
+    return order;
 }
 
 namespace {
@@ -39,15 +70,23 @@ struct RowsLess {
     }
 };
 
+// Dictionary ordering only needs to distinguish canonical fractions. Numeric
+// rational comparison would repeatedly divide large integers at each tree node.
+int compare_key(const Exact& a, const Exact& b) {
+    int numerator = a.backend().num().compare(b.backend().num());
+    return numerator ? numerator : a.backend().denom().compare(b.backend().denom());
+}
+
 struct ProfileLess {
     bool operator()(const WorkProfile* a, const WorkProfile* b) const {
         if (a == b) return false;
-        if (a->launch_ns != b->launch_ns) return a->launch_ns < b->launch_ns;
+        if (int order = compare_key(a->launch_ns, b->launch_ns)) return order < 0;
         if (a->workspace_bytes != b->workspace_bytes) return a->workspace_bytes < b->workspace_bytes;
         return std::lexicographical_compare(a->demands.begin(), a->demands.end(),
                                            b->demands.begin(), b->demands.end(),
             [](const Demand& x, const Demand& y) {
-                return std::tie(x.kind, x.amount) < std::tie(y.kind, y.amount);
+                if (x.kind != y.kind) return x.kind < y.kind;
+                return compare_key(x.amount, y.amount) < 0;
             });
     }
 };
@@ -73,14 +112,23 @@ std::shared_ptr<const Layout> bind_layout(const Phase& phase, const WorkProfile&
 
 // Trie edges keep comparisons independent of the length of common prefixes.
 struct Classes {
-    using Transition = std::tuple<Index, Index, Exact>;
+    struct Transition {
+        Index node, resource;
+        const Exact* amount;
+        bool operator<(const Transition& other) const {
+            if (node != other.node) return node < other.node;
+            if (resource != other.resource) return resource < other.resource;
+            // Each trie stores either coarse or exact edges exclusively.
+            return amount && compare_key(*amount, *other.amount) < 0;
+        }
+    };
     std::map<Transition, Index> edges;
     std::map<Index, Index> leaves;
 
     Index assign(const Amounts& need, bool exact, std::vector<Amounts>& lower) {
         Index node = 0;
         for (const auto& [u, amount] : need)
-            node = edges.try_emplace({node, u, exact ? amount : Exact(0)}, edges.size() + 1).first->second;
+            node = edges.try_emplace({node, u, exact ? &amount : nullptr}, edges.size() + 1).first->second;
         auto [leaf, inserted] = leaves.try_emplace(node, lower.size());
         if (inserted) lower.push_back(need);
         else if (!exact) {
@@ -105,20 +153,29 @@ void build_groups(GraphIndex& index) {
     Classes coarse, exact;
     for (auto& group : index.groups) {
         if (group.members.empty()) continue;
-        group.by_rank = group.members;
-        std::sort(group.by_rank.begin(), group.by_rank.end(), [&](Index a, Index b) {
-            return graph.phases[a].rank < graph.phases[b].rank;
-        });
-        std::map<Index, Exact> total;
-        for (auto p : group.members) {
-            const auto& layout = *index.local[p].layout;
+        if (group.members.size() == 1) {
+            const auto& layout = *index.local[group.members.front()].layout;
+            group.need.reserve(layout.slots);
             for (size_t i = 0; i < layout.slots; ++i) {
                 const auto& charge = layout.charges[i];
-                total[charge.resource] += charge.amount;
+                group.need.emplace_back(charge.resource, charge.amount);
             }
+        } else {
+            group.by_rank = group.members;
+            std::sort(group.by_rank.begin(), group.by_rank.end(), [&](Index a, Index b) {
+                return graph.phases[a].rank < graph.phases[b].rank;
+            });
+            std::map<Index, Exact> total;
+            for (auto p : group.members) {
+                const auto& layout = *index.local[p].layout;
+                for (size_t i = 0; i < layout.slots; ++i) {
+                    const auto& charge = layout.charges[i];
+                    total[charge.resource] += charge.amount;
+                }
+            }
+            group.need.assign(total.begin(), total.end());
         }
-        if (!total.empty()) add(index.max_events, group.members.size());  // At most one wait per phase.
-        group.need.assign(total.begin(), total.end());
+        if (!group.need.empty()) add(index.max_events, group.members.size());  // One wait per phase at most.
         group.coarse = coarse.assign(group.need, false, index.lower);
         group.exact = exact.assign(group.need, true, index.lower);
     }
@@ -137,12 +194,17 @@ struct Cache {
         auto index = std::make_shared<GraphIndex>();
         index->source = graph;
         index->shape = planning::inspect(*graph);
+        // Registration reachability is complete. The plan builds its own
+        // successor table with distinct hard and explicit wait provenance.
+        decltype(index->shape.succ)().swap(index->shape.succ);
         std::vector<Index> blocks(graph->ranks.size()), phases(graph->ranks.size()), work(graph->ranks.size());
         for (const auto& block : graph->allocations) index->block.push_back(blocks[block.rank]++);
         index->uses.resize(graph->allocations.size());
         index->max_events = graph->exchanges.size();  // One meet per exchange.
 
-        using LayoutKey = std::pair<Index, decltype(Phase::resources)>;
+        std::vector<std::optional<Index>> ids(enabled ? graph->profiles.size() : 0);
+        auto hint = profiles.end();
+        using LayoutKey = std::pair<Index, const decltype(Phase::resources)&>;
         std::map<LayoutKey, std::shared_ptr<const Layout>> bindings;
         index->local.reserve(graph->phases.size());
         for (const auto& phase : graph->phases) {
@@ -156,10 +218,22 @@ struct Cache {
             local.phase = phases[r]++;
             local.work = work[r];
             add(work[r], profile.demands.size());
+            add(index->demands, profile.demands.size());
             if (enabled) {
-                auto [row, fresh] = profiles.try_emplace(&profile, profiles.size());
-                record("sim_profile", !fresh);
-                auto [binding, inserted] = bindings.try_emplace({row->second, phase.resources});
+                auto& id = ids[phase.profile];
+                bool hit = id.has_value();
+                if (!id) {
+                    // Ordered runs can start anywhere in the table. Hint the
+                    // successor of the previous match and retain full key
+                    // comparisons for arbitrary order.
+                    const Index next = profiles.size();
+                    auto row = profiles.try_emplace(hint, &profile, next);
+                    hint = std::next(row);
+                    id = row->second;
+                    hit = *id != next;
+                }
+                record("sim_profile", hit);
+                auto [binding, inserted] = bindings.try_emplace({*id, phase.resources});
                 record("sim_binding", !inserted);
                 if (inserted) binding->second = bind_layout(phase, profile);
                 local.layout = binding->second;
@@ -200,14 +274,24 @@ std::shared_ptr<const Spec> build_spec(const Plan& plan, const std::shared_ptr<c
     spec->stream.resize(n);
     spec->missing.resize(n);
     spec->succ.resize(n);
-    std::vector<std::unordered_map<Index, Index>> streams(graph.ranks.size());
+    Index first = n;
+    for (auto i : stream_order(*plan)) {
+        const auto& row = plan->submissions[i];
+        if (first == n || row.stream != plan->submissions[first].stream ||
+            graph.phases[row.phase].rank != graph.phases[plan->submissions[first].phase].rank)
+            first = i;
+        spec->stream[row.phase] = plan->submissions[first].phase;
+    }
+    // Assign stream IDs in submission order for deterministic diagnostics.
+    std::vector<Index> counts(graph.ranks.size());
     for (const auto& row : plan->submissions) {
         const Index p = row.phase, r = graph.phases[p].rank;
-        auto& rank = streams[r];
-        auto [it, fresh] = rank.try_emplace(row.stream, spec->streams.size());
-        if (fresh) spec->streams.push_back({r, rank.size() - 1, row.stream, {}});
-        spec->stream[p] = it->second;
-        spec->streams[it->second].fifo.push_back(p);
+        auto& stream = spec->stream[p];
+        if (stream == p) {
+            stream = spec->streams.size();
+            spec->streams.push_back({r, counts[r]++, row.stream, {}});
+        } else stream = spec->stream[stream];
+        spec->streams[stream].fifo.push_back(p);
 
         // Each parent's last successor is enough to merge a wait with a hard edge here.
         auto add_parent = [&](Index parent, bool hard) {
@@ -221,6 +305,7 @@ std::shared_ptr<const Spec> build_spec(const Plan& plan, const std::shared_ptr<c
         for (Index parent : index->shape.pred[p]) add_parent(parent, true);
         for (Index parent : row.waits) add_parent(parent, false);
     }
+    spec->workspace = workspace_bytes(*spec);
     return spec;
 }
 
@@ -253,6 +338,9 @@ std::vector<Prepared> prepare(std::span<const Plan> plans, bool cache, Predictio
                     out[i].spec = std::move(spec);
                 }
             }
+        } catch (HostLimit& error) {
+            error.at_plan(plan->plan_id, host_progress.batch, i, 0, 0);
+            throw;
         } catch (const planning::Invalid& error) {
             out[i].issue = invalid(error);
         }

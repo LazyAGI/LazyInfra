@@ -40,7 +40,14 @@ void Waiting::balance(Tree& tree) {
 
 void Waiting::insert(Tree& tree, const Key& key, const Exact& threshold) {
     if (!tree) {
-        tree = std::make_unique<Node>(key, &threshold, &threshold);
+        // Detach/attach pairs usually move an existing queue head. Keep
+        // just the last unlinked node, owned by this resource and run.
+        if (spare) {
+            tree = std::move(spare);
+            tree->key = key;
+            tree->threshold = tree->minimum = &threshold;
+            tree->height = 1;
+        } else tree = std::make_unique<Node>(key, &threshold, &threshold);
         return;
     }
     CM_CHECK(tree->key != key, "duplicate slot queue");
@@ -59,8 +66,8 @@ void Waiting::erase(Tree& tree, const Key& key) {
         tree->threshold = next->threshold;
         erase(tree->right, tree->key);
     } else {
-        auto child = std::move(tree->left ? tree->left : tree->right);
-        tree = std::move(child);
+        spare = std::move(tree);
+        tree = std::move(spare->left ? spare->left : spare->right);
         return;
     }
     balance(tree);
@@ -85,6 +92,11 @@ Slots::Slots(const GraphIndex& index, Counters& stats)
         state.available = state.balance = index.source->resources[u].capacity;
     }
     for (Index g = 0; g < bucket.size(); ++g) bucket[g] = index.groups[g].coarse;
+}
+
+void Slots::touch(Index u) {
+    if (!resources[u].touched) touched.push_back(u);
+    resources[u].touched = true;
 }
 
 void Slots::update(Index u) {
@@ -117,35 +129,49 @@ void Slots::observe(const TimeNs& time, Action action, const Exact& amount) {
         auto& balance = resources[u].balance;
         balance += kind == Event::slot_free ? amount : -amount;
         CM_CHECK(balance >= 0 && balance <= index.source->resources[u].capacity, "invalid slot trace");
-        touched.insert(u);
+        touch(u);
     }
 }
 
-std::optional<Key> Slots::pop() {
+void Slots::expect(const Key& key, Source source) {
+    if (reusable.empty()) {
+        CM_CHECK(expected.emplace(key, source).second, "duplicate request");
+    } else {
+        reusable.value() = {key, source};
+        CM_CHECK(expected.insert(std::move(reusable)).inserted, "duplicate request");
+    }
+}
+
+std::optional<Key> Slots::pop(Sink& sink) {
     for (const auto& key : fresh) {
         const auto& handle = initial[key.second];
         CM_CHECK(handle && (**handle).first == key && !(**handle).second, "lost initial request");
-        CM_CHECK(expected.emplace(key, Source{}).second, "duplicate request");
+        expect(key, {});
     }
     fresh.clear();
     for (auto u : touched) {
         ++stats.audited;
         auto& state = resources[u];
+        state.touched = false;
         CM_CHECK(state.available == state.balance, "slot balance mismatch");
         auto candidate = state.waiting.first_fit(state.balance, stats);
         CM_CHECK(bool(state.retry) == bool(candidate) && (!candidate || (**state.retry).first == *candidate),
                  "lost slot wakeup on resource ", u);
-        if (state.expected) CM_CHECK(expected.erase({*state.expected, u}) == 1);
+        if (state.expected) {
+            reusable = expected.extract({*state.expected, u});
+            CM_CHECK(!reusable.empty(), "lost expected slot request");
+        }
         state.expected = candidate;
-        if (candidate) CM_CHECK(expected.emplace(*candidate, u).second);
+        if (candidate) expect(*candidate, u);
     }
     touched.clear();
     CM_CHECK(ready.size() == expected.size(), "request count mismatch");
+    sink.observe_head(expected.empty() ? index.groups.size() : expected.begin()->first.second);
     if (ready.empty()) return {};
     const auto [key, source] = ready.top();
     CM_CHECK(ready.top() == *expected.begin(), "wrong earliest slot request");
     ready.pop();
-    expected.erase(expected.begin());
+    reusable = expected.extract(expected.begin());
     const Index g = key.second;
     CM_CHECK(waited[g] == source.has_value());
     if (!source) initial[g].reset();
@@ -164,7 +190,7 @@ void Slots::detach(Index c) {
     auto& queue = queues[c];
     if (!queue.parked) return;
     const auto u = index.lower[c][*queue.parked].first;
-    touched.insert(u);
+    touch(u);
     resources[u].waiting.erase(queue.stalled.top());
     queue.parked.reset();
     update(u);
@@ -175,7 +201,7 @@ void Slots::attach(Index c, Index d) {
     if (queue.stalled.empty()) return;
     const auto& [u, threshold] = index.lower[c][d];
     queue.parked = d;
-    touched.insert(u);
+    touch(u);
     resources[u].waiting.insert(queue.stalled.top(), threshold);
     update(u);
 }

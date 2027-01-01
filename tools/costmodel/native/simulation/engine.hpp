@@ -3,12 +3,15 @@
 #include "common/budget.hpp"
 #include "simulation/simulator.hpp"
 
+#include <functional>
+
 namespace costmodel {
 struct RequestContext;
 
 namespace simulation {
 
 struct Spec;
+std::vector<SimulationResult> delegate(const Simulator& simulator, RequestContext& ctx);
 
 enum class Event : unsigned char {
     ready, arrive, meet, wait_slot, start, launch_end, done,
@@ -27,6 +30,8 @@ struct Receipt {
     std::shared_ptr<const Spec> spec;
     std::vector<Action> actions;
     std::vector<std::pair<Index, TimeNs>> clocks;
+    // (action offset, independently checked head). Phase count means drained.
+    std::vector<std::pair<Index, Index>> admissions;
 };
 
 }  // namespace simulation
@@ -34,6 +39,8 @@ struct Receipt {
 struct BatchStorage {
     Index batch_id, size, attempt = 0;
     std::vector<simulation::Receipt> receipts;
+    // Private diagnostic hook, invoked before growing a direct timeline.
+    std::function<void(const simulation::Receipt&)> before_growth;
     explicit BatchStorage(Index batch_id, Index size) : batch_id(batch_id), size(size), taken(size) {}
 
     // Controlled dynamic storage retains its lease in the allocation header.

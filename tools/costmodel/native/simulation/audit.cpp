@@ -36,30 +36,45 @@ struct Audit {
     Counters& stats;
     TimeNs now = 0;
     Index cursor = 0, clock = 0;
+    Index decision = 0, unpublished = 0, untried = 0;
     std::vector<PhaseTimes> times;
     std::vector<std::optional<Index>> previous;
     std::vector<const Submission*> rows;
     std::vector<std::vector<Index>> groups;
     std::vector<Index> arrived, uses;
+    std::vector<Index> pending;
     std::vector<bool> waited, held;
     std::vector<Bytes> live, peaks;
     std::vector<ResourceState> resources;
     std::vector<Exact> demands;
 
-    Audit(const Plan& plan, const planning::Structure& shape, const Receipt& proof, Sink& sink,
+    Audit(const Plan& plan, planning::Structure& shape, const Receipt& proof, Sink& sink,
           Counters& stats)
         : graph(*plan->graph), shape(shape), proof(proof), index(*proof.spec->index), sink(sink),
           stats(stats), times(graph.phases.size()), previous(times.size()), rows(times.size()),
-          groups(times.size()), arrived(graph.exchanges.size()), uses(graph.allocations.size()),
+          groups(times.size()), arrived(graph.exchanges.size()), uses(graph.allocations.size()), pending(times.size()),
           waited(times.size()), held(uses.size()), live(graph.ranks.size()), peaks(live.size()),
           resources(graph.resources.size()), demands(resources.size()) {
-        std::vector<std::unordered_map<Index, Index>> last(graph.ranks.size());
-        for (const auto& row : plan->submissions) {
+        const Submission* last = nullptr;
+        Index offset = 0;
+        for (auto i : stream_order(*plan)) {
+            const auto& row = plan->submissions[i];
             const Index p = row.phase;
             rows[p] = &row;
-            auto& streams = last[rank(p)];
-            if (auto it = streams.find(row.stream); it != streams.end()) previous[p] = it->second;
-            streams[row.stream] = p;
+            if (last && last->stream == row.stream && rank(last->phase) == rank(p)) {
+                previous[p] = last->phase;
+                ++offset;
+            } else offset = 0;
+            const auto& stream = proof.spec->streams.at(proof.spec->stream.at(p));
+            CM_CHECK(stream.rank == rank(p) && stream.label == row.stream && stream.fifo.at(offset) == p,
+                     "invalid simulation stream for phase ", p);
+            // Extend this audit's private hard-edge graph. Count each source
+            // separately even where FIFO, waits and hard edges coincide.
+            pending[p] = shape.pred[p].size() + row.waits.size() + previous[p].has_value();
+            if (previous[p]) shape.succ[*previous[p]].push_back(p);
+            for (auto parent : row.waits) shape.succ[parent].push_back(p);
+            if (!pending[p] && shape.reg[rank(p)] != p) ++unpublished;
+            last = &row;
         }
         for (Index u = 0; u < resources.size(); ++u) resources[u].available = capacity(u);
         std::vector<Index> counts(uses.size());
@@ -122,6 +137,8 @@ struct Audit {
     }
     bool next(Event event) const { return more() && proof.actions[cursor].kind == event; }
     void expect(Event kind, Index p, Index item = 0, const Exact& amount = 0) {
+        stats.widths.observe(now);
+        stats.widths.observe(amount);
         CM_CHECK(next(kind) && proof.actions[cursor].phase == p && proof.actions[cursor].item == item,
                  "unexpected action ", cursor);
         sink.emit(now, rank(p), proof.actions[cursor++], amount);
@@ -143,20 +160,31 @@ struct Audit {
         return time;
     }
 
+    void check_head(Index group) {
+        CM_CHECK(decision < proof.admissions.size() && proof.admissions[decision].first == cursor &&
+                 proof.admissions[decision].second == group, "wrong admission at action ", cursor);
+        ++decision;
+    }
+
     void publish() {
         std::optional<Index> last;
         while (next(Event::ready)) {
             const Index p = proof.actions[cursor].phase;
             CM_CHECK(p < times.size() && (!last || *last < p));
-            CM_CHECK(!times[p].ready && !times[p].start && ready_at(p) == now);
+            CM_CHECK(unpublished && !pending[p] && !times[p].ready && !times[p].start && ready_at(p) == now);
+            --unpublished;
             expect(Event::ready, p);
             times[p].ready = now;
             if (auto e = shape.exchange[p]) {
                 expect(Event::arrive, p);
-                if (++arrived[*e] == graph.exchanges[*e].endpoints.size()) expect(Event::meet, p);
-            }
+                if (++arrived[*e] == graph.exchanges[*e].endpoints.size()) {
+                    expect(Event::meet, p);
+                    ++untried;
+                }
+            } else ++untried;
             last = p;
         }
+        CM_CHECK(!unpublished, "delayed readiness at action ", cursor);
     }
 
     bool fits(Index g) {
@@ -211,7 +239,12 @@ struct Audit {
 
     void admit(Index g) {
         CM_CHECK(g < groups.size() && !groups[g].empty());
+        check_head(g);
         for (auto p : groups[g]) CM_CHECK(times[p].ready && !times[p].start);
+        if (!waited[g]) {
+            CM_CHECK(untried > 0);
+            --untried;
+        }
         if (next(Event::wait_slot)) {
             CM_CHECK(!waited[g] && !fits(g));
             waited[g] = true;
@@ -253,12 +286,22 @@ struct Audit {
         }
         expect(Event::done, p);
         t.done = now;
+        for (auto child : shape.succ[p]) {
+            CM_CHECK(pending[child]);
+            if (!--pending[child]) ++unpublished;
+        }
     }
 
     ResourceState& settle(Index u) {
         auto& r = resources.at(u);
         const auto members = r.members.size();
-        if (members) r.share += (now - r.last) * capacity(u) / members;
+        if (members) {
+            auto& widths = stats.widths;
+            auto elapsed = widths.term(now - r.last);
+            auto units = widths.term(elapsed * capacity(u));
+            r.share += widths.term(units / members);
+            widths.observe(r.share);
+        }
         r.last = now;
         return r;
     }
@@ -295,7 +338,8 @@ struct Audit {
             previous.emplace(p, u);
             auto& r = settle(u);
             auto it = r.members.find(p);
-            CM_CHECK(it != r.members.end() && it->second.remaining == r.share - it->second.origin);
+            CM_CHECK(it != r.members.end() &&
+                     it->second.remaining == stats.widths.term(r.share - it->second.origin));
             expect(Event::leave, p, u, it->second.amount);
             r.members.erase(it);
             rate(p, u);
@@ -310,7 +354,8 @@ struct Audit {
             r.dirty = false;
             if (r.departures < r.members.size()) continue;
             for (auto& [_, member] : r.members) {
-                member.remaining = Exact(member.remaining - (r.share - member.origin));
+                member.remaining = Exact(member.remaining - stats.widths.term(r.share - member.origin));
+                stats.widths.observe(member.remaining);
                 CM_CHECK(member.remaining > 0);
                 member.origin = Exact(0);
                 ++stats.rebased;
@@ -375,10 +420,13 @@ struct Audit {
         for (Index u = 0; u < resources.size(); ++u) {
             const auto& r = settle(u);
             for (const auto& [_, member] : r.members)
-                CM_CHECK(member.remaining > r.share - member.origin);
+                CM_CHECK(member.remaining > stats.widths.term(r.share - member.origin));
             if (!active) CM_CHECK(r.members.empty() && r.available == capacity(u));
         }
+        check_head(next_group ? next_group->second : groups.size());
+        CM_CHECK(decision == proof.admissions.size() && !unpublished);
         if (next_group) return fail_allocation(next_group->second);
+        CM_CHECK(!untried, "missing initial slot request");
         CM_CHECK(!active, "prefix ends with outstanding work");
         if (first) return {Status::blocked, {}, peaks, blocked(now, *first)};
         auto retained = live;
@@ -402,7 +450,7 @@ struct Audit {
         for (auto reg : shape.reg) {
             if (!reg) continue;
             if (cursor == proof.actions.size()) {
-                CM_CHECK(clock == proof.clocks.size());
+                CM_CHECK(clock == proof.clocks.size() && proof.admissions.empty());
                 return fail_allocation(*reg);
             }
             start(*reg);
@@ -412,8 +460,10 @@ struct Audit {
         }
         while (cursor < proof.actions.size()) {
             if (clock < proof.clocks.size() && proof.clocks[clock].first <= cursor) {
+                CM_CHECK(!unpublished && !untried, "clock advanced before draining ready groups");
+                check_head(groups.size());
                 const auto& [offset, time] = proof.clocks[clock++];
-                CM_CHECK(offset == cursor && time > now);
+                CM_CHECK(offset == cursor && stats.widths.advances(time, now));
                 now = time;
                 CM_CHECK(next(Event::leave) || next(Event::launch_end));
             }
@@ -448,10 +498,10 @@ End audit(const Plan& plan, const Receipt& proof, Sink& sink, Counters& stats) {
             return Audit(plan, shape, proof, sink, stats).scan();
         }
     } catch (const planning::Invalid& error) {
-        CM_CHECK(!proof.spec && proof.actions.empty() && proof.clocks.empty());
+        CM_CHECK(!proof.spec && proof.actions.empty() && proof.clocks.empty() && proof.admissions.empty());
         return incomplete(invalid(error));
     }
-    CM_CHECK(!proof.spec && proof.actions.empty() && proof.clocks.empty());
+    CM_CHECK(!proof.spec && proof.actions.empty() && proof.clocks.empty() && proof.admissions.empty());
     return incomplete("incomplete empty");
 }
 
@@ -490,6 +540,7 @@ void verify_batch(std::span<const Plan> plans, std::span<const SimulationResult>
                 end = simulation::audit(plan, batch->receipts[i], sink, counts);
                 ctx.report.calls["sim_audit_rebased"] =
                     count_sum(ctx.report.calls["sim_audit_rebased"], counts.rebased);
+                counts.widths.record(ctx.report, true);
             } else {
                 auto prepared = simulation::prepare(plans.subspan(i, 1), false, nullptr);
                 end = simulation::execute(plan, prepared.front(), sink, counts);
@@ -501,7 +552,8 @@ void verify_batch(std::span<const Plan> plans, std::span<const SimulationResult>
             CM_CHECK(end.peaks == row.peak_bytes, "peak_bytes mismatch");
             if (end.status == Status::feasible) CM_CHECK(row.diagnostic.empty(), "diagnostic on success");
             else CM_CHECK(first_line(row.diagnostic) == first_line(end.diagnostic), "diagnostic mismatch");
-            prediction::progress("verify", "done", i + 1, ctx.direct_simulator && ctx.report.cache);
+            prediction::progress("verify", "done", i + 1, ctx.direct_simulator && ctx.report.cache,
+                                 0, 0, batch->batch_id);
         } catch (const flow::Error& error) {
             CM_THROW(flow::Error, "simulation position ", i, ": ", error.what());
         }
