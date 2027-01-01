@@ -4,6 +4,8 @@
 
 #include <array>
 #include <boost/intrusive/set.hpp>
+#include <cstdlib>
+#include <type_traits>
 
 // Share the block index without forcing static-library clients that supply
 // their own allocation operators to link our replacement operators.
@@ -25,6 +27,13 @@ struct Mapping : Block {
     size_t mapped;
 };
 
+template<class T> void release_record(T* block) noexcept {
+    std::destroy_at(block);
+    std::free(block);
+}
+
+inline std::atomic<Index> recovered_records{0};
+
 struct Address {
     using type = void*;
     void* operator()(const Block& block) const noexcept { return block.data; }
@@ -41,6 +50,34 @@ struct Bucket {
         auto* block = &*found;
         index.erase(found);
         return block;
+    }
+
+    // A foreign library can free a buffer without entering our delete hook.
+    // A fresh allocation at that address proves the previous lifetime ended.
+    // Retire only the old accounting record, never the newly owned storage.
+    template<class T> void install(T& block) noexcept {
+        constexpr bool mapped = std::is_same_v<T, Mapping>;
+        auto& index = mapped ? mappings : blocks;
+        auto& other = mapped ? blocks : mappings;
+        Block* old;
+        bool old_mapping;
+        {
+            std::lock_guard guard(lock);
+            auto [position, inserted] = index.insert(block);
+            if (inserted) {
+                if (other.empty()) return;
+                old = remove(other, block.data);
+                if (!old) return;
+                old_mapping = !mapped;
+            } else {
+                old = &*position;
+                index.replace_node(position, block);
+                old_mapping = mapped;
+            }
+        }
+        if (old_mapping) release_record(static_cast<Mapping*>(old));
+        else release_record(old);
+        ++recovered_records;
     }
 };
 
