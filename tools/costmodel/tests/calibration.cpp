@@ -29,6 +29,9 @@ int main() {
     auto borrowed = index_hardware(*output);
     CM_CHECK(!same_hardware(output, borrowed.model));
     CM_CHECK(!same_hardware(output, Hardware(std::make_shared<int>(1), output.get())));
+    CM_CHECK(!same_hardware(borrowed.model, borrowed.model));
+    CM_CHECK(!same_hardware({}, {}));
+    CM_CHECK(!same_hardware(output, Hardware(output, &input)));
     bool rejected = false;
     try {
         index_hardware(borrowed.model);

@@ -1,30 +1,42 @@
 #pragma once
 
 #include <boost/container/small_vector.hpp>
+#include <optional>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
 #include "common/types.hpp"
+#if __has_include("bindings/handles.hpp")
+#include "bindings/handles.hpp"
+#endif
 #include "bindings/publish.hpp"
 #include "hardware/model.hpp"
 #include "bindings/views.hpp"
 
 namespace costmodel::binding {
-template<class T> struct HardwareInput {
+
+// Use the integer value even when a subclass overrides bit_length().
+inline Bytes integer_bits(pybind11::handle number) {
+    auto integer_type = pybind11::handle(reinterpret_cast<PyObject*>(&PyLong_Type));
+    return integer_type.attr("bit_length")(number).cast<Bytes>();
+}
+
+template<class T> struct RecordInput {
     T input;
 };
 } // namespace costmodel::binding
 
 namespace pybind11::detail {
 
-// A call guard would start after pybind11 copied the devices and links.
-// The first argument caster lives from conversion through holder registration.
-template<class T> struct type_caster<costmodel::binding::HardwareInput<T>> {
+// A call guard starts after argument conversion. Enter before copying the first
+// field, and keep the caller's ticket when the conversion was prepaid.
+template<class T> struct type_caster<costmodel::binding::RecordInput<T>> {
     using Scope = costmodel::BudgetScope;
-    Scope scope{Scope::current() ? Scope::current()->account : nullptr, {}, costmodel::active_ledger()};
-    PYBIND11_TYPE_CASTER(costmodel::binding::HardwareInput<T>, make_caster<T>::name);
+    std::optional<Scope> scope;
+    PYBIND11_TYPE_CASTER(costmodel::binding::RecordInput<T>, make_caster<T>::name);
 
     bool load(handle source, bool convert) {
+        if (!Scope::current()) scope.emplace();
         make_caster<T> field;
         if (!field.load(source, convert)) return false;
         value.input = cast_op<T>(std::move(field));
@@ -45,10 +57,8 @@ template<> struct type_caster<costmodel::Exact> {
 
         costmodel::Lease temporary;
         if (auto* scope = costmodel::BudgetScope::current()) {
-            // Invoke int's own descriptor even for subclasses. Base 16 needs
-            // one ASCII character per four bits, plus sign, prefix and header.
-            auto integer_type = handle(reinterpret_cast<PyObject*>(&PyLong_Type));
-            auto bits = integer_type.attr("bit_length")(number).cast<costmodel::Bytes>();
+            // Base 16 needs one ASCII character per four bits, plus sign, prefix and header.
+            auto bits = costmodel::binding::integer_bits(number);
             auto bytes = costmodel::host_bytes(1, bits / 4, 256);
             temporary = costmodel::commit(costmodel::split(scope->ticket, bytes), bytes);
         }
@@ -132,34 +142,37 @@ template <class T> T field_value(Input<T> value) {
         return value.template cast<Index>();
     } else if constexpr (std::is_same_v<T, std::vector<Index>>) {
         T result;
+        if (PyList_CheckExact(value.ptr()) || PyTuple_CheckExact(value.ptr()))
+            result.reserve(Py_SIZE(value.ptr()));
         for (auto v : value) result.push_back(field_value<Index>(py::reinterpret_borrow<py::object>(v)));
         return result;
     } else
         return value;
 }
 
-template<class T, class First, class... Rest> auto hardware_init() {
-    return py::init([](HardwareInput<First> first, Input<Rest>... args) {
-        T value{std::move(first.input), field_value<Rest>(std::move(args))...};
+template<class T, class First, class... Rest> auto record_init() {
+    return py::init([](RecordInput<Input<First>> first, Input<Rest>... args) {
+        T value{field_value<First>(std::move(first.input)), field_value<Rest>(std::move(args))...};
         return construct(std::move(value));
     });
 }
 
 template<class T, class... M, class... Arg>
 py::classh<T> record(py::module_& m, const char* name, Field<T, M, Arg>... fields) {
+#if __has_include("bindings/handles.hpp")
+    auto cls = record_class<T>(m, name);
+#else
     py::classh<T> cls(m, name);
-    if constexpr (std::is_same_v<T, HardwareModel> || std::is_same_v<T, Measurement>)
-        cls.def(hardware_init<T, M...>(), fields.argument...);
-    else
-        cls.def(py::init([](Input<M>... args) {
-                    return construct(T{field_value<M>(std::move(args))...});
-                }), fields.argument...);
+#endif
+    cls.def(record_init<T, M...>(), fields.argument...);
     (expose(cls, fields.argument.name, fields.member), ...);
     if constexpr (requires(const T& a) { a == a; })
         cls.def("__eq__", [](const T& a, const T& b) { return a == b; }, py::is_operator());
     return cls;
 }
 
+Ticket reserve_input(Bytes bytes, py::object cache = py::none());
+py::object hold_input(Bytes bytes, py::object cache);
 void bind_runtime(py::module_& m);
 
 }  // namespace costmodel::binding
