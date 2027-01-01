@@ -1,4 +1,5 @@
 #include "search/search.hpp"
+#include "common/candidate.hpp"
 #include "common/thread.hpp"
 #include "common/workers.hpp"
 
@@ -42,15 +43,6 @@ struct Search {
     Search(RequestContext& ctx, const flow::ModelSet& models, const Workload& w)
         : owner(ctx), workload(w), cards(ctx.hardware) {
         CM_CHECK(ctx.hardware.model, "missing hardware");
-        if (ctx.validated_workload != &w || ctx.models.by_microbatch != models.by_microbatch ||
-            !std::ranges::equal(ctx.models.models, models.models, [](auto& a, auto& b) { return original(a, b); })) {
-            auto inputs = validate_inputs(w);
-            match_inputs(inputs, models);
-            ctx.models = models;
-            ctx.inputs = std::move(inputs);
-            ctx.validated_workload = &w;
-        }
-        ctx.models.cache = models.cache;
         if (ctx.constraints) {
             axes = ctx.constraints->domain_local_axes;
             std::ranges::sort(axes);
@@ -114,11 +106,13 @@ struct Search {
 };
 
 struct Task {
+    Index item;
     ParallelCandidate seed;
     std::optional<Decision> decision{};
     std::exception_ptr failure{};
 
     void run(Search& search, RequestContext& ctx) noexcept {
+        prediction::ProgressItem scope(item);
         try {
             decision.emplace(search.decide(ctx, seed));
         } catch (...) {
@@ -140,6 +134,7 @@ class Worker {
 
     void loop() {
         BudgetScope budget(ctx.account, {}, *ctx.account->ledger);
+        LengthReads reads(ctx.report.calls, "search");
         std::unique_lock lock(mutex);
         for (;;) {
             ready.wait(lock, [&] { return stopping || current; });
@@ -159,8 +154,8 @@ class Worker {
         ctx.rank = src.rank;
         ctx.models = src.models;
         ctx.validated_workload = src.validated_workload;
+        ctx.workload_generation = src.workload_generation;
         ctx.hardware.model = src.hardware.model;
-        ctx.hardware.by_id = src.hardware.by_id;
         if (src.constraints) {
             auto& c = *src.constraints;
             ctx.constraints.emplace(SearchConstraints{{}, {}, c.state_bytes_per_parameter, c.reserve_bytes_per_rank});
@@ -183,7 +178,10 @@ class Worker {
         for (auto field : {&Prediction::calls, &Prediction::stage_ns, &Prediction::cache_hits,
                            &Prediction::cache_misses}) {
             auto& from = ctx.report.*field;
-            for (auto& [name, count] : from) rank::increment(report.*field, name, count);
+            auto& to = report.*field;
+            // Transfer new keys without allocating while a full window is live.
+            to.merge(from);
+            for (auto& [name, count] : from) rank::increment(to, name, count);
             from.clear();
         }
     }
@@ -208,63 +206,77 @@ class Window {
     Rows results;
 
     void reduce() {
-        workers.clear();
+        decltype(workers){}.swap(workers);
+        decltype(pending){}.swap(pending);
         width = 1;
         search.prices.evict();
         ctx.rank->evict();
     }
 
     void execute() {
-        try {
-            while (workers.size() + 1 < pending.size())
-                workers.push_back(std::make_unique<Worker>(search));
-        } catch (const HostLimit&) {
-            reduce();
-        }
-        if (workers.empty()) {
-            for (auto& task : pending) task.run(search, ctx);
-            return;
-        }
+        while (workers.size() + 1 < pending.size())
+            workers.push_back(std::make_unique<Worker>(search));
         for (size_t i = 1; i < pending.size(); ++i) workers[i - 1]->submit(pending[i]);
         pending.front().run(search, ctx);
         for (size_t i = 1; i < pending.size(); ++i) workers[i - 1]->wait();
         for (size_t i = 1; i < pending.size(); ++i) workers[i - 1]->merge(ctx.report);
     }
 
-    void publish(Task& task) {
-        if (task.failure) {
-            try {
-                std::rethrow_exception(task.failure);
-            } catch (const HostLimit&) {
-                if (search.callbacks) throw;
-                reduce();
-                task.decision.emplace(search.decide(ctx, task.seed));
-            }
-        }
-        auto& [out, need] = *task.decision;
-        auto& in = task.seed;
-        CM_CHECK(out.candidate_id == in.candidate_id && out.mesh == in.mesh &&
-                     same_json(out.policy, in.policy) && out.stage_by_layer == in.stage_by_layer &&
-                     (in.device_by_rank.empty() || out.device_by_rank == in.device_by_rank) &&
-                     (in.replica_by_microbatch.empty() || out.replica_by_microbatch == in.replica_by_microbatch) &&
-                     (in.rejection.empty() || in.rejection == out.rejection),
-                 "changed seed ", in.candidate_id);
+    void publish(const ParallelCandidate& in, Decision&& decision) {
+        auto& [out, need] = decision;
+        CM_CHECK(prediction::preserves_seed(in, out), "changed seed ", in.candidate_id);
         if (out.rejection.empty()) {
             CM_CHECK(need && !out.device_by_rank.empty(), "missing placement ", out.candidate_id);
             if (ctx.constraints)
                 CM_CHECK(out.estimated_bytes_by_rank.size() == out.device_by_rank.size() &&
                              out.estimated_step_ns && *out.estimated_step_ns > 0, "incomplete estimate");
-            offer(ctx, out, std::move(need));
         }
         results.push_back(std::move(out));
+        try {
+            if (need) offer(ctx, results.back(), std::move(need));
+        } catch (...) {
+            results.pop_back();
+            throw;
+        }
         ++progress.count;
     }
 
-    void flush() {
-        if (pending.empty()) return;
-        execute();
-        for (auto& task : pending) publish(task);
-        pending.clear();
+    void flush(size_t count, auto seed_at) {
+        if (!count) return;
+        size_t done = 0;
+        if (count > 1) {
+            try {
+                pending.reserve(count);
+                for (size_t i = 0; i < count; ++i)
+                    pending.push_back({progress.count + i + 1, seed_at(i)});
+                execute();
+                for (auto& task : pending) {
+                    if (task.failure) std::rethrow_exception(task.failure);
+                    publish(task.seed, std::move(*task.decision));
+                    ++done;
+                }
+                pending.clear();
+            } catch (const HostLimit&) {
+                reduce();
+            }
+        }
+        // Retain only the published prefix. Rebuild one seed at a time from
+        // the caller's immutable space or the current enumeration of meshes.
+        for (; done < count; ++done) {
+            prediction::ProgressItem scope(progress.count + 1);
+            auto run = [&] {
+                const auto& seed = seed_at(done);
+                publish(seed, search.decide(ctx, seed));
+            };
+            try {
+                run();
+                continue;
+            } catch (const HostLimit&) {
+                if (search.callbacks) throw;
+                reduce();
+            }
+            run();
+        }
         prediction::progress("search_candidates", "block", progress.count, ctx.models.cache,
                              ctx.report.cache_hits["partition"], ctx.report.cache_misses["partition"]);
     }
@@ -275,17 +287,44 @@ class Window {
           width(search.callbacks ? 1 : ctx.workers) {
         CM_CHECK(width > 0, "missing search workers");
         if (!ctx.account) ctx.account = active_ledger().open();
-        pending.reserve(width);
         results.reserve(known);
     }
 
-    void submit(ParallelCandidate seed) {
-        pending.push_back({std::move(seed)});
-        if (pending.size() == width) flush();
+    Rows explicit_rows(const Rows& space) {
+        while (results.size() < space.size()) {
+            auto start = results.size();
+            flush(std::min(width, space.size() - start),
+                  [&](size_t i) -> const ParallelCandidate& { return space[start + i]; });
+        }
+        return std::move(results);
     }
 
-    Rows finish() {
-        flush();
+    Rows screen(const flow::Json& policy) {
+        vector<Mesh> meshes;
+        size_t generated = 0;
+        auto submit = [&] {
+            flush(meshes.size(), [&](size_t i) {
+                return ParallelCandidate{.candidate_id = mesh_id(meshes[i]), .mesh = meshes[i], .policy = policy};
+            });
+            meshes.clear();
+        };
+        enumerate(*ctx.constraints, ctx.report, [&](Mesh mesh) {
+            // Establish the first stack before retaining a multi-row batch.
+            if (meshes.size() == 1 && workers.empty()) {
+                try {
+                    workers.push_back(std::make_unique<Worker>(search));
+                    meshes.reserve(width);
+                } catch (const HostLimit&) {
+                    reduce();
+                    submit();
+                }
+            }
+            meshes.push_back(mesh);
+            ++generated;
+            if (meshes.size() == width) submit();
+        });
+        submit();
+        CM_CHECK(results.size() == generated, "missing search decisions");
         return std::move(results);
     }
 };
@@ -298,19 +337,22 @@ namespace costmodel {
 search::Rows screen_all(RequestContext& ctx, const flow::ModelSet& models, const Workload& w,
                         const flow::Json& policy) {
     CM_CHECK(ctx.constraints, "missing search constraints");
-    search::Window window(ctx, models, w);
-    std::unordered_set<std::string> ids;
-    search::enumerate(*ctx.constraints, ctx.report, [&](flow::Mesh mesh) {
-        ParallelCandidate seed;
-        seed.mesh = mesh;
-        seed.candidate_id = search::mesh_id(mesh);
-        CM_CHECK(ids.insert(seed.candidate_id).second, "duplicate mesh ", seed.candidate_id);
-        seed.policy = policy;
-        window.submit(std::move(seed));
-    });
-    auto rows = window.finish();
-    CM_CHECK(rows.size() == ids.size(), "missing search decisions");
+    bind_rank_inputs(ctx, models, w);
+    // The direct screen interface borrows its argument only through the
+    // synchronous window, including its workers.
+    struct Borrow {
+        RequestContext& ctx;
+        ~Borrow() {
+            if (!owned(ctx.validated_workload)) ctx.validated_workload.reset();
+        }
+    } borrow{ctx};
+    if (!ctx.validated_workload)
+        ctx.validated_workload = std::shared_ptr<const Workload>(ctx.validated_workload, &w);
+    auto rows = search::Window(ctx, models, w).screen(policy);
     std::ranges::sort(rows, search::earlier);
+    std::unordered_set<std::string_view> ids;
+    for (const auto& c : rows)
+        CM_CHECK(ids.insert(c.candidate_id).second, "duplicate mesh ", c.candidate_id);
     return rows;
 }
 
@@ -319,13 +361,13 @@ search::Rows search_space(RequestContext& ctx, const flow::ModelSet& models,
     CM_CHECK(owned(w) && !ctx.constraints, "missing workload or mixed search modes");
     if (!ctx.hardware.model) ctx.hardware = index_hardware(std::move(hardware));
     else CM_CHECK(same_hardware(ctx.hardware.model, hardware), "changed search hardware");
+    bind_rank_inputs(ctx, models, *w, w);
     search::Window window(ctx, models, *w, space.size());
     std::unordered_set<std::string_view> ids;
     for (const auto& c : space)
         CM_CHECK(!c.candidate_id.empty() && ids.insert(c.candidate_id).second,
                  "empty or duplicate candidate id ", c.candidate_id);
-    for (const auto& c : space) window.submit(c);
-    auto rows = window.finish();
+    auto rows = window.explicit_rows(space);
     CM_CHECK(rows.size() == space.size(), "missing explicit decisions");
     return rows;
 }

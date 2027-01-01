@@ -70,8 +70,7 @@ struct Problem {
     const Devices& cards;
     const RankRequirements& q;
     Adjacency need;
-    vector<size_t> group, size, heaviest;
-    vector<Big> lower;
+    vector<size_t> group, size;
     bool local = false;
 
     Problem(Devices&, const Mesh&, const vector<string>& axes, const RankRequirements&);
@@ -96,6 +95,8 @@ struct State {
     vector<Mask> mask;
     Bits free;
     vector<size_t> at;
+    vector<size_t> heaviest;
+    vector<Big> lower;
     vector<Domain> bound;
     vector<std::pair<size_t, size_t>> trail;
     string conflict;
@@ -115,6 +116,7 @@ struct State {
     bool allowed(size_t r, size_t d) const { return free.test(d) && mask[r]->test(d); }
     bool collect(Node&, size_t last);
     std::optional<bool> nested(Node&);
+    bool paired(const Node&);
     bool bounds(const Node&, bool check_edges);
     void bind(size_t r, size_t d);
     bool memo(bool save);

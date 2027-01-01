@@ -1,5 +1,6 @@
 #include "rank/observe.hpp"
 #include "rank/workspace.hpp"
+#include "ir/difference.hpp"
 
 namespace costmodel::rank {
 namespace {
@@ -85,20 +86,27 @@ auto invoke(Observe& frame, string key, const string& site, auto action) {
         Suspend() { Observe::active = nullptr; }
         ~Suspend() { Observe::active = current; }
     } suspend;
-    auto check = [&](std::optional<string> result) {
+    auto check = [&]<class T>(const T& result) {
         std::lock_guard lock(frame.workspace.mutex);
-        auto [it, fresh] = frame.workspace.callbacks.try_emplace(key, frame.position + site, std::move(result));
-        CM_CHECK(fresh || it->second.result == result, "callback changed between ", it->second.position,
-                 " and ", frame.position, site);
+        auto [it, fresh] = frame.workspace.callbacks.try_emplace(key, frame.position + site, result);
+        auto& first = it->second;
+        if (fresh) return;
+        string change;
+        auto prior = std::get_if<T>(&first.result);
+        if constexpr (std::is_same_v<T, std::monostate>) {
+            if (!prior) change = "success -> indivisible";
+        } else {
+            change = prior ? flow::difference(*prior, result) : "indivisible -> success";
+        }
+        CM_CHECK(change.empty(), "callback changed between ", first.position, " and ", frame.position,
+                 site, ", ", change);
     };
     try {
         auto value = action();
-        Key data;
-        describe(data, value);
-        check(data.take());
+        check(value);
         return value;
     } catch (const flow::PartitionError&) {
-        check(std::nullopt);
+        check(std::monostate{});
         throw;
     }
 }
@@ -110,9 +118,9 @@ Observe::Observe(RankWorkspace& workspace, const flow::ModelIR& model, string po
     active = this;
 }
 
-bool Observe::synchronize(const flow::Mesh& mesh, const string& group) const {
+bool Observe::synchronize(const flow::Mesh& mesh, const string& group, const string& scatter) const {
     if (group == "ep" || mesh.degree(group) == 1) return false;
-    auto scatter = mesh.zero == 2 ? "dp" : mesh.weight_group();
+    using flow::json_text::operator==;
     const char* kind = group == scatter ? "ReduceScatter" : "AllReduce";
     for (const auto& rule : model.communications)
         if (rule.at(0) == "grad" && rule.at(1) == kind && rule.at(2) == group && rule.at(3) == "Wgrad")

@@ -18,16 +18,11 @@ size_t checked_world(const Mesh&);
 vector<Index> assign(const ValidatedInputs&, Index dp);
 bool earlier(const ParallelCandidate&, const ParallelCandidate&);
 
-struct Quote {
-    const Link* edge;
-    TimeNs duration;
-};
-
 // One immutable hardware snapshot per search. Only successful pure computations
 // may share prices. The busy time of each resource belongs to one candidate.
 class Prices {
     rank::Memo<TimeNs> rates;
-    rank::Memo<Quote> routes;
+    rank::Memo<RouteQuote> routes;
 
   public:
     TimeNs estimate(const HardwareIndex&, const RankRequirements&, const vector<string>&,
@@ -40,6 +35,7 @@ class Prices {
 
 struct Adjacency {
     vector<vector<size_t>> out, either, both;
+    bool asymmetric = false;
     explicit Adjacency(size_t n) : out(n) {}
     void prepare();
     bool has(size_t from, size_t to) const {

@@ -139,14 +139,11 @@ vector<size_t> domains(const Mesh& m, const vector<string>& axes, size_t world) 
 
 Problem::Problem(Devices& devices, const Mesh& m, const vector<string>& axes, const RankRequirements& q)
     : cards(devices), q(q), need(q.ranks.size()), group(domains(m, axes, q.ranks.size())),
-      size(group.size()), heaviest(group.size()) {
+      size(group.size()) {
     devices.prepare(!q.messages.empty());
     for (auto& message : q.messages) need.out.at(message.source).push_back(message.destination);
     need.prepare();
-    for (auto& x : q.ranks) lower.push_back(x.W + x.U + x.B);
     for (auto g : group) local |= ++size[g] > 1;
-    std::iota(heaviest.begin(), heaviest.end(), 0);
-    std::ranges::sort(heaviest, [&](size_t a, size_t b) { return lower[a] > lower[b]; });
 }
 
 State::State(const Problem& p, bool cache)
@@ -229,6 +226,39 @@ std::optional<bool> State::nested(Node& node) {
             at[r] = *cursor;
             free.reset(*cursor++);
         }
+    }
+    return true;
+}
+
+bool State::paired(const Node& root) {
+    if (root.groups.size() != 1) return false;
+    for (size_t r = 0; r < at.size(); ++r) {
+        if (p.need.either[r].size() != 1 || p.need.both[r].size() != 1) return false;
+        auto peer = p.need.both[r].front();
+        auto group = p.group[r];
+        if (peer == r || (p.local && (p.size[group] != 2 || p.group[peer] != group))) return false;
+    }
+    const auto& eligible = *root.groups.front().allowed;
+    const auto& links = p.cards.links.both;
+    for (auto d = eligible.next(); d != none; d = eligible.next(d + 1)) {
+        if (links[d].size() != 1) return false;
+        auto other = links[d].front();
+        if (!eligible.test(other) || (p.local && p.domain(d) != p.domain(other))) return false;
+    }
+
+    // Both graphs are disjoint pairs. The first unplaced rank wins every tie,
+    // its peer has a single choice, then all remaining rows are equal again.
+    auto cursor = p.cards.order.begin();
+    for (size_t r = 0; r < at.size(); ++r) {
+        if (at[r] != none) continue;
+        while (!allowed(r, *cursor)) ++cursor;
+        auto d = *cursor++;
+        auto other = links[d].front();
+        at[r] = d;
+        at[p.need.both[r].front()] = other;
+        free.reset(d);
+        free.reset(other);
+        if (p.local) bound[p.group[r]] = p.domain(d);
     }
     return true;
 }
@@ -348,6 +378,7 @@ bool State::solve() {
                 auto result = node.independent ? nested(node) : std::nullopt;
                 if (result == true) return true;
                 if (!result && bounds(node, check_edges) && !memo(false)) {
+                    if (stack.empty() && paired(node)) return true;
                     auto& g = *std::ranges::min_element(node.groups, {}, [](const Group& g) {
                         return std::pair{g.allowed->count(), g.ranks.front()};
                     });
@@ -375,7 +406,7 @@ bool State::solve() {
             auto& order = p.cards.order;
             while (frame.cursor < order.size() && !allowed(r, order[frame.cursor])) ++frame.cursor;
             if (frame.cursor == order.size()) {
-                memo(true);
+                if (stack.size() > 1) memo(true);
                 stack.pop_back();
                 continue;
             }

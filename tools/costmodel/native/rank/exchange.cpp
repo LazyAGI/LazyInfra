@@ -1,5 +1,7 @@
 #include "rank/builder.hpp"
 
+#include "ops/backbone/experts.hpp"
+
 namespace costmodel::rank {
 namespace {
 
@@ -31,10 +33,18 @@ struct Routing {
 
 Routing routing(const Site& s) {
     const auto& node = s.ir->model->nodes.at(s.op->node.index);
-    CM_REQUIRE(CandidateRejected, node.builtin && (node.op == "Dispatch" || node.op == "Combine"),
+    const auto& rule = *node.rule;
+    const auto& schema = *node.schema;
+    // A registration can give the same native rule a new logical name.
+    // A workload override, even with the same ports, needs its own routing.
+    bool dispatch = typeid(rule) == typeid(flow::backbone::Dispatch);
+    bool combine = typeid(rule) == typeid(flow::backbone::Combine);
+    bool known = (dispatch && schema.inputs == flow::Names{"X", "Weights", "Ids"} &&
+                  schema.outputs == flow::Names{"Tokens", "P", "Route"}) ||
+                 (combine && schema.inputs == flow::Names{"X", "Route"} && schema.outputs == flow::Names{"Y"});
+    CM_REQUIRE(CandidateRejected, known && schema.version == "1" && !node.callbacks,
                node.path, " unknown mixed exchange");
     auto& ports = s.ir->nodes.at(s.op->node.index).ports;
-    bool dispatch = node.op == "Dispatch";
     auto& tokens = s.ir->value(ports.at(dispatch ? "Tokens" : "X"));
     auto n = tokens.elements;
     if (tokens.spec.at("expert_replica") == "S1") n = flow::divide(n, s.ir->mesh.etp);
@@ -53,8 +63,6 @@ Index row_width(const LocalValue& v, const flow::LocalAccess& a) {
 }
 
 Span row_span(const LocalValue& v, const flow::LocalAccess& a, Index row, Index lane, Index shift) {
-    CM_REQUIRE(CandidateRejected, v.local.size() >= 2 && v.strides == flow::strides(v.local) && a.count == 1,
-               "ambiguous expert row ", v.name);
     auto width = row_width(v, a);
     Index rows = flow::divide(a.elements, width);
     CM_CHECK(row < rows, "route row outside source");
@@ -65,8 +73,36 @@ Span row_span(const LocalValue& v, const flow::LocalAccess& a, Index row, Index 
         row = (row / local * slices + lane) * local + row % local;
     }
     Bit bits = flow::bits(v.spec.logical.dtype);
-    Bit start = (Bit(v.offset) + shift + Bit(row) * width) * bits;
+    Index flat = row * width;
+    Bit address = Bit(v.offset) + shift;
+    for (size_t i = v.local.size(); i-- > 0 && flat;) {
+        address += Bit(flat % v.local[i]) * v.strides[i];
+        flat /= v.local[i];
+    }
+    Bit start = address * bits;
     return {start, start + Bit(width) * bits};
+}
+
+using Dependencies = std::set<std::pair<Index, Index>>;
+
+// A packed row can share a boundary byte with a row sent at another step.
+// Keep both bit domains live, but only the first reader fetches that byte.
+void charge_packed(vector<Port>& charged, Dependencies& dependencies) {
+    std::unordered_map<Bytes, Index> owners;
+    for (Index step = 0; step < charged.size(); ++step) {
+        auto reused = [&](Bytes byte) {
+            auto [it, first] = owners.try_emplace(byte, step);
+            if (it->second != step) dependencies.emplace(it->second, step);
+            return !first;
+        };
+        auto& port = charged[step];
+        port.indirect = true;
+        for (Span span : port.domain) {
+            if (span.lo % 8 && reused(Bytes(span.lo / 8))) span.lo += 8 - span.lo % 8;
+            if (span.hi % 8 && reused(Bytes(span.hi / 8))) span.hi -= span.hi % 8;
+            if (span.lo < span.hi) port.charges.push_back(span);
+        }
+    }
 }
 
 void charge_rows(Builder& builder, const Site& site, size_t index, Routing rule,
@@ -77,10 +113,13 @@ void charge_rows(Builder& builder, const Site& site, size_t index, Routing rule,
     Index lane = builder.layout.position("etp", site.rank);
     bool control = a.port == rule.control();
     bool replicate = rule.replicated() && (a.port == "X" || a.port == "dY");
+    CM_REQUIRE(CandidateRejected, v.local.size() >= 2 && v.strides.size() == v.local.size() &&
+               a.count == 1 && (row_width(v, a) == 1 || v.strides.back() == 1),
+               "ambiguous expert row ", v.name);
     Index degree = uses.size(), rows = flow::divide(a.elements, row_width(v, a));
     CM_CHECK(control || (replicate ? rows * rule.top : rows) == rule.rows, "expert row count ", a.port);
     vector<Port> charged(degree), retained(degree), reused(degree);
-    std::set<std::pair<Index, Index>> dependencies;
+    Dependencies dependencies;
     for (Index row = 0; row < rows; ++row) {
         auto span = row_span(v, a, row, lane, builder.values[src].shift);
         if (control) {
@@ -113,11 +152,14 @@ void charge_rows(Builder& builder, const Site& site, size_t index, Routing rule,
         builder.transfer(prepare, src, charged.front(), false);
         return;
     }
+    if (flow::bits(v.spec.logical.dtype) % 8) charge_packed(charged, dependencies);
     for (auto [first, step] : dependencies) builder.edge(uses[first], uses[step]);
     auto& source = builder.values[src];
     for (Index i = 0; i < degree; ++i) {
         if (!charged[i].domain.empty()) builder.transfer(uses[i], src, charged[i], false);
-        for (auto span : reused[i].domain)
+        auto& spans = reused[i].domain;
+        if (source.slice) spans = source.slice->physical(spans);
+        for (auto span : spans)
             builder.touches[source.block].push_back({span, uses[i], source.version, Use::read});
         if (!retained[i].domain.empty()) builder.transfer(uses[i], src, retained[i], false);
     }

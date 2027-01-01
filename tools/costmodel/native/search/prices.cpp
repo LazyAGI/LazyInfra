@@ -34,10 +34,9 @@ TimeNs Prices::estimate(const HardwareIndex& hardware, const RankRequirements& q
             key.add(m.bytes);
         }
         auto quote = routes.get(key.take(), cache, report, "search_route", [&] {
-            auto* edge = route(hardware, src, dst, m.bytes);
-            CM_CHECK(edge, "unreachable placed message at phase ", m.phase);
-            TimeNs duration = edge->latency_ns + Exact(m.bytes) / edge->bytes_per_ns;
-            return std::make_shared<const Quote>(edge, std::move(duration));
+            auto best = quote_route(hardware, src, dst, m.bytes);
+            CM_CHECK(best.edge, "unreachable placed message at phase ", m.phase);
+            return std::make_shared<const RouteQuote>(std::move(best));
         });
         time[m.source] += quote->duration;
         busy[quote->edge->resource_id] += quote->duration;

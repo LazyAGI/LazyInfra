@@ -9,6 +9,24 @@ using namespace costmodel::search;
 
 namespace {
 
+// Sweep partial allocations without assuming the allocator's exact rounding.
+void check_refunds(auto build) {
+    for (Bytes limit = 64; limit <= 65536; limit += 64) {
+        Ledger ledger(limit);
+        bool completed = false;
+        try {
+            BudgetScope scope({}, {}, ledger);
+            build();
+            completed = true;
+        } catch (const HostLimit&) {
+        }
+        auto usage = ledger.usage();
+        CM_CHECK(!usage.live && !usage.pending, "unreleased storage at limit ", limit, ": ", usage.live);
+        if (completed) return;
+    }
+    CM_CHECK(false, "construction did not fit");
+}
+
 void enumeration() {
     SearchConstraints c{};
     c.allowed_degrees = {{"tp", {4, 2, 2, 1}}, {"gtp", {1, 2, 3, 4, 6, 8}},
@@ -58,6 +76,7 @@ void enumeration() {
         inputs.batches.push_back({{}, 1, length, length, 0});
     CM_CHECK(assign(inputs, 2) == vector<Index>({0, 1, 0, 1}));
     Mesh m({{"tp", 4}, {"fsdp", 2}, {"cp", 2}, {"ep", 2}, {"dp", 4}, {"pp", 2}, {"etp", 2}});
+    check_refunds([&] { CM_CHECK_EQ(checked_world(m), 128); });
     auto groups = domains(m, {"dp", "etp"}, checked_world(m));
     vector<size_t> members;
     for (size_t i = 0; i < groups.size(); ++i)
@@ -92,6 +111,24 @@ void prices() {
             CM_CHECK_EQ(step, shared ? Exact(26, 3) : Exact(29, 6));
         }
         CM_CHECK_EQ(report.cache_hits["search_route"], 2);
+    }
+    // Equal durations break ties by resource ID. Even a sub-ULP latency
+    // difference must take precedence over that tie-breaker.
+    h.links.push_back({"1000", "1001", "alternate", 8, Exact(25, 3)});
+    q.messages = {{0, 1, 64, 0}, {1, 0, 64, 1}};
+    for (bool tie : {true, false}) {
+        if (!tie) h.links.back().latency_ns += Exact(1, Big(1) << 70);
+        auto hardware = index_hardware(h);
+        auto best = quote_route(hardware, "1000", "1001", 64);
+        CM_CHECK_EQ(best.duration, Exact(49, 3));
+        CM_CHECK_EQ(best.edge, &h.links[tie ? 2 : 0]);
+        CM_CHECK_EQ(route(hardware, "1000", "1001", 64), best.edge);
+        CM_CHECK(!route(hardware, "1000", "missing", 64));
+        Prediction report;
+        Prices rates;
+        for (bool cache : {true, true, false})
+            CM_CHECK_EQ(rates.estimate(hardware, q, {"1000", "1001"}, cache, report),
+                        tie ? Exact(101, 6) : Exact(98, 3));
     }
     Rows rows;
     for (auto name : {"1", "c", "a", "b", "0"}) {
@@ -217,7 +254,8 @@ vector<string> first(const HardwareModel& h, const RankRequirements& q, bool loc
             }
         }
         if (next == result.size()) return true;
-        std::stable_sort(best.begin(), best.end(), [](auto* a, auto* b) {
+        std::ranges::sort(best, [](auto* a, auto* b) {
+            if (a->available_bytes == b->available_bytes) return a->device_id < b->device_id;
             return a->available_bytes > b->available_bytes;
         });
         for (auto* d : best) {
@@ -231,10 +269,95 @@ vector<string> first(const HardwareModel& h, const RankRequirements& q, bool loc
     return result;
 }
 
+void directed_cuts() {
+    for (bool cache : {false, true}) {
+        for (bool local : {false, true}) {
+            auto linked = [](auto a, auto b) { return (a < 3) == (b < 3) || a + 3 == b; };
+            auto h = machine(6, linked);
+            for (auto& d : h.devices) d.nvlink_domain = "shared";
+            Mesh mesh({{"tp", 6}});
+            RankRequirements q;
+            q.ranks.resize(6);
+            for (size_t r = 0; r < 6; ++r) q.messages.push_back({r, (r + 1) % 6, 1, r});
+            Prediction report;
+            CM_CHECK(first(h, q, false).empty());
+            CM_CHECK(solve(h, mesh, q, local, cache, report).empty());
+            CM_CHECK_EQ(report.calls["placement_trials"], 0);
+
+            auto bridge = machine(7, [&](auto a, auto b) { return a == 6 || b == 6 || linked(a, b); });
+            for (auto& d : bridge.devices) d.nvlink_domain = "shared";
+            bridge.devices.back().nvlink_domain = "external";
+            auto out = solve(bridge, mesh, q, local, cache, report);
+            if (local) {
+                CM_CHECK(out.empty());
+                CM_CHECK_EQ(report.calls["placement_trials"], 0);
+            } else {
+                CM_CHECK_EQ(out.size(), 6);
+                CM_CHECK(out == first(bridge, q, false));
+            }
+
+            auto check = [&] {
+                auto expected = first(h, q, false);
+                CM_CHECK_EQ(expected.size(), 6);
+                CM_CHECK(solve(h, mesh, q, local, cache, report) == expected);
+            };
+            q.messages.pop_back();
+            check(); // Acyclic pipeline across the cut.
+            q.messages.push_back({5, 0, 1, 5});
+            h.links.push_back({"1005", "1001", "bus", 4, 0});
+            check(); // A single return link closes the ring.
+            h.links.pop_back();
+            q.messages.back().destination = 3;
+            q.messages.push_back({2, 0, 1, 2});
+            check(); // Two cycles joined by a one-way bridge.
+        }
+    }
+}
+
+void disjoint_pairs() {
+    Mesh mesh({{"tp", 2}, {"dp", 2}});
+    for (bool local : {false, true}) {
+        RankRequirements q;
+        q.ranks.resize(4);
+        for (size_t r = 0; r < 4; ++r) {
+            q.ranks[r].W = 128;
+            q.messages.push_back({r, local ? r ^ 1 : 3 - r, 1, r});
+        }
+        auto h = machine(8, [](auto a, auto b) { return (a ^ 1) == b || (a == 7 && b == 3); });
+        h.devices[0].available_bytes = h.devices[1].available_bytes = 64;
+        h.devices[7].available_bytes = 512;
+        std::ranges::reverse(h.devices);
+        auto check = [&](bool backtrack) {
+            auto expected = first(h, q, local);
+            CM_CHECK_EQ(expected.size(), 4);
+            for (bool cache : {false, true}) {
+                Prediction report;
+                CM_CHECK(solve(h, mesh, q, local, cache, report) == expected);
+                CM_CHECK((report.calls["placement_trials"] > 0) == backtrack);
+                CM_CHECK((report.calls["placement_undos"] > 0) == backtrack);
+            }
+        };
+        check(false);
+        h.devices[1].available_bytes = 64; // Highest-capacity card loses its only mutual peer.
+        check(true);
+    }
+}
+
 void compare() {
     std::mt19937 rng(734);
+    std::mt19937 reorder(479);
     Mesh m({{"tp", 2}, {"dp", 2}});
     Prediction report;
+    auto reverse = machine(4, [](auto, auto) { return true; });
+    for (auto& card : reverse.devices) card.nvlink_domain = "shared";
+    std::ranges::reverse(reverse.devices);
+    RankRequirements pair;
+    pair.ranks.resize(2);
+    pair.messages = {{0, 1, 1, 0}, {1, 0, 1, 1}};
+    vector<string> expected_pair{"1000", "1001"};
+    CM_CHECK(first(reverse, pair, true) == expected_pair);
+    for (bool cache : {false, true})
+        CM_CHECK(solve(reverse, Mesh({{"tp", 2}}), pair, true, cache, report) == expected_pair);
     for (size_t i = 0; i < 500; ++i) {
         auto h = machine(4 + rng() % 3, [&](auto, auto) { return rng() % 5 < 3; });
         for (auto& d : h.devices) d.available_bytes = 1 + rng() % 4;
@@ -248,8 +371,14 @@ void compare() {
         }
         bool local = i % 2;
         auto expected = first(h, q, local);
-        for (bool cache : {false, true})
-            CM_CHECK(expected == solve(h, m, q, local, cache, report), "placement mismatch ", i);
+        for (bool shuffled : {false, true}) {
+            if (shuffled) {
+                std::ranges::shuffle(h.devices, reorder);
+                CM_CHECK(first(h, q, local) == expected, "reference order changed ", i);
+            }
+            for (bool cache : {false, true})
+                CM_CHECK(expected == solve(h, m, q, local, cache, report), "placement mismatch ", i);
+        }
     }
     CM_CHECK(report.calls["placement_undos"] > 0);
 }
@@ -271,6 +400,15 @@ void full_step() {
     auto models = flow::ModelIRBuilder(registry).build_many(
         program, load->logical_inputs(), flow::GradientTargets{.targets = flow::Names{}}, flow::Json::object());
     Mesh mesh({{"dp", 2}});
+    auto& model = models.models.front();
+    auto goals = model->goals.portable();
+    check_refunds([&] { CM_CHECK(model->goals.portable() == goals); });
+    auto part = flow::partition(model, mesh, flow::Json::object(), true);
+    auto& summary = part->summary();
+    check_refunds([&] {
+        auto copy = *part;
+        CM_CHECK(copy.summary() == summary);
+    });
     Rows seeds;
     for (int i = 0; i < 16; ++i) seeds.push_back({.candidate_id = std::to_string(i), .mesh = mesh});
     for (bool cache : {false, true}) {
@@ -318,6 +456,8 @@ int main() {
     enumeration();
     prices();
     cuts();
+    directed_cuts();
+    disjoint_pairs();
     compare();
     full_step();
     std::cout << "checked enumeration, overflow, exact costs, cuts and 500 asymmetric topologies" << std::endl;

@@ -6,6 +6,8 @@ import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
+from functools import lru_cache
+from unittest.mock import patch
 
 from costmodel import native as n
 from costmodel.dsl import expand
@@ -57,6 +59,20 @@ class SearchPlanner(unittest.TestCase):
             self.assertEqual(rejected.mesh.tp, 3)
             self.assertTrue(rejected.rejection)
             self.assertFalse(rejected.device_by_rank)
+
+    def test_equal_capacity_breaks_ties_by_device_id_before_pricing(self):
+        cards = [
+            n.Device("gpu2", "a", 512, 1, {GEMM: 4}, 4),
+            n.Device("gpu10", "a", 512, 1, {GEMM: 16}, 4),
+        ]
+        for order in (cards, cards[::-1]):
+            h = n.HardwareModel(order, [])
+            models, w = project(h, [2])
+            (row,) = self.planner.screen(
+                models.models[0], w, h, n.SearchConstraints({}, [], 0, 0)
+            )
+            self.assertEqual(list(row.device_by_rank), ["gpu10"])
+            self.assertEqual(row.estimated_step_ns, 64)
 
     def test_empty_label_and_missing_domain_are_distinct(self):
         c = n.SearchConstraints({"tp": [2]}, ["tp"], 0, 0)
@@ -110,6 +126,7 @@ class SearchPlanner(unittest.TestCase):
                 "disabled", mesh, rejection="preserve original rejection"
             ),
             n.ParallelCandidate("stages", mesh, stage_by_layer={"absent": 1}),
+            n.ParallelCandidate("reverse", mesh, good[::-1]),
         ]
         decisions = self.planner.search(models, w, h, rows)
         self.assertEqual(
@@ -118,9 +135,10 @@ class SearchPlanner(unittest.TestCase):
         self.assertIn("0->1", decisions[1].rejection)
         self.assertIn("group", decisions[1].rejection)
         self.assertEqual(decisions[7], rows[7])
-        for i, (seed, result) in enumerate(zip(rows, decisions, strict=True)):
-            if i in (0, 2):
-                self.assertEqual(list(result.device_by_rank), good)
+        for seed, result in zip(rows, decisions):
+            if seed.candidate_id in ("free", "fixed", "reverse"):
+                expected = good[::-1] if seed.candidate_id == "reverse" else good
+                self.assertEqual(list(result.device_by_rank), expected)
                 self.assertFalse(result.rejection)
             else:
                 self.assertTrue(result.rejection)
@@ -133,6 +151,19 @@ class SearchPlanner(unittest.TestCase):
         (failed,) = self.planner.search(models, w, low, [rows[2]])
         self.assertEqual(list(failed.device_by_rank), good)
         self.assertIn("capacity", failed.rejection)
+
+    def test_explicit_replica_assignment_overrides_load_balancing(self):
+        h = devices()
+        models, w = project(h, [2, 3, 2])
+        mesh = Mesh(dp=2)
+        rows = [
+            n.ParallelCandidate("free", mesh),
+            n.ParallelCandidate("fixed", mesh, replica_by_microbatch=[1, 0, 1]),
+        ]
+        free, fixed = self.planner.search(models, w, h, rows)
+        self.assertFalse(free.rejection or fixed.rejection)
+        self.assertEqual(list(free.replica_by_microbatch), [0, 1, 0])
+        self.assertEqual(list(fixed.replica_by_microbatch), [1, 0, 1])
 
     def test_four_card_directed_ring_requires_the_closing_edge(self):
         h = devices(("a",) * 4)
@@ -189,11 +220,23 @@ class SearchPlanner(unittest.TestCase):
         models = n.build_many(request)
         space = [n.ParallelCandidate("local", Mesh())]
         constraints = n.SearchConstraints({}, [], 0, 0)
-        self.assertFalse(self.planner.search(models, valid, h, space)[0].rejection)
+        (row,) = self.planner.search(models, valid, h, space)
+        self.assertFalse(row.rejection)
         with self.assertRaisesRegex(ValueError, "microbatch 0"):
             self.planner.search(models, invalid, h, space)
         with self.assertRaisesRegex(ValueError, "microbatch 0"):
             self.planner.screen(models.models[0], invalid, h, constraints)
+        if hasattr(n, "_rank"):
+            compiler = n._rank()
+            graph = compiler.compile(models, valid, h, row)
+            self.assertIs(graph.workload, valid)
+            self.assertEqual(graph.workload.tokens_per_step, 2)
+            self.assertEqual(graph.rank_count, 1)
+            with self.assertRaisesRegex(ValueError, "microbatch 0"):
+                compiler.compile(models, invalid, h, row)
+            retry = compiler.compile(models, valid, h, row)
+            self.assertEqual(retry.phase_count, graph.phase_count)
+            self.assertIs(retry.workload, valid)
 
     def test_bad_inputs_and_empty_legal_set(self):
         h = devices()
@@ -242,7 +285,9 @@ class SearchPlanner(unittest.TestCase):
                 )
                 self.assertEqual(len(set(row.device_by_rank)), 64)
 
-    def test_callbacks_keep_original_order_and_detect_changed_semantics(self):
+    @staticmethod
+    @lru_cache(maxsize=1)
+    def _measured_op():
         class Measured(n.Op):
             def __init__(self):
                 super().__init__("Linear")
@@ -251,13 +296,19 @@ class SearchPlanner(unittest.TestCase):
 
             def workload(self, ctx):
                 phase = super().workload(ctx)
-                self.calls.append(threading.get_ident())
+                self.calls.append((threading.get_ident(), phase.compute[GEMM]))
                 if self.change and len(self.calls) == 2:
                     phase.workspace += 64
                 return phase
 
         measured = Measured()
         n.register_op("SearchMeasured", measured)
+        return measured
+
+    def test_callbacks_keep_original_order_and_detect_changed_semantics(self):
+        measured = self._measured_op()
+        self.addCleanup(setattr, measured, "change", False)
+        caller = threading.get_ident()
         h = devices()
         space = [n.ParallelCandidate(name, Mesh()) for name in ("first", "second")]
         for cache in (False, True):
@@ -275,7 +326,56 @@ class SearchPlanner(unittest.TestCase):
                             for c in self.planner.search(models, w, h, space)
                         )
                     )
-                self.assertEqual(measured.calls, [threading.get_ident()] * 2)
+                self.assertEqual(measured.calls, [(caller, 256)] * 2)
+
+            measured.calls.clear()
+            measured.change = False
+            models, w = project(h, [2, 4], cache=cache, op="SearchMeasured")
+            rows = self.planner.search(models, w, h, space)
+            self.assertEqual([row.candidate_id for row in rows], ["first", "second"])
+            self.assertFalse(any(row.rejection for row in rows))
+            self.assertEqual(measured.calls, [(caller, 256), (caller, 512)] * 2)
+
+    @patch.dict(os.environ, COSTMODEL_WORKERS="1")
+    def test_memory_fallback_publishes_one_candidate_at_a_time(self):
+        h = devices()
+        models, w = tp_inputs(h)
+        seeds = [
+            n.ParallelCandidate("r" * 2048 + str(i), Mesh(tp=2)) for i in range(8)
+        ]
+        constraints = n.SearchConstraints({"tp": list(range(1, 9))}, [], 0, 0)
+
+        def check(run):
+            expected = run()
+            self.assertEqual(len(expected), 8)
+            self.assertTrue(any(not row.rejection for row in expected))
+            gc.collect()
+            limit, live, pending, _ = n._host_usage()
+
+            def limited(remaining):
+                held = n._hold(limit - live - pending - remaining)
+                try:
+                    self.assertEqual(run(), expected)
+                finally:
+                    del held
+
+            # Locate a tight serial budget on the current allocator and ABI.
+            low, high = 0, 1 << 20
+            while high - low > 1024:
+                middle = (low + high) // 2
+                try:
+                    limited(middle)
+                except MemoryError:
+                    low = middle
+                else:
+                    high = middle
+            for workers in (1, 4, 8, 1):
+                os.environ["COSTMODEL_WORKERS"] = str(workers)
+                limited(high)
+                self.assertEqual(n._host_usage()[1:3], (live, pending))
+
+        check(lambda: self.planner.search(models, w, h, seeds))
+        check(lambda: self.planner.screen(models.models[0], w, h, constraints))
 
     def test_concurrent_requests_keep_distinct_hardware_and_reclaim_memory(self):
         h = devices()

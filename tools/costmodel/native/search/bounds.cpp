@@ -1,5 +1,7 @@
 #include "search/placement.hpp"
 
+#include <numeric>
+
 namespace costmodel::search {
 
 void Adjacency::prepare() {
@@ -15,6 +17,7 @@ void Adjacency::prepare() {
     for (size_t u = 0; u < out.size(); ++u) {
         std::ranges::set_union(out[u], in[u], std::back_inserter(either[u]));
         std::ranges::set_intersection(out[u], in[u], std::back_inserter(both[u]));
+        asymmetric |= both[u].size() != out[u].size();
     }
 }
 
@@ -75,6 +78,57 @@ vector<size_t> components(const Neighbors& graph, Bits left, auto keep) {
             }
         }
         sizes.push_back(queue.size());
+    }
+    return sizes;
+}
+
+// Tarjan's stack is separate from the DFS path. A finished child stays open
+// until the root of its strongly connected component is removed.
+vector<size_t> strong_components(const Neighbors& graph, const Bits& active, auto keep) {
+    struct Visit {
+        size_t index = none, low = none;
+        bool open = false;
+    };
+    struct Frame {
+        size_t vertex, next = 0;
+    };
+    vector<Visit> visits(graph.size());
+    vector<Frame> path;
+    vector<size_t> stack, sizes;
+    size_t index = 0;
+    auto discover = [&](size_t v) {
+        visits[v] = {index, index, true};
+        ++index;
+        stack.push_back(v);
+        path.push_back({v});
+    };
+    for (auto r = active.next(); r != none; r = active.next(r + 1)) {
+        if (visits[r].index != none) continue;
+        discover(r);
+        while (!path.empty()) {
+            auto u = path.back().vertex;
+            auto& current = visits[u];
+            if (path.back().next < graph[u].size()) {
+                auto v = graph[u][path.back().next++];
+                if (!active.test(v) || !keep(u, v)) continue;
+                if (visits[v].index == none) discover(v);
+                else if (visits[v].open) current.low = std::min(current.low, visits[v].index);
+                continue;
+            }
+            if (current.low == current.index) {
+                size_t start = stack.size();
+                do {
+                    visits[stack.back()].open = false;
+                    stack.pop_back();
+                } while (current.open);
+                sizes.push_back(start - stack.size());
+            }
+            path.pop_back();
+            if (!path.empty()) {
+                auto& parent = visits[path.back().vertex];
+                parent.low = std::min(parent.low, current.low);
+            }
+        }
     }
     return sizes;
 }
@@ -146,6 +200,16 @@ bool connectivity(State& s, const Bits& ranks, const Bits& devices, bool local, 
             auto sizes = components(p.need.*mode, ranks, same_group);
             auto rooms = components(link.*mode, devices, same_domain);
             if (!fits(s, local ? "domain connectivity" : "link connectivity", sizes, rooms)) return false;
+        }
+        // A one-way bridge can carry a pipeline, but not a cycle. For symmetric
+        // links the weak bound suffices; for symmetric needs the mutual one does.
+        if (p.need.asymmetric && link.asymmetric) {
+            auto sizes = strong_components(p.need.out, ranks, same_group);
+            if (std::ranges::any_of(sizes, [](size_t n) { return n > 1; })) {
+                auto rooms = strong_components(link.out, devices, same_domain);
+                if (!fits(s, local ? "domain strong connectivity" : "link strong connectivity", sizes, rooms))
+                    return false;
+            }
         }
     }
     Bits left = ranks;
@@ -222,13 +286,20 @@ bool State::bounds(const Node& node, bool check_edges) {
     for (auto& group : node.groups) available.combine(*group.allowed, false);
     if (available.count() < node.unplaced.count())
         return note("need ", node.unplaced.count(), " eligible devices, have ", available.count());
+    if (heaviest.empty()) {
+        lower.reserve(at.size());
+        for (const auto& x : p.q.ranks) lower.push_back(x.W + x.U + x.B);
+        heaviest.resize(at.size());
+        std::iota(heaviest.begin(), heaviest.end(), 0);
+        std::ranges::sort(heaviest, [&](size_t a, size_t b) { return lower[a] > lower[b]; });
+    }
     auto order = p.cards.order.begin();
-    for (auto r : p.heaviest) {
+    for (auto r : heaviest) {
         if (at[r] != none) continue;
         while (!available.test(*order)) ++order;
         auto& card = p.cards[*order++];
-        if (p.lower[r] > card.available_bytes)
-            return note("rank ", r, " needs ", p.lower[r], " bytes, remaining capacity ", card.available_bytes);
+        if (lower[r] > card.available_bytes)
+            return note("rank ", r, " needs ", lower[r], " bytes, remaining capacity ", card.available_bytes);
     }
     if (p.local && !domain_bound(*this, available)) return false;
     if (!p.q.messages.empty()) {

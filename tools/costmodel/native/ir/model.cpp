@@ -1,5 +1,8 @@
 #include "ir/model.hpp"
+
+#include "common/value_identity.hpp"
 #include "ir/key.hpp"
+#include "ir/validation.hpp"
 
 namespace costmodel::flow {
 
@@ -68,6 +71,14 @@ void complete(LogicalResult& r, const InferContext& c, bool restoring) {
                  "invalid gradient output ", key);
         for (auto& p : ports) CM_CHECK(has(candidates, p), "invalid gradient input ", p);
     }
+    // A portable route table is a JSON object, so its key order is lost.
+    // Both fresh and restored calls see output order and the original target lists.
+    if (r.routes.size() > 1) {
+        Ports<Names> ordered;
+        for (const auto& output : c.schema.outputs)
+            if (r.routes.contains(output)) ordered[output] = std::move(r.routes.at(output));
+        r.routes = std::move(ordered);
+    }
     Names ports = c.schema.inputs;
     for (auto* table : {&r.outputs, &r.params, &r.aux}) {
         for (auto& [key, t] : *table) {
@@ -81,6 +92,7 @@ void complete(LogicalResult& r, const InferContext& c, bool restoring) {
 }
 
 void ParameterBinding::parameter(Node& n, const std::string& slot, const TensorSpec& t) {
+    using json_text::operator==;
     Json share = nullptr;
     std::optional<Int> axis;
     std::string id;
@@ -198,7 +210,7 @@ struct Build : Wiring, ParameterBinding {
         }
     }
 
-    void bind(Node& n, const Json& call, bool cache) {
+    void bind(Node& n, const Json& call, bool cache, LogicalCalls& observed) {
         const Schema& s = *n.schema;
         const auto& inputs = call.at("inputs");
         CM_CHECK(inputs.is_array() && inputs.size() == s.inputs.size(), "input arity");
@@ -228,15 +240,13 @@ struct Build : Wiring, ParameterBinding {
                                             complete(result, c);
                                             return std::make_shared<const LogicalResult>(std::move(result));
                                         });
+        observed.infer(n, xs);
         for (auto& [slot, t] : n.logical->params) parameter(n, slot, t);
         auto emit = [&](const Ports<TensorSpec>& specs, Ports<std::string>& ports) {
             for (auto& [name, t] : specs) {
                 std::string ref = "v" + std::to_string(m.tensors.size());
                 if (&ports == &n.outputs) {
-                    auto suffix = std::to_string(ports.size());
-                    std::string wire(n.path.size() + suffix.size() + 1, ':');
-                    n.path.copy(wire.data(), n.path.size());
-                    suffix.copy(wire.data() + n.path.size() + 1, suffix.size());
+                    auto wire = output_wire(n.path, ports.size());
                     CM_CHECK(wires.emplace(wire, ref).second, "duplicate wire ", wire);
                 }
                 ports[name] = ref;
@@ -250,8 +260,8 @@ struct Build : Wiring, ParameterBinding {
 };
 } // namespace
 
-Model ModelIRBuilder::build(Json program, Json inputs, const GradientTargets& goals, Json symbols,
-                            Json arguments, bool cache) const {
+static Model build_model(const Registry& registry, Json program, Json inputs, const GradientTargets& goals,
+                         Json symbols, Json arguments, bool cache, LogicalCalls& observed) {
     auto model = std::make_shared<ModelIR>();
     auto& m = *model;
     m.entry = program.at("entry");
@@ -277,13 +287,20 @@ Model ModelIRBuilder::build(Json program, Json inputs, const GradientTargets& go
         n.line = read_count(call.at("line"), "source line");
         n.layer = m.flows.at(n.path.substr(0, n.path.rfind('/'))).at("layer");
         static_cast<Definition&>(n) = registry.lookup(n.op);
-        at_node(n, [&] { build.bind(n, call, cache); });
+        at_node(n, [&] { build.bind(n, call, cache, observed); });
         m.nodes.push_back(std::move(n));
     }
     build.resolve(m.flows, m.outputs);
     check_model(m);
-    differentiate(m, goals, cache);
+    differentiate_checked(m, goals, cache, observed);
     return model;
+}
+
+Model ModelIRBuilder::build(Json program, Json inputs, const GradientTargets& goals, Json symbols,
+                            Json arguments, bool cache) const {
+    LogicalCalls observed;
+    return build_model(registry, std::move(program), std::move(inputs), goals, std::move(symbols),
+                       std::move(arguments), cache, observed);
 }
 
 // Validate the definition once before mixing a supplied graph with newly built specs.
@@ -292,23 +309,21 @@ static void check_definition(const ModelIR& graph, const Json& program, const Re
     const auto& ops = program.at("operators");
     CM_CHECK(Json(graph.entry) == program.at("entry") && Json(graph.inputs) == program.at("inputs") &&
                  Json(graph.exports) == program.at("exports") &&
-                 graph.communications == program.at("communications") &&
-                 graph.records == program.at("records") && graph.nodes.size() == ops.size(),
+                 same_json(graph.communications, program.at("communications")) &&
+                 same_json(graph.records, program.at("records")) && graph.nodes.size() == ops.size(),
              "ModelIR definition differs from program");
     Wiring binding;
     for (const auto& name : graph.inputs) binding.wires.emplace(name, name);
     for (size_t i = 0; i < graph.nodes.size(); ++i) {
         const auto& node = graph.nodes[i];
         const auto& call = ops.at(i);
-        const auto schema = registry.lookup(node.op).schema;
-        CM_CHECK(schema->version == node.schema->version &&
-                     schema->implementation == node.schema->implementation,
+        CM_CHECK(same_definition(node, registry.lookup(node.op)),
                  node.path, ": incompatible rule for ", node.op);
         auto inputs = call.at("inputs");
         binding.translate(inputs);
         CM_CHECK(Json(node.path) == call.at("path") && Json(node.op) == call.at("op") &&
                      node.line == read_count(call.at("line"), "source line") &&
-                     node.schema->bind(call.at("args")).dump() == node.args.dump() &&
+                     same_json(node.schema->bind(call.at("args")), node.args) &&
                      inputs.size() == node.inputs.size(),
                  node.path, ": different ModelIR definition");
         for (size_t j = 0; j < inputs.size(); ++j) {
@@ -317,28 +332,13 @@ static void check_definition(const ModelIR& graph, const Json& program, const Re
                      j);
         }
         for (size_t j = 0; j < node.schema->outputs.size(); ++j)
-            binding.wires.emplace(node.path + ":" + std::to_string(j),
+            binding.wires.emplace(output_wire(node.path, j),
                                   node.outputs.at(node.schema->outputs[j]));
     }
     auto flows = program.at("flows"), outputs = program.at("outputs");
     binding.resolve(flows, outputs);
-    CM_CHECK(graph.flows == flows && graph.outputs == outputs, "ModelIR wiring differs from program");
-}
-
-static void check_same_model(const ModelIR& a, const ModelIR& b) {
-    CM_CHECK(a.entry == b.entry && a.inputs == b.inputs && a.exports == b.exports &&
-                 a.communications == b.communications && a.records == b.records &&
-                 a.flows == b.flows && a.outputs == b.outputs && a.nodes.size() == b.nodes.size(),
-             "different ModelIR definitions in one request");
-    for (size_t i = 0; i < a.nodes.size(); ++i) {
-        const auto& x = a.nodes[i];
-        const auto& y = b.nodes[i];
-        CM_CHECK(x.path == y.path && x.line == y.line && x.op == y.op && x.args.dump() == y.args.dump() &&
-                     x.inputs == y.inputs && x.outputs == y.outputs &&
-                     x.schema->version == y.schema->version &&
-                     x.schema->implementation == y.schema->implementation,
-                 x.path, ": different ModelIR definitions in one request");
-    }
+    CM_CHECK(same_json(graph.flows, flows) && same_json(graph.outputs, outputs),
+             "ModelIR wiring differs from program");
 }
 
 ModelSet ModelIRBuilder::build_many(const Json& program, const std::vector<LogicalInput>& batches,
@@ -347,11 +347,12 @@ ModelSet ModelIRBuilder::build_many(const Json& program, const std::vector<Logic
     CM_CHECK(!batches.empty(), "missing microbatches");
     ModelSet graphs{{}, {}, cache};
     // The program, registry, arguments and targets are fixed for this request.
+    LogicalCalls observed;
     std::unordered_map<std::string, Model> supplied;
     for (const auto& graph : existing) {
-        CM_CHECK(graph && graph->goals == goals && graph->arguments.dump() == arguments.dump(),
+        CM_CHECK(owned(graph) && graph->goals == goals && same_json(graph->arguments, arguments),
                  "ModelIR arguments or gradient targets differ from request");
-        if (graph != existing.front()) check_same_model(*existing.front(), *graph);
+        observed.prebuilt(graph);
         CM_CHECK(supplied.emplace(input_key(graph->input_specs, graph->symbols), graph).second,
                  "ambiguous prebuilt ModelIR");
     }
@@ -368,11 +369,9 @@ ModelSet ModelIRBuilder::build_many(const Json& program, const std::vector<Logic
         if (!model) {
             CM_CHECK(!program.is_null(), "missing ModelIR or definition for microbatch ",
                      graphs.by_microbatch.size());
-            model = build(program, inputs, goals, symbols, arguments, cache);
+            model = build_model(registry, program, inputs, goals, symbols, arguments, cache, observed);
+            observed.built(model);
         }
-        if (!graphs.models.empty() && graphs.models.front() != model)
-            CM_CHECK(graphs.models.front()->parameters == model->parameters,
-                     "inconsistent microbatch parameters");
         if (cache && std::none_of(model->nodes.begin(), model->nodes.end(),
                                   [](const Node& n) { return n.callbacks != 0; }))
             built.emplace(std::move(key), graphs.models.size());

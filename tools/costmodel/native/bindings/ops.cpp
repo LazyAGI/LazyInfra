@@ -46,12 +46,23 @@ struct PythonOp : Op, py::trampoline_self_life_support {
     Definition base;
     unsigned overrides = 0;
     explicit PythonOp(Definition base) : base(std::move(base)) {}
+    const Op &native_rule() const override { return *base.rule; }
 
     template <class Result, class Context>
     Result invoke(const char *name, std::shared_ptr<Context> context) const {
         py::gil_scoped_acquire lock;
         auto self = py::cast(static_cast<const Op *>(this), py::return_value_policy::reference);
-        return self.attr(name)(std::move(context)).template cast<Result>();
+        try {
+            return self.attr(name)(std::move(context)).template cast<Result>();
+        } catch (const py::error_already_set& e) {
+            // Only an indivisible partition rejects a candidate. ShapeError
+            // and other callback failures must still stop the request.
+            if constexpr (std::is_same_v<Result, PartitionResult> || std::is_same_v<Result, WorkProfile>) {
+                if (e.matches(py::module_::import("costmodel.native").attr("PartitionError")))
+                    throw PartitionError(py::str(e.value()).cast<std::string>());
+            }
+            throw;
+        }
     }
 
     LogicalResult infer(const InferContext &c) const override {
@@ -83,11 +94,6 @@ struct PythonOp : Op, py::trampoline_self_life_support {
     }
 };
 
-const Op &base(const Op &rule) {
-    if (auto *adapter = dynamic_cast<const PythonOp *>(&rule)) return *adapter->base.rule;
-    return rule;
-}
-
 void contexts(py::module_ &m) {
     constexpr auto child = py::return_value_policy::reference_internal;
     py::class_<InferContext, std::shared_ptr<InferContext>>(m, "InferContext")
@@ -118,6 +124,7 @@ void contexts(py::module_ &m) {
 
 void bind_ops(py::module_ &m, const std::shared_ptr<Registry> &registry) {
     using namespace py::literals;
+    py::register_exception<PartitionError>(m, "PartitionError", m.attr("ShapeError").ptr());
     py::class_<Schema, std::shared_ptr<Schema>>(m, "Schema")
         .def(py::init<std::string, Json, Names, Names, Names, std::vector<int>, std::vector<int>>(), "name"_a,
              "options"_a = py::dict(), "inputs"_a = Names{"X"}, "outputs"_a = Names{"Y"},
@@ -145,10 +152,10 @@ void bind_ops(py::module_ &m, const std::shared_ptr<Registry> &registry) {
                  return std::make_unique<PythonOp>(std::move(def));
              }),
              "base"_a = "")
-        .def("infer", [](const Op &x, const InferContext &c) { return base(x).infer(c); })
-        .def("backward", [](const Op &x, const BackwardContext &c) { return base(x).backward(c); })
-        .def("partition", [](const Op &x, const PartitionContext &c) { return base(x).partition(c); })
-        .def("workload", [](const Op &x, const WorkloadContext &c) { return base(x).workload(c); });
+        .def("infer", [](const Op &x, const InferContext &c) { return x.native_rule().infer(c); })
+        .def("backward", [](const Op &x, const BackwardContext &c) { return x.native_rule().backward(c); })
+        .def("partition", [](const Op &x, const PartitionContext &c) { return x.native_rule().partition(c); })
+        .def("workload", [](const Op &x, const WorkloadContext &c) { return x.native_rule().workload(c); });
     m.def(
         "register_op",
         [registry](const std::string &name, std::shared_ptr<Op> rule, std::optional<Schema> schema,

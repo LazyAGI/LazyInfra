@@ -4,7 +4,9 @@
 #include "ir/key.hpp"
 #include "progress.hpp"
 
+#include <array>
 #include <future>
+#include <variant>
 
 namespace costmodel::rank {
 
@@ -17,6 +19,16 @@ using flow::StepId;
 using flow::Key;
 using std::string;
 using std::vector;
+
+// Direct native calls also participate in the ledger. A caller's reservation
+// takes precedence over creating a fresh scope without a ticket.
+struct EntryBudget {
+    std::optional<BudgetScope> scope;
+    explicit EntryBudget(const RequestContext& ctx) {
+        if (!BudgetScope::current())
+            scope.emplace(ctx.account, Ticket{}, ctx.account ? *ctx.account->ledger : process_ledger());
+    }
+};
 
 inline void increment(std::map<string, Index>& table, const string& name, Index amount = 1) {
     auto& total = table[name];
@@ -40,6 +52,9 @@ class Progress {
         : ctx(ctx), name(stage), elapsed(ctx.report.stage_ns[name]),
           hits(ctx.report.cache_hits[name]), misses(ctx.report.cache_misses[name]) {
         prediction::progress(stage, "start", 0, ctx.models.cache, hits, misses);
+    }
+    void block() const {
+        prediction::progress(name, "block", count, ctx.models.cache, hits, misses);
     }
     ~Progress() {
         elapsed += prediction::now_ns() - start;
@@ -66,18 +81,33 @@ template<class T> class Memo {
 
   public:
     void evict() {
-        std::unique_lock guard(mutex);
-        auto remaining = rows.size();
-        for (auto it = rows.begin(); it != rows.end() && remaining; --remaining) {
-            if (it->second.wait_for(std::chrono::seconds{}) != std::future_status::ready) {
-                ++it;
-                continue;
+        size_t remaining;
+        decltype(rows) retired;
+        {
+            std::lock_guard guard(mutex);
+            remaining = rows.size();
+            if (!remaining) rows.swap(retired);
+        }
+        // Reclaim outside the lock with fixed scratch space. A pending owner
+        // may be seen again after a rehash, but consumes no eviction quota.
+        while (remaining) {
+            std::array<typename decltype(rows)::node_type, 32> stale;
+            std::lock_guard guard(mutex);
+            size_t count = 0;
+            auto it = rows.begin();
+            while (it != rows.end() && count < std::min(remaining, stale.size())) {
+                auto row = it++;
+                if (row->second.wait_for(std::chrono::seconds{}) == std::future_status::ready)
+                    stale[count++] = rows.extract(row);
             }
-            auto row = rows.extract(it);
-            guard.unlock();
-            row = {};
-            guard.lock();
-            it = rows.begin();
+            // The failed expansion may have grown the bucket array before
+            // inserting anything. Reclaim that capacity along with the nodes.
+            if (rows.empty()) {
+                rows.swap(retired);
+                return;
+            }
+            if (it == rows.end()) return;
+            remaining -= count;
         }
     }
 
@@ -121,7 +151,12 @@ template<class T> class Memo {
 struct Pattern;
 struct Observation {
     string position;
-    std::optional<string> result;
+    std::variant<std::monostate, flow::Phase, flow::PartitionResult> result;
+
+    Observation(string position, const auto& value) : position(std::move(position)), result(value) {
+        if (auto phase = std::get_if<flow::Phase>(&result); phase && phase->pre_gather_layout)
+            phase->pre_gather_layout = std::make_shared<const flow::Layout>(*phase->pre_gather_layout);
+    }
 };
 struct Verdict {
     string position;
@@ -132,7 +167,8 @@ bool same_part(const Part&, const Part&);
 bool same_access(const Access&, const Access&);
 bool same_block(const Allocation&, const Allocation&);
 bool same_exchange(const Exchange&, const Exchange&);
-void expand(RequestContext&, RankRequirements&, const ParallelCandidate&);
+void expand(RequestContext&, RankRequirements&, const ParallelCandidate&, const string& policy_key,
+            bool cache_patterns);
 Needs derive_impl(RequestContext&, const flow::ModelSet&, const Workload&, const ParallelCandidate&,
                   Graph, std::vector<flow::Stats>&, const string& stage);
 
@@ -146,14 +182,32 @@ struct RankWorkspace {
     rank::Memo<rank::Pattern> patterns;
     rank::Memo<WorkProfile> prices;
     std::mutex mutex;
+    std::unordered_map<std::string, Index> policies;
     std::unordered_map<std::string, Index> layouts;
+    std::unordered_map<std::string, Index> price_templates;
     std::unordered_map<std::string, rank::Observation> callbacks;
     std::unordered_map<std::string, rank::Verdict> first;
+
+    Index price_template(std::string key) {
+        std::lock_guard guard(mutex);
+        return price_templates.try_emplace(std::move(key), price_templates.size() + 1).first->second;
+    }
 
     void evict() {
         prices.evict();
         patterns.evict();
         requirements.evict();
+    }
+
+    // Only unpublished native work may be repeated. Leave the catch before
+    // retrying, so the exception and the failed attempt release their storage.
+    auto retry_pure(auto operation) {
+        try {
+            return operation();
+        } catch (const HostLimit&) {
+            evict();
+        }
+        return operation();
     }
 };
 

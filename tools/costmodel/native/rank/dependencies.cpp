@@ -30,11 +30,17 @@ void Builder::transfer(Index phase, Index value, const Port& port, bool write) {
     auto& records = write ? p.writes : p.reads;
     auto& allocation = q.allocations.at(v.block);
     CM_CHECK(allocation.rank == p.rank && port.count, "invalid access at phase ", phase);
-    for (auto s : port.domain) {
+    vector<Span> spans, charges;
+    if (v.slice) {
+        spans = v.slice->physical(port.domain);
+        if (port.indirect) charges = v.slice->physical(port.charges);
+    }
+    const auto& domain = v.slice ? spans : port.domain;
+    for (auto s : domain) {
         CM_CHECK(s.lo < s.hi && s.hi <= Bit(allocation.bytes) * 8, "invalid bit range at phase ", phase);
         touches[v.block].push_back({s, phase, v.version, write ? Use::write : Use::read});
     }
-    auto& billed = port.indirect ? port.charges : port.domain;
+    const auto& billed = port.indirect ? (v.slice ? charges : port.charges) : domain;
     for (Index i = 0; i < port.count; ++i) {
         for (auto s : billed) {
             Bytes offset = Bytes(s.lo / 8), end = Bytes((s.hi + 7) / 8);
@@ -48,8 +54,12 @@ void Builder::transfer(Index phase, Index value, const Port& port, bool write) {
 
 void Builder::whole(Index phase, Index value, Bytes bytes, bool write) {
     if (!write) dependencies.emplace_back(value, phase);
+    const auto& source = values.at(value);
     Port p;
-    if (bytes) p.domain.push_back({0, Bit(bytes) * 8});
+    if (source.view) {
+        CM_CHECK(!write && source.view->bytes == bytes, "invalid gradient view");
+        p.domain = full_spans(*source.view, source.shift, false);
+    } else if (bytes) p.domain.push_back({0, Bit(bytes) * 8});
     transfer(phase, value, p, write);
 }
 
@@ -59,9 +69,9 @@ void Builder::resolve_accesses() {
         CM_CHECK(v.initial || v.producer != absent, "unresolved value ", value,
                  " consumed at ", q.identities.at(consumer));
         if (auto it = segments.find(value); it != segments.end()) {
-            // Actual reads acquire exactly the intersecting writers in scan.
-            // With no data range, a symbolic use waits for the whole value.
-            if (std::ranges::any_of(q.phases.at(consumer).reads, [&](const Access& a) {
+            // Scan can recover intersecting physical writers. Alias publications
+            // have no writes of their own, so even a data read needs all of them.
+            if (!v.view && std::ranges::any_of(q.phases.at(consumer).reads, [&](const Access& a) {
                     return a.value == value && a.bytes;
                 })) continue;
             for (Index writer : it->second) edge(writer, consumer);
@@ -76,6 +86,13 @@ void Builder::resolve_accesses() {
         return std::tie(order[a], q.phases[a].rank, a) < std::tie(order[b], q.phases[b].rank, b);
     });
     for (Index i = 0; i < sequence.size(); ++i) positions[sequence[i]] = i;
+    for (auto& group : q.adjustments) {
+        CM_CHECK(group.estimate + group.delta == group.expected, "incorrect adjusted total on ", group.group);
+        for (auto& member : group.members) {
+            CM_CHECK(member.phase != absent, "missing adjustment member on ", group.group);
+            member.phase = positions.at(member.phase);
+        }
+    }
     vector<Index> blocks(q.allocations.size(), absent), ids(values.size(), absent);
     Index next_value = 0;
     vector<StageNeed> phases;

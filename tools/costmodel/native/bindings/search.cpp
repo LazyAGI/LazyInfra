@@ -13,9 +13,7 @@ py::list decisions(auto compute) {
         py::gil_scoped_release release;
         rows = compute();
     }
-    py::list result(rows.size());
-    for (size_t i = 0; i < rows.size(); ++i) result[i] = binding::publish(std::move(rows[i]));
-    return result;
+    return binding::publish_rows(std::move(rows));
 }
 
 } // namespace
