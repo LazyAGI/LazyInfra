@@ -1,10 +1,12 @@
 """Keep delegated rules, positional work and gradient collectives consistent."""
 
+import gc
 import unittest
 
 from costmodel import native as n
 from costmodel.dsl import expand
 from costmodel.ir import GradientTargets, Mesh
+
 from tests.modules.scenarios import devices
 from tests.test_rank import Kind, compile_graph, demand, payload
 
@@ -45,6 +47,31 @@ class RankRules(unittest.TestCase):
                     schema = n.Schema(name, {"head": None, "causal": True},
                                       ["Q", "KV", "Index"], ["Y"], ["Index"])
                 n.register_op(name, rule(op), schema)
+
+    def test_callback_paths_and_errors_release_storage(self):
+        source = "flow Net [x] -> [y] { [x] -> RankBroken<out:8> -> [y] }"
+        hardware = devices()
+        workload = n.Workload("local", [n.Microbatch([2], 2, {"x": {"shape": [1, 2, 8]}})])
+        models = self.models(source, workload, hardware, True, GradientTargets(targets=[]))
+        candidate = n.ParallelCandidate("a", Mesh(), ["gpu0"], replica_by_microbatch=[0])
+
+        def exercise():
+            with self.assertRaisesRegex(n.CostModelError, "intentional callback failure"):
+                n._rank().compile(models, workload, hardware, candidate)
+            graph = compile_graph(
+                "flow Net [x] -> [y] { [x] -> RankWorkloadHashEmbedding<rows:5,dim:4,tp:vocab,pad:true> -> f -> [y] }",
+                {"x": {"shape": [1, 10, 1], "dtype": "i32"}},
+                Mesh(tp=2),
+                goals=GradientTargets(),
+            )
+            self.assertTrue(graph.phase_count)
+
+        exercise()
+        gc.collect()
+        baseline = n._host_usage()[1:3]
+        exercise()
+        gc.collect()
+        self.assertEqual(n._host_usage()[1:3], baseline)
 
     def test_delegated_partition_failure_is_local_to_one_candidate(self):
         source = "flow Net [x] -> [y] { [x] -> RankLinear<out:8,tp:column> -> AllGather<axis:feature> -> [y] }"

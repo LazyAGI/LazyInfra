@@ -1,5 +1,6 @@
 #pragma once
 
+#include "common/text.hpp"
 #include "ops/op.hpp"
 
 namespace costmodel::flow {
@@ -36,8 +37,8 @@ struct Difference {
     std::string text;
     void check(const char* field, const auto& before, const auto& after) {
         if (text.empty() && before != after)
-            text = std::string(field) + " " + diagnostic::value(before).dump() +
-                   " -> " + diagnostic::value(after).dump();
+            text = join_text({field, " ", diagnostic::value(before).dump(),
+                              " -> ", diagnostic::value(after).dump()});
     }
 };
 
@@ -87,7 +88,7 @@ inline std::string difference(const BackwardResult& a, const BackwardResult& b) 
     if (!diff.text.empty()) return diff.text;
     for (size_t i = 0; i < a.size(); ++i)
         if (auto text = difference(a[i], b[i]); !text.empty())
-            return "phase " + std::to_string(i) + " " + a[i].name + " " + text;
+            return join_text({"phase ", std::to_string(i), " ", a[i].name, " ", text});
     return {};
 }
 
