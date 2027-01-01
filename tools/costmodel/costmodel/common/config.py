@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 
 
-def read_text(path, budget):
+def _read_bytes(path, budget):
     path = Path(path)
     opener = gzip.open if path.suffix == ".gz" else open
     pieces = []
@@ -21,11 +21,18 @@ def read_text(path, budget):
             budget.retain(256 + 10 * len(chunk))
             pieces.append(chunk)
             del temporary
-    return b"".join(pieces).decode("utf-8")
+    return b"".join(pieces)
+
+
+def read_text(path, budget):
+    return _read_bytes(path, budget).decode("utf-8")
 
 
 def read_config(path, budget):
-    text = read_text(path, budget)
+    raw = _read_bytes(path, budget)
+    # Match json.loads(bytes), including UTF-8 BOM and UTF-16/32 files.
+    text = raw.decode(json.detect_encoding(raw), "surrogatepass")
+    del raw
     # Check the decoded spelling before json loads any object into a dict. Only
     # string tokens and container boundaries matter here. The decoder owns syntax.
     stack = []

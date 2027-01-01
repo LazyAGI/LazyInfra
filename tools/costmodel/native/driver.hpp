@@ -1,5 +1,6 @@
 #pragma once
 
+#include "common/candidate.hpp"
 #include "common/request.hpp"
 
 namespace costmodel::prediction {
@@ -23,7 +24,6 @@ struct RequestBoundary {
 };
 
 RequestContext* active_request();
-bool same_candidate(const ParallelCandidate&, const ParallelCandidate&);
 std::vector<ParallelCandidate> plan(RequestContext&, const flow::ModelSet&, std::shared_ptr<const Workload>,
                                      Hardware, const std::vector<ParallelCandidate>&);
 Graph compile(RequestContext&, const flow::ModelSet&, std::shared_ptr<const Workload>, Hardware,

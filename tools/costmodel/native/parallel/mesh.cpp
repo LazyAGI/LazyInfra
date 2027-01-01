@@ -1,6 +1,7 @@
 #include "parallel/mesh.hpp"
 #include <charconv>
 #include <numeric>
+#include <utility>
 
 namespace costmodel::flow {
 
@@ -89,22 +90,34 @@ Json Mesh::groups() const {
     if (inner() > 1) axes.push_back(weight_group());
     std::string outer = inner() > 1 ? "replica" : "dp";
     append(axes, {"cp", "ep", outer, "pp"});
+    // Own each object before inserting fields. Older JSON constructors can
+    // leak a partially built initializer list when the host budget runs out.
+    auto coordinate = [](Int degree, Int stride) {
+        Json axis = Json::object();
+        axis["degree"] = degree;
+        axis["stride"] = stride;
+        return axis;
+    };
     Int stride = 1;
-    Json coords;
+    Json coords = Json::object();
     for (auto& axis : axes) {
-        coords[axis] = {{"degree", degree(axis)}, {"stride", stride}};
-        stride *= degree(axis);
+        auto width = degree(axis);
+        coords[axis] = coordinate(width, stride);
+        stride *= width;
     }
-    Json result = {{"world_size", stride},
-                   {"coordinates", coords},
-                   {"data_axes", data_axes()},
-                   {"data_degree", dp * ep},
-                   {"restore_axis", weight_group().empty() ? Json(nullptr) : Json(weight_group())},
-                   {"replica_axis", zero == 3 ? Json(nullptr) : Json(outer)}};
+    Json result = Json::object();
+    result["world_size"] = stride;
+    result["coordinates"] = std::move(coords);
+    result["data_axes"] = data_axes();
+    result["data_degree"] = dp * ep;
+    result["restore_axis"] = weight_group().empty() ? Json(nullptr) : Json(weight_group());
+    result["replica_axis"] = zero == 3 ? Json(nullptr) : Json(outer);
     if (etp > 1) {
         // This is a factorization of the existing TP coordinate.
-        result["expert_coordinates"] = {{"etp", {{"degree", etp}, {"stride", 1}}},
-                                        {"expert_replica", {{"degree", tp / etp}, {"stride", etp}}}};
+        Json experts = Json::object();
+        experts["etp"] = coordinate(etp, 1);
+        experts["expert_replica"] = coordinate(tp / etp, etp);
+        result["expert_coordinates"] = std::move(experts);
     }
     return result;
 }

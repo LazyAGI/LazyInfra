@@ -1,6 +1,5 @@
-#include "common/budget.hpp"
+#include "common/host_blocks.hpp"
 
-#include <array>
 #include <sys/mman.h>
 #include <unistd.h>
 #include <new>
@@ -14,31 +13,7 @@
 namespace {
 
 using namespace costmodel;
-
-// Keep metadata separate. A C++ extension can receive ordinary system allocations
-// from the interpreter or another library, so looking behind a pointer is unsafe.
-struct Block {
-    void* data;
-    Block* next;
-    Lease storage;
-    void* mapping;
-    size_t mapped;
-};
-
-struct Bucket {
-    std::mutex lock;
-    Block* head = nullptr;
-};
-
-Bucket& bucket(void* address) {
-    // operator delete also runs from static objects constructed before the first
-    // tracked allocation. Their destructors still need the table and its locks.
-    using Table = std::array<Bucket, 16384>;
-    alignas(Table) static unsigned char storage[sizeof(Table)];
-    static Table& table = *::new (storage) Table{};
-    auto mixed = reinterpret_cast<uintptr_t>(address) / alignof(std::max_align_t);
-    return table[(mixed ^ (mixed >> 14)) % table.size()];
-}
+using namespace costmodel::host_blocks;
 
 Bytes upper(size_t n) {
 #if defined(__APPLE__)
@@ -70,10 +45,13 @@ void* raw(size_t n, size_t alignment) {
     return p;
 }
 
-void* allocate(size_t n, size_t alignment = alignof(std::max_align_t)) {
-    if (!n) n = 1;
-    auto* scope = BudgetScope::current();
-    if (!scope) return raw(n, alignment);
+struct AllocationLayout {
+    bool map;
+    size_t size, header;
+    Bytes bound;
+};
+
+AllocationLayout allocation_layout(size_t n, size_t alignment) {
     // For large allocations a system malloc cache can return a much larger block
     // than malloc_good_size(n). Map exact page runs so the bound is known up front.
     static const size_t page = size_t(sysconf(_SC_PAGESIZE));
@@ -83,7 +61,15 @@ void* allocate(size_t n, size_t alignment = alignof(std::max_align_t)) {
         auto padding = alignment > page ? alignment - page : 0;
         size = host_bytes(1, n, host_bytes(1, padding, page - 1)) / page * page;
     }
-    Bytes bound = host_bytes(1, map ? size : upper(n), upper(sizeof(Block)));
+    const size_t header = map ? sizeof(Mapping) : sizeof(Block);
+    return {map, size, header, host_bytes(1, map ? size : upper(n), upper(header))};
+}
+
+void* allocate(size_t n, size_t alignment = alignof(std::max_align_t)) {
+    if (!n) n = 1;
+    auto* scope = BudgetScope::current();
+    if (!scope) return raw(n, alignment);
+    auto [map, size, header, bound] = allocation_layout(n, alignment);
     auto piece = scope->ledger.split(scope->ticket, bound);
     void* mapping = nullptr;
     void* data;
@@ -97,12 +83,17 @@ void* allocate(size_t n, size_t alignment = alignof(std::max_align_t)) {
     }
     void* metadata = nullptr;
     try {
-        metadata = raw(sizeof(Block), alignof(Block));
-        auto occupied = host_bytes(1, map ? size : actual(data, n), actual(metadata, sizeof(Block)));
+        metadata = raw(header, alignof(Mapping));
+        auto occupied = host_bytes(1, map ? size : actual(data, n), actual(metadata, header));
         auto storage = scope->ledger.commit(std::move(piece), occupied);
         auto& slot = bucket(data);
-        std::lock_guard guard(slot.lock);
-        slot.head = ::new (metadata) Block{data, slot.head, std::move(storage), mapping, size};
+        if (mapping) {
+            auto* block = ::new (metadata) Mapping{{{}, data, std::move(storage)}, mapping, size};
+            slot.install(*block);
+        } else {
+            auto* block = ::new (metadata) Block{{}, data, std::move(storage)};
+            slot.install(*block);
+        }
         scope->record(occupied);
     } catch (...) {
         std::free(metadata);
@@ -117,25 +108,26 @@ void release(void* data) noexcept {
     if (!data) return;
     auto& slot = bucket(data);
     Block* block = nullptr;
+    Mapping* mapping = nullptr;
     {
         std::lock_guard guard(slot.lock);
-        for (auto** link = &slot.head; *link; link = &(*link)->next) {
-            if ((*link)->data == data) {
-                block = *link;
-                *link = block->next;
-                break;
-            }
-        }
+        block = Bucket::remove(slot.blocks, data);
+        if (!block) mapping = static_cast<Mapping*>(Bucket::remove(slot.mappings, data));
     }
-    if (block && block->mapping) munmap(block->mapping, block->mapped);
-    else std::free(data);
-    if (block) {
-        block->~Block();
-        std::free(block);
+    if (mapping) {
+        munmap(mapping->mapping, mapping->mapped);
+        release_record(mapping);
+        return;
     }
+    std::free(data);
+    if (block) release_record(block);
 }
 
 } // namespace
+
+costmodel::Bytes costmodel::host_allocation_bound(Bytes bytes) {
+    return bytes ? allocation_layout(bytes, alignof(std::max_align_t)).bound : 0;
+}
 
 void* operator new(std::size_t n) { return allocate(n); }
 void* operator new[](std::size_t n) { return allocate(n); }

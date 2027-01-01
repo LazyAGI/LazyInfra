@@ -14,19 +14,91 @@ void bind_watch(py::module_&);
 namespace {
 
 struct InputResolver {
-    std::optional<PortFacts> program;
-    std::unordered_map<std::string, PortFacts> prebuilt;
+    flow::Json program;
+    std::optional<PortFacts> ports;
+    std::unordered_map<std::string, std::pair<size_t, PortFacts>> prebuilt;
+    std::shared_ptr<const Workload> validated;
+    ValidatedInputs inputs;
+    std::map<std::string, Index> reads;
 
-    auto check(flow::Json specs, flow::Json symbols, std::optional<std::pair<Index, Index>> lengths) const {
+    auto capacity(size_t index, const flow::LogicalInput& input, const BatchFacts* lengths,
+                  const std::string* key = nullptr) const {
+        std::optional<size_t> model;
+        try {
+            if (ports) return check_ports(input, *ports, lengths);
+            if (!key) check_specs(input);
+            auto it = key ? prebuilt.find(*key) : prebuilt.find(flow::input_key(input.inputs, input.symbols));
+            CM_CHECK(it != prebuilt.end(), "missing ModelIR or definition for microbatch");
+            model = it->second.first;
+            return check_ports(input, it->second.second, lengths);
+        } catch (const flow::Error& e) {
+            if (model) CM_THROW(flow::Error, "microbatch ", index, " model ", *model, " ", e.what());
+            CM_THROW(flow::Error, "microbatch ", index, " ", e.what());
+        }
+    }
+
+    auto check(binding::RecordInput<flow::Json> specs, flow::Json symbols,
+               std::optional<std::pair<Index, Index>> lengths, size_t index) const {
         BatchFacts facts{};
         if (lengths) std::tie(facts.count, facts.maximum) = *lengths;
-        auto* known = program ? &*program : nullptr;
-        if (!known) {
-            auto it = prebuilt.find(flow::input_key(specs, symbols));
-            CM_CHECK(it != prebuilt.end(), "missing ModelIR or definition for microbatch");
-            known = &it->second;
+        return capacity(index, {std::move(specs.input), std::move(symbols)}, lengths ? &facts : nullptr);
+    }
+
+    py::object complete(binding::RecordInput<py::object> source, const flow::Json& defaults,
+                        const flow::Json& symbols) {
+        auto owner = source.input.cast<std::shared_ptr<const Workload>>();
+        CM_CHECK(owned(owner) && !owner->microbatches.empty(), "missing microbatches");
+        auto missing = [&](const Microbatch& batch) {
+            if (batch.inputs.empty()) return true;
+            for (const auto& [key, value] : symbols.items())
+                if (!batch.symbols.contains(key)) return true;
+            return false;
+        };
+        // Keep complete workloads in place. A partial one needs a single
+        // native copy, paid before allocation, without boxed Python lengths.
+        std::map<std::string, Index> counts;
+        if (std::ranges::any_of(owner->microbatches, missing)) {
+            Bytes bytes = 0;
+            for (const auto& batch : owner->microbatches)
+                bytes = host_bytes(batch.sequence_lengths.size(), sizeof(Index), bytes);
+            BudgetScope copy(BudgetScope::current()->account, binding::reserve_input(bytes), active_ledger());
+            Workload result = *owner;
+            LengthReads copying(counts, "assemble");
+            for (auto& batch : result.microbatches) {
+                LengthReads::add("copy", batch.sequence_lengths.size());
+                if (batch.inputs.empty()) batch.inputs = defaults;
+                for (const auto& [key, value] : symbols.items())
+                    if (!batch.symbols.contains(key)) batch.symbols[key] = value;
+            }
+            source.input = binding::publish(std::move(result));
+            owner = source.input.cast<std::shared_ptr<const Workload>>();
         }
-        return check_ports({std::move(specs), std::move(symbols)}, *known, lengths ? &facts : nullptr);
+        // Run the build's one length pass early, before calibration. Keep
+        // the facts and their immutable owner together until drive takes them.
+        ValidatedInputs facts;
+        LengthReads building(counts, "build");
+        for (const auto& batch : owner->microbatches) {
+            validate_batch(facts, batch);
+            const auto& lengths = facts.batches.back();
+            capacity(facts.batches.size() - 1, facts.logical.back(), &lengths, &lengths.key);
+        }
+        validated = std::move(owner);
+        inputs = std::move(facts);
+        reads = std::move(counts);
+        return std::move(source.input);
+    }
+
+    py::object bind(binding::RecordInput<flow::Json> arguments, flow::GradientTargets goals,
+                    std::vector<flow::Model> models, std::shared_ptr<const Workload> workload,
+                    Hardware hardware, std::vector<ParallelCandidate> space, Scheduler::Strategies strategies,
+                    Index batch_size, bool cache, flow::Model prepared) {
+        CM_CHECK(!ports || !program.is_null(), "program already bound");
+        auto bound = binding::publish(PredictRequest{
+            std::move(program), std::move(arguments.input), std::move(goals), std::move(models),
+            std::move(workload), hardware, std::move(space), std::move(strategies),
+            batch_size, cache, std::move(prepared)});
+        binding::keep_reference(bound, py::cast(hardware));
+        return bound;
     }
 };
 
@@ -77,19 +149,46 @@ void bind_assembly_impl(py::module_& m, std::shared_ptr<flow::Registry> registry
     bind_output(m);
     bind_watch(m);
     m.def("_model_arguments", &model_arguments);
+    m.def("_native_candidate", [](binding::RecordInput<py::object> item, const flow::Json& defaults,
+                                  py::object budget) {
+        const auto& candidate = item.input.cast<const ParallelCandidate&>();
+        if (!candidate.policy.is_object()) throw py::type_error("candidate policy must be a mapping");
+        // Ordinary IDs fit the per-row reservation. Prepay long strings
+        // before encoding them as Python Unicode for the shared ID set.
+        if (candidate.candidate_id.size() > 128)
+            budget.attr("retain")(host_bytes(candidate.candidate_id.size(), 4));
+        py::str id(candidate.candidate_id);
+        if (!defaults.empty()) {
+            auto merged = candidate;
+            for (const auto& [key, value] : defaults.items())
+                if (!merged.policy.contains(key)) merged.policy[key] = value;
+            item.input = binding::publish(std::move(merged));
+        }
+        return py::make_tuple(std::move(id), item.input);
+    });
     m.def("_convert_reserved", [](Bytes upper, py::function convert) {
         auto* current = BudgetScope::current();
-        BudgetScope scope(current ? current->account : nullptr, reserve(upper), active_ledger());
+        BudgetScope scope(current ? current->account : nullptr, binding::reserve_input(upper), active_ledger());
         return convert();
     });
-    py::classh<InputResolver>(m, "_InputResolver").def("check", &InputResolver::check, Release());
-    m.def("_input_resolver", [registry](const flow::Json& program, const std::vector<flow::Model>& models) {
+    py::classh<InputResolver>(m, "_InputResolver")
+        .def("check", &InputResolver::check, py::arg("specs"), py::arg("symbols"), py::arg("lengths"),
+             py::arg("index") = 0, Release())
+        .def("complete", &InputResolver::complete)
+        .def_readonly("reads", &InputResolver::reads)
+        .def("bind", &InputResolver::bind);
+    m.def("_input_resolver", [registry](binding::RecordInput<flow::Json> program,
+                                       const std::vector<flow::Model>& models) {
         InputResolver result;
-        if (!program.is_null()) result.program = port_facts(program, *registry);
-        else {
-            for (const auto& model : models) {
+        if (!program.input.is_null()) {
+            result.ports = port_facts(program.input, *registry);
+            result.program = std::move(program.input);
+        } else {
+            for (size_t i = 0; i < models.size(); ++i) {
+                const auto& model = models[i];
                 CM_CHECK(owned(model), "invalid prebuilt model");
-                result.prebuilt.emplace(flow::input_key(model->input_specs, model->symbols), port_facts(*model));
+                auto key = flow::input_key(model->input_specs, model->symbols);
+                result.prebuilt.try_emplace(std::move(key), i, port_facts(*model));
             }
         }
         py::gil_scoped_acquire lock;
@@ -146,18 +245,27 @@ void bind_assembly_impl(py::module_& m, std::shared_ptr<flow::Registry> registry
         CM_CHECK(!dynamic_cast<const MockSimulator*>(b.simulator.get()), "mock simulator in real prediction");
         auto assembly = py::module_::import("costmodel.api").attr("_assemble")(source, config, options,
                                                                              constraints);
-        auto& request = assembly.attr("request").cast<const PredictRequest&>();
+        py::object bound = assembly.attr("request");
+        const auto& request = bound.cast<const PredictRequest&>();
+        auto& resolver = assembly.attr("resolver").cast<InputResolver&>();
+        if (original(resolver.validated, request.workload)) {
+            ctx.validated_workload = std::move(resolver.validated);
+            ctx.inputs = std::move(resolver.inputs);
+        }
         ctx.policy = assembly.attr("policy").cast<flow::Json>();
         ctx.report.stage_ns = assembly.attr("stage_ns").cast<std::map<std::string, Index>>();
         ctx.report.calls = assembly.attr("calls").cast<std::map<std::string, Index>>();
         ctx.report.cache_hits = assembly.attr("hits").cast<std::map<std::string, Index>>();
         ctx.report.cache_misses = assembly.attr("misses").cast<std::map<std::string, Index>>();
+        assembly = py::none(); // Release Python snapshots and their leases before running backends.
         Prediction result;
         {
             py::gil_scoped_release release;
             result = drive(request, b, ctx);
         }
-        return binding::publish(std::move(result));
+        auto published = binding::publish(std::move(result));
+        binding::keep_reference(published, py::cast(request.hardware));
+        return published;
     });
 }
 

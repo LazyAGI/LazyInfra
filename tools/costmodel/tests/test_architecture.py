@@ -3,13 +3,16 @@
 import gc
 import json
 import mmap
+import os
 import signal
 import subprocess
 import sys
 import unittest
+import weakref
 from fractions import Fraction
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from costmodel import api
 from costmodel import native as n
@@ -36,6 +39,22 @@ def assemble(program=PROGRAM, config=CONFIG, **options):
 
 
 class AssemblyTest(unittest.TestCase):
+    def test_empty_hardware_reports_missing_devices(self):
+        empty = n.HardwareModel([], [])
+        for backends in ({}, {"make_evaluator": lambda w, h: n.PlanEvaluator()}):
+            error = self.assertRaisesRegex(ValueError, "missing devices")
+            with self.subTest(backends=backends), error:
+                api._predict_real(
+                    PROGRAM,
+                    CONFIG,
+                    hardware=empty,
+                    candidates=[],
+                    strategies=[],
+                    backends=backends,
+                )
+        with self.assertRaisesRegex(ValueError, "missing workload or hardware"):
+            api.CostModel.mock().predict(request(hardware=empty))
+
     def test_real_assembly_and_outcomes_for_empty_search(self):
         class Planner(n.ParallelPlanner):
             def search(self, graphs, workload, hardware, space):
@@ -186,6 +205,87 @@ class AssemblyTest(unittest.TestCase):
 
 
 class DriverBoundaryTest(unittest.TestCase):
+    def test_existing_rejection_preserves_mappings_and_estimates(self):
+        policy = {"nested": [2**53 + 1]}
+        seed = n.ParallelCandidate(
+            "seed", n.Mesh(tp=2), policy=policy, rejection="earlier"
+        )
+
+        class Planner(n.ParallelPlanner):
+            def search(self, graphs, workload, hardware, space):
+                fields = {"policy": policy, "rejection": "earlier", **self.change}
+                return [n.ParallelCandidate("seed", space[0].mesh, **fields)]
+
+        planner = Planner()
+
+        def predict(candidate, **change):
+            planner.change = change
+            return api._predict_real(
+                PROGRAM,
+                CONFIG,
+                candidates=[candidate],
+                hardware=devices(),
+                strategies=[],
+                backends={
+                    "planner": planner,
+                    "make_evaluator": lambda w, h: n.PlanEvaluator(),
+                },
+            )
+
+        for change in (
+            {"device_by_rank": ["absent"]},
+            {"replica_by_microbatch": [999]},
+            {"estimated_bytes_by_rank": [1]},
+            {"estimated_step_ns": Fraction(1, 5)},
+            {"policy": {"nested": [float(2**53)]}},
+            {"rejection": "later"},
+        ):
+            error = self.assertRaisesRegex(
+                ValueError, "changed candidate seed at index 0"
+            )
+            with self.subTest(change=change), error:
+                predict(seed, **change)
+        self.assertEqual(predict(seed).outcomes[0].reason, "earlier")
+        active = n.ParallelCandidate("seed", seed.mesh, policy=policy)
+        result = predict(
+            active,
+            device_by_rank=["gpu1", "gpu0"],
+            replica_by_microbatch=[0],
+            estimated_bytes_by_rank=[16, 8],
+            rejection="later",
+        )
+        self.assertEqual(result.outcomes[0].reason, "later")
+
+    def test_progress_distinguishes_candidate_and_batch_numbers(self):
+        model = api.CostModel.mock().predict(request()).models[0]
+        rejected = n.ParallelCandidate("first", n.Mesh(), rejection="earlier")
+        task = request(
+            models=[model],
+            candidates=[rejected, n.Mesh(tp=2), n.Mesh(tp=2)],
+            batch_size=3,
+            cache=False,
+        )
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "progress"
+            path.touch()
+            with patch.dict(os.environ, COSTMODEL_PROGRESS=str(path)):
+                report = api.CostModel.mock().predict(task)
+            rows = [line.split("\t") for line in path.read_text().splitlines()]
+        self.assertEqual(list(report.batch_sizes), [3, 1])
+        expected = {
+            "prebuilt": [(1, 0)],
+            "add_rejection": [(1, 1)],
+            "compile": [(1, 2), (2, 3)],
+            "generate_plans": [(1, 2), (2, 3)],
+            "run_batch": [(1, 1), (2, 2)],
+            "add_results": [(1, 1), (2, 2)],
+            "finish": [(1, 0)],
+        }
+        for stage, pairs in expected.items():
+            done = [r for r in rows if r[3:5] == [stage, "done"]]
+            self.assertEqual([(int(r[5]), int(r[11])) for r in done], pairs, stage)
+            self.assertTrue(all(r[6] == "0" and int(r[10]) > 0 for r in done))
+
     def test_both_acceptance_and_rejection_preserve_nested_policy_types(self):
         class Changed(n.ParallelPlanner):
             def search(self, graphs, workload, hardware, space):
@@ -265,7 +365,9 @@ class DriverBoundaryTest(unittest.TestCase):
         driver = api.CostModel.mock(
             simulator=Invalid(), make_evaluator=lambda w, h: Collector()
         )
-        with self.assertRaisesRegex(ValueError, "unknown simulation status"):
+        with self.assertRaisesRegex(
+            ValueError, "batch 1.*simulation position 3.*unknown simulation status"
+        ):
             driver.predict(request())
         self.assertEqual(delivered, [])
 
@@ -384,12 +486,15 @@ class DriverBoundaryTest(unittest.TestCase):
         event = n.TimelineEvent(Fraction(1, 10**700 + 1), 0, 1, "start")
         base = n._host_usage()[1]
         result = n.SimulationResult(plan, n.Status.FEASIBLE, 4, [0], [event] * 400)
+        owner = weakref.ref(result)
         last = result.timeline[-1]
         del result
+        self.assertIsNotNone(owner())
         self.assertEqual(last.at_ns, event.at_ns)
         self.assertGreater(n._host_usage()[1], base)
         del last
         gc.collect()
+        self.assertIsNone(owner())
         self.assertLessEqual(n._host_usage()[1], base)
         limit, live, pending, _ = n._host_usage()
         held = n._hold(max(0, limit - live - pending - 16 * 1024**2))
@@ -405,14 +510,14 @@ class SupervisionTest(unittest.TestCase):
         self.assertEqual(n._verdict(600_000_000_000, False, True), (True, 1))
         self.assertEqual(n._verdict(600_000_000_001, False, True), (True, 3))
         job = n._Run(mmap.mmap(-1, mmap.PAGESIZE))
-        start = n._clock_ns() - 600_000_000_001
+        start = n._clock_ns()
         job.begin(start)
         child = subprocess.Popen(
             [sys.executable, "-B", "-c", "import time; time.sleep(10)"],
             start_new_session=True,
         )
         job.attach(child.pid)
-        self.assertEqual(_watch(child, job, start), 3)
+        self.assertEqual(_watch(child, job, start, elapsed_floor=600_000_000_001), 3)
         _reap(child)
         self.assertEqual(child.returncode, -signal.SIGKILL)
         with self.assertRaises(ValueError):

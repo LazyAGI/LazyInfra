@@ -22,14 +22,11 @@ struct PythonPlanner : ParallelPlanner, py::trampoline_self_life_support {
         py::gil_scoped_acquire lock;
         if (auto fn = py::get_override(this, "search")) {
             binding::Frame frame(this, graphs, w, h, &space, nullptr);
-            try {
+            return frame.checked([&] {
                 auto result = fn(frame.models, w, h, binding::publish_rows(space));
                 frame.check();
                 return result.cast<binding::Candidates>();
-            } catch (...) {
-                frame.check();
-                throw;
-            }
+            });
         }
         py::gil_scoped_release release;
         return binding::search(*this, graphs, std::move(w), std::move(h), space);
@@ -43,20 +40,19 @@ struct PythonCompiler : DistributedCompiler, py::trampoline_self_life_support {
         py::gil_scoped_acquire lock;
         if (auto fn = py::get_override(this, "compile")) {
             binding::Frame frame(this, graphs, w, h, nullptr, &candidate, std::move(previous));
-            try {
-                auto result = fn(frame.models, w, h, binding::publish(candidate));
-                frame.check();
-                return result.cast<Graph>();
-            } catch (py::error_already_set& e) {
-                frame.check();
-                if (!e.matches(py::module_::import("costmodel.native").attr("CandidateRejected"))) throw;
-                CandidateRejected rejection(py::str(e.value()).cast<std::string>());
-                rejection.attempts = std::move(frame.models->attempts);
-                throw rejection;
-            } catch (...) {
-                frame.check();
-                throw;
-            }
+            return frame.checked([&] {
+                try {
+                    auto result = fn(frame.models, w, h, binding::publish(candidate));
+                    frame.check();
+                    return result.cast<Graph>();
+                } catch (py::error_already_set& e) {
+                    frame.check();
+                    if (!e.matches(py::module_::import("costmodel.native").attr("CandidateRejected"))) throw;
+                    CandidateRejected rejection(py::str(e.value()).cast<std::string>());
+                    rejection.attempts = std::move(frame.models->attempts);
+                    throw rejection;
+                }
+            });
         }
         py::gil_scoped_release release;
         return binding::compile(*this, graphs, std::move(w), std::move(h), candidate, std::move(previous));

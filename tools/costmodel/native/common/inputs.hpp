@@ -11,6 +11,8 @@ struct PortUse {
 };
 using PortFacts = std::map<std::string, PortUse>;
 
+void check_specs(const flow::LogicalInput&);
+void validate_batch(ValidatedInputs& result, const Microbatch& batch);
 PortFacts port_facts(const flow::Json& program, const flow::Registry& registry);
 PortFacts port_facts(const flow::ModelIR&);
 std::optional<std::pair<Index, Index>> check_ports(const flow::LogicalInput&, const PortFacts&,

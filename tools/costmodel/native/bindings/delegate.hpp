@@ -10,12 +10,6 @@ namespace costmodel::binding {
 using Candidates = std::vector<ParallelCandidate>;
 using Load = std::shared_ptr<const Workload>;
 
-template <class T> py::list publish_rows(std::vector<T> rows) {
-    py::list result(rows.size());
-    for (size_t i = 0; i < rows.size(); ++i) result[i] = publish(std::move(rows[i]));
-    return result;
-}
-
 // Never store a live request, hint or delegation authority on a shared Python backend.
 struct Frame {
     static inline thread_local Frame* top = nullptr;
@@ -43,7 +37,35 @@ struct Frame {
     }
 
     void check() const {
-        if (fatal) std::rethrow_exception(fatal);
+        if (!fatal) return;
+        try {
+            std::rethrow_exception(fatal);
+        } catch (const py::error_already_set& error) {
+            // The delegate may already have restored this error to its Python
+            // caller. Each further translation needs a fresh, single-use state.
+            PyErr_Restore(error.type().inc_ref().ptr(), error.value().inc_ref().ptr(),
+                          error.trace().inc_ref().ptr());
+            throw py::error_already_set();
+        }
+    }
+
+    // Converting a lazy result or formatting a rejection can re-enter a delegate.
+    template <class F> auto checked(F callback) const {
+        std::invoke_result_t<F> result;
+        try {
+            result = callback();
+        } catch (...) {
+            check();
+            throw;
+        }
+        check();
+        return result;
+    }
+
+    void remember_failure(bool recoverable = false) {
+        check();
+        if (!recoverable && request && request->mode == Mode::real)
+            fatal = std::current_exception();
     }
 
     // Exceptions translated by pybind can be caught by an override. A fatal error
@@ -57,11 +79,10 @@ struct Frame {
                          "delegate belongs to another backend or method");
             return call(f);
         } catch (const CandidateRejected&) {
-            if (f && f->request && f->request->mode == Mode::real && !compiling)
-                f->fatal = std::current_exception();
+            if (f) f->remember_failure(compiling);
             throw;
         } catch (...) {
-            if (f && f->request && f->request->mode == Mode::real) f->fatal = std::current_exception();
+            if (f) f->remember_failure();
             throw;
         }
     }
@@ -104,9 +125,11 @@ inline py::object delegate_search(const ParallelPlanner& planner, py::object mod
         auto h = hardware.cast<Hardware>();
         Frame::authorize(frame, graphs, w, h);
         auto space = candidates.cast<Candidates>();
-        if (frame)
+        if (frame) {
+            frame->check();
             CM_CHECK(std::ranges::equal(space, *frame->space, prediction::same_candidate),
                      "delegate changed search space");
+        }
         Candidates rows;
         {
             py::gil_scoped_release release;
@@ -125,8 +148,10 @@ inline py::object delegate_compile(const DistributedCompiler& compiler, py::obje
         auto h = hardware.cast<Hardware>();
         Frame::authorize(frame, graphs, w, h);
         auto& candidate = choice.cast<const ParallelCandidate&>();
-        if (frame)
+        if (frame) {
+            frame->check();
             CM_CHECK(prediction::same_candidate(candidate, *frame->candidate), "delegate changed candidate");
+        }
         Graph graph;
         try {
             py::gil_scoped_release release;

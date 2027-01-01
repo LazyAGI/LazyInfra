@@ -1,4 +1,7 @@
+#include "common/check_graph.hpp"
+#include "predict.hpp"
 #include "driver.hpp"
+#include "common/check_evaluation.hpp"
 #include "progress.hpp"
 
 #include <chrono>
@@ -11,7 +14,7 @@
 #include "planning/planner.hpp"
 #endif
 #if __has_include("planning/dispatch.hpp")
-#include "planning/dispatch.hpp"
+#include "planning/scheduling.hpp"
 #endif
 #if __has_include("simulation/engine.hpp")
 #include "simulation/engine.hpp"
@@ -28,6 +31,7 @@ using Load = std::shared_ptr<const Workload>;
 static thread_local RequestContext* current_request = nullptr;
 
 struct RequestBoundary::State {
+    ProgressItem item{0};
 #if __has_include("planning/dispatch.hpp")
     ScheduleBoundary scheduling;
 #endif
@@ -38,13 +42,6 @@ struct RequestBoundary::State {
 RequestBoundary::RequestBoundary() : state(std::make_unique<State>()) {}
 RequestBoundary::~RequestBoundary() = default;
 RequestContext* active_request() { return current_request; }
-
-bool same_candidate(const ParallelCandidate& a, const ParallelCandidate& b) {
-    return a.candidate_id == b.candidate_id && a.mesh == b.mesh && a.device_by_rank == b.device_by_rank &&
-           a.stage_by_layer == b.stage_by_layer && a.replica_by_microbatch == b.replica_by_microbatch &&
-           a.estimated_bytes_by_rank == b.estimated_bytes_by_rank && a.estimated_step_ns == b.estimated_step_ns &&
-           a.rejection == b.rejection && same_json(a.policy, b.policy);
-}
 
 Candidates plan(RequestContext& ctx, const flow::ModelSet& models, Load workload, Hardware hardware,
                 const Candidates& space) {
@@ -63,6 +60,17 @@ Graph compile(RequestContext& ctx, const flow::ModelSet& models, Load workload, 
     CM_THROW(flow::Error, "real rank compiler is unavailable");
 #endif
 }
+
+// Only this translation unit passes the validated token count to a collector.
+struct EvaluatorBinding {
+    static void claim(RequestContext& ctx, const Load& workload) {
+        CM_CHECK(owned(ctx.evaluation), "missing evaluator");
+        if (ctx.mode == Mode::real)
+            ctx.evaluation->bind_request(workload, ctx.inputs.tokens_per_step);
+        else
+            ctx.evaluation->bind_request({}, 0);
+    }
+};
 
 namespace {
 
@@ -116,36 +124,21 @@ struct Timer {
     }
 };
 
-void check_graph(const Graph& graph, const ParallelCandidate& candidate, const RequestContext& ctx,
-                 const PredictRequest& request) {
-    const auto& id = candidate.candidate_id;
-    const auto& models = ctx.models;
-    CM_CHECK(owned(graph) && graph->mock == (ctx.mode == Mode::mock) && graph->candidate_id == id &&
-                 owned(graph->candidate) && same_candidate(*graph->candidate, candidate) &&
-                 original(graph->hardware, request.hardware) && original(graph->workload, request.workload) &&
-                 graph->workload_id == request.workload->workload_id,
-             "compiler returned a mismatched graph for ", id);
-    CM_CHECK(graph->by_microbatch == models.by_microbatch && graph->partitions.size() == models.models.size(),
-             "compiler returned a mismatched microbatch mapping for ", id);
-    for (size_t i = 0; i < models.models.size(); ++i) {
-        const auto& part = graph->partitions[i];
-        CM_CHECK(owned(part) && original(part->model, models.models[i]) && part->mesh == candidate.mesh &&
-                     same_json(part->training, flow::effective_policy(*part->model, candidate.policy)),
-                 "compiler returned a mismatched partition for ", id);
-    }
-    CM_CHECK(graph->partitions.size() == 1 ? original(graph->static_ir, graph->partitions[0]) : !graph->static_ir,
-             "compiler returned a mismatched static_ir for ", id);
+void check_graph(const Graph& graph, const ParallelCandidate& candidate, const flow::ModelSet& models,
+                 const PredictRequest& request, bool mock = true) {
+    CM_CHECK(owned(graph) && graph->mock == mock && graph->candidate_id == candidate.candidate_id,
+             "compiler returned a mismatched graph for ", candidate.candidate_id);
+    prediction::check_graph_inputs(*graph, candidate, models, request);
 }
 
 void prepare(const PredictRequest& request, const Backends& backends, RequestContext& ctx) {
-    CM_CHECK(owned(request.workload) && owned(request.hardware) && !request.hardware->devices.empty(),
-             "missing workload or hardware");
+    LengthReads reads(ctx.report.calls, "build");
+    CM_CHECK(owned(request.workload) && owned(request.hardware), "missing workload or hardware");
     CM_CHECK(request.batch_size > 0, "batch_size must be positive");
-    CM_CHECK(owned(backends.registry) && owned(backends.planner) && owned(backends.compiler) &&
-                 backends.make_evaluator, "missing backend");
     if (ctx.mode == Mode::real) {
         ctx.hardware = index_hardware(request.hardware);
     } else {
+        CM_CHECK(!request.hardware->devices.empty(), "missing workload or hardware");
         CM_CHECK(owned(backends.scheduler) && owned(backends.simulator), "missing backend");
         std::unordered_set<std::string> devices;
         for (const auto& device : request.hardware->devices)
@@ -155,6 +148,8 @@ void prepare(const PredictRequest& request, const Backends& backends, RequestCon
             CM_CHECK(devices.contains(link.source) && devices.contains(link.destination),
                      "unknown link endpoint");
     }
+    CM_CHECK(owned(backends.registry) && owned(backends.planner) && owned(backends.compiler) &&
+                 backends.make_evaluator, "missing backend");
     std::unordered_set<std::string> candidates;
     for (const auto& item : request.search_space)
         CM_CHECK(!item.candidate_id.empty() && candidates.insert(item.candidate_id).second,
@@ -200,6 +195,7 @@ void prepare(const PredictRequest& request, const Backends& backends, RequestCon
         }
     }
     q.cache_misses["model"] = q.calls["build"];
+    progress("prebuilt", "done", q.calls.at("prebuilt"), q.cache);
 }
 
 void check_search(const PredictRequest& request, const RequestContext& ctx, const Candidates& rows) {
@@ -213,13 +209,7 @@ void check_search(const PredictRequest& request, const RequestContext& ctx, cons
                          same_json(ctx.policy, out.policy), "invalid generated candidate at ", i);
         } else {
             const auto& in = request.search_space[i];
-            CM_CHECK(
-                in.candidate_id == out.candidate_id && in.mesh == out.mesh && same_json(in.policy, out.policy) &&
-                    in.stage_by_layer == out.stage_by_layer &&
-                    (in.rejection.empty() || in.rejection == out.rejection) &&
-                    (in.device_by_rank.empty() || in.device_by_rank == out.device_by_rank) &&
-                    (in.replica_by_microbatch.empty() || in.replica_by_microbatch == out.replica_by_microbatch),
-                "planner changed candidate ", in.candidate_id, " at index ", i);
+            CM_CHECK(preserves_seed(in, out), "planner changed candidate ", in.candidate_id, " at index ", i);
         }
         if (!out.rejection.empty()) continue;
         out.check_replicas(*request.workload);
@@ -249,6 +239,7 @@ struct OfferScope {
 
 Candidates search_checked(const PredictRequest& request, const Backends& b, RequestContext& ctx) {
     Timer timer(ctx.report, "search");
+    LengthReads reads(ctx.report.calls, "search");
 #if __has_include("compiler/rank.hpp")
     OfferScope scope{ctx};
 #endif
@@ -275,6 +266,7 @@ Candidates search_checked(const PredictRequest& request, const Backends& b, Requ
 Graph compile_one(const PredictRequest& r, const Backends& b, RequestContext& ctx,
                   const ParallelCandidate& c, Graph previous, Needs& need) {
     Timer timer(ctx.report, "compile");
+    LengthReads reads(ctx.report.calls, "compile");
 #if __has_include("compiler/rank.hpp")
     OfferScope scope{ctx};
 #endif
@@ -309,13 +301,19 @@ struct MockStrategyCall final : ScheduleStrategy {
     }
 };
 
+#if __has_include("planning/dispatch.hpp")
+using ScheduleStructure = planning::Structure;
+#else
+struct ScheduleStructure {};
+#endif
+
 std::vector<Scheduled> schedule(const PredictRequest& r, const Backends& b, RequestContext& ctx,
-                                const Graph& graph) {
+                                const Graph& graph, [[maybe_unused]] ScheduleStructure&& verified) {
     Timer timer(ctx.report, "generate_plans");
     if (ctx.mode == Mode::real) {
 #if __has_include("planning/dispatch.hpp")
         CM_CHECK(owned(b.scheduler), "missing scheduler");
-        return schedule_checked(r, *b.scheduler, ctx, graph);
+        return planning::schedule_verified(r, *b.scheduler, ctx, graph, std::move(verified));
 #else
         CM_THROW(flow::Error, "real scheduler is unavailable");
 #endif
@@ -340,53 +338,6 @@ std::vector<Scheduled> schedule(const PredictRequest& r, const Backends& b, Requ
     return rows;
 }
 
-void check_evaluation(const RequestContext& ctx, const Prediction& result) {
-    const auto& expected = ctx.report.outcomes;
-    const auto& rank = result.ranking;
-    CM_CHECK(result.outcomes == expected, "evaluator changed ordered outcomes");
-    std::unordered_map<Result, Index> pending;
-    size_t rejected = 0;
-    for (const auto& row : expected) {
-        if (!row.result) continue;
-        CM_CHECK(original(result.outcomes.at(row.order).result, row.result), "evaluator changed result");
-        if (row.result->status == Status::feasible) {
-            CM_CHECK(pending.emplace(row.result, row.order).second, "duplicate result");
-        } else {
-            CM_CHECK(rejected < rank.rejected.size() && original(rank.rejected[rejected], row.result),
-                     "invalid rejected result");
-            ++rejected;
-        }
-    }
-    CM_CHECK(rejected == rank.rejected.size(), "extra rejected results");
-    std::unordered_set<std::string> seen;
-    std::optional<std::pair<Exact, Index>> last;
-    for (const auto& entry : rank.feasible) {
-        auto it = pending.find(entry.result);
-        CM_CHECK(it != pending.end() && original(entry.result, it->first), "invalid feasible result");
-        const auto& row = expected.at(it->second);
-        pending.erase(it);
-        Exact score = Exact(ctx.inputs.tokens_per_step) * 1000000000 / *row.result->step_ns;
-        CM_CHECK(entry.tokens_per_second == score, "incorrect throughput for ", row.candidate_id);
-        CM_CHECK(!last || last->first > score || (last->first == score && last->second < row.order),
-                 "invalid ranking order");
-        last.emplace(score, row.order);
-        if (seen.insert(row.candidate_id).second) {
-            auto winner = rank.best_by_candidate.find(row.candidate_id);
-            CM_CHECK(winner != rank.best_by_candidate.end() && original(winner->second.result, row.result) &&
-                         winner->second.tokens_per_second == score, "invalid best result for ", row.candidate_id);
-        }
-    }
-    CM_CHECK(pending.empty() && seen.size() == rank.best_by_candidate.size(), "invalid ranking coverage");
-}
-
-void claim(RequestContext& ctx, const Load& workload) {
-    CM_CHECK(owned(ctx.evaluation), "missing evaluator");
-    if (ctx.mode == Mode::real)
-        bind_request(*ctx.evaluation, workload, ctx.inputs.tokens_per_step);
-    else
-        bind_request(*ctx.evaluation, {}, 0);
-}
-
 struct RetainedResult {
     Lease storage;
     SimulationResult result;
@@ -394,8 +345,10 @@ struct RetainedResult {
 
 void submit(const Backends& b, RequestContext& ctx) {
     if (ctx.plans.empty()) return;
+    const auto batch = ctx.next_batch;
+    ProgressItem item(batch);
 #if __has_include("simulation/engine.hpp")
-    BatchStorage storage(ctx.next_batch, ctx.plans.size());
+    BatchStorage storage(batch, ctx.plans.size());
     auto previous = std::exchange(ctx.batch, &storage);
     struct Restore {
         RequestContext& ctx;
@@ -410,31 +363,39 @@ void submit(const Backends& b, RequestContext& ctx) {
         Timer timer(q, "run_batch");
 #if __has_include("simulation/engine.hpp")
         if (ctx.direct_simulator) values = run(ctx.plans, &ctx);
-        else
+        else if (ctx.mode == Mode::real) {
+            CM_CHECK(owned(b.simulator), "missing simulator");
+            values = simulation::delegate(*b.simulator, ctx);
+        } else
 #endif
         {
             CM_CHECK(owned(b.simulator), "missing simulator");
             values = b.simulator->run_batch(ctx.plans);
         }
     }
-    CM_CHECK_EQ(values.size(), ctx.plans.size(), "expected one simulation result per plan");
-    for (size_t i = 0; i < values.size(); ++i) {
-        const auto& v = values[i];
-        CM_CHECK(original(v.plan, ctx.plans[i]), "unexpected simulation plan at index ", i);
-        check_observation(v);
-        if (ctx.mode == Mode::real)
-            CM_CHECK(!v.mock && (v.status != Status::feasible || v.diagnostic.empty()),
-                     "invalid real simulation result at ", i);
-    }
     if (ctx.mode == Mode::real) {
 #if __has_include("simulation/engine.hpp")
         Timer timer(q, "verify_batch");
         CM_CHECK(ctx.batch == &storage, "incorrect batch storage");
-        verify_batch(ctx.plans, values, ctx);
+        try {
+            verify_batch(ctx.plans, values, ctx);
+        } catch (const flow::Error& error) {
+            CM_THROW(flow::Error, "batch ", batch, ": ", error.what());
+        }
         decltype(storage.receipts){}.swap(storage.receipts);
 #else
         CM_THROW(flow::Error, "real batch verification is unavailable");
 #endif
+    } else {
+        CM_CHECK_EQ(values.size(), ctx.plans.size(), "batch ", batch, ": expected one simulation result per plan");
+        for (size_t i = 0; i < values.size(); ++i) {
+            try {
+                CM_CHECK(original(values[i].plan, ctx.plans[i]), "unexpected simulation plan at index ", i);
+                check_observation(values[i]);
+            } catch (const flow::Error& error) {
+                CM_THROW(flow::Error, "batch ", batch, ", simulation position ", i, ": ", error.what());
+            }
+        }
     }
     std::vector<Outcome> rows;
     rows.reserve(values.size());
@@ -463,7 +424,7 @@ Prediction finish(RequestContext& ctx, Clock::time_point start) {
     {
         Timer timer(q, "finish");
         auto result = ctx.evaluation->finish();
-        check_evaluation(ctx, result);
+        check_evaluation(q.outcomes, ctx.inputs.tokens_per_step, result);
         q.ranking = std::move(result.ranking);
     }
     q.mock = ctx.mode == Mode::mock;
@@ -490,7 +451,7 @@ Prediction submit_plans(Load workload, std::vector<Plan> plans, std::shared_ptr<
 #else
     CM_THROW(flow::Error, "real evaluator is unavailable");
 #endif
-    claim(ctx, workload);
+    EvaluatorBinding::claim(ctx, workload);
     ctx.direct_simulator = !simulator;
     Backends b;
     b.simulator = std::move(simulator);
@@ -520,8 +481,17 @@ Prediction drive(const PredictRequest& r, const Backends& selected, RequestConte
     const auto start = Clock::now();
     current_request = &ctx;
     auto b = selected;
+    LengthReads reads(ctx.report.calls, "evaluate");
     if (ctx.mode == Mode::real) {
+        LengthReads::initialize(ctx.report.calls);
+#if __has_include("planning/planner.hpp")
+        // Bind both packaged factories to the same observations, offers and report.
+        if (dynamic_cast<const SearchPlanner*>(b.planner.get())) b.planner.reset();
+#endif
         if (!b.planner) b.planner = std::make_shared<RealPlanner>();
+#if __has_include("bindings/rank.hpp")
+        if (dynamic_cast<const RankCompiler*>(b.compiler.get())) b.compiler.reset();
+#endif
         if (!b.compiler) b.compiler = std::make_shared<RealCompiler>();
 #if __has_include("planning/dispatch.hpp")
         if (!b.scheduler) b.scheduler = make_scheduler();
@@ -534,7 +504,7 @@ Prediction drive(const PredictRequest& r, const Backends& selected, RequestConte
     prepare(r, b, ctx);
     auto& q = ctx.report;
     ctx.evaluation = b.make_evaluator(r.workload, r.hardware);
-    claim(ctx, r.workload);
+    EvaluatorBinding::claim(ctx, r.workload);
     auto rows = search_checked(r, b, ctx);
     auto reject = [&](std::string id, std::string stage, std::string reason, std::optional<Index> slot = {}) {
         Timer timer(q, "add_rejection");
@@ -550,7 +520,9 @@ Prediction drive(const PredictRequest& r, const Backends& selected, RequestConte
     std::unordered_set<const flow::PartitionedIR*> seen;
     std::map<std::pair<flow::Mesh, std::string>, Graph> compiled;
     if (rows.empty()) reject({}, "search", "no candidates");
+    Index candidate_number = 0;
     for (const auto& c : rows) {
+        ProgressItem item(++candidate_number);
         const auto& id = c.candidate_id;
         auto proof = ctx.proofs.extract(id);
         Needs need = proof.empty() ? nullptr : std::move(proof.mapped());
@@ -574,11 +546,17 @@ Prediction drive(const PredictRequest& r, const Backends& selected, RequestConte
             reject(id, "compile", *e.what() ? e.what() : "candidate rejected");
             continue;
         }
-        check_graph(graph, c, ctx, r);
+        check_graph(graph, c, ctx.models, r, ctx.mode == Mode::mock);
+        ScheduleStructure verified{};
         if (ctx.mode == Mode::real) {
 #if __has_include("compiler/rank.hpp")
             Timer timer(q, "verify_rank");
+            LengthReads verifying(q.calls, "verify");
+#if __has_include("planning/dispatch.hpp")
+            verified = verify_rank_structure(ctx, ctx.models, *r.workload, c, graph, std::move(need));
+#else
             verify_rank(ctx, ctx.models, *r.workload, c, graph, std::move(need));
+#endif
 #else
             CM_THROW(flow::Error, "real graph verification is unavailable");
 #endif
@@ -590,7 +568,7 @@ Prediction drive(const PredictRequest& r, const Backends& selected, RequestConte
         }
         q.graphs.push_back(graph);
         if (r.cache) compiled.try_emplace(std::move(key), graph);
-        auto slots = schedule(r, b, ctx, graph);
+        auto slots = schedule(r, b, ctx, graph, std::move(verified));
         if (slots.empty()) reject(id, "schedule", "no strategies");
         for (size_t i = 0; i < slots.size(); ++i) {
             auto& [plan, reason] = slots[i];

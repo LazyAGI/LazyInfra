@@ -2,8 +2,10 @@
 #include "compiler/compiler.hpp"
 #include "simulation/simulator.hpp"
 #include "bindings/results.hpp"
+#include "bindings/storage.hpp"
 #include "planning/search.hpp"
 
+#include <algorithm>
 #include <pybind11/typing.h>
 
 namespace costmodel::binding {
@@ -22,19 +24,38 @@ struct PythonStrategy : ScheduleStrategy, py::trampoline_self_life_support {
     }
 };
 
-Lease sequence_storage(size_t count, Bytes header) {
+py::tuple plan_batch(std::span<const Plan> plans) {
+    if (plans.empty()) return py::tuple();
+    std::optional<BudgetScope> local;
     auto* scope = BudgetScope::current();
-    if (!scope) return {};
-    auto bytes = host_bytes(count, sizeof(PyObject*), header + 2 * sizeof(void*));
-    return commit(split(scope->ticket, bytes), bytes);
+    if (!scope) scope = &local.emplace();
+    std::vector<py::object> wrappers;
+    wrappers.reserve(plans.size());
+    for (const auto& plan : plans) wrappers.push_back(publish_handle(plan, *scope));
+
+    // With the GIL held, a single reference means this is the only slot
+    // holding the wrapper. Existing or repeated wrappers cannot own a batch
+    // independently of the caller's references, so use a self-owning tuple.
+    const bool shared = std::any_of(wrappers.begin(), wrappers.end(),
+                                    [](const auto& value) { return value.ref_count() != 1; });
+    if (!shared) {
+        // Preserve a plain tuple on ownership transfer. Each new wrapper
+        // pays for its own slot only, even if the callback saves just one.
+        Bytes header = sizeof(PyTupleObject) + 2 * sizeof(void*);
+        for (const auto& wrapper : wrappers) {
+            keep_reference(wrapper, keep_storage(header + sizeof(PyObject*)));
+            header = 0;
+        }
+    }
+    auto batch = shared ? snapshot_batch(plans.size()) : py::tuple(plans.size());
+    for (size_t i = 0; i < plans.size(); ++i) batch[i] = std::move(wrappers[i]);
+    return batch;
 }
 
 struct PythonSimulator : Simulator, py::trampoline_self_life_support {
     std::vector<SimulationResult> run_batch(std::span<const Plan> plans) const override {
         py::gil_scoped_acquire lock;
-        auto storage = sequence_storage(plans.size(), sizeof(PyTupleObject));
-        py::tuple batch(plans.size());
-        for (size_t i = 0; i < plans.size(); ++i) batch[i] = py::cast(plans[i]);
+        auto batch = plan_batch(plans);
         auto fn = py::get_override(this, "run_batch");
         if (!fn) throw py::type_error("Simulator.run_batch requires an implementation");
         return convert_batch(fn(batch), plans.size());
@@ -167,17 +188,31 @@ void bind_runtime(py::module_& m) {
             py::arg("index"), py::return_value_policy::reference_internal);
     py::classh<Simulator, PythonSimulator>(m, "Simulator")
         .def(py::init<>())
-        .def("run_batch", [](const Simulator& simulator, const std::vector<Plan>& plans) {
+        .def("run_batch", [](const Simulator& simulator, py::object input) {
+            BudgetScope scope(active_account(), {}, active_ledger());
+            if (!py::detail::object_is_convertible_to_std_vector(input))
+                throw py::type_error("expected a sequence of plans");
+            std::vector<Plan> plans;
+            if (PyList_CheckExact(input.ptr()) || PyTuple_CheckExact(input.ptr()))
+                plans.reserve(Py_SIZE(input.ptr()));
+            for (auto item : input) plans.push_back(result_field<Plan>(item, "plan"));
             std::vector<SimulationResult> rows;
             {
                 py::gil_scoped_release release;
                 rows = simulator.run_batch(plans);
             }
-            auto storage = sequence_storage(rows.size(), sizeof(PyListObject));
+            // Built-in lists cannot own a lease. Keep the reference array charged
+            // until the last original row (or a view of it) goes away.
+            struct Published {
+                std::shared_ptr<Lease> list;
+                SimulationResult value;
+            };
+            auto bytes = host_bytes(rows.size(), sizeof(PyObject*), sizeof(PyListObject) + 2 * sizeof(void*));
+            auto list = std::make_shared<Lease>(storage(bytes));
             py::typing::List<SimulationResult> results(rows.size());
             for (size_t i = 0; i < rows.size(); ++i) {
-                if (BudgetScope::current()) results[i] = publish(std::move(rows[i]));
-                else results[i] = py::cast(std::move(rows[i]));
+                auto row = prepare_publish(Published{list, std::move(rows[i])}, scope);
+                results[i] = publish_handle(std::shared_ptr<SimulationResult>(row, &row->value), scope);
             }
             return results;
         }, py::arg("plans"));

@@ -39,6 +39,7 @@ struct Router : Op {
         if (c.phase.name == "Forward") {
             Int scores = checked_mul(rows(x.local(c.op.mesh)), experts);
             auto select = cuda(checked_mul(4, scores), "fp32", {{"Exp", scores}, {"Compare", scores}});
+            using json_text::operator==;
             if (c.logical_op().args.at("score") == "sqrtsoftplus") {
                 select["Special.Log.fp32"] = scores;
                 select["Special.Sqrt.fp32"] = scores;

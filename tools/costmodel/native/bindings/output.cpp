@@ -1,4 +1,5 @@
 #include "bindings/convert.hpp"
+#include "bindings/publish.hpp"
 #include "common/request.hpp"
 
 #include <fstream>
@@ -44,7 +45,7 @@ struct Emit {
     }
 };
 
-void emit_inputs(const DistributedIR& g, const Emit& emit) {
+void emit_inputs(const auto& g, const Emit& emit) {
     if (g.hardware) {
         emit({"hardware", g.hardware->mock});
         for (const auto& d : g.hardware->devices) {
@@ -63,13 +64,14 @@ void emit_inputs(const DistributedIR& g, const Emit& emit) {
     }
 }
 
+void emit_candidate(const ParallelCandidate& c, const Emit& emit) {
+    emit({"candidate", c.candidate_id, c.mesh.portable(), c.device_by_rank, c.stage_by_layer,
+          c.replica_by_microbatch, c.estimated_bytes_by_rank, optional_time(c.estimated_step_ns),
+          c.policy, c.rejection});
+}
+
 void emit_graph(const DistributedIR& g, const Emit& emit) {
-    if (g.candidate) {
-        const auto& c = *g.candidate;
-        emit({"candidate", c.candidate_id, c.mesh.portable(), c.device_by_rank, c.stage_by_layer,
-              c.replica_by_microbatch, c.estimated_bytes_by_rank, optional_time(c.estimated_step_ns),
-              c.policy, c.rejection});
-    }
+    if (g.candidate) emit_candidate(*g.candidate, emit);
     for (auto& r : g.ranks) emit({"rank", r.device, r.capacity_bytes});
     for (auto& r : g.resources) emit({"resource", r.key, int(r.kind), rational(r.capacity)});
     for (auto& profile : g.profiles) {
@@ -95,21 +97,50 @@ void emit_result(const SimulationResult& result, Index graph, const Emit& emit) 
               nullable(e.resource), nullable(e.allocation), rational(e.amount)});
 }
 
+auto emit_models(const std::vector<flow::Model>& models, const Emit& emit) {
+    std::unordered_map<flow::Model, Index> indices;
+    for (size_t i = 0; i < models.size(); ++i) {
+        const auto& model = models[i];
+        CM_CHECK(owned(model), "missing report model ", i);
+        auto [entry, added] = indices.try_emplace(model, i);
+        if (added) emit({"model", i, i, model->portable()});
+        else emit({"model", i, entry->second, nullptr});
+    }
+    return indices;
+}
+
+// A preassembled mock request may have no source files or feasible graphs.
+// Stream its immutable data before dispatch; external callbacks stay in the
+// archived launch command and must not be executed to collect metadata.
+void archive_request(const PredictRequest& request, const std::string& file) {
+    BudgetScope budget;
+    budget.bind_account(budget.ledger.open());
+    std::ofstream out;
+    out.exceptions(std::ios::failbit | std::ios::badbit);
+    out.open(file, std::ios::binary);
+    Emit emit{[&](const std::string& row) { out << row << '\n'; }};
+    emit({"request", request.batch_size, request.cache, request.goals.portable()});
+    out << "[\"program\"," << request.program << ',' << request.arguments << "]\n";
+    emit_models(request.models, emit);
+    emit_inputs(request, emit);
+    for (const auto& candidate : request.search_space) emit_candidate(candidate, emit);
+    for (const auto& strategy : request.strategies) {
+        const auto* mock = dynamic_cast<const MockStrategy*>(strategy.get());
+        if (mock) emit({"strategy", mock->name});
+        else emit({"strategy", nullptr});
+    }
+    out.close();
+}
+
 // One deterministic pass over the report. Indices preserve sharing across models,
 // partitions, graphs and the three result views, without serializing raw addresses.
 void rows(const Prediction& q, const Emit& emit) {
     emit({"prediction", q.elapsed_ns, q.stage_ns, q.cache_hits, q.cache_misses, q.mock, q.cache,
           q.by_microbatch, q.batch_sizes, q.calls});
-    std::unordered_map<flow::Model, Index> models;
+    auto models = emit_models(q.models, emit);
     std::unordered_map<std::shared_ptr<const flow::PartitionedIR>, Index> partitions;
     std::unordered_map<Graph, Index> graphs;
     std::unordered_map<Result, Index> results;
-    for (size_t i = 0; i < q.models.size(); ++i) {
-        auto& model = q.models[i];
-        CM_CHECK(owned(model), "missing report model ", i);
-        models.try_emplace(model, i);
-        emit({"model", i, models.at(model), model->portable()});
-    }
     for (size_t i = 0; i < q.graphs.size(); ++i) {
         const auto& g = q.graphs[i];
         CM_CHECK(owned(g) && graphs.emplace(g, i).second, "missing or duplicate report graph ", i);
@@ -163,6 +194,19 @@ void write_prediction(const Prediction& q, const std::string& file) {
 } // namespace
 
 void bind_output(py::module_& m) {
+    m.def("_predict_prepared", [](const CostModel& driver, const PredictRequest& request, Index prepare) {
+        Prediction result;
+        {
+            py::gil_scoped_release release;
+            result = driver.predict(request);
+        }
+        BudgetScope budget;
+        result.stage_ns["prepare"] = prepare;
+        result.calls["prepare"] = 1;
+        result.elapsed_ns = count_sum(result.elapsed_ns, prepare);
+        return binding::publish(std::move(result));
+    });
+    m.def("_archive_request", &archive_request, py::call_guard<py::gil_scoped_release>());
     m.def("_write_prediction", &write_prediction, py::call_guard<py::gil_scoped_release>());
 }
 

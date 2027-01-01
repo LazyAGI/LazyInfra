@@ -35,7 +35,8 @@ struct RequestContext {
     std::optional<SearchConstraints> constraints;
     flow::Json policy = flow::Json::object();
     ValidatedInputs inputs;
-    const Workload* validated_workload = nullptr;
+    std::shared_ptr<const Workload> validated_workload;
+    Index workload_generation = 0;
     flow::ModelSet models{};
     HardwareIndex hardware;
     std::shared_ptr<RankWorkspace> rank;

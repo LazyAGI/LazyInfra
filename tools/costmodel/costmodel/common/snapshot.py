@@ -10,6 +10,9 @@ from dataclasses import dataclass
 from .. import native
 from ..dsl import EnumValue, OwnerRef
 
+# Native vector properties are read-only views of list-valued fields.
+_SEQUENCES = (list, tuple, native.SequenceView)
+
 
 @dataclass(frozen=True)
 class Size:
@@ -34,6 +37,9 @@ def location(where):
 
 
 class ValueBudget:
+    _hold = staticmethod(native._hold)
+    _limit_error = MemoryError
+
     def __init__(self, *, depth=128, visits=1 << 27, key_bytes=1 << 30, copy_bytes=None):
         if copy_bytes is None:
             copy_bytes = native._host_usage()[0]
@@ -42,8 +48,8 @@ class ValueBudget:
 
     def reserve(self, size):
         if not 0 <= size <= 2**64 - 1:
-            raise MemoryError("host allocation size overflow")
-        return native._hold(size)
+            raise self._limit_error("host allocation size overflow")
+        return self._hold(size, getattr(self, "cache", None))
 
     def retain(self, size):
         self._storage.append(self.reserve(size))
@@ -74,7 +80,7 @@ def _members(value):
                 raise TypeError("mapping keys must be strings")
             items.extend((key, child))
         return tuple(items)
-    if type(value) in (list, tuple):
+    if type(value) in _SEQUENCES:
         return tuple(value)
     return ()
 
@@ -86,7 +92,7 @@ def _utf8(value):
 
 
 def _local_size(value, children):
-    if isinstance(value, Mapping) or type(value) in (list, tuple):
+    if isinstance(value, Mapping) or type(value) in _SEQUENCES:
         width = 9
     elif value is None:
         width = 1
@@ -132,7 +138,7 @@ def inspect_values(raw, budget):
             count = 0
             if isinstance(value, Mapping):
                 count = 2 * len(value)
-            elif type(value) in (tuple, list):
+            elif type(value) in _SEQUENCES:
                 count = len(value)
             storage.append(budget.reserve(768 + 256 * count))
             children = parts[key] = _members(value)
@@ -169,7 +175,7 @@ def snapshot(raw, budget):
         children = [copies[id(v)] for v in layout.parts[id(value)]]
         if isinstance(value, Mapping):
             result = dict(zip(children[::2], children[1::2]))
-        elif type(value) is list:
+        elif type(value) in (list, native.SequenceView):
             result = children
         elif type(value) is tuple:
             result = tuple(children)
@@ -197,8 +203,8 @@ def _text(value):
 def _encode(value, children):
     if isinstance(value, Mapping):
         return b"m" + _length(len(children))
-    if type(value) in (list, tuple):
-        return (b"l" if type(value) is list else b"t") + _length(len(children))
+    if type(value) in _SEQUENCES:
+        return (b"t" if type(value) is tuple else b"l") + _length(len(children))
     if value is None:
         return b"n"
     if type(value) is bool:
@@ -210,10 +216,16 @@ def _encode(value, children):
         return b"d" + struct.pack(">d", value)
     if isinstance(value, OwnerRef):
         return b"r" + _text(value.alias) + _text(value.slot)
-    return (b"e" if isinstance(value, EnumValue) else b"s") + _text(value)
+    if type(value) is str:
+        return b"s" + _text(value)
+    if type(value) is EnumValue:
+        return b"e" + _text(value)
+    # Formal.check compares exact types. No other str subclass can safely
+    # use either of the two lexical types in a reusable template key.
+    raise TypeError(f"unsupported template value type {type(value).__name__}")
 
 
-def typed(env, budget):
+def typed(env, budget, *, with_size=False):
     layout = inspect_values(env, budget)
     budget.charge_key(layout.total)
     result = bytearray()
@@ -223,4 +235,5 @@ def typed(env, budget):
         children = layout.parts[id(value)]
         result.extend(_encode(value, children))
         stack.extend(reversed(children))
-    return bytes(result)
+    encoded = bytes(result)
+    return (encoded, layout.total) if with_size else encoded

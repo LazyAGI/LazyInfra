@@ -1,6 +1,6 @@
 """Prepare logical inputs and call the single native prediction loop."""
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager, nullcontext
 from inspect import signature
 from pathlib import Path
@@ -83,6 +83,13 @@ def _workload(config, model, workload, resolver=None, ctx=None):
         symbols = model.symbols if model else {}
     if not isinstance(inputs, Mapping) or not isinstance(symbols, Mapping):
         raise TypeError("inputs and symbols must be mappings")
+    if workload is not None and resolver:
+        workload = resolver.complete(workload, inputs, symbols)
+        ctx.calls.update(resolver.reads)
+        if ctx.evidence is not None:
+            for i, batch in enumerate(workload.microbatches):
+                ctx.check_widths(i, batch.inputs, batch.symbols)
+        return workload
     name = config.get("workload_id", "mock")
     items = config.get("microbatches", [{}])
     if workload is not None:
@@ -90,35 +97,34 @@ def _workload(config, model, workload, resolver=None, ctx=None):
             m.inputs and symbols.keys() <= m.symbols.keys()
             for m in workload.microbatches
         ):
-            if ctx:
-                for i, m in enumerate(workload.microbatches):
-                    ctx.check_widths(i, m.inputs, m.symbols)
             return workload
         name = workload.workload_id
         items = [
             {
                 "inputs": m.inputs or inputs,
                 "symbols": m.symbols,
-                "sequence_lengths": list(m.sequence_lengths),
+                "sequence_lengths": m.sequence_lengths,
                 "effective_tokens": m.effective_tokens,
             }
             for m in workload.microbatches
         ]
     rows = []
     step_tokens = slots = 0
+    copied_lengths = set()
+    walks = copies = 0
     for i, item in enumerate(items):
         if not isinstance(item, Mapping):
             raise TypeError(f"microbatch {i} must be a mapping")
         specs = item.get("inputs", inputs)
         bindings = {**symbols, **item.get("symbols", {})}
         if not isinstance(specs, Mapping) or not specs:
-            raise ValueError("missing logical inputs")
+            raise ValueError(f"microbatch {i} missing logical inputs")
         if ctx:
             ctx.check_widths(i, specs, bindings)
         lengths = item.get("sequence_lengths")
         if lengths is None:
             size = (
-                resolver.check(specs, bindings, None)
+                resolver.check(specs, bindings, None, i)
                 if resolver
                 else n.token_capacity(specs, bindings)
             )
@@ -132,18 +138,25 @@ def _workload(config, model, workload, resolver=None, ctx=None):
             if not lengths or any(
                 type(x) is not int or not 1 <= x <= _MAXIMUM for x in lengths
             ):
-                raise ValueError("expected positive sequence lengths")
+                raise ValueError(f"microbatch {i} expected positive sequence lengths")
             count, length = len(lengths), max(lengths)
             if resolver:
-                resolver.check(specs, bindings, (count, length))
+                resolver.check(specs, bindings, (count, length), i)
             total = sum(lengths)
+            if ctx:
+                # Validation, maximum and total each traverse the length table.
+                walks += 3 * count
+                # A configuration snapshot preserves aliases.
+                if id(lengths) not in copied_lengths:
+                    copies += count
+                    copied_lengths.add(id(lengths))
         tokens = item.get("effective_tokens", total)
         if type(tokens) is not int or not 0 <= tokens <= total <= _MAXIMUM:
-            raise ValueError("invalid effective_tokens or total length")
+            raise ValueError(f"microbatch {i} invalid effective_tokens or total length")
         step_tokens += tokens
         slots += count
         if step_tokens > _MAXIMUM or slots > maxsize // 8:
-            raise ValueError("microbatch length or token count overflow")
+            raise ValueError(f"microbatch {i} length or token count overflow")
         rows.append((lengths, length, count, tokens, specs, bindings))
 
     # Reserve all batches before allocating the first repeated-length list.
@@ -157,7 +170,12 @@ def _workload(config, model, workload, resolver=None, ctx=None):
             )
             for lengths, length, count, tokens, specs, bindings in rows
         ]
-        return n.Workload(name, batches)
+        result = n.Workload(name, batches)
+        if ctx:
+            # Each native Microbatch owns its lengths, then Workload copies it.
+            ctx.calls["length_reads.assemble.walk"] = walks
+            ctx.calls["length_reads.assemble.copy"] = copies + 2 * slots
+        return result
 
     storage = n._hold(8 * slots + 128 * len(rows))
     try:
@@ -170,7 +188,9 @@ def _fields(item, budget=None):
     if isinstance(item, n.Mesh):
         return {"mesh": item}
     if isinstance(item, n.ParallelCandidate):
-        return {
+        # Subclasses can supply mutable Python properties. Snapshot those
+        # fields before an iterator can change them on the next pull.
+        row = {
             key: getattr(item, key)
             for key in (
                 "candidate_id",
@@ -184,9 +204,14 @@ def _fields(item, budget=None):
                 "rejection",
             )
         }
-    if not isinstance(item, Mapping):
-        raise TypeError("candidates must contain a Mesh, ParallelCandidate or mapping")
-    row = dict(item)
+    else:
+        if not isinstance(item, Mapping):
+            raise TypeError(
+                "candidates must contain a Mesh, ParallelCandidate or mapping"
+            )
+        if budget:
+            budget.retain(128 * len(item))
+        row = dict(item)
     if budget:
         values = {
             k: v
@@ -202,14 +227,40 @@ def _space(items, policy, budget=None):
         raise TypeError("candidates must be a sequence of candidates")
     if isinstance(items, (n.Mesh, n.ParallelCandidate, dict)):
         items = [items]
-    rows = [_fields(item, budget) for item in items]
-    ids = [row["candidate_id"] for row in rows if row.get("candidate_id") is not None]
-    if any(type(key) is not str or not key for key in ids) or len(set(ids)) != len(ids):
-        raise ValueError("empty or duplicate candidate id")
-    used = set(ids)
-    cursor = 0
-    result = []
+    storage = budget or ValueBudget()
+    rows = []
+    reserved = 0
+    for i, item in enumerate(items):
+        # Reserve row headers, list growth, generated names and the ID set
+        # in small blocks. Never ask a one-shot iterator for its length.
+        if i == reserved:
+            count = 32
+            if type(items) in (list, tuple):
+                count = max(1, min(count, len(items) - i))
+            storage.retain(count * 1024)
+            reserved += count
+        rows.append(
+            item if type(item) is n.ParallelCandidate else _fields(item, budget)
+        )
+
+    used = set()
     for i, row in enumerate(rows):
+        if type(row) is n.ParallelCandidate:
+            key, rows[i] = n._native_candidate(row, policy, storage)
+        else:
+            key = row.get("candidate_id")
+        if key is not None:
+            if type(key) is not str or not key or key in used:
+                raise ValueError("empty or duplicate candidate id")
+            used.add(key)
+    cursor = 0
+    # Only the current mapping carries a merged dictionary before its native
+    # record replaces it. Reuse the space for the default fields.
+    if policy:
+        storage.retain(128 * len(policy))
+    for i, row in enumerate(rows):
+        if type(row) is n.ParallelCandidate:
+            continue
         if row.get("candidate_id") is None:
             cursor = max(i, cursor)
             while f"candidate-{cursor}" in used:
@@ -219,17 +270,21 @@ def _space(items, policy, budget=None):
         if not isinstance(row["mesh"], n.Mesh):
             row["mesh"] = n.Mesh(**row["mesh"])
         row["policy"] = {**policy, **row.get("policy", {})}
-        result.append(n.ParallelCandidate(**row))
-    return result
+        rows[i] = n.ParallelCandidate(**row)
+    return rows
 
 
-def _strategies(items, real):
+def _strategies(items, real, budget=None):
     if isinstance(items, n.ScheduleStrategy):
         items = [items]
     if items is None or isinstance(items, (str, bytes, Mapping)):
         raise TypeError("strategies must be a sequence of strategies")
+    storage = budget or ValueBudget()
     result = []
-    for item in items:
+    for i, item in enumerate(items):
+        if i % 64 == 0:
+            # References in the selected list and its growing backing array.
+            storage.retain(64 * 32)
         if real and (
             not isinstance(item, n.ScheduleStrategy) or isinstance(item, n.MockStrategy)
         ):
@@ -245,7 +300,7 @@ def _capacity(config, batch_size):
     return capacity
 
 
-def _definition(source, config, models, cache, ctx=None):
+def _training(config):
     training = config.get("training", {})
     goal_keys = n.GradientTargets().portable().keys()
     goals = (
@@ -253,6 +308,11 @@ def _definition(source, config, models, cache, ctx=None):
         if goal_keys & training.keys()
         else None
     )
+    policy = {k: v for k, v in training.items() if k not in goal_keys}
+    return goals, policy
+
+
+def _definition(source, config, models, cache, goals, ctx=None):
     prepared = None
     if isinstance(source, dict) and source.get("schema") == "flow.model.2":
 
@@ -260,8 +320,9 @@ def _definition(source, config, models, cache, ctx=None):
             return n.load(source, None if "autograd" in source else goals, cache)
 
         if ctx:
-            size = inspect_values(source, ctx.budget).total.copy_bytes
-            prepared = source = n._convert_reserved(size, load)
+            with ctx.stage("load_model"):
+                size = inspect_values(source, ctx.budget).total.copy_bytes
+                prepared = source = n._convert_reserved(size, load)
         else:
             prepared = source = load()
     if isinstance(source, n.ModelIR):
@@ -300,12 +361,7 @@ def _definition(source, config, models, cache, ctx=None):
             program = expand(source, arguments)
     if program is None and not models:
         raise ValueError("missing Flow definition or ModelIR")
-    if ctx:
-        # A shared Python subtree is copied once per occurrence by the JSON binding.
-        ctx.program_bytes = inspect_values(program, ctx.budget).total.copy_bytes
-        ctx.argument_bytes = inspect_values(arguments, ctx.budget).total.copy_bytes
-    policy = {k: v for k, v in training.items() if k not in goal_keys}
-    return program, arguments, goals, models, prepared, policy
+    return program, arguments, goals, models, prepared
 
 
 def load_request(
@@ -332,15 +388,25 @@ def load_request(
     cfg = read(config) if isinstance(config, (str, Path)) else dict(config or {})
     capacity = _capacity(cfg, batch_size)
     if extractor is not None:
-        source = extractor.extract(source, structure or {})
+        if (
+            not cache
+            and type(extractor) is extraction.ModelExtractor
+            and extractor.flow is None
+            and hasattr(extractor, "_extract")
+        ):
+            budget = extraction._preflight.Budget()
+            source = extractor._extract(source, structure or {}, budget, cache).text
+        else:
+            source = extractor.extract(source, structure or {})
     if isinstance(source, Path):
         source = (
             source.read_text(encoding="utf8")
             if source.suffix == ".flow"
             else read(source)
         )
-    program, arguments, goals, models, prepared, policy = _definition(
-        source, cfg, models, cache
+    goals, policy = _training(cfg)
+    program, arguments, goals, models, prepared = _definition(
+        source, cfg, models, cache, goals
     )
     workload = _workload(cfg, models[0] if models else None, workload)
     if hardware is None:
@@ -412,6 +478,9 @@ def _real_hardware(options, ctx):
 
     hardware = options["hardware"]
     resolve = getattr(calibration, "_real_hardware", None)
+    if hardware is not None:
+        ctx.calls["calibrate.skipped.explicit_hardware"] = 1
+        n._progress("calibrate", "skipped.explicit_hardware", 0, ctx.cache, 0, 0)
     if resolve is None:
         if not isinstance(hardware, n.HardwareModel) or hardware.mock:
             raise ValueError("real prediction requires non-mock hardware")
@@ -422,6 +491,7 @@ def _real_hardware(options, ctx):
             options["specification"],
             options["measurements"],
             options["calibrator"],
+            cache=ctx.cache,
         )
 
 
@@ -456,44 +526,56 @@ def _assemble(source, config, options, constraints):
         strategies = options["strategies"]
         if strategies is None:
             strategies = cfg.get("strategies")
+        goals, ctx.policy = _training(cfg)
+        # Freeze ordinary selections before extraction, model iteration or
+        # calibration can change them. Iterators keep their first-use timing.
+        if candidates is not None and not isinstance(candidates, Iterator):
+            candidates = _space(candidates, ctx.policy, ctx.budget)
+        if not isinstance(strategies, Iterator):
+            strategies = _strategies(strategies, True, ctx.budget)
         source = _real_source(source, options, ctx)
     if isinstance(source, str) and preflight is None:
         raise RuntimeError("Flow expansion preflight is unavailable")
-    program, arguments, goals, models, prepared, ctx.policy = _definition(
-        source, cfg, tuple(options["models"]), cache, ctx
+    program, arguments, goals, models, prepared = _definition(
+        source, cfg, tuple(options["models"]), cache, goals, ctx
     )
     with ctx.stage("inputs"):
-        resolver = n._convert_reserved(
-            ctx.program_bytes, lambda: n._input_resolver(program, models)
+        # The JSON binding copies shared Python subtrees once per occurrence.
+        program_bytes = inspect_values(program, ctx.budget).total.copy_bytes
+        ctx.resolver = n._convert_reserved(
+            program_bytes, lambda value=program: n._input_resolver(value, models)
         )
+        # The resolver owns the one native conversion and transfers it to
+        # PredictRequest. Nothing in Python needs the expanded program now.
+        del program
+        if isinstance(source, str):
+            del ctx.expansion_storage
         workload = _workload(
-            cfg, models[0] if models else None, options["workload"], resolver, ctx
+            cfg, models[0] if models else None, options["workload"], ctx.resolver, ctx
         )
     hardware = _real_hardware(options, ctx)
     with ctx.stage("assemble"):
-        space = (
-            []
-            if constraints is not None
-            else _space(candidates, ctx.policy, ctx.budget)
-        )
-        selected = _strategies(strategies, True)
+        if isinstance(candidates, Iterator):
+            candidates = _space(candidates, ctx.policy, ctx.budget)
+        if isinstance(strategies, Iterator):
+            strategies = _strategies(strategies, True, ctx.budget)
 
         def bind():
-            return PredictRequest(
-                program,
+            return ctx.resolver.bind(
                 dict(arguments) if arguments is _EMPTY else arguments,
                 goals,
                 models,
                 workload,
                 hardware,
-                space,
-                selected,
+                [] if candidates is None else candidates,
+                strategies,
                 capacity,
                 cache,
                 prepared,
             )
 
-        ctx.request = n._convert_reserved(ctx.program_bytes + ctx.argument_bytes, bind)
+        argument_bytes = inspect_values(arguments, ctx.budget).total.copy_bytes
+        ctx.request = n._convert_reserved(argument_bytes, bind)
     return ctx
 
 
@@ -522,7 +604,9 @@ def _predict_real(
     return execute(
         lambda: n._predict_real(
             source, config, {**_DEFAULTS, **inputs}, backends, constraints
-        )
+        ),
+        source=source,
+        config=config,
     )
 
 
@@ -548,4 +632,4 @@ class CostModel:
                 )
             return self._driver.predict(request)
 
-        return execute(predict)
+        return execute(predict, config=request)
