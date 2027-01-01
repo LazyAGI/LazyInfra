@@ -1,6 +1,7 @@
 #include "planning/scheduling.hpp"
 
 #include "common/request.hpp"
+#include "common/text.hpp"
 #include "progress.hpp"
 
 #include <algorithm>
@@ -194,7 +195,7 @@ std::shared_ptr<Work> resolve(BindingCall& entry, const Graph& graph, const Stra
 
 std::string reason(const std::string& candidate, Index slot, const StrategyRejected& error) {
     if (auto text = error.message(); !text.empty()) return std::string(text);
-    return candidate + " slot " + std::to_string(slot) + " 策略拒绝执行";
+    return join_text({candidate, " slot ", std::to_string(slot), " 策略拒绝执行"});
 }
 
 bool same_rows(const Plan& a, const Plan& b) {
@@ -328,7 +329,7 @@ std::vector<Scheduled> Scheduler::generate_plans(Graph graph, const Strategies& 
         if (graph->mock) {
             CM_CHECK(owned(plan) && original(plan->graph, graph), "strategy returned a plan for another graph");
             auto copy = std::make_shared<ExecutablePlan>(*plan);
-            copy->plan_id = graph->candidate_id + "/" + std::to_string(slot);
+            copy->plan_id = join_text({graph->candidate_id, "/", std::to_string(slot)});
             copy->mock = true;
             plan = std::move(copy);
         } else if (!original(plan, frame->built.lock())) {

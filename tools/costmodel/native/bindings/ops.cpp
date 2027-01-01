@@ -1,6 +1,8 @@
 #include "bindings/convert.hpp"
 #include "ops/registry.hpp"
 
+#include <sstream>
+
 namespace costmodel::flow {
 namespace {
 
@@ -42,6 +44,68 @@ struct PhaseSnapshot {
     WorkloadContext context{*common->placement, common->partition, phase};
 };
 
+// at_node needs a diagnostic, while callers outside a node must still get the
+// original Python error. Format under the GIL before entering noexcept what().
+// Growing pybind11's lazy message can free a tracked string inside libc++.
+struct CallbackError : py::error_already_set {
+    std::string message;
+
+    static std::string utf8(py::handle text) {
+        auto bytes = py::reinterpret_steal<py::bytes>(
+            PyUnicode_AsEncodedString(text.ptr(), "utf-8", "backslashreplace"));
+        if (!bytes) throw py::error_already_set();
+        return bytes.cast<std::string>();
+    }
+
+    explicit CallbackError(const py::error_already_set& error, bool include_cause = true)
+        : py::error_already_set(error) {
+        std::ostringstream out;
+        std::string cause;
+        out.exceptions(std::ios::badbit | std::ios::failbit);
+        out << PyExceptionClass_Name(type().ptr());
+        auto notes = py::getattr(value(), "__notes__", py::none());
+#if PY_VERSION_HEX >= 0x030C0000
+        if (!notes.is_none()) out << "[WITH __notes__]";
+#endif
+        out << ": ";
+        try {
+            auto text = utf8(py::str(value()));
+            if (text.empty() && !PyList_Check(notes.ptr())) out << "<EMPTY MESSAGE>";
+            else out << text;
+        } catch (const py::error_already_set& secondary) {
+            out << "<MESSAGE UNAVAILABLE DUE TO ANOTHER EXCEPTION>";
+            if (include_cause) cause = CallbackError(secondary, false).message;
+        }
+        try {
+            if (PyList_Check(notes.ptr())) {
+                out << "\n__notes__ (len=" << py::len(notes) << "):";
+                for (auto note : notes) out << '\n' << utf8(note);
+            }
+        } catch (const py::error_already_set&) {
+            out << "<NOTES UNAVAILABLE>";
+        }
+        try {
+            if (trace()) {
+                auto tb = trace();
+                while (!tb.attr("tb_next").is_none()) tb = tb.attr("tb_next");
+                out << "\n\nAt:\n";
+                for (py::object frame = tb.attr("tb_frame"); !frame.is_none(); frame = frame.attr("f_back")) {
+                    auto code = frame.attr("f_code");
+                    out << "  " << utf8(code.attr("co_filename"))
+                        << '(' << frame.attr("f_lineno").cast<int>() << "): "
+                        << utf8(code.attr("co_name")) << '\n';
+                }
+            }
+        } catch (const py::error_already_set&) {
+            out << "<TRACEBACK UNAVAILABLE>";
+        }
+        if (!cause.empty()) out << "\nMESSAGE UNAVAILABLE DUE TO EXCEPTION: " << cause;
+        message = out.str();
+    }
+
+    const char* what() const noexcept override { return message.c_str(); }
+};
+
 struct PythonOp : Op, py::trampoline_self_life_support {
     Definition base;
     unsigned overrides = 0;
@@ -61,7 +125,7 @@ struct PythonOp : Op, py::trampoline_self_life_support {
                 if (e.matches(py::module_::import("costmodel.native").attr("PartitionError")))
                     throw PartitionError(py::str(e.value()).cast<std::string>());
             }
-            throw;
+            throw CallbackError(e);
         }
     }
 

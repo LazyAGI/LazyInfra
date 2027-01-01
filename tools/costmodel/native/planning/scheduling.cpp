@@ -1,6 +1,7 @@
 #include "planning/scheduling.hpp"
 
 #include "common/identity.hpp"
+#include "common/text.hpp"
 #include "common/thread.hpp"
 #include "planning/topology.hpp"
 #include "progress.hpp"
@@ -65,10 +66,6 @@ std::string describe_cycle(const Structure& s, const std::vector<Edge>& cycle) {
         out << ']';
     }
     return out.str();
-}
-
-std::string field(std::string_view value) {
-    return (std::to_string(value.size()) + '#').append(value);
 }
 
 Positions locate(const Base& base, bool split) {
@@ -143,7 +140,7 @@ Base prepare_schedule(Graph graph, Structure verified) {
     if (auto raw = order(s.root, hard, false, false); !raw.cycle.empty())
         throw flow::Error(describe_cycle(s, raw.cycle));
     if (s.root.empty()) {
-        base.refusal = "candidate " + graph->candidate_id + " has no phases";
+        base.refusal = join_text({"candidate ", graph->candidate_id, " has no phases"});
         return base;
     }
     auto walk = order(s.root, hard, true, true);
@@ -183,7 +180,9 @@ void check_plan(const Base& base, const Plan& plan, bool builtin) {
 }
 
 std::string slot_id(std::string_view candidate, Index slot, std::string_view raw) {
-    return field(candidate) + field(std::to_string(slot)) + field(raw);
+    const auto number = std::to_string(slot);
+    return join_text({std::to_string(candidate.size()), "#", candidate,
+                      std::to_string(number.size()), "#", number, std::to_string(raw.size()), "#", raw});
 }
 
 // One queue for all concurrent subtables of a candidate. A job is published
@@ -365,7 +364,8 @@ struct Builtin final : ScheduleStrategy {
         std::string name = split ? "two-stream" : "fifo";
         auto id = with_space([&] {
             return frame ? slot_id(graph->candidate_id, frame->slot, name)
-                         : field(graph->candidate_id) + field(name);
+                         : join_text({std::to_string(graph->candidate_id.size()), "#", graph->candidate_id,
+                                      std::to_string(name.size()), "#", name});
         });
         Positions own;
         if (local) {

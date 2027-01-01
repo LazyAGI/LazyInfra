@@ -9,6 +9,7 @@ from copy import copy
 
 from costmodel import api
 from costmodel import native as n
+
 from tests.modules.backends.test_schedule import (
     compute_graph,
     handoff_graph,
@@ -43,6 +44,32 @@ class External(n.ScheduleStrategy):
 
 
 class NativeScheduleTest(unittest.TestCase):
+    def test_generated_plan_ids_and_diagnostics_release_storage(self):
+        scheduler = n.Scheduler()
+        strategy = n._sched()
+        candidate = "mesh/2/1/0/1/1/1/1/1/1/0/0"
+        valid = n.DistributedIR(
+            candidate,
+            "step",
+            [n.Rank("g0", 128)],
+            profiles=[n.RankWorkProfile(0, 0, [])],
+            phases=[n.RankPhase(0, "work", 0, [])],
+        )
+        invalid = handoff_graph((1,))
+
+        def exercise():
+            with self.assertRaisesRegex(n.CostModelError, "SendRecv requires two endpoints"):
+                strategy.schedule(invalid)
+            (decision,) = scheduler.generate_plans(valid, [strategy])
+            self.assertEqual(decision.plan.plan_id, f"{len(candidate)}#{candidate}1#010#two-stream")
+
+        exercise()
+        gc.collect()
+        baseline = n._host_usage()[1:3]
+        exercise()
+        gc.collect()
+        self.assertEqual(n._host_usage()[1:3], baseline)
+
     def test_endpoint_order_and_rank_local_streams(self):
         g = graph(
             [

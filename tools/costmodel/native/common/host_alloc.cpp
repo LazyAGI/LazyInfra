@@ -87,13 +87,12 @@ void* allocate(size_t n, size_t alignment = alignof(std::max_align_t)) {
         auto occupied = host_bytes(1, map ? size : actual(data, n), actual(metadata, header));
         auto storage = scope->ledger.commit(std::move(piece), occupied);
         auto& slot = bucket(data);
-        std::lock_guard guard(slot.lock);
         if (mapping) {
             auto* block = ::new (metadata) Mapping{{{}, data, std::move(storage)}, mapping, size};
-            slot.mappings.insert(*block);
+            slot.install(*block);
         } else {
             auto* block = ::new (metadata) Block{{}, data, std::move(storage)};
-            slot.blocks.insert(*block);
+            slot.install(*block);
         }
         scope->record(occupied);
     } catch (...) {
@@ -117,15 +116,11 @@ void release(void* data) noexcept {
     }
     if (mapping) {
         munmap(mapping->mapping, mapping->mapped);
-        mapping->~Mapping();
-        std::free(mapping);
+        release_record(mapping);
         return;
     }
     std::free(data);
-    if (block) {
-        block->~Block();
-        std::free(block);
-    }
+    if (block) release_record(block);
 }
 
 } // namespace
