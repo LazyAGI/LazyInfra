@@ -51,7 +51,7 @@ struct PythonScheduler : Scheduler, py::trampoline_self_life_support {
     std::vector<Scheduled> generate_plans(Graph graph, const Strategies& selected) const override {
         py::gil_scoped_acquire lock;
         if (auto fn = py::get_override(this, "generate_plans")) {
-            py::list rules(selected.size());
+            auto rules = schedule_list(selected.size());
             for (size_t i = 0; i < selected.size(); ++i) rules[i] = schedule_handle(selected[i]);
             return fn(schedule_handle(graph), rules).cast<std::vector<Scheduled>>();
         }
@@ -77,7 +77,16 @@ void bind_predict(py::module_& m, std::shared_ptr<flow::Registry> registry) {
     using namespace py::literals;
     using Release = py::call_guard<py::gil_scoped_release>;
     py::register_exception<CandidateRejected>(m, "CandidateRejected", PyExc_ValueError);
-    py::register_exception<StrategyRejected>(m, "StrategyRejected", PyExc_ValueError);
+    py::exception<StrategyRejected>(m, "StrategyRejected", PyExc_ValueError);
+    py::register_local_exception_translator([](std::exception_ptr failure) {
+        try {
+            if (failure) std::rethrow_exception(failure);
+        } catch (const StrategyRejected& error) {
+            auto type = py::module_::import("costmodel.native").attr("StrategyRejected");
+            auto text = error.message();
+            py::set_error(type, py::str(text.data(), text.size()));
+        }
+    });
     record(m, "PredictRequest", CM_FIELD(PredictRequest, program), CM_FIELD(PredictRequest, arguments),
            CM_FIELD(PredictRequest, goals), CM_FIELD(PredictRequest, models),
            CM_FIELD(PredictRequest, workload), CM_FIELD(PredictRequest, hardware),

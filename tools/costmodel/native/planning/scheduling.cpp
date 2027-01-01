@@ -7,7 +7,6 @@
 
 #include <array>
 #include <condition_variable>
-#include <deque>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -100,23 +99,45 @@ struct Fill {
             const auto q = base.submit[i];
             row.phase = q;
             row.stream = split && s.exchange[q].has_value();
-            row.waits.reserve(waits[q].size());
             for (auto j : waits[q]) row.waits.push_back(s.pred[q][j]);
         }
     }
 };
 
+struct Filling {
+    static inline thread_local Filling* current = nullptr;
+    Work& work;
+    Filling* outer;
+
+    explicit Filling(Work& work) : work(work), outer(std::exchange(current, this)) {}
+    ~Filling() { current = outer; }
+
+    static bool inside(const Work& work) {
+        for (auto* p = current; p; p = p->outer)
+            if (&p->work == &work) return true;
+        return false;
+    }
+};
+
+void run_range(Work& work, Index slot, const FillRange& fill, size_t begin, size_t end) {
+    BudgetScope scope(work.account, {}, work.ledger);
+    Filling active(work);
+    fill(begin, end);
+    prediction::progress("schedule", "fill", end - begin, work.reuse, 0, 0, slot + 1);
+}
+
 } // namespace
 
-Base prepare_schedule(Graph graph) {
+Base prepare_schedule(Graph graph, Structure verified) {
     CM_CHECK(owned(graph) && !graph->mock, "expected a real scheduling graph");
+    CM_CHECK(!verified.g || verified.g == graph.get(), "structure belongs to another graph");
     std::unordered_set<std::string_view> devices;
     for (Index r = 0; r < graph->ranks.size(); ++r) {
         auto& name = graph->ranks[r].device;
         CM_CHECK(!name.empty() && devices.insert(name).second,
                  "candidate ", graph->candidate_id, " empty or duplicate device on rank ", r);
     }
-    Base base{graph, inspect(*graph)};
+    Base base{graph, verified.g ? std::move(verified) : inspect(*graph)};
     const auto& s = base.structure;
     auto hard = edges(s, {});
     if (auto raw = order(s.root, hard, false, false); !raw.cycle.empty())
@@ -169,39 +190,41 @@ std::string slot_id(std::string_view candidate, Index slot, std::string_view raw
 // atomically; its caller owns all buffers until every interval has finished.
 class FillPool {
     struct Job {
-        Fill fill;
+        const FillRange& fill;
+        Index slot;
         size_t remaining, first_error, next = 0;
         std::exception_ptr error;
         std::condition_variable done;
+        Job* following = nullptr;
     };
-    static inline thread_local FillPool* running = nullptr;
     Work& work;
     size_t count;
     std::mutex mutex;
     std::condition_variable ready;
-    std::deque<Job*> queue;
+    Job* head = nullptr;
+    Job* tail = nullptr;
     std::vector<WorkerThread> threads;
     bool stopping = false;
 
     void serve() {
-        running = this;
         for (;;) {
             std::unique_lock guard(mutex);
-            ready.wait(guard, [&] { return stopping || !queue.empty(); });
+            ready.wait(guard, [&] { return stopping || head; });
             if (stopping) return;
-            Job& job = *queue.front();
+            Job& job = *head;
             const auto index = job.next++;
-            if (job.next == count) queue.pop_front();
+            if (job.next == count) {
+                head = job.following;
+                if (!head) tail = nullptr;
+            }
             guard.unlock();
 
-            const size_t n = job.fill.rows.size(), extra = n % count;
+            const size_t n = work.base.submit.size(), extra = n % count;
             const size_t begin = index * (n / count) + std::min(extra, index);
             const size_t end = begin + n / count + (index < extra);
             std::exception_ptr failure;
             try {
-                BudgetScope scope(work.account, {}, work.ledger);
-                job.fill(begin, end);
-                prediction::progress("schedule", "fill", end - begin, work.reuse);
+                run_range(work, job.slot, job.fill, begin, end);
             } catch (...) {
                 failure = std::current_exception();
             }
@@ -231,7 +254,10 @@ class FillPool {
         } catch (const HostLimit&) {
             // Nothing has been queued. Fix the pool at the number of stacks
             // already reserved instead of replaying the strategy callback.
-            if (threads.empty()) throw;
+            if (threads.size() < 2) {
+                stop();
+                throw;
+            }
             count = threads.size();
         } catch (...) {
             stop();
@@ -240,11 +266,14 @@ class FillPool {
     }
     ~FillPool() { stop(); }
 
-    void run(Fill fill) {
-        if (running == this) return fill(0, fill.rows.size());
-        Job job{fill, count, count};
+    void run(Index slot, const FillRange& fill) {
+        Job job{fill, slot, count, count};
         std::unique_lock guard(mutex);
-        queue.push_back(&job);
+        // All job storage belongs to the submitter. Enqueuing cannot exhaust
+        // the last bytes after the workers have reserved their stacks.
+        if (tail) tail->following = &job;
+        else head = &job;
+        tail = &job;
         ready.notify_all();
         job.done.wait(guard, [&] { return job.remaining == 0; });
         guard.unlock();
@@ -252,11 +281,46 @@ class FillPool {
     }
 };
 
-Work::Work(Base&& base, bool reuse, size_t workers)
-    : base(std::move(base)), reuse(reuse), workers(workers) {
+Work::Work(Base&& base, bool reuse, size_t workers, bool retain)
+    : base(std::move(base)), reuse(reuse), workers(workers), retain(retain),
+      serial(workers == 1 || this->base.submit.size() <= 1) {
     CM_CHECK(workers, "schedule workers must be positive");
 }
 Work::~Work() = default;
+
+void Work::fill(Index slot, const FillRange& range) {
+    const auto n = base.submit.size();
+    if (Filling::inside(*this)) return run_range(*this, slot, range, 0, n);
+    std::unique_lock lock(permit);
+    if (!serial && !pool) {
+        try {
+            pool = std::make_unique<FillPool>(*this);
+        } catch (const HostLimit&) {
+            serial = true;
+        }
+    }
+    // Every concurrent subtable shares this permit in the inline case.
+    if (serial) return run_range(*this, slot, range, 0, n);
+    ++active;
+    lock.unlock();
+    struct Finish {
+        Work& work;
+        ~Finish() {
+            std::lock_guard lock(work.permit);
+            if (!--work.active && !work.retain) work.pool.reset();
+        }
+    } finish{*this};
+    pool->run(slot, range);
+}
+
+bool Work::release_idle() {
+    if (Filling::inside(*this)) return false;
+    std::lock_guard lock(permit);
+    if (active || !pool) return false;
+    pool.reset();
+    serial = true;
+    return true;
+}
 
 const Positions& Work::positions(bool split) {
     bool created = false;
@@ -283,35 +347,64 @@ struct Builtin final : ScheduleStrategy {
         Frame* frame = current && current->target == this && original(current->work.base.graph, graph)
                            ? current : nullptr;
         Work* work = frame ? &frame->work : nullptr;
+        // Retain a pool between consecutive built-in slots when affordable.
+        // On pressure, repeat only the failed pure allocation or validation.
+        auto with_space = [work](auto operation) -> decltype(auto) {
+            try {
+                return operation();
+            } catch (const HostLimit&) {
+                if (!work || !work->release_idle()) throw;
+                return operation();
+            }
+        };
         std::optional<Base> local;
-        if (!work || !work->reuse) local.emplace(prepare_schedule(graph));
+        if (!work || !work->reuse) local.emplace(with_space([&] { return prepare_schedule(graph); }));
         const Base& base = local ? *local : work->base;
         if (!base.refusal.empty()) throw StrategyRejected(base.refusal);
 
         std::string name = split ? "two-stream" : "fifo";
-        auto id = frame ? slot_id(graph->candidate_id, frame->slot, name)
-                        : field(graph->candidate_id) + field(name);
+        auto id = with_space([&] {
+            return frame ? slot_id(graph->candidate_id, frame->slot, name)
+                         : field(graph->candidate_id) + field(name);
+        });
         Positions own;
         if (local) {
-            own = locate(base, split);
+            own = with_space([&] { return locate(base, split); });
             if (work) ++work->misses[split];
         }
-        const auto& positions = local ? own : work->positions(split);
-        std::vector<Submission> rows(base.submit.size());
+        const auto& positions = local ? own : with_space([&]() -> const Positions& {
+            return work->positions(split);
+        });
+        auto rows = with_space([&] {
+            std::vector<Submission> result(base.submit.size());
+            // Acquire the exact output storage before admitting extra stacks.
+            for (size_t i = 0; i < result.size(); ++i)
+                result[i].waits.reserve(positions[base.submit[i]].size());
+            return result;
+        });
         Fill fill{base, positions, split, rows};
         if (work) {
-            std::call_once(work->started, [&] { work->pool = std::make_unique<FillPool>(*work); });
-            work->pool->run(fill);
+            work->fill(frame->slot, std::cref(fill));
         } else {
             fill(0, rows.size());
         }
-        auto plan = std::make_shared<const ExecutablePlan>(graph, std::move(id), std::move(name),
-                                                           std::move(rows), false);
-        check_plan(base, plan, true);
+        auto plan = with_space([&] {
+            return std::make_shared<const ExecutablePlan>(graph, std::move(id), std::move(name),
+                                                          std::move(rows), false);
+        });
+        with_space([&] { check_plan(base, plan, true); });
         if (frame) frame->built = plan;
         return plan;
     }
 };
+
+bool builtin_table(const Scheduler& scheduler, const Scheduler::Strategies& rules) {
+    // An external scheduler or strategy can allocate or retain arbitrary
+    // objects. Its overlapping submissions share workers only while active.
+    return typeid(scheduler) == typeid(Scheduler) && std::ranges::all_of(rules, [](const auto& rule) {
+        return owned(rule) && dynamic_cast<const Builtin*>(rule.get()) != nullptr;
+    });
+}
 
 } // namespace costmodel::planning
 

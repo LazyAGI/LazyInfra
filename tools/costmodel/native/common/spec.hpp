@@ -24,6 +24,10 @@ template <class Range, class T> bool has(const Range& items, const T& value) {
     return std::find(items.begin(), items.end(), value) != items.end();
 }
 
+inline bool has(const Json& items, const char* value) {
+    return std::any_of(items.begin(), items.end(), json_text::equal_to(value));
+}
+
 inline void append(Names& dst, const Names& src) {
     dst.insert(dst.end(), src.begin(), src.end());
 }

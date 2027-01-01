@@ -193,7 +193,7 @@ std::shared_ptr<Work> resolve(BindingCall& entry, const Graph& graph, const Stra
 }
 
 std::string reason(const std::string& candidate, Index slot, const StrategyRejected& error) {
-    if (*error.what()) return error.what();
+    if (auto text = error.message(); !text.empty()) return std::string(text);
     return candidate + " slot " + std::to_string(slot) + " 策略拒绝执行";
 }
 
@@ -320,8 +320,8 @@ std::vector<Scheduled> Scheduler::generate_plans(Graph graph, const Strategies& 
         try {
             plan = rule->schedule(graph);
         } catch (const StrategyRejected& error) {
-            auto message = graph->mock && !*error.what() ? "strategy rejected"
-                                                         : reason(graph->candidate_id, slot, error);
+            auto message = graph->mock && error.message().empty() ? "strategy rejected"
+                                                                 : reason(graph->candidate_id, slot, error);
             scheduled.push_back({{}, std::move(message)});
             continue;
         }
@@ -345,12 +345,17 @@ std::vector<Scheduled> Scheduler::generate_plans(Graph graph, const Strategies& 
 
 std::vector<Scheduled> schedule_checked(const PredictRequest& request, const Scheduler& scheduler,
                                         RequestContext& ctx, Graph graph) {
-    using namespace planning;
+    return planning::schedule_verified(request, scheduler, ctx, std::move(graph), {});
+}
+
+std::vector<Scheduled> planning::schedule_verified(const PredictRequest& request, const Scheduler& scheduler,
+                                                    RequestContext& ctx, Graph graph, Structure verified) {
     EntryBudget budget;
     if (ctx.account) BudgetScope::current()->bind_account(ctx.account);
-    auto base = prepare_schedule(graph);
+    auto base = prepare_schedule(graph, std::move(verified));
     CM_CHECK(base.refusal.empty(), base.refusal);
-    auto work = std::make_shared<Work>(std::move(base), request.cache, ctx.workers);
+    auto work = std::make_shared<Work>(std::move(base), request.cache, ctx.workers,
+                                      builtin_table(scheduler, request.strategies));
     auto gate = std::make_shared<CallGate>(work, request.strategies);
     GateScope scope(gate);
     Strategies tracked;
@@ -365,6 +370,7 @@ std::vector<Scheduled> schedule_checked(const PredictRequest& request, const Sch
         gate->seal();
         throw;
     }
+    if (work->retain) work->release_idle();
     auto& count = ctx.report.calls["strategy"];
     count = count_sum(count, verify_slots(graph, tracked, rows, ctx.ids));
     for (bool split : {false, true}) {

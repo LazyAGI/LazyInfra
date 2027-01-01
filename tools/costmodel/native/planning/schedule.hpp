@@ -3,6 +3,8 @@
 #include "common/check.hpp"
 #include "planning/distributed.hpp"
 
+#include <string_view>
+
 namespace costmodel {
 
 struct HardwareModel;
@@ -31,6 +33,17 @@ public:
 
 struct StrategyRejected : flow::Error {
     using Error::Error;
+    explicit StrategyRejected(const std::string& text) : flow::Error(text) {
+        if (text.find('\0') != std::string::npos) full = std::make_shared<const std::string>(text);
+    }
+    std::string_view message() const noexcept {
+        if (full) return *full;
+        return what();
+    }
+
+  private:
+    // what() alone cannot represent an embedded null in a strategy's text.
+    std::shared_ptr<const std::string> full;
 };
 
 struct Scheduled {

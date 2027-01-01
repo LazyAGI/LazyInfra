@@ -1,4 +1,5 @@
 #include "predict.hpp"
+#include "planning/dispatch.hpp"
 
 #include <chrono>
 #include <map>
@@ -110,6 +111,7 @@ void check_evaluation(const Prediction& result, const std::vector<Outcome>& expe
 
 Prediction CostModel::predict(const PredictRequest& request) const {
     const auto start = Clock::now();
+    ScheduleBoundary boundary;
     const auto& workload = request.workload;
     const auto& hardware = request.hardware;
     CM_CHECK(workload && hardware && !hardware->devices.empty(), "missing workload or hardware");

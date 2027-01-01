@@ -4,6 +4,8 @@
 #include "planning/dispatch.hpp"
 #include "planning/structure.hpp"
 
+#include <functional>
+
 namespace costmodel::planning {
 
 // Native callers can enter directly, outside any prediction or Python binding.
@@ -21,12 +23,18 @@ struct Base {
     std::string refusal;
 };
 
-Base prepare_schedule(Graph graph);
+// The prediction driver keeps the verified graph alive across this handoff.
+// Independent calls supply no structure and must inspect their input.
+Base prepare_schedule(Graph graph, Structure verified = {});
+std::vector<Scheduled> schedule_verified(const PredictRequest&, const Scheduler&, RequestContext&,
+                                         Graph, Structure);
 void check_plan(const Base&, const Plan&, bool builtin = false);
 std::string slot_id(std::string_view candidate, Index slot, std::string_view raw);
 
 using Positions = std::vector<std::vector<size_t>>;
+using FillRange = std::function<void(size_t, size_t)>;
 class FillPool;
+bool builtin_table(const Scheduler&, const Scheduler::Strategies&);
 
 struct Work {
     const Base base;
@@ -35,13 +43,19 @@ struct Work {
     Ledger& ledger = active_ledger();
     std::shared_ptr<Account> account = BudgetScope::current()->account;
     std::atomic<Index> hits[2]{}, misses[2]{};
-    std::once_flag located[2], started;
+    std::once_flag located[2];
     Positions waits[2];
+    std::mutex permit;
+    size_t active = 0;
+    const bool retain;
+    bool serial;
     std::unique_ptr<FillPool> pool;
 
-    Work(Base&&, bool reuse, size_t workers);
+    Work(Base&&, bool reuse, size_t workers, bool retain = false);
     ~Work();
     const Positions& positions(bool split);
+    void fill(Index slot, const FillRange&);
+    bool release_idle();
 };
 
 // Only the exact invoked target can inherit a slot and mark a built-in plan.
