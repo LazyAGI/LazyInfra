@@ -1,51 +1,61 @@
 #include <pybind11/functional.h>
 
+#include "bindings/delegate.hpp"
+
 #include "bindings/convert.hpp"
+#include "bindings/publish.hpp"
+#if __has_include("bindings/eval.hpp")
+#include "bindings/eval.hpp"
+#endif
 #include "bindings/domain.hpp"
 #include "bindings/models.hpp"
 
 namespace costmodel {
+void bind_assembly_impl(py::module_&, std::shared_ptr<flow::Registry>);
 namespace {
 
 struct PythonPlanner : ParallelPlanner, py::trampoline_self_life_support {
     std::vector<ParallelCandidate> search(const flow::ModelSet& graphs,
-                                          std::shared_ptr<const Workload> workload,
-                                          std::shared_ptr<const HardwareModel> hardware,
+                                          std::shared_ptr<const Workload> w,
+                                          std::shared_ptr<const HardwareModel> h,
                                           const std::vector<ParallelCandidate>& space) const override {
-        // An extension may retain the handles after predict() releases its stack.
-        BoundModels snapshot(graphs);
-        snapshot.callback = true;
-        PYBIND11_OVERRIDE(std::vector<ParallelCandidate>, ParallelPlanner, search, std::move(snapshot),
-                          workload, hardware, std::vector<ParallelCandidate>(space));
+        py::gil_scoped_acquire lock;
+        if (auto fn = py::get_override(this, "search")) {
+            binding::Frame frame(this, graphs, w, h, &space, nullptr);
+            return frame.checked([&] {
+                auto result = fn(frame.models, w, h, binding::publish_rows(space));
+                frame.check();
+                return result.cast<binding::Candidates>();
+            });
+        }
+        py::gil_scoped_release release;
+        return binding::search(*this, graphs, std::move(w), std::move(h), space);
     }
 };
 
 struct PythonCompiler : DistributedCompiler, py::trampoline_self_life_support {
-    Graph compile(const flow::ModelSet& graphs, std::shared_ptr<const Workload> workload,
-                  std::shared_ptr<const HardwareModel> hardware, const ParallelCandidate& candidate,
+    Graph compile(const flow::ModelSet& graphs, std::shared_ptr<const Workload> w,
+                  std::shared_ptr<const HardwareModel> h, const ParallelCandidate& candidate,
                   Graph previous) const override {
         py::gil_scoped_acquire lock;
         if (auto fn = py::get_override(this, "compile")) {
-            auto call = std::make_shared<BoundModels>(graphs, std::move(previous));
-            call->callback = true;
-            struct ReleaseHint {
-                BoundModels& models;
-                ~ReleaseHint() {
-                    models.previous.reset();
-                    models.attempts.clear();
+            binding::Frame frame(this, graphs, w, h, nullptr, &candidate, std::move(previous));
+            return frame.checked([&] {
+                try {
+                    auto result = fn(frame.models, w, h, binding::publish(candidate));
+                    frame.check();
+                    return result.cast<Graph>();
+                } catch (py::error_already_set& e) {
+                    frame.check();
+                    if (!e.matches(py::module_::import("costmodel.native").attr("CandidateRejected"))) throw;
+                    CandidateRejected rejection(py::str(e.value()).cast<std::string>());
+                    rejection.attempts = std::move(frame.models->attempts);
+                    throw rejection;
                 }
-            } release_hint{*call};
-            try {
-                return fn(call, workload, hardware, ParallelCandidate(candidate)).cast<Graph>();
-            } catch (py::error_already_set& e) {
-                if (!e.matches(py::module_::import("costmodel.native").attr("CandidateRejected"))) throw;
-                CandidateRejected rejection(py::str(e.value()).cast<std::string>());
-                rejection.attempts = std::move(call->attempts);
-                throw rejection;
-            }
+            });
         }
         py::gil_scoped_release release;
-        return DistributedCompiler::compile(graphs, workload, hardware, candidate, previous);
+        return binding::compile(*this, graphs, std::move(w), std::move(h), candidate, std::move(previous));
     }
 };
 
@@ -57,10 +67,22 @@ struct PythonScheduler : Scheduler, py::trampoline_self_life_support {
 
 struct PythonEvaluator : PlanEvaluator, py::trampoline_self_life_support {
     void add_rejection(Outcome record) override {
-        PYBIND11_OVERRIDE(void, PlanEvaluator, add_rejection, std::move(record));
+        py::gil_scoped_acquire lock;
+        if (auto fn = py::get_override(this, "add_rejection")) {
+            fn(binding::publish(std::move(record)));
+            return;
+        }
+        py::gil_scoped_release release;
+        PlanEvaluator::add_rejection(std::move(record));
     }
     void add_results(std::vector<Outcome> records) override {
-        PYBIND11_OVERRIDE(void, PlanEvaluator, add_results, std::move(records));
+        py::gil_scoped_acquire lock;
+        if (auto fn = py::get_override(this, "add_results")) {
+            fn(binding::publish_rows(std::move(records)));
+            return;
+        }
+        py::gil_scoped_release release;
+        PlanEvaluator::add_results(std::move(records));
     }
     Prediction finish() override { PYBIND11_OVERRIDE(Prediction, PlanEvaluator, finish); }
 };
@@ -94,33 +116,15 @@ void bind_predict(py::module_& m, std::shared_ptr<flow::Registry> registry) {
                 r.program, r.workload->logical_inputs(), r.goals, r.arguments, r.models, r.cache)};
         },
         Release());
+    bind_assembly_impl(m, registry);
     py::classh<ParallelPlanner, PythonPlanner>(m, "ParallelPlanner")
-        .def(py::init<>())
-        .def(
-            "search",
-            [](const ParallelPlanner& p, const BoundModels& graphs, std::shared_ptr<const Workload> w,
-               std::shared_ptr<const HardwareModel> h, const std::vector<ParallelCandidate>& space) {
-                return p.ParallelPlanner::search(graphs, std::move(w), std::move(h), space);
-            },
-            "graphs"_a, "workload"_a.none(false), "hardware"_a.none(false), "space"_a, Release());
+        .def(py::init_alias<>())
+        .def("search", &delegate_search, "graphs"_a, "workload"_a, "hardware"_a, "space"_a);
     py::classh<DistributedCompiler, PythonCompiler>(m, "DistributedCompiler")
-        .def(py::init<>())
+        .def(py::init_alias<>())
         .def_static("partition", &DistributedCompiler::partition, "model"_a, "mesh"_a,
                     "policy"_a = py::dict(), "cache"_a = true, Release())
-        .def(
-            "compile",
-            [](const DistributedCompiler& c, BoundModels& graphs, std::shared_ptr<const Workload> w,
-               std::shared_ptr<const HardwareModel> h, const ParallelCandidate& candidate) {
-                try {
-                    return c.DistributedCompiler::compile(graphs, std::move(w), std::move(h), candidate,
-                                                          graphs.previous);
-                } catch (CandidateRejected& e) {
-                    py::gil_scoped_acquire lock;
-                    graphs.attempts = std::move(e.attempts);
-                    throw;
-                }
-            },
-            Release());
+        .def("compile", &delegate_compile);
     record(m, "Scheduled", CM_FIELD(Scheduled, plan), CM_FIELD(Scheduled, rejection));
     py::classh<Scheduler, PythonScheduler>(m, "Scheduler")
         .def(py::init<>())
@@ -128,11 +132,19 @@ void bind_predict(py::module_& m, std::shared_ptr<flow::Registry> registry) {
     py::classh<MockStrategy, ScheduleStrategy>(m, "MockStrategy").def(py::init<std::string>());
     py::classh<MockSimulator, Simulator>(m, "MockSimulator").def(py::init<>());
     py::classh<PlanEvaluator, PythonEvaluator>(m, "PlanEvaluator")
-        .def(py::init<>())
+        .def(py::init([] { return construct(PlanEvaluator{}); },
+                      [] { return construct(PythonEvaluator{}); }))
+#if __has_include("bindings/eval.hpp")
+        .def("add_rejection", &binding::add_rejection)
+        .def("add_rejections", &binding::add_rejections)
+        .def("add_results", &binding::add_results)
+        .def("finish", &binding::finish);
+#else
         .def("add_rejection", &PlanEvaluator::add_rejection)
         .def("add_rejections", &PlanEvaluator::add_rejections)
         .def("add_results", &PlanEvaluator::add_results)
         .def("finish", &PlanEvaluator::finish);
+#endif
     py::classh<CostModel>(m, "CostModel")
         .def_static(
             "mock",
@@ -150,7 +162,14 @@ void bind_predict(py::module_& m, std::shared_ptr<flow::Registry> registry) {
             },
             "planner"_a = py::none(), "compiler"_a = py::none(), "scheduler"_a = py::none(),
             "simulator"_a = py::none(), "make_evaluator"_a = py::none())
-        .def("predict", &CostModel::predict, Release());
+        .def("predict", [](const CostModel& driver, const PredictRequest& request) {
+            Prediction result;
+            {
+                py::gil_scoped_release release;
+                result = driver.predict(request);
+            }
+            return construct(std::move(result));
+        });
 }
 
 } // namespace costmodel
