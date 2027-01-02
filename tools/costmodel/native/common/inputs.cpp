@@ -151,7 +151,7 @@ std::optional<std::pair<Index, Index>> check_ports(const flow::LogicalInput& inp
     const auto sequence = flow::json_text::equal_to("S");
     check_specs(input);
     CM_CHECK_EQ(facts.size(), input.inputs.size(), "input names must match the entry signature");
-    using Axes = std::pair<bool, std::optional<size_t>>;
+    using Axes = std::pair<flow::Int, std::optional<flow::Int>>;
     struct Choice {
         Axes axes;
         Index count, limit;
@@ -164,6 +164,15 @@ std::optional<std::pair<Index, Index>> check_ports(const flow::LogicalInput& inp
         const auto& dims = spec.at("shape");
         const auto shape = flow::read_shape(dims, input.symbols);
         if ((use.auxiliary && !use.data) || shape.empty()) continue;
+        if (spec.contains("batch_axis") || spec.contains("sequence_axis")) {
+            const auto [batch, seq] = flow::input_axes(spec);
+            if (highest < 4) top.clear();
+            highest = 4;
+            Axes axes{batch, seq};
+            if (seq < 0 && !spec.contains("sequence_axis")) axes.second.reset();
+            top.push_back({axes, batch < 0 ? 1 : Index(shape.at(batch)), seq < 0 ? 1 : Index(shape.at(seq))});
+            continue;
+        }
         bool batch = spec.value("batch", true);
         bool batched = batch && (dims.size() >= 3 ||
                                 (dims.size() == 2 && (dims[0] == "B" || dims[1] == "S" ||
@@ -179,7 +188,7 @@ std::optional<std::pair<Index, Index>> check_ports(const flow::LogicalInput& inp
         if (priority < highest) continue;
         if (priority > highest) top.clear();
         highest = priority;
-        Axes axes{batched, feature ? std::nullopt : std::optional<size_t>(axis)};
+        Axes axes{batched ? 0 : -1, feature ? std::nullopt : std::optional<flow::Int>(axis)};
         top.push_back({axes, batched ? Index(shape[0]) : 1, feature ? 1 : Index(shape.at(axis))});
     }
     CM_CHECK(!top.empty(), "missing sequence input");
@@ -190,6 +199,7 @@ std::optional<std::pair<Index, Index>> check_ports(const flow::LogicalInput& inp
                          c.limit == first.limit, "ambiguous token dimensions, specify sequence_lengths");
         return std::pair{first.count, first.limit};
     }
+    if (lengths->packed) return {};
     std::optional<Axes> meaning;
     for (const auto& c : top) {
         if (c.count != lengths->count || c.limit < lengths->maximum) continue;
@@ -212,10 +222,12 @@ void validate_batch(ValidatedInputs& result, const Microbatch& batch) {
             maximum = std::max(maximum, n);
         }
         LengthReads::add("walk", batch.sequence_lengths.size());
-        CM_CHECK(batch.effective_tokens <= total, "invalid effective_tokens");
+        CM_CHECK(batch.format == "Padded" || batch.format == "Packed", "unknown microbatch format ", batch.format);
+        CM_CHECK(batch.format == "Packed" || batch.effective_tokens <= total, "invalid effective_tokens");
         result.tokens_per_step = count_sum(result.tokens_per_step, batch.effective_tokens);
         result.batches.push_back({flow::input_key(batch.inputs, batch.symbols),
-                                  batch.sequence_lengths.size(), maximum, total, batch.effective_tokens});
+                                  batch.sequence_lengths.size(), maximum, total, batch.effective_tokens,
+                                  batch.format == "Packed"});
     } catch (const flow::Error& e) {
         CM_THROW(flow::Error, "microbatch ", result.batches.size(), " ", e.what());
     }

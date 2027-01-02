@@ -328,10 +328,6 @@ std::vector<Scheduled> Scheduler::generate_plans(Graph graph, const Strategies& 
         }
         if (graph->mock) {
             CM_CHECK(owned(plan) && original(plan->graph, graph), "strategy returned a plan for another graph");
-            auto copy = std::make_shared<ExecutablePlan>(*plan);
-            copy->plan_id = join_text({graph->candidate_id, "/", std::to_string(slot)});
-            copy->mock = true;
-            plan = std::move(copy);
         } else if (!original(plan, frame->built.lock())) {
             check_plan(work->base, plan);
             auto copy = std::make_shared<ExecutablePlan>(*plan);

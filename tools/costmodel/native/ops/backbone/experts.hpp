@@ -6,6 +6,7 @@ namespace costmodel::flow::backbone {
 
 struct Router : Op {
     LogicalResult infer(const InferContext& c) const override {
+        CM_CHECK(floating(c.x().dtype), "router needs floating point features");
         Int e = c.args.at("experts");
         Int k = c.args.at("top");
         CM_CHECK(k <= e, "top exceeds experts");
@@ -92,6 +93,7 @@ struct Dispatch : Exchange {
         const auto& ids = c.inputs.at("Ids");
         CM_CHECK(x.shape.size() == 3 && w.shape == ids.shape && same_prefix(x, w) && ids.dtype == "i32",
                  "route dimensions or layout mismatch");
+        CM_CHECK(floating(w.dtype), "dispatch needs floating point route weights");
         CM_CHECK(w.width() > 0 && w.width() <= c.args.at("experts"), "invalid route count");
         auto t = x.with_shape({x.shape.at(0), checked_mul(x.shape.at(1), w.width()), x.width()});
         LogicalResult result;

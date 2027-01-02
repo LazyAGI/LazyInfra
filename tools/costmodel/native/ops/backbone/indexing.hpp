@@ -14,7 +14,7 @@ struct CompressMean : Op {
             return t.with_shape({t.shape.at(0), n, t.width()});
         };
         LogicalResult result;
-        if (floating(c.x().dtype)) result.routes["Pooled"] = {"X"};
+        result.routes["Pooled"] = {"X"};
         result.outputs = {{"Pooled", pool(c.x())}, {"Position", pool(c.inputs.at("Pos"))}};
         return result;
     }

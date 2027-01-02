@@ -12,6 +12,7 @@ namespace costmodel {
 struct BatchFacts {
     std::string key;
     Index count, maximum, total, effective_tokens;
+    bool packed = false;
 };
 
 struct ValidatedInputs {

@@ -16,7 +16,9 @@ struct ExpandHC : UnaryGradient {
         return output(c.x().width(checked_mul(c.x().width(), c.args.at("streams"))));
     }
 
-    PartitionResult partition(const PartitionContext& c) const override { return partition_stream(c); }
+    PartitionResult partition(const PartitionContext& c) const override {
+        return c.op.op.args.at("streams") == 1 ? Op::partition(c) : partition_stream(c);
+    }
 
     WorkProfile workload(const WorkloadContext& c) const override {
         if (c.phase.name == "Forward") return c.phase;
@@ -133,7 +135,9 @@ struct HCMean : UnaryGradient {
         return output(c.x().width(divide(c.x().width(), c.args.at("streams"))));
     }
 
-    PartitionResult partition(const PartitionContext& c) const override { return partition_stream(c); }
+    PartitionResult partition(const PartitionContext& c) const override {
+        return c.op.op.args.at("streams") == 1 ? Op::partition(c) : partition_stream(c);
+    }
 
     WorkProfile workload(const WorkloadContext& c) const override {
         return profile(c, cuda(c.op.x().size(c.op.mesh)));

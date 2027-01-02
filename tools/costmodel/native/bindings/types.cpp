@@ -80,6 +80,7 @@ void bind_types(py::module_& m) {
         .def_readonly("logical", &LocalTensorSpec::logical)
         .def_property_readonly("layout", binding::snapshot(&LocalTensorSpec::layout))
         .def_readonly("stage", &LocalTensorSpec::stage)
+        .def_readonly("sequence_dim", &LocalTensorSpec::sequence_dim)
         .def_property_readonly("padded", binding::table(&LocalTensorSpec::padded))
         .def_property_readonly("row_segments", binding::table(&LocalTensorSpec::row_segments))
         .def("at", &LocalTensorSpec::at)

@@ -11,7 +11,6 @@ void Schema::check() const {
     std::set<std::string> ports;
     for (auto list : {&inputs, &outputs})
         for (auto& p : *list) CM_CHECK(!p.empty() && ports.insert(p).second, name, " duplicate port ", p);
-    for (auto& p : ports) CM_CHECK(!ports.contains("d" + p), name, " gradient port collision d", p);
     for (auto& p : nondiff) CM_CHECK(has(inputs, p), name, " unknown nondiff input ", p);
     for (auto list : {&optional, &metadata}) {
         std::set<int> seen;

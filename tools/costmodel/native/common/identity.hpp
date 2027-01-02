@@ -15,7 +15,7 @@ inline bool same_workload(const Workload& a, const Workload& b) {
         auto mismatch = std::mismatch(lengths.begin(), lengths.end(), y.sequence_lengths.begin()).first;
         // Both operands are read, including the pair that differs.
         LengthReads::add("compare", 2 * ((mismatch - lengths.begin()) + (mismatch != lengths.end())));
-        if (mismatch != lengths.end() || x.effective_tokens != y.effective_tokens ||
+        if (mismatch != lengths.end() || x.effective_tokens != y.effective_tokens || x.format != y.format ||
             !same_json(x.inputs, y.inputs) || !same_json(x.symbols, y.symbols))
             return false;
     }

@@ -38,8 +38,9 @@ struct InputResolver {
     }
 
     auto check(binding::RecordInput<flow::Json> specs, flow::Json symbols,
-               std::optional<std::pair<Index, Index>> lengths, size_t index) const {
+               std::optional<std::pair<Index, Index>> lengths, size_t index, bool packed) const {
         BatchFacts facts{};
+        facts.packed = packed;
         if (lengths) std::tie(facts.count, facts.maximum) = *lengths;
         return capacity(index, {std::move(specs.input), std::move(symbols)}, lengths ? &facts : nullptr);
     }
@@ -173,7 +174,7 @@ void bind_assembly_impl(py::module_& m, std::shared_ptr<flow::Registry> registry
     });
     py::classh<InputResolver>(m, "_InputResolver")
         .def("check", &InputResolver::check, py::arg("specs"), py::arg("symbols"), py::arg("lengths"),
-             py::arg("index") = 0, Release())
+             py::arg("index") = 0, py::arg("packed") = false, Release())
         .def("complete", &InputResolver::complete)
         .def_readonly("reads", &InputResolver::reads)
         .def("bind", &InputResolver::bind);

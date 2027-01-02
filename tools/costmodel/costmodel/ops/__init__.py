@@ -34,7 +34,7 @@ def __getattr__(name):
     def init(self):
         Op.__init__(self, name)
 
-    return type(name, (Op,), {"__init__": init})
+    return type(name, (Op,), {"__init__": init, "_op_init": init})
 
 
 Linear = __getattr__("Linear")

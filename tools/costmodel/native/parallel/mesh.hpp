@@ -32,6 +32,11 @@ struct LocalTensorSpec {
     Shape padded;
     Shape row_segments; // Depthwise kernels follow the input channel segments along axis 0.
 
+    Int sequence_dim = logical.shape.size() >= 3 ? 1 : -1;
+    std::string sequence_axis() const {
+        CM_CHECK(sequence_dim >= 0, "ambiguous sequence axis, specify sequence_axis");
+        return "S" + std::to_string(sequence_dim);
+    }
     bool operator==(const LocalTensorSpec&) const = default;
     std::string at(const std::string& group) const;
     LocalTensorSpec place(const std::string& group, const std::string& how) const;

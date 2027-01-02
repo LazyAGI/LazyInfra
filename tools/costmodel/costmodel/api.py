@@ -105,6 +105,7 @@ def _workload(config, model, workload, resolver=None, ctx=None):
                 "symbols": m.symbols,
                 "sequence_lengths": m.sequence_lengths,
                 "effective_tokens": m.effective_tokens,
+                "format": m.format,
             }
             for m in workload.microbatches
         ]
@@ -121,15 +122,20 @@ def _workload(config, model, workload, resolver=None, ctx=None):
             raise ValueError(f"microbatch {i} missing logical inputs")
         if ctx:
             ctx.check_widths(i, specs, bindings)
-        lengths = item.get("sequence_lengths")
+        fmt = item.get("format", config.get("format", "Padded"))
+        if fmt not in ("Padded", "Packed"):
+            raise ValueError(f"microbatch {i} unknown microbatch format {fmt}")
+        lengths = item.get("sequence_lengths", config.get("sequence_lengths"))
         if lengths is None:
             size = (
                 resolver.check(specs, bindings, None, i)
                 if resolver
-                else n.token_capacity(specs, bindings)
+                else n._request_token_capacity(specs, bindings)
             )
             if size is None:
-                raise ValueError("ambiguous token dimensions, specify sequence_lengths")
+                raise ValueError(
+                    "ambiguous token dimensions, specify batch_axis and sequence_axis or sequence_lengths"
+                )
             count, length = size
             if not count or not length:
                 raise ValueError("expected positive batch and sequence sizes")
@@ -141,7 +147,7 @@ def _workload(config, model, workload, resolver=None, ctx=None):
                 raise ValueError(f"microbatch {i} expected positive sequence lengths")
             count, length = len(lengths), max(lengths)
             if resolver:
-                resolver.check(specs, bindings, (count, length), i)
+                resolver.check(specs, bindings, (count, length), i, fmt == "Packed")
             total = sum(lengths)
             if ctx:
                 # Validation, maximum and total each traverse the length table.
@@ -150,14 +156,16 @@ def _workload(config, model, workload, resolver=None, ctx=None):
                 if id(lengths) not in copied_lengths:
                     copies += count
                     copied_lengths.add(id(lengths))
-        tokens = item.get("effective_tokens", total)
-        if type(tokens) is not int or not 0 <= tokens <= total <= _MAXIMUM:
+        tokens = item.get("effective_tokens", config.get("effective_tokens", total))
+        if type(tokens) is not int or not 0 <= tokens <= _MAXIMUM or total > _MAXIMUM:
             raise ValueError(f"microbatch {i} invalid effective_tokens or total length")
+        if fmt == "Padded" and tokens > total:
+            raise ValueError(f"microbatch {i} invalid effective_tokens for sequence lengths")
         step_tokens += tokens
         slots += count
         if step_tokens > _MAXIMUM or slots > maxsize // 8:
             raise ValueError(f"microbatch {i} length or token count overflow")
-        rows.append((lengths, length, count, tokens, specs, bindings))
+        rows.append((lengths, length, count, tokens, specs, bindings, fmt))
 
     # Reserve all batches before allocating the first repeated-length list.
     def build():
@@ -167,8 +175,9 @@ def _workload(config, model, workload, resolver=None, ctx=None):
                 tokens,
                 specs,
                 bindings,
+                fmt,
             )
-            for lengths, length, count, tokens, specs, bindings in rows
+            for lengths, length, count, tokens, specs, bindings, fmt in rows
         ]
         result = n.Workload(name, batches)
         if ctx:

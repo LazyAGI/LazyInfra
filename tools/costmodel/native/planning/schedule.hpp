@@ -29,6 +29,7 @@ class ScheduleStrategy {
 public:
     virtual ~ScheduleStrategy() = default;
     virtual Plan schedule(Graph graph) const = 0;
+    virtual std::shared_ptr<const ScheduleStrategy> wrapped() const { return {}; }
 };
 
 struct StrategyRejected : flow::Error {

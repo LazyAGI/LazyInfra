@@ -127,19 +127,21 @@ class RecomputeBehavior(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "conflicting recovery lifetimes"):
             partition(self.model, self.mesh, policy)
 
-    def test_replaying_sampled_indices_requires_matching_rng_state(self):
+    def test_sample_recompute_is_independent_of_legacy_rng_hint(self):
         flow = """flow Net [scores] -> [y] {
             [scores] -> Sample -> Embedding<vocab:16,dim:4> -> [y]
         }"""
         model = trace(flow, {"scores": {"shape": [1, 4, 16]}})
-        with self.assertRaisesRegex(ValueError, "RNG state"):
-            partition(model, Mesh(), {"recompute": ["*"]})
-        ir = partition(model, Mesh(), {"recompute": ["*"], "replay_rng": ["n0"]})
-        replay = ir.phases["n0/Recompute"].writes[0].ref
-        self.assertIn(replay, ir.phases["n1/Wgrad"].dependencies)
-        self.assertNotIn(
-            ir.phases["n0/Forward"].writes[0].ref, ir.phases["n1/Wgrad"].dependencies
-        )
+        policy = {"recompute": ["*"]}
+        plain = partition(model, Mesh(), policy)
+        hinted = partition(model, Mesh(), {**policy, "replay_rng": ["n0"]})
+        for ir in (plain, hinted):
+            replay = ir.phases["n0/Recompute"]
+            self.assertEqual(replay.compute, {"CUDA.fp32": 4 * 16})
+            gradient = ir.phases["n1/Wgrad"]
+            self.assertIn(replay.writes[0].ref, gradient.dependencies)
+            self.assertNotIn(ir.phases["n0/Forward"].writes[0].ref, gradient.dependencies)
+        self.assertEqual(plain, hinted)
 
 
 class PipelineIntegration(unittest.TestCase):

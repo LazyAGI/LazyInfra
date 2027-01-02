@@ -212,6 +212,7 @@ void check_search(const PredictRequest& request, const RequestContext& ctx, cons
             CM_CHECK(preserves_seed(in, out), "planner changed candidate ", in.candidate_id, " at index ", i);
         }
         if (!out.rejection.empty()) continue;
+        flow::check_policy(out.policy, "candidates[" + out.candidate_id + "].policy");
         out.check_replicas(*request.workload);
         if (ctx.mode == Mode::mock) continue;
         const auto& mesh = out.mesh;
@@ -289,6 +290,7 @@ struct MockStrategyCall final : ScheduleStrategy {
     mutable Index calls = 0;
     mutable Plan last;
     explicit MockStrategyCall(std::shared_ptr<const ScheduleStrategy> rule) : rule(std::move(rule)) {}
+    std::shared_ptr<const ScheduleStrategy> wrapped() const override { return rule; }
     Plan schedule(Graph graph) const override {
         {
             std::lock_guard lock(mutex);
@@ -322,18 +324,31 @@ std::vector<Scheduled> schedule(const PredictRequest& r, const Backends& b, Requ
     for (auto& strategy : r.strategies) tracked.push_back(std::make_shared<MockStrategyCall>(strategy));
     auto rows = b.scheduler->generate_plans(graph, tracked);
     CM_CHECK_EQ(rows.size(), tracked.size(), "expected one decision per strategy");
-    for (size_t i = 0; i < rows.size(); ++i) {
-        auto& [plan, reason] = rows[i];
-        const auto& slot = static_cast<const MockStrategyCall&>(*tracked[i]);
+    std::vector<Plan> produced;
+    produced.reserve(tracked.size());
+    for (const auto& strategy : tracked) {
+        const auto& slot = static_cast<const MockStrategyCall&>(*strategy);
         std::lock_guard lock(slot.mutex);
         increment(ctx.report.calls["strategy"], slot.calls);
+        produced.push_back(slot.last);
+    }
+    for (size_t i = 0; i < rows.size(); ++i) {
+        auto& [plan, reason] = rows[i];
         CM_CHECK(!plan || reason.empty(), "strategy returned both a plan and a rejection for ", graph->candidate_id);
         if (!reason.empty()) continue;
-        CM_CHECK(owned(plan) && plan->mock && original(plan->graph, graph) && !plan->plan_id.empty() &&
-                     ctx.ids.insert(plan->plan_id).second, "invalid or duplicate plan for ", graph->candidate_id);
-        if (slot.last)
-            CM_CHECK(owned(slot.last) && slot.last->strategy == plan->strategy &&
-                         (slot.last != plan || original(slot.last, plan)), "strategy mismatch at slot ", i);
+        CM_CHECK(owned(plan) && original(plan->graph, graph), "invalid plan for ", graph->candidate_id);
+        // Schedulers may decorate a plan, but cannot move another slot's plan here.
+        const auto& sample = produced[i];
+        if (!original(sample, plan))
+            CM_CHECK((!sample || (owned(sample) && sample->strategy == plan->strategy)) &&
+                         std::ranges::find(produced, plan) == produced.end(),
+                     "strategy mismatch at slot ", i);
+        // A shared sample gets a separate identity for each execution slot.
+        auto instance = std::make_shared<ExecutablePlan>(*plan);
+        instance->plan_id = graph->candidate_id + "/" + std::to_string(i);
+        instance->mock = true;
+        CM_CHECK(ctx.ids.insert(instance->plan_id).second, "duplicate plan for ", graph->candidate_id);
+        plan = std::move(instance);
     }
     return rows;
 }

@@ -54,7 +54,11 @@ BackwardResult Op::backward(const BackwardContext& c) const {
 PartitionResult Op::partition(const PartitionContext& c) const {
     PartitionResult r;
     const auto& x = c.x();
-    for (auto& [port, spec] : c.op.logical.outputs) r.outputs[port] = {spec, x.layout, x.stage};
+    for (auto& [port, spec] : c.op.logical.outputs) {
+        auto& out = r.outputs[port];
+        out = {spec, x.layout, x.stage};
+        if (spec.shape.size() == x.logical.shape.size()) out.sequence_dim = x.sequence_dim;
+    }
     for (auto& [port, spec] : c.op.logical.aux) r.aux[port] = {spec, x.layout, x.stage};
     for (auto& [port, spec] : c.op.logical.params) r.params[port] = {spec, {}, x.stage};
     return r;

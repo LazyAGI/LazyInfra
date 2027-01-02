@@ -75,7 +75,14 @@ void finalize(Node& n) {
                      n.backward->front().writes == accesses({"dX"}),
                  n.path, " invalid boundary transpose");
     }
-    Names phases{"Forward", "Recompute", "Recompute.Route"};
+    // Only the active adjoints share the backward binding table with forward ports.
+    auto check_gradient = [&](const std::string& key) {
+        CM_CHECK(!n.inputs.contains(key) && !n.outputs.contains(key) && !n.params.contains(key) &&
+                     !n.aux.contains(key), n.path, " gradient port collision ", key);
+    };
+    for (const auto& key : n.dy) check_gradient(key);
+    for (const auto& key : n.need) check_gradient("d" + key);
+    Names phases{"Forward"};
     for (auto& phase : *n.backward) {
         check_declaration(phase);
         CM_CHECK(!has(phases, phase.name), n.path, " duplicate phase ", phase.name);
@@ -120,10 +127,15 @@ static Names walk_targets(ModelIR& m, const GradientTargets& goals, auto visit) 
     for (auto& p : goals.freeze) CM_CHECK(m.parameters.contains(p), "unknown frozen parameter ", p);
     for (auto& p : m.owners)
         if (!has(goals.freeze, p)) active.insert(p);
-    for (auto& name : goals.inputs) {
-        auto v = "@" + name;
-        CM_CHECK(has(m.inputs, v) && floating(m.spec(v).dtype), "invalid gradient input ", v);
-        active.insert(v);
+    for (const auto& name : goals.inputs)
+        CM_CHECK(has(m.inputs, "@" + name), "invalid gradient input ", name);
+    for (const auto& ref : m.inputs) {
+        const auto name = ref.substr(1);
+        const auto& spec = m.input_specs.at(name);
+        const bool requested = has(goals.inputs, name);
+        const bool enabled = spec.value("requires_grad", requested);
+        CM_CHECK(!requested || enabled, "conflicting requires_grad for ", name);
+        if (enabled) active.insert(ref);
     }
     auto live = [&](const std::string& v) { return active.contains(v) && !stopped.contains(v); };
     for (const auto& n : m.nodes)
@@ -136,12 +148,7 @@ static Names walk_targets(ModelIR& m, const GradientTargets& goals, auto visit) 
 
     for (const auto& target : goals.targets ? *goals.targets : m.exports) {
         CM_CHECK(m.outputs.contains(target), "unknown gradient target ", target);
-        auto refs = flatten(m.outputs.at(target));
-        auto can_seed = [&](const auto& v) { return floating(m.spec(v).dtype); };
-
-        for (auto& ref : refs) {
-            if (!goals.targets && !can_seed(ref)) continue;
-            CM_CHECK(can_seed(ref), "gradient seed must be floating point");
+        for (const auto& ref : flatten(m.outputs.at(target))) {
             if (live(ref) && required.insert(ref).second) seeds.push_back(ref);
         }
     }

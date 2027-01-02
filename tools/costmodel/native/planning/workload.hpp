@@ -10,40 +10,50 @@
 
 namespace costmodel {
 
-// Prefer the symbolic token modality over e.g. a simultaneous image input.
-// A rank-2 floating activation is [T,H] unless B or S identifies a batch.
+// Explicit sequence axes take precedence over symbolic tokens and companion image inputs.
+template <bool infer_unbatched = false>
 inline std::optional<std::pair<Index, Index>> token_capacity(const flow::Json& inputs,
                                                              const flow::Json& symbols) {
-    using flow::json_text::operator==;
     std::optional<std::pair<Index, Index>> size;
     int best = -1;
-    for (auto& spec : inputs) {
+    for (const auto& spec : inputs) {
         const auto& dims = spec.at("shape");
-        if (dims.empty()) continue;
-        auto symbol = std::find_if(dims.begin(), dims.end(), flow::json_text::equal_to("S"));
-        bool symbolic = symbol != dims.end();
-        bool batch = spec.value("batch", true);
-        int priority = 2 * int(batch) + int(symbolic);
+        auto [batch, seq] = flow::input_axes(spec);
+        // Direct capacity queries historically infer [T,H] for a floating activation.
+        // Request assembly uses explicit axes or the operator's actual input ports.
+        if (infer_unbatched && seq < 0 && dims.size() == 2 && !spec.contains("sequence_axis") &&
+            !spec.contains("batch_axis") && !std::ranges::any_of(dims, flow::json_text::equal_to("B")) &&
+            flow::floating(spec.value("dtype", "bf16"))) {
+            batch = -1;
+            seq = 0;
+        }
+        if (seq < 0 && !spec.contains("sequence_axis")) continue;
+        int priority = spec.contains("sequence_axis")
+                           ? 2 : int(std::ranges::any_of(dims, flow::json_text::equal_to("S")));
         if (priority < best) continue;
-        auto shape = flow::read_shape(dims, symbols);
-        bool batched = batch && (dims.size() >= 3 ||
-                                 (dims.size() == 2 && (dims[0] == "B" || dims[1] == "S" ||
-                                                       !flow::floating(spec.value("dtype", "bf16")))));
-        auto axis = symbolic ? symbol - dims.begin() : int(batched);
-        std::pair<Index, Index> current{batched ? shape[0] : 1, shape.at(axis)};
-        if (priority > best)
-            size = current;
-        else if (size != current)
-            size.reset();
+        const auto shape = flow::read_shape(dims, symbols);
+        std::pair<Index, Index> current{batch < 0 ? 1 : shape.at(batch), seq < 0 ? 1 : shape.at(seq)};
+        if (priority > best) size = current;
+        else if (size != current) size.reset();
         best = priority;
     }
     return size;
 }
 
+inline Index token_count(const std::vector<Index>& lengths) {
+    Index total = 0;
+    for (auto length : lengths) {
+        CM_CHECK(length && length <= std::numeric_limits<Index>::max() - total, "invalid sequence length");
+        total += length;
+    }
+    return total;
+}
+
 struct Microbatch {
     std::vector<Index> sequence_lengths;
-    Index effective_tokens;
+    Index effective_tokens = token_count(sequence_lengths);
     flow::Json inputs = flow::Json::object(), symbols = flow::Json::object();
+    std::string format = "Padded";
     bool operator==(const Microbatch&) const = default;
 };
 
@@ -57,21 +67,18 @@ struct Workload {
         std::vector<flow::LogicalInput> result;
         for (const auto& m : microbatches) {
             CM_CHECK(!m.sequence_lengths.empty(), "missing sequence lengths");
-            if (auto capacity = token_capacity(m.inputs, m.symbols)) {
-                CM_CHECK(m.sequence_lengths.size() == capacity->first &&
-                             *std::max_element(m.sequence_lengths.begin(), m.sequence_lengths.end()) <=
-                                 capacity->second,
-                         "sequence lengths exceed input dimensions");
-                LengthReads::add("walk", m.sequence_lengths.size());
-            }
-            Index total = 0;
-            for (auto length : m.sequence_lengths) {
-                CM_CHECK(length && length <= std::numeric_limits<Index>::max() - total,
-                         "invalid sequence length");
-                total += length;
-            }
+            CM_CHECK(m.format == "Padded" || m.format == "Packed", "unknown microbatch format ", m.format);
+            const auto total = token_count(m.sequence_lengths);
             LengthReads::add("walk", m.sequence_lengths.size());
-            CM_CHECK(m.effective_tokens <= total, "invalid effective_tokens");
+            if (m.format == "Padded") {
+                if (auto capacity = token_capacity(m.inputs, m.symbols)) {
+                    CM_CHECK(m.sequence_lengths.size() == capacity->first &&
+                                 std::ranges::max(m.sequence_lengths) <= capacity->second,
+                             "sequence lengths exceed input dimensions");
+                    LengthReads::add("walk", m.sequence_lengths.size());
+                }
+                CM_CHECK(m.effective_tokens <= total, "invalid effective_tokens");
+            }
             result.push_back({m.inputs, m.symbols});
         }
         return result;

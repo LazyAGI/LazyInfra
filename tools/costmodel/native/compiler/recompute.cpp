@@ -2,7 +2,7 @@
 
 namespace costmodel::flow {
 
-static std::vector<bool> select_nodes(const ModelIR& model, const NameSet& names, NameSet rng) {
+static std::vector<bool> select_nodes(const ModelIR& model, const NameSet& names) {
     const bool all = names.size() == 1 && names.contains("*");
     NameSet scopes, unknown = names;
     for (const auto& [path, flow] : model.flows.items()) {
@@ -14,7 +14,6 @@ static std::vector<bool> select_nodes(const ModelIR& model, const NameSet& names
     std::vector<bool> selected;
     selected.reserve(model.nodes.size());
     for (const auto& node : model.nodes) {
-        rng.erase(node.id);
         unknown.erase(node.id);
         unknown.erase(node.path);
         bool chosen = all || names.contains(node.id) || names.contains(node.path);
@@ -30,7 +29,6 @@ static std::vector<bool> select_nodes(const ModelIR& model, const NameSet& names
         selected.push_back(chosen);
     }
     CM_CHECK(all || unknown.empty(), "unknown recompute selector ", *unknown.begin());
-    CM_CHECK(rng.empty(), "replay_rng expects node IDs, got ", *rng.begin());
     return selected;
 }
 
@@ -61,15 +59,12 @@ static void prune(const PartitionedIRBuilder& builder, std::vector<bool>& live) 
 void recompute(PartitionedIRBuilder& builder, Weights& weights, const Plans& plans) {
     const auto& ir = builder.graph();
     auto names = selection(ir.training, "recompute");
-    auto rng = selection(ir.training, "replay_rng");
-    if (names.empty() && rng.empty()) return;
-    auto live = select_nodes(*ir.model, names, rng);
+    if (names.empty()) return;
+    auto live = select_nodes(*ir.model, names);
     prune(builder, live);
     for (size_t i = 0; i < live.size(); ++i) {
         if (!live.at(i)) continue;
         const auto& op = ir.model->nodes.at(i);
-        CM_REQUIRE(PartitionError, !op.schema->requires_rng || rng.contains(op.id), op.path, " (", op.id, ")",
-                   ": RNG state required for recompute");
         auto refs = builder.replayed_ports(NodeId{i});
         for (const auto* table : {&op.outputs, &op.aux}) {
             for (const auto& [port, key] : *table) {

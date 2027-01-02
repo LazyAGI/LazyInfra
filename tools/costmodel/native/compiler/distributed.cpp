@@ -23,7 +23,9 @@ Graph DistributedCompiler::compile(const flow::ModelSet& graphs, std::shared_ptr
                                    const ParallelCandidate& candidate, Graph previous) const {
     CM_CHECK(workload && hardware && graphs.by_microbatch.size() == workload->microbatches.size(),
              "missing workload, hardware or logical inputs");
-    std::vector<bool> used(graphs.models.size());
+    const auto unused = graphs.models.size();
+    std::vector<size_t> mapping(graphs.models.size(), unused);
+    auto graph = std::make_shared<DistributedIR>();
     const auto inputs = workload->logical_inputs();
     for (size_t i = 0; i < inputs.size(); ++i) {
         auto index = graphs.by_microbatch[i];
@@ -32,27 +34,31 @@ Graph DistributedCompiler::compile(const flow::ModelSet& graphs, std::shared_ptr
         const auto& [spec, symbols] = inputs[i];
         CM_CHECK(flow::input_key(spec, symbols) == flow::input_key(model.input_specs, model.symbols),
                  "microbatch input differs from ModelIR");
-        used[index] = true;
+        mapping[index] = 0;
     }
-    CM_CHECK(!used.empty() && !flow::has(used, false), "unused logical model");
-    auto graph = std::make_shared<DistributedIR>();
+    CM_CHECK(!inputs.empty(), "missing logical models");
+    // Keep the original order for callers supplying a ModelSet out of microbatch order.
+    size_t used = 0;
+    for (auto& index : mapping)
+        if (index != unused) index = used++;
+    for (auto index : graphs.by_microbatch) graph->by_microbatch.push_back(mapping[index]);
     graph->mock = true;
     graph->candidate_id = candidate.candidate_id;
     graph->workload_id = workload->workload_id;
     graph->hardware = std::move(hardware);
     graph->workload = std::move(workload);
     graph->candidate = std::make_shared<ParallelCandidate>(candidate);
-    graph->by_microbatch = graphs.by_microbatch;
     std::vector<flow::Stats> attempts;
     try {
-        for (const auto& model : graphs.models) {
+        for (size_t index = 0; index < graphs.models.size(); ++index) {
+            if (mapping[index] == unused) continue;
+            const auto& model = graphs.models[index];
             auto policy = flow::effective_policy(*model, candidate.policy);
             std::shared_ptr<const flow::PartitionedIR> part;
             // Only successful candidates of this request participate. Placement and schedule
             // are outside the static template. A declared stage must still match its boundaries.
             if (graphs.cache && previous && previous->candidate &&
-                previous->partitions.size() == graphs.models.size() &&
-                previous->candidate->mesh == candidate.mesh) {
+                previous->partitions.size() == used && previous->candidate->mesh == candidate.mesh) {
                 const auto& cached = previous->partitions[graph->partitions.size()];
                 if (cached && cached->model == model && cached->mesh == candidate.mesh &&
                     cached->training == policy &&

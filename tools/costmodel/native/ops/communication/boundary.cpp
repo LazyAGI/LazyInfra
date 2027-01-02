@@ -16,7 +16,6 @@ Movement redistribute(const PartitionContext& c) {
     const auto& action = op.schema.reverse;
     const auto& x = c.x();
     const auto source = x.at(group);
-    const std::string axis = x.logical.sequence_axis();
     if (action == "heads") {
         CM_REQUIRE(PartitionError, source == "S-1", "head repair requires a column projection");
         const Int head = args.at("head");
@@ -25,28 +24,28 @@ Movement redistribute(const PartitionContext& c) {
     } else if (action == "headcopy") {
         CM_REQUIRE(PartitionError, source == "S-1" || source == "R", "invalid KV layout");
     } else if (action == "g") {
-        CM_REQUIRE(PartitionError, source == (c.mesh.sequence() ? axis : "R"), "g input layout ", source,
+        CM_REQUIRE(PartitionError, source == (c.mesh.sequence() ? x.sequence_axis() : "R"), "g input layout ", source,
                    " conflicts with sp=", c.mesh.sequence());
         if (c.mesh.sequence()) return {"AllGather", "R"};
     } else if (action == "copy") {
         CM_REQUIRE(PartitionError, source == "R", "copy boundary requires R");
     } else if (action == "shard" && (group != "tp" || c.mesh.sequence())) {
         CM_REQUIRE(PartitionError, source == "R", "shard boundary requires R");
-        return {"Slice", axis};
+        return {"Slice", x.sequence_axis()};
     } else if (action == "gather") {
-        const auto required = args.at("axis") == "feature" ? "S-1" : axis;
+        const auto required = args.at("axis") == "feature" ? "S-1" : x.sequence_axis();
         CM_REQUIRE(PartitionError, source == required, "AllGather expects ", required, ", got ", source);
         return {"AllGather", "R"};
     } else if (action == "reduce" || action == "scatter" || action == "f") {
         CM_REQUIRE(PartitionError, source == "P", "expected Partial before ", action, ", got ", source);
         if (action == "scatter" || (action == "f" && c.mesh.sequence()))
-            return {"ReduceScatter", args.value("axis", "") == "feature" ? "S-1" : axis};
+            return {"ReduceScatter", args.value("axis", "") == "feature" ? "S-1" : x.sequence_axis()};
         return {"AllReduce", "R"};
     } else if (action == "exchange") {
         const bool head = args.at("to") == "head";
-        CM_REQUIRE(PartitionError, x.logical.shape.size() == 4 && source == (head ? axis : "S-2"),
+        CM_REQUIRE(PartitionError, x.logical.shape.size() == 4 && source == (head ? x.sequence_axis() : "S-2"),
                    "AllToAll expects [B,S,H,D] and matching source");
-        return {"AllToAll", head ? "S-2" : axis};
+        return {"AllToAll", head ? "S-2" : x.sequence_axis()};
     }
     return {};
 }

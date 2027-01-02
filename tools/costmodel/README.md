@@ -53,7 +53,11 @@ g = p.outcomes[2].result.plan.graph
 assert g.static_ir is g.partitions[0] and g.static_ir.model is p.models[0]
 ```
 
-`CostModel.mock().predict(Path("models/qwen.json"))` 会读取同名 Flow。也可传入展开定义、ModelIR 或已保存的模型文件。配置可选 `microbatches`（inputs、symbols、sequence_lengths、effective_tokens）、`candidates`（candidate_id、mesh、policy）、`strategies` 与 `batch_size`。候选、策略传列表，空列表按空集合处理。微批可覆盖全局输入和符号。默认按含 `S` 的输入推导序列长度，多种长度无法唯一确定时需传 `sequence_lengths`。同一请求的预建图必须来自同一模型定义。多规格图用 `g.partitions[g.by_microbatch[i]]`。用 `--batch-size 3` 查看跨候选的 3+1 分批，`--no-cache` 关闭复用。注入接口和拒绝处理见[测试](tests/test_predict.py)。
+`CostModel.mock().predict(Path("models/qwen.json"))` 会读取同名 Flow。也可传入展开定义、ModelIR 或已保存的模型文件。配置可选 `microbatches`（inputs、symbols、format、sequence_lengths、effective_tokens）、`candidates`（candidate_id、mesh、policy）、`strategies` 与 `batch_size`。候选、策略传列表，空列表按空集合处理。微批可覆盖全局输入和符号。同一请求的预建图必须来自同一模型定义。多规格图用 `g.partitions[g.by_microbatch[i]]`。用 `--batch-size 3` 查看跨候选的 3+1 分批，`--no-cache` 关闭复用。注入接口和拒绝处理见[测试](tests/test_predict.py)。
+
+输入规格可显式给出 `batch_axis`、`sequence_axis`（从 0 开始，`null` 表示没有该轴），其次识别 `B`、`S`。常规三维激活按 [B,S,H] 处理。二维输入有歧义时请指定轴，单独指定 `sequence_lengths` 只提供负载信息。`Padded` 默认按批数和序列容量校验，`Packed` 仅保留声明，映射留待后续实现。有效 token 数可单独指定，默认取序列长度之和。
+
+输入默认不请求梯度，可用 `requires_grad` 或 `training.inputs` 开启。参数默认参与求导，`freeze` 和算子路由控制实际反向。`replay_rng` 兼容读入，重算按算子实际工作量计。Python 扩展在类上声明 `components` 或重写阶段方法，初始化由框架负责。
 
 ### 单独构建与读取静态 IR
 

@@ -134,6 +134,39 @@ class PredictionTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "different ModelIR"):
                     driver.predict(r)
 
+    def test_token_axes_and_formats(self):
+        for dtype in ("bf16", "i32"):
+            spec = {"shape": [4, "S"], "dtype": dtype, "sequence_parallel": True}
+            config = {"inputs": {"x": spec}, "symbols": {"S": 8}}
+            flow = "flow Net [x] -> [y] { [x] -> NoOp -> [y] }"
+            r = load_request(flow, config, mock=True, candidates=[n.Mesh(dp=2, tp=2, sp=True)])
+            self.assertEqual(r.workload.tokens_per_step, 32)
+            graph = CostModel.mock().predict(r).graphs[0].static_ir
+            self.assertEqual(graph.values["@x"].local, (2, 4))
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            load_request(flow, {"inputs": {"x": {"shape": [4, 8]}}}, mock=True)
+        axes = {"shape": [8, 4], "sequence_axis": 0, "batch_axis": 1}
+        self.assertEqual(n.token_capacity({"x": axes}, {}), (4, 8))
+        self.assertEqual(n.Microbatch([2, 3], format="Packed").effective_tokens, 5)
+        config = dict(CONFIG, sequence_lengths=[2, 2], effective_tokens=7)
+        with self.assertRaisesRegex(ValueError, "sequence lengths"):
+            CostModel.mock().predict(load_request(FLOW, config, mock=True))
+        packed = load_request(FLOW, dict(config, format="Packed"), mock=True)
+        self.assertEqual(CostModel.mock().predict(packed).graphs[0].workload.tokens_per_step, 7)
+
+    def test_recompute_and_candidate_policy(self):
+        source = "flow Net [x] -> [y] { [x] -> Sample -> Embedding<vocab:8,dim:4> -> [y] }"
+        policy = {"recompute": ["*"]}
+        candidates = [dict(mesh={}, policy=p) for p in (policy, dict(policy, replay_rng=["n0"]))]
+        r = load_request(source, {"inputs": INPUTS}, mock=True, candidates=candidates)
+        prediction = CostModel.mock().predict(r)
+        self.assertEqual(prediction.calls["partition"], 1)
+        for graph in prediction.graphs:
+            self.assertEqual(graph.static_ir["phases"]["n0/Recompute"]["compute"], {"CUDA.fp32": 32})
+        with self.assertRaisesRegex(ValueError, r"candidates\[trial\]\.policy\.recompue"):
+            bad = dict(candidate_id="trial", mesh={}, policy={"recompue": []})
+            CostModel.mock().predict(request(candidates=[bad]))
+
     def test_microbatch_overrides(self):
         symbolic = {"x": {**INPUTS["x"], "shape": ["B", "S", 8]}}
         cfg = {"inputs": symbolic, "symbols": {"B": 4, "S": 4096}}
@@ -253,6 +286,23 @@ class PredictionTest(unittest.TestCase):
         tp = n.Mesh(tp=2)
         p = driver.predict(request(candidates=[tp, tp]))
         self.assertIs(p.graphs[0].static_ir, p.graphs[1].static_ir)
+
+    def test_strategy_slots_own_plan_identity(self):
+        class Tagged(n.ScheduleStrategy):
+            tag = "shared"
+
+            def schedule(self, graph):
+                return n.ExecutablePlan(graph, self.tag, self.tag)
+
+        class Reverse(n.Scheduler):
+            def generate_plans(self, graph, strategies):
+                return [n.Scheduled(s.schedule(graph), "") for s in reversed(strategies)]
+
+        r = request(strategies=[Tagged(), Tagged()], batch_size=1)
+        outcomes = CostModel.mock().predict(r).outcomes
+        self.assertEqual(len({o.result.plan.plan_id for o in outcomes}), 4)
+        with self.assertRaisesRegex(ValueError, "strategy mismatch"):
+            CostModel.mock(scheduler=Reverse()).predict(r)
 
     def test_backend_contracts(self):
         class WrongCompiler(n.DistributedCompiler):

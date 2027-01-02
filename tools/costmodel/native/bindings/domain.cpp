@@ -157,9 +157,18 @@ void bind_domain(pybind11::module_& m) {
            CM_DEFAULT(HardwareModel, mock, false));
     record(m, "Measurement", CM_FIELD(Measurement, resource_id), CM_FIELD(Measurement, operation),
            CM_FIELD(Measurement, units), CM_FIELD(Measurement, elapsed_ns));
-    m.def("token_capacity", &token_capacity);
+    m.def("token_capacity", &token_capacity<true>);
+    m.def("_request_token_capacity", &token_capacity<>);
     record(m, "Microbatch", CM_FIELD(Microbatch, sequence_lengths), CM_FIELD(Microbatch, effective_tokens),
-           CM_DEFAULT(Microbatch, inputs, py::dict()), CM_DEFAULT(Microbatch, symbols, py::dict()));
+           CM_DEFAULT(Microbatch, inputs, py::dict()), CM_DEFAULT(Microbatch, symbols, py::dict()),
+           CM_DEFAULT(Microbatch, format, "Padded"))
+        .def(py::init([](RecordInput<py::object> lengths, flow::Json inputs, flow::Json symbols, std::string format) {
+            auto sizes = field_value<std::vector<Index>>(std::move(lengths.input));
+            const auto tokens = token_count(sizes);
+            return construct(Microbatch{std::move(sizes), tokens, std::move(inputs), std::move(symbols),
+                                        std::move(format)});
+        }), py::arg("sequence_lengths"), py::kw_only(), py::arg("inputs") = py::dict(),
+            py::arg("symbols") = py::dict(), py::arg("format") = "Padded");
     py::classh<flow::LogicalInput>(m, "LogicalInput")
         .def_readonly("inputs", &flow::LogicalInput::inputs)
         .def_readonly("symbols", &flow::LogicalInput::symbols);
