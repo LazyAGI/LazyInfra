@@ -1,3 +1,4 @@
+#include "bindings/sched.hpp"
 #include "bindings/domain.hpp"
 #include "compiler/compiler.hpp"
 #include "simulation/simulator.hpp"
@@ -29,7 +30,7 @@ struct PythonStrategy : ScheduleStrategy, py::trampoline_self_life_support {
     Plan schedule(Graph graph) const override {
         py::gil_scoped_acquire lock;
         try {
-            PYBIND11_OVERRIDE_PURE(Plan, ScheduleStrategy, schedule, graph);
+            PYBIND11_OVERRIDE_PURE(Plan, ScheduleStrategy, schedule, schedule_handle(graph));
         } catch (py::error_already_set& e) {
             if (e.matches(py::module_::import("costmodel.native").attr("StrategyRejected")))
                 throw StrategyRejected(py::str(e.value()).cast<std::string>());
@@ -116,10 +117,8 @@ void bind_graph(py::module_& m) {
            CM_DEFAULT(ExecutablePlan, submissions, py::tuple()), CM_DEFAULT(ExecutablePlan, mock, false));
     py::classh<ScheduleStrategy, PythonStrategy>(m, "ScheduleStrategy")
         .def(py::init<>())
-        .def("schedule", &ScheduleStrategy::schedule, py::arg("graph").none(false),
-             py::call_guard<py::gil_scoped_release>());
-    m.def("_schedule", &Scheduler::apply, py::arg("graph").none(false), py::arg("strategies"),
-          py::call_guard<py::gil_scoped_release>());
+        .def("schedule", &schedule_py, py::arg("graph").none(true));
+    m.def("_schedule", &apply_py, py::arg("graph").none(true), py::arg("strategies"));
 }
 
 #define CM_STATE(Type, field)                                                                                \

@@ -13,6 +13,7 @@ NameSet selection(const Json& training, const std::string& option);
 class Weights {
 public:
     explicit Weights(PartitionedIRBuilder&);
+    std::string scatter_group(const std::string& id) const;
     LocalId register_owner(const Node&, const std::string& port, const LocalTensorSpec&);
     void bind_reads(NodeId, Int stage, const Phase&, Bindings&, Period);
     LocalId synchronize(LocalId owner, LocalId grad, Names groups);
@@ -22,6 +23,7 @@ private:
     PartitionedIRBuilder& builder;
     const Mesh& mesh;
     NameSet unsharded, retain, release, frozen, required;
+    std::string storage_group(const std::string& id) const;
     std::vector<LocalParameter> parameters;
     std::unordered_map<std::string, size_t> indices;
     // Each owner fixes the version, TP slice, storage and restore group.
