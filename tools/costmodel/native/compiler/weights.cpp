@@ -52,6 +52,18 @@ static LocalTensorSpec partition(const LocalTensorSpec& spec, const Mesh& mesh,
     return {{std::move(dims), spec.logical.dtype}, std::move(layout), spec.stage};
 }
 
+std::string Weights::storage_group(const std::string& id) const {
+    auto group = mesh.weight_group();
+    if (unsharded.contains(id) ||
+        (group == "gtp_remat" && !builder.graph().model->parameters.at(id).remat_axis))
+        return {};
+    return group;
+}
+
+std::string Weights::scatter_group(const std::string& id) const {
+    return mesh.zero == 2 ? "dp" : storage_group(id);
+}
+
 LocalId Weights::register_owner(const Node& node, const std::string& port, const LocalTensorSpec& spec) {
     const auto& id = node.params.at(port);
     const auto& meta = builder.graph().model->parameters.at(id);
@@ -68,8 +80,7 @@ LocalId Weights::register_owner(const Node& node, const std::string& port, const
     CM_CHECK(meta.version >= 0, "invalid parameter version");
     auto& param = parameters.emplace_back();
     param.operand = spec;
-    param.group = mesh.weight_group();
-    if (unsharded.contains(id) || (param.group == "gtp_remat" && !axis)) param.group.clear();
+    param.group = storage_group(id);
     if (param.group == "gtp_remat") {
         const Int rank = spec.logical.shape.size();
         CM_CHECK(axis && *axis >= -rank && *axis < rank, "invalid GTP axis for ", id);
@@ -145,7 +156,7 @@ void Weights::bind_reads(NodeId id, Int stage, const Phase& phase, Bindings& ref
 LocalId Weights::synchronize(LocalId owner, LocalId grad, Names groups) {
     const auto& name = builder.value(owner).name;
     const auto& param = parameters.at(indices.at(name));
-    const auto scatter = mesh.zero == 2 ? "dp" : param.group;
+    const auto scatter = scatter_group(name);
     CM_REQUIRE(PartitionError, scatter.empty() || has(groups, scatter), name,
                ": missing distinct-data gradient contributions on ", scatter);
     // Independent reductions precede sharding. Replica synchronization consumes the shard.

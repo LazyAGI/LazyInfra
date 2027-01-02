@@ -46,7 +46,7 @@ static void check_rejection(const Outcome& row) {
 void PlanEvaluator::add_rejection(Outcome record) {
     check_rejection(record);
     CM_CHECK(orders.insert(record.order).second, "duplicate outcome order");
-    report.outcomes.push_back(std::move(record));
+    outcomes.push_back(std::move(record));
 }
 
 void PlanEvaluator::add_rejections(std::vector<Outcome> records) {
@@ -60,36 +60,41 @@ void PlanEvaluator::add_rejections(std::vector<Outcome> records) {
 
 void PlanEvaluator::add_results(std::vector<Outcome> records) {
     std::set<Index> pending;
-    std::vector<Evaluation> feasible;
     for (const auto& row : records) {
         CM_CHECK(row.result, "missing simulation result");
         row.result->check();
         const auto& graph = *row.result->plan->graph;
         CM_CHECK(row.stage == "simulate" && graph.candidate_id == row.candidate_id, "invalid result origin");
         CM_CHECK(!orders.contains(row.order) && pending.insert(row.order).second, "duplicate outcome order");
-        if (row.result->status == Status::feasible && graph.workload) {
-            Exact rate = Exact(graph.workload->tokens_per_step()) * 1000000000 / *row.result->step_ns;
-            feasible.push_back({row.result, std::move(rate)});
-        }
+        // Keep token-count overflow a batch error even though ranking is deferred.
+        if (row.result->status == Status::feasible && graph.workload)
+            (void)graph.workload->tokens_per_step();
     }
     orders.merge(pending);
-    for (auto& entry : feasible) report.ranking.feasible.push_back(std::move(entry));
-    for (auto& row : records) {
-        if (row.result->status != Status::feasible) report.ranking.rejected.push_back(row.result);
-        report.outcomes.push_back(std::move(row));
-    }
+    for (auto& row : records) outcomes.push_back(std::move(row));
 }
 
 Prediction PlanEvaluator::finish() {
-    std::ranges::sort(report.outcomes, {}, &Outcome::order);
+    Prediction report;
     auto& rank = report.ranking;
+    for (const auto& row : outcomes) {
+        if (!row.result) continue;
+        if (row.result->status != Status::feasible) {
+            rank.rejected.push_back(row.result);
+        } else if (auto& workload = row.result->plan->graph->workload) {
+            Exact rate = Exact(workload->tokens_per_step()) * 1000000000 / *row.result->step_ns;
+            rank.feasible.push_back({row.result, std::move(rate)});
+        }
+    }
     std::stable_sort(rank.feasible.begin(), rank.feasible.end(),
                      [](auto& a, auto& b) { return a.tokens_per_second > b.tokens_per_second; });
     for (auto& entry : rank.feasible)
         rank.best_by_candidate.try_emplace(entry.result->plan->graph->candidate_id, entry);
     report.mock = true;
+    std::ranges::sort(outcomes, {}, &Outcome::order);
+    report.outcomes = std::exchange(outcomes, {});
     orders.clear();
-    return std::exchange(report, {});
+    return report;
 }
 
 } // namespace costmodel

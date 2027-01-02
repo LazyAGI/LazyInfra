@@ -90,6 +90,16 @@ std::optional<Policy> bind_communication(const PartitionedIR& ir, LocalPhase& st
     }
     if (op.kind == "AllReduce" || op.kind == "ReduceScatter") {
         Int elements = ir.value(step.reads.front().ref).elements;
+        // One full read and write can feed multiple equal pieces. Repeated
+        // full calls carry their own access counts and reduce every element.
+        Int shards = op.kind == "ReduceScatter" ? p : 1;
+        if (op.count > 1 && step.reads.size() == 1 &&
+            step.writes.size() == 1 && step.reads.front().count == 1 && step.writes.front().count == 1 &&
+            elements % shards == 0 && elements / shards % op.count == 0 &&
+            step.read_bytes % shards == 0 && step.read_bytes / shards == step.write_bytes &&
+            step.read_bytes % op.count == 0 && step.read_bytes / op.count == op.bytes) {
+            elements /= op.count;
+        }
         if (policy && op.kind == "ReduceScatter") {
             elements = checked_mul(ir.value(step.writes.front().ref).elements, p);
         }
