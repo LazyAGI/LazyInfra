@@ -6,7 +6,9 @@ namespace costmodel::flow {
 
 void bind_types(py::module_& m) {
     using namespace py::literals;
-    py::class_<Mesh>(m, "Mesh")
+    // ParallelCandidate.mesh publishes an aliasing shared_ptr. Its holder
+    // must accept that alias even on pybind11 3.0.0.
+    py::classh<Mesh>(m, "Mesh")
         .def(py::init([](py::kwargs args) { return Mesh(parse(args)); }))
         .def_static("option_names", &Mesh::option_names)
         .def("portable", &Mesh::portable)

@@ -106,6 +106,8 @@ using Composition = std::vector<Component>;
 
 struct Op {
     virtual ~Op() = default;
+    // The registered adapter may delegate individual methods to this implementation.
+    virtual const Op& native_rule() const { return *this; }
     virtual LogicalResult infer(const InferContext&) const;
     virtual BackwardResult backward(const BackwardContext&) const;
     virtual PartitionResult partition(const PartitionContext&) const;

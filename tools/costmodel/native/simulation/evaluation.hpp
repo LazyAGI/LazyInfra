@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <map>
 #include <set>
 
@@ -51,10 +52,29 @@ struct Prediction {
     bool operator==(const Prediction&) const = default;
 };
 
+namespace prediction {
+struct EvaluatorBinding;
+}
+
 // A new collector belongs to one prediction. Diagnostics need no placeholder plan.
 class PlanEvaluator {
-    Prediction report;
+    std::vector<Outcome> outcomes;
     std::set<Index> orders;
+    alignas(std::atomic_ref<bool>::required_alignment) bool claimed = false;
+    std::shared_ptr<const Workload> bound;
+    std::optional<Index> tokens;
+    std::optional<size_t> first_result;
+    friend struct CollectorState;
+    friend class CostModel;
+    friend struct prediction::EvaluatorBinding;
+
+    void bind_request(std::shared_ptr<const Workload> w, Index count) {
+        CM_CHECK(!std::atomic_ref<bool>(claimed).exchange(true), "evaluator already claimed");
+        CM_CHECK(orders.empty(), "evaluator already contains records");
+        CM_CHECK(w ? w.use_count() > 0 : count == 0, "invalid workload binding");
+        bound = std::move(w);
+        if (bound) tokens = count;
+    }
 
   public:
     virtual ~PlanEvaluator() = default;

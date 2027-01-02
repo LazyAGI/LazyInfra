@@ -7,6 +7,7 @@ from pathlib import Path
 from time import monotonic_ns
 
 from costmodel import CostModel, load_request
+from costmodel import native as n
 from costmodel.common.io import read, write, write_pair
 from costmodel.compiler import partition
 from costmodel.ir import GradientTargets, Mesh, trace
@@ -64,6 +65,40 @@ def prediction_summary(prediction):
     }
 
 
+def _predict(args):
+    from costmodel.supervision import execute
+
+    def prepare():
+        start = monotonic_ns()
+        cache = not args.no_cache
+        n._progress("prepare", "start", 1, cache, 0, 0)
+        try:
+            request = load_request(
+                args.source,
+                args.config,
+                mock=args.mock,
+                batch_size=args.batch_size,
+                cache=cache,
+            )
+        except BaseException:
+            n._progress("prepare", "error", 1, cache, 0, 0)
+            raise
+        n._progress("prepare", "done", 1, cache, 0, 0)
+        return n._predict_prepared(
+            CostModel.mock()._driver, request, monotonic_ns() - start
+        )
+
+    def predict():
+        report = n._request_boundary(prepare)
+        print(
+            json.dumps(prediction_summary(report), indent=2, ensure_ascii=False),
+            flush=True,
+        )
+        return report
+
+    execute(predict, source=args.source, config=args.config)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest="command", required=True)
@@ -90,17 +125,7 @@ def main():
     cmd.add_argument("keys", nargs="*")
     args = p.parse_args()
     if args.command == "predict":
-        start = monotonic_ns()
-        request = load_request(
-            args.source,
-            args.config,
-            mock=args.mock,
-            batch_size=args.batch_size,
-            cache=not args.no_cache,
-        )
-        prepare = monotonic_ns() - start
-        result = prediction_summary(CostModel.mock().predict(request))
-        result["stage_ns"]["prepare"] = prepare
+        return _predict(args)
     elif args.command == "show":
         result = read(args.source)
         for k in args.keys:
