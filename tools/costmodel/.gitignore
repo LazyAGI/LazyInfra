@@ -1,0 +1,5 @@
+build/
+*.egg-info/
+*.so
+*.pyd
+.ruff_cache/
