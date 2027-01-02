@@ -1,10 +1,24 @@
 #include "bindings/convert.hpp"
+#include "bindings/domain.hpp"
+#include "bindings/stack.hpp"
 #include "ir/model.hpp"
 #include "bindings/views.hpp"
 
 namespace costmodel::flow {
 
 void bind_types(py::module_& m) {
+    m.def("_stack_available", &binding::stack_available);
+    // Distinguish predicted capacity refusals from allocation failures only
+    // at the extraction boundary. Other callers keep the default translator.
+    py::exception<HostLimit> limit(m, "_HostLimit", PyExc_MemoryError);
+    m.def("_hold_extraction", [limit](Bytes bytes, py::object cache) {
+        try {
+            return binding::hold_input(bytes, std::move(cache));
+        } catch (const HostLimit& error) {
+            py::set_error(limit, error.what());
+            throw py::error_already_set();
+        }
+    });
     using namespace py::literals;
     // ParallelCandidate.mesh publishes an aliasing shared_ptr. Its holder
     // must accept that alias even on pybind11 3.0.0.
