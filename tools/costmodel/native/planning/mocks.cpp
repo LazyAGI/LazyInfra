@@ -23,25 +23,6 @@ Plan MockStrategy::schedule(Graph graph) const {
     return std::make_shared<ExecutablePlan>(std::move(graph), name, name, std::vector<Submission>{}, true);
 }
 
-std::vector<Scheduled> Scheduler::generate_plans(Graph graph, const Strategies& selected) const {
-    std::vector<Scheduled> scheduled;
-    for (const auto& strategy : selected) {
-        CM_CHECK(strategy && graph, "missing strategy or graph");
-        try {
-            auto plan = strategy->schedule(graph);
-            CM_CHECK(plan && plan->graph == graph, "strategy returned a plan for another graph");
-            // A strategy can be selected more than once or even return the same sample.
-            auto instance = std::make_shared<ExecutablePlan>(*plan);
-            instance->plan_id = graph->candidate_id + "/" + std::to_string(scheduled.size());
-            instance->mock = true;
-            scheduled.push_back({std::move(instance), {}});
-        } catch (const StrategyRejected& e) {
-            scheduled.push_back({nullptr, *e.what() ? e.what() : "strategy rejected"});
-        }
-    }
-    return scheduled;
-}
-
 std::vector<SimulationResult> MockSimulator::run_batch(std::span<const Plan> plans) const {
     std::vector<SimulationResult> results;
     results.reserve(plans.size());
