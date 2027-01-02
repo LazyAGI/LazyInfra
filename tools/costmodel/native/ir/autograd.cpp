@@ -1,15 +1,18 @@
 #include "ir/model.hpp"
 #include "ir/key.hpp"
+#include "ir/validation.hpp"
 
 #include <unordered_set>
 
 namespace costmodel::flow {
 
 Json GradientTargets::portable() const {
-    return {{"targets", targets ? Json(*targets) : Json(nullptr)},
-            {"inputs", inputs},
-            {"freeze", freeze},
-            {"stop", stop}};
+    Json result = Json::object();
+    result["targets"] = targets ? Json(*targets) : Json(nullptr);
+    result["inputs"] = inputs;
+    result["freeze"] = freeze;
+    result["stop"] = stop;
+    return result;
 }
 
 GradientTargets GradientTargets::from_training(const Json& v) {
@@ -177,6 +180,11 @@ void validate_gradients(ModelIR& m) {
 }
 
 void differentiate(ModelIR& m, const GradientTargets& goals, bool cache) {
+    LogicalCalls observed;
+    differentiate_checked(m, goals, cache, observed);
+}
+
+void differentiate_checked(ModelIR& m, const GradientTargets& goals, bool cache, LogicalCalls& observed) {
     m.goals = goals;
     TemplatesByKey<BackwardResult> results;
     auto empty = std::make_shared<const BackwardResult>();
@@ -195,7 +203,9 @@ void differentiate(ModelIR& m, const GradientTargets& goals, bool cache) {
                 m.stats.backward.run(n.callbacks & Backward);
                 auto phases =
                     at_node(n, [&] { return n.rule->backward({c, *n.logical, n.need, n.dy, n.logical}); });
-                return std::make_shared<const BackwardResult>(std::move(phases));
+                auto result = std::make_shared<const BackwardResult>(std::move(phases));
+                if (n.callbacks & Backward) observed.backward(n, xs, result);
+                return result;
             });
         }
         finalize(n);

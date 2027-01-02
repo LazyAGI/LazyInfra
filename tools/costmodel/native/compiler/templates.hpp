@@ -11,6 +11,8 @@ struct Plan {
     std::vector<Phase> backward;
 };
 
+class Weights;
+
 class Templates {
     const Mesh& mesh;
     bool cache;
@@ -19,7 +21,7 @@ class Templates {
 
 public:
     Templates(const Mesh& mesh, bool cache, Stats& stats) : mesh(mesh), cache(cache), stats(stats) {}
-    std::shared_ptr<const Plan> bind(const Node&, const Ports<LocalTensorSpec>& inputs);
+    std::shared_ptr<const Plan> bind(const Node&, const Ports<LocalTensorSpec>& inputs, const Weights&);
 };
 
 } // namespace costmodel::flow

@@ -1,18 +1,23 @@
 #pragma once
 
+#include "common/text.hpp"
 #include "ir/model.hpp"
 
 namespace costmodel::flow {
+
+inline std::string output_wire(const std::string& path, size_t index) {
+    return join_text({path, ":", std::to_string(index)});
+}
 
 // Lengths keep keys unambiguous. Local to one build, never persisted.
 class Key {
     std::string data;
 
 public:
-    void add(Int value) { data.append(reinterpret_cast<const char*>(&value), sizeof(value)); }
+    void add(Int value) { append_text(data, {reinterpret_cast<const char*>(&value), sizeof(value)}); }
     void add(const std::string& value) {
         add(value.size());
-        data.append(value);
+        append_text(data, value);
     }
     template <class T> void add(const std::vector<T>& values) {
         add(values.size());

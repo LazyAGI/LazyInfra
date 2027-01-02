@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from itertools import count
 from pathlib import Path
@@ -17,6 +19,27 @@ PARSER = Lark.open(GRAMMAR, parser="lalr", propagate_positions=True)
 MISSING = object()
 TENSOR = object()
 ABSENT = object()
+_storage = ContextVar("flow_workspace", default=None)
+
+
+@contextmanager
+def _workspace(storage):
+    """Retain reservations while a graph, its program or a failure survives."""
+    token = _storage.set(storage)
+    try:
+        yield
+    except BaseException as error:
+        pending, seen = [error], set()
+        while pending:
+            exc = pending.pop()
+            if exc is None or id(exc) in seen:
+                continue
+            seen.add(id(exc))
+            exc.__dict__.setdefault("_flow_storage", []).append(storage)
+            pending.extend((exc.__cause__, exc.__context__))
+        raise
+    finally:
+        _storage.reset(token)
 
 
 @dataclass(frozen=True)
@@ -312,8 +335,23 @@ def read(path, wires, name):
     return value[field]
 
 
+def _options(step, env, path, named):
+    args = {k: resolve(v, env, path) for k, v in step.options.items()}
+    for key, v in step.options.items():
+        if isinstance(v, OwnerRef):
+            if key != "share" or v.alias not in named:
+                raise ValueError(f"{path}: unknown local parameter owner {v}")
+            args[key] = OwnerRef(named[v.alias], v.slot)
+    return args
+
+
+class _Program(dict):
+    __slots__ = ("_storage",)
+
+
 class Graph:
     def __init__(self, definitions, policies=(), layers=()):
+        self._storage = _storage.get()
         operators = native.operators()
         clashes = definitions.keys() & operators
         if clashes:
@@ -341,12 +379,7 @@ class Graph:
         return self.signatures[name]
 
     def call(self, step, path, sources, env, stack, named):
-        args = {k: resolve(v, env, path) for k, v in step.options.items()}
-        for key, v in step.options.items():
-            if isinstance(v, OwnerRef):
-                if key != "share" or v.alias not in named:
-                    raise ValueError(f"{path}: unknown local parameter owner {v}")
-                args[key] = OwnerRef(named[v.alias], v.slot)
+        args = _options(step, env, path, named)
         if step.name in self.definitions:
             return self.expand(self.definitions[step.name], path, sources, args, stack)
         op = self.signature(step.name)
@@ -461,7 +494,11 @@ class Graph:
                         raise ValueError(f"{path}: invalid assignment to {name}")
                     wires[name] = ref
 
-        expand_body(flow.statements)
+        try:
+            expand_body(flow.statements)
+        finally:
+            # Break recursive closure cycles, including on exceptional exits.
+            expand_body = None
         outputs = [read(path, wires, name) for name in flow.outputs]
         check_signature(path, flow.outputs, outputs)
         self.flows[path]["outputs"] = outputs
@@ -480,7 +517,7 @@ class Graph:
                 sources.append(f"@{name}")
                 inputs.append(f"@{name}")
         outputs = self.expand(root, root.name, sources, arguments, ())
-        return {
+        program = {
             "entry": root.name,
             "inputs": inputs,
             "outputs": dict(zip(root.outputs, outputs)),
@@ -489,6 +526,11 @@ class Graph:
             "communications": self.policies,
             "operators": self.ops,
         }
+        if self._storage is None:
+            return program
+        owned = _Program(program)
+        owned._storage = self._storage
+        return owned
 
 
 def equal(x, y):
@@ -612,9 +654,10 @@ def validate(graph):
                                 val = step.options.get(key, f.default)
                                 if isinstance(val, Ref):
                                     expected = param_type(f.choices[0] if f.choices else f.default)
-                                    if f.default is not MISSING or f.choices:
-                                        if param_type(val) not in (None, expected):
-                                            raise ValueError(f"{where}: invalid type for {key}")
+                                    if (f.default is not MISSING or f.choices) and param_type(val) not in (
+                                        None, expected
+                                    ):
+                                        raise ValueError(f"{where}: invalid type for {key}")
                                 else:
                                     f.check(where, val)
                             if step.options.keys() - sub.params.keys():
@@ -664,7 +707,10 @@ def validate(graph):
         scope = flow.inputs.copy()
         if name == next(iter(graph.definitions)):
             scope = {k: kind or TENSOR for k, kind in scope.items()}
-        check_body(flow.statements, scope, {})
+        try:
+            check_body(flow.statements, scope, {})
+        finally:
+            check_body = None
         for port, expected in flow.outputs.items():
             if port not in scope or scope[port] is ABSENT or expected and scope[port] and expected != scope[port]:
                 raise ValueError(f"{name}: invalid output {port}")
@@ -672,24 +718,35 @@ def validate(graph):
         active.remove(name)
         reachable.add(name)
 
-    visit(next(iter(graph.definitions)))
+    try:
+        visit(next(iter(graph.definitions)))
+    finally:
+        visit = None
     if graph.definitions.keys() - reachable:
         raise ValueError(f"unreachable flows {graph.definitions.keys() - reachable}")
 
 
-def expand(text, arguments, *, by_path=False):
+def _transform(tree):
     try:
-        definitions, policies, layers = Syntax().transform(PARSER.parse(text))
+        return Graph(*Syntax().transform(tree))
     except VisitError as exc:
         raise exc.orig_exc from exc
-    graph = Graph(definitions, policies, layers)
-    validate(graph)
+
+
+def _root_arguments(graph, arguments):
     root = next(iter(graph.definitions.values()))
     arguments = dict(arguments or {})
     for key, formal in root.params.items():
         declared = formal.choices[0] if formal.choices else formal.default
         if isinstance(declared, EnumValue) and type(arguments.get(key)) is str:
             arguments[key] = EnumValue(arguments[key])
+    return root, arguments
+
+
+def expand(text, arguments, *, by_path=False):
+    graph = _transform(PARSER.parse(text))
+    validate(graph)
+    root, arguments = _root_arguments(graph, arguments)
     program = graph.build(arguments)
     if by_path:
         for call in graph.ops:

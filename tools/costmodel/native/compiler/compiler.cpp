@@ -53,7 +53,7 @@ static std::shared_ptr<const Plan> forward(PartitionedIRBuilder& builder, Templa
         refs[port] = ref;
         if (ref) inputs[port] = builder.value(ref).spec;
     }
-    auto plan = templates.bind(op, inputs);
+    auto plan = templates.bind(op, inputs, weights);
     const auto& local = plan->local;
     for (const auto& [port, key] : op.params) {
         refs[port] = weights.register_owner(op, port, local.params.at(port));

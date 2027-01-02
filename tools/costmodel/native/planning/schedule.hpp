@@ -3,6 +3,8 @@
 #include "common/check.hpp"
 #include "planning/distributed.hpp"
 
+#include <string_view>
+
 namespace costmodel {
 
 struct HardwareModel;
@@ -32,6 +34,17 @@ public:
 
 struct StrategyRejected : flow::Error {
     using Error::Error;
+    explicit StrategyRejected(const std::string& text) : flow::Error(text) {
+        if (text.find('\0') != std::string::npos) full = std::make_shared<const std::string>(text);
+    }
+    std::string_view message() const noexcept {
+        if (full) return *full;
+        return what();
+    }
+
+  private:
+    // what() alone cannot represent an embedded null in a strategy's text.
+    std::shared_ptr<const std::string> full;
 };
 
 struct Scheduled {
@@ -45,17 +58,7 @@ struct Scheduler {
     virtual Strategies strategies(Graph, const HardwareModel&) const { return {}; }
     virtual std::vector<Scheduled> generate_plans(Graph graph, const Strategies& selected) const;
 
-    static std::vector<Plan> apply(Graph graph, const Strategies& selected) {
-        std::vector<Plan> result;
-        result.reserve(selected.size());
-        for (const auto& strategy : selected) {
-            CM_CHECK(strategy, "missing schedule strategy");
-            auto plan = strategy->schedule(graph);
-            CM_CHECK(plan && plan->graph == graph, "strategy returned an invalid plan");
-            result.push_back(std::move(plan));
-        }
-        return result;
-    }
+    static std::vector<Plan> apply(Graph graph, const Strategies& selected);
 
     std::vector<Plan> plans(Graph graph, const HardwareModel& hardware) const {
         return apply(graph, strategies(graph, hardware));
